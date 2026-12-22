@@ -69,7 +69,7 @@ a segment, should be rejected on its first four bytes rather than misparsed.
   registered-at                              ← the node record's registration time, beside the incarnation
   raft-marks-before-<id>                     ← the Raft marks a relaxed crash set aside under the id it rotated away
   run-token                                  ← this run's token, which the run witness outside the directory names
-  node-id                                    ← the id offloaded keys start with, when offload is on without FELIX_NODE_ID
+  node-id                                    ← the id offloaded keys started with in 0.7; nothing in 0.8 reads or writes it
   acme_default_orders_0-0d3aed4b998d2798/     ← one directory per stream shard
     00000000000000000000.log                 ← segment data
     00000000000000000000.index               ← sparse offset index
@@ -95,7 +95,7 @@ a segment, should be rejected on its first four bytes rather than misparsed.
     poisoned                                 ← only after a failed fsync: the mark as of the failure
     producers                                ← producer snapshot, when any producer wrote here
     head                                     ← trim records' head entries, written at every rollover
-    offload.manifest                         ← segments copied to the object store, once offload has run
+    offload.manifest                         ← segments copied to the object store; a record log with offload on, never a Raft shard
     keys.idx                                 ← a cache shard's key index, once compaction has run
   acme_default_orders_0-0d3aed4b998d2798-0006411a0ccf2e40/
                                              ← the same shard of a stream with incarnation 0x6411a0ccf2e40
@@ -2283,7 +2283,7 @@ and a rollback to 0.7 needs the marks in them.
 
 ## `offload.manifest`: segments with a copy in the object store
 
-A stream shard whose broker runs with offload on (see `docs/durable-storage.md`,
+A record log opened with offload on (see `docs/durable-storage.md`,
 "Tiered storage: offload") holds an `offload.manifest`: one entry per sealed
 segment with a verified copy in the object store, ordered by base offset.
 

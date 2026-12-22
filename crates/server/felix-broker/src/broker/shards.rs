@@ -513,7 +513,8 @@ impl Broker {
             &self.ring_bytes,
             durable,
             metadata.consistency,
-        );
+        )
+        .of_incarnation(metadata.incarnation);
         if engine_log {
             state = state.on_engine_log();
         }
@@ -535,6 +536,18 @@ impl Broker {
         let topic = TopicKey::new(tenant_id, namespace, stream, shard);
         self.hydrate_durable_stream(&state).await?;
 
+        // Registry lock order: streams before topics.
+        let streams = self.streams.read().await;
+        let registered = streams
+            .get(&StreamKeyRef::new(tenant_id, namespace, stream))
+            .map(|metadata| metadata.incarnation);
+        // Deleted, or created again, while this was opening. The state would
+        // stand for a stream that is gone.
+        if registered != Some(state.incarnation) {
+            return Err(BrokerError::Storage(format!(
+                "stream {stream} was deleted while shard {shard} was opening"
+            )));
+        }
         let mut topics = self.topics.write().await;
         // No retry loop: a caller that lost the race takes the winner's state
         // rather than building another, so there is nothing to go round for.
@@ -824,6 +837,12 @@ impl StreamHandle {
 
     pub fn id(&self) -> u64 {
         self.state.handle_id
+    }
+
+    /// The incarnation of the stream this handle is for. A stream created
+    /// again under the name has handles of its own.
+    pub fn incarnation(&self) -> u64 {
+        self.state.incarnation
     }
 
     pub fn is_active(&self) -> bool {

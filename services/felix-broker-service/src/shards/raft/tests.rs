@@ -1,4 +1,5 @@
 use felix_storage::log::Index;
+use std::net::SocketAddr;
 use std::path::Path;
 
 use felix_broker::{ConsistencyLevel, StreamMetadata};
@@ -2878,6 +2879,11 @@ pub(crate) fn addr_of(name: &str) -> Option<SocketAddr> {
     Some(SocketAddr::from(([10, 0, 0, at as u8 + 1], 7001)))
 }
 
+/// [`addr_of`], for a broker the cluster reports live.
+pub(crate) fn node_of(name: &str) -> Option<NodeAt> {
+    addr_of(name).map(|addr| NodeAt { addr, live: true })
+}
+
 /// **A follower sends a request to the leader its group elected, and a
 /// broker with no member sends it to the placement's leader.** Neither
 /// reads the hybrid's routes, which never saw the shard.
@@ -2891,10 +2897,10 @@ async fn a_request_off_the_leader_is_routed_to_it() {
         node_id: members[leader].name.to_string(),
         advertise_addr: addr_of(members[leader].name).expect("addr"),
         generation: term,
-        incarnation: 0,
+        incarnation: INCARNATION,
     };
     until("the follower knows its leader", || {
-        EngineShards::dispatch(&*follower.shards, &orders, &addr_of) == Some(to_leader.clone())
+        EngineShards::dispatch(&*follower.shards, &orders, &node_of) == Some(to_leader.clone())
     })
     .await;
     assert_eq!(
@@ -2928,12 +2934,12 @@ async fn a_request_off_the_leader_is_routed_to_it() {
         None
     );
     assert_eq!(
-        EngineShards::dispatch(&*outside.shards, &orders, &addr_of),
+        EngineShards::dispatch(&*outside.shards, &orders, &node_of),
         Some(Dispatch::Forward {
             node_id: "broker-a".to_string(),
             advertise_addr: addr_of("broker-a").expect("addr"),
             generation: 0,
-            incarnation: 0,
+            incarnation: INCARNATION,
         })
     );
     assert_eq!(
@@ -3003,10 +3009,10 @@ async fn a_restarted_follower_forwards_before_it_hears_its_leader() {
         node_id: leader.name.to_string(),
         advertise_addr: addr_of(leader.name).expect("addr"),
         generation: term,
-        incarnation: 0,
+        incarnation: INCARNATION,
     };
     until("the restarted follower forwards to its leader", || {
-        EngineShards::dispatch(&*restarted.shards, &orders, &addr_of) == Some(to_leader.clone())
+        EngineShards::dispatch(&*restarted.shards, &orders, &node_of) == Some(to_leader.clone())
     })
     .await;
     assert!(!EngineShards::serves_reads(&*restarted.shards, &orders));
@@ -3027,6 +3033,7 @@ async fn a_shard_placed_here_with_no_member_open_is_not_ready() {
         Placed {
             leader: "broker-a".to_string(),
             voters: Default::default(),
+            incarnation: INCARNATION,
         },
     );
 
@@ -3053,6 +3060,7 @@ async fn an_mqtt_reader_of_a_leaderless_raft_member_waits() {
         Placed {
             leader: "broker-a".to_string(),
             voters: Default::default(),
+            incarnation: INCARNATION,
         },
     );
     let reads = crate::serving::mqtt::BrokerReads::new(Arc::clone(&broker), Some(ingress(&shards)));
@@ -3814,7 +3822,7 @@ async fn a_leaderless_member_placement_moved_off_routes_by_placement() {
         "still open"
     );
     assert!(EngineShards::placed_elsewhere(&*removed.shards, &orders));
-    match EngineShards::dispatch(&*removed.shards, &orders, &addr_of) {
+    match EngineShards::dispatch(&*removed.shards, &orders, &node_of) {
         Some(Dispatch::Forward { node_id, .. }) => assert_eq!(node_id, members[other].name),
         dispatched => panic!("not routed by placement: {dispatched:?}"),
     }

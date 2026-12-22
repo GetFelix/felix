@@ -5,6 +5,14 @@ A dashboard panel that queries a metric nobody registers stays empty forever and
 looks like "no traffic". So every `felix_*` name in deploy/observability/ has to
 appear as a string literal in non-test Rust under crates/ or services/.
 
+Registered is not enough: a metric can be recorded only by code a broker no
+longer runs, which leaves the alert that reads it unable to fire. So each name
+must also be recorded in some file outside NOT_ON_A_BROKER. Recorded means the
+name, or a constant holding it from any crate, is the first argument of a
+counter!, gauge! or histogram! call (or its t_ form), or is passed to one of the
+functions in RECORDERS. The check does not follow calls: a recording site in
+code nothing runs, outside those files, still counts.
+
 Also checks that:
   * the chart's copy of the rules is byte-identical to the shipped file,
   * every alert carries a runbook_url that points at a real docs page and, when
@@ -49,9 +57,29 @@ TELEMETRY_ONLY_OK = {"felix_publish_latency_ms", "felix_broker_ingress_queue_dep
 # Files that read metrics by name without registering them.
 CONSUMERS = ("bin/soak/",)
 
+# The record log. Every shard a broker serves keeps its log as Raft frames, so
+# nothing recorded only here ever reaches a broker's /metrics.
+NOT_ON_A_BROKER = (
+    "crates/server/felix-storage/src/disk_log.rs",
+    "crates/server/felix-storage/src/disk_log/",
+    "crates/server/felix-storage/src/segment/writer.rs",
+)
+
 NAME = re.compile(r"\bfelix_[a-z0-9_]+")
 LITERAL = re.compile(r'"(felix_[a-z0-9_]+)"')
 TELEMETRY_MACRO = re.compile(r't_(?:counter|gauge|histogram)!\(\s*"(felix_[a-z0-9_]+)"')
+CONST = re.compile(r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&(?:\'static\s+)?str\s*=\s*"(felix_[a-z0-9_]+)"')
+COMMENT = re.compile(r"^\s*//.*$", flags=re.M)
+# Functions that take a metric's name and record it.
+RECORDERS = (
+    "QueueBytes::new",
+    "decrement_depth",
+    "enqueue_with_policy",
+    "reset_local_depth_only",
+)
+METRIC = r'(?:"(felix_[a-z0-9_]+)"|(?:\w+::)*([A-Z][A-Z0-9_]*)\b)'
+RECORDED = re.compile(r"\b(?:t_)?(?:counter|gauge|histogram)!\s*[({\[]\s*" + METRIC)
+PASSED = re.compile(r"\b(?:" + "|".join(RECORDERS) + r")\s*\(")
 SUFFIXES = ("_sum", "_count")
 
 failures: list[str] = []
@@ -62,24 +90,84 @@ def fail(message: str) -> None:
     print(f"  FAIL {message}")
 
 
-def registered_names() -> tuple[set[str], set[str]]:
-    """Every metric name in non-test code, and those only the telemetry macros record."""
-    names: set[str] = set()
-    gated: set[str] = set()
+def sources() -> dict[str, str]:
+    """Non-test Rust by repository path."""
+    found: dict[str, str] = {}
     for base in ("crates", "services"):
         for path in (ROOT / base).rglob("*.rs"):
             rel = path.relative_to(ROOT)
-            parts = rel.parts
-            if "tests" in parts or "testing" in parts or path.name == "tests.rs":
+            if "tests" in rel.parts or "testing" in rel.parts or path.name == "tests.rs":
                 continue
             if any(marker in rel.as_posix() for marker in CONSUMERS):
                 continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            gated.update(TELEMETRY_MACRO.findall(text))
-            plain = TELEMETRY_MACRO.sub("", text)
-            names.update(LITERAL.findall(plain))
+            found[rel.as_posix()] = path.read_text(encoding="utf-8", errors="replace")
+    return found
+
+
+def registered_names(files: dict[str, str]) -> tuple[set[str], set[str]]:
+    """Every metric name in the code, and those only the telemetry macros record."""
+    names: set[str] = set()
+    gated: set[str] = set()
+    for text in files.values():
+        gated.update(TELEMETRY_MACRO.findall(text))
+        names.update(LITERAL.findall(TELEMETRY_MACRO.sub("", text)))
     gated -= names
     return names | gated, gated
+
+
+def recording_files(files: dict[str, str]) -> dict[str, set[str]]:
+    """Metric name -> the files that record it, empty for one only declared."""
+    recorded: dict[str, set[str]] = {}
+    # A constant can be recorded from another crate. When two crates use one
+    # constant name for different metrics, the recording file's own crate wins.
+    constants: dict[str, dict[str, str]] = {}
+    code = {path: COMMENT.sub("", text) for path, text in files.items()}
+    for path, text in code.items():
+        for constant, name in CONST.findall(text):
+            constants.setdefault(constant, {})[crate_of(path)] = name
+            recorded.setdefault(name, set())
+        for name in LITERAL.findall(text):
+            recorded.setdefault(name, set())
+    for path, text in code.items():
+        for literal, constant in RECORDED.findall(text):
+            by_crate = constants.get(constant, {})
+            own = by_crate.get(crate_of(path))
+            names = [literal] if literal else [own] if own else by_crate.values()
+            for name in names:
+                recorded[name].add(path)
+        for call in PASSED.finditer(text):
+            for name in LITERAL.findall(arguments(text, call.end())):
+                recorded[name].add(path)
+    return recorded
+
+
+def arguments(text: str, start: int) -> str:
+    """The text of a call's arguments, from just after its open parenthesis."""
+    depth = 1
+    for end in range(start, len(text)):
+        depth += {"(": 1, ")": -1}.get(text[end], 0)
+        if depth == 0:
+            return text[start:end]
+    return text[start:]
+
+
+def crate_of(path: str) -> str:
+    return path.partition("/src/")[0]
+
+
+def check_recorded(source: str, texts: list[str], recorded: dict[str, set[str]]) -> None:
+    for raw in sorted({name for text in texts for name in NAME.findall(text)}):
+        name = raw
+        for suffix in SUFFIXES:
+            if name.endswith(suffix) and name[: -len(suffix)] in recorded:
+                name = name[: -len(suffix)]
+        if name not in recorded:
+            continue  # check_names reports it
+        live = [path for path in recorded[name] if not path.startswith(NOT_ON_A_BROKER)]
+        if live:
+            continue
+        where = ", ".join(sorted(recorded[name])) or "nowhere"
+        fail(f"{source}: `{raw}` is never recorded on a broker (recorded in: {where})")
 
 
 def dashboard_queries(node: object) -> list[str]:
@@ -174,7 +262,9 @@ def check_guide(known: set[str], gated: set[str]) -> None:
 
 
 def main() -> int:
-    known, gated = registered_names()
+    files = sources()
+    known, gated = registered_names(files)
+    recorded = recording_files(files)
     if len(known) < 100:
         fail(f"found only {len(known)} registered metrics; the scan is broken")
 
@@ -182,6 +272,7 @@ def main() -> int:
     rules = parse_rules(rules_text)
     exprs = [expr for _, expr, _ in rules]
     check_names(str(RULES.relative_to(ROOT)), exprs, known, gated)
+    check_recorded(str(RULES.relative_to(ROOT)), exprs, recorded)
     check_runbooks(rules)
     check_guide(known, gated)
 
@@ -190,6 +281,7 @@ def main() -> int:
     if not queries:
         fail("the dashboard has no queries")
     check_names(str(DASHBOARD.relative_to(ROOT)), queries, known, gated)
+    check_recorded(str(DASHBOARD.relative_to(ROOT)), queries, recorded)
 
     if not CHART_RULES.is_file() or CHART_RULES.read_text() != rules_text:
         fail(f"{CHART_RULES.relative_to(ROOT)} differs from {RULES.relative_to(ROOT)}; copy it over")
