@@ -614,14 +614,7 @@ impl Inner {
             Err(err) => return Err(refusal(StorageError::Io(err), None)),
         };
         let mut wrote = Duration::ZERO;
-        let written = self.write_frames(
-            &mut log,
-            None,
-            &frames,
-            &records,
-            &digests,
-            Some(&mut wrote),
-        );
+        let written = self.write_frames(&mut log, None, &frames, &records, &digests, &mut wrote);
         // Before the reply, so the caller reads its own write.
         if let Some(times) = times {
             times.finish(wrote);
@@ -681,12 +674,18 @@ impl Inner {
             return Err((records, writers));
         };
         let began = std::time::Instant::now();
-        let written =
-            self.write_frames(&mut log, Some(producers), &frames, &records, &digests, None);
-        let wrote = began.elapsed();
-        self.inline.note_write(wrote);
+        let mut wrote = Duration::ZERO;
+        let written = self.write_frames(
+            &mut log,
+            Some(producers),
+            &frames,
+            &records,
+            &digests,
+            &mut wrote,
+        );
+        self.inline.note_write(began.elapsed());
         if let Some((clock, submitted)) = times {
-            clock.add(began.saturating_duration_since(submitted), wrote);
+            clock.add(submitted.elapsed().saturating_sub(wrote), wrote);
         }
         #[cfg(test)]
         self.inline_appends.fetch_add(1, Ordering::Relaxed);
@@ -698,8 +697,8 @@ impl Inner {
 
     /// Write `frames`, made from `records`, at the log's next index. An
     /// error comes with whether the log is unchanged, in which case the
-    /// caller gets the records back to retry. `wrote`, when given, gets the
-    /// time the file writes took, without the locks after them.
+    /// caller gets the records back to retry. `wrote` gets the time the file
+    /// writes took, without the locks after them.
     pub(super) fn write_frames(
         &self,
         log: &mut FrameLog,
@@ -707,12 +706,12 @@ impl Inner {
         frames: &[FrameRef<'_>],
         records: &[AppendRecord],
         digests: &[u64],
-        wrote: Option<&mut Duration>,
+        wrote: &mut Duration,
     ) -> std::result::Result<Written, (StorageError, bool)> {
         let first = log.next_index();
         let sealing = log.sealing();
         let passed = self.ceiling.is_passed(sealing);
-        let began = wrote.is_some().then(std::time::Instant::now);
+        let began = std::time::Instant::now();
         #[cfg(any(test, feature = "fault-injection"))]
         self.stall_write();
         let appended = if passed {
@@ -720,9 +719,7 @@ impl Inner {
         } else {
             log.append_until_sealed(frames)
         };
-        if let (Some(wrote), Some(began)) = (wrote, began) {
-            *wrote = began.elapsed();
-        }
+        *wrote = began.elapsed();
         let wrote = match appended {
             Ok(wrote) => wrote,
             // Refused before anything was written: the log is as it was,

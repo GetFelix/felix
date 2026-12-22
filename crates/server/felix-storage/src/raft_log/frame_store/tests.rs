@@ -1058,6 +1058,52 @@ async fn an_append_reports_its_write_and_its_wait() {
     }
 }
 
+/// An inline append that finds a lock taken after its write waits for it on
+/// the caller's thread, and that is a wait too, not the disk's time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inline_append_reports_a_lock_after_its_write_as_a_wait() {
+    const HELD: Duration = Duration::from_millis(80);
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let clock = Arc::new(WriteClock::default());
+    let trim = AppendRecord {
+        payload: bytes::Bytes::new(),
+        timestamp_micros: 0,
+        mark: RecordMark::Trim { floor: 0 },
+        publisher: None,
+        headers: None,
+    };
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+
+    // A trim takes the head's lock once it is written.
+    let head = store.inner.head.lock();
+    let appending = tokio::spawn({
+        let (store, clock) = (store.clone(), Arc::clone(&clock));
+        async move {
+            store
+                .append_pending_at_timed(Index::new(0), vec![trim], writers, Some(&clock))
+                .await
+                .map_err(|_| "refused")
+                .expect("append")
+                .expect("followed the log");
+        }
+    });
+    // Blocks this worker, not the one the append runs on.
+    std::thread::sleep(HELD);
+    drop(head);
+    appending.await.expect("task");
+
+    assert_eq!(store.inner.inline_appends.load(Ordering::Relaxed), 1);
+    let (waited, wrote) = clock.read();
+    assert!(
+        waited >= HELD / 2 && wrote < HELD / 2,
+        "wrote {wrote:?}, waited {waited:?}"
+    );
+}
+
 /// **A close waits for a write already past its check.** Once the close
 /// returns, the store changes nothing in its directory: a purge's removal
 /// that outlived the close would unlink segments that a later open, or a
