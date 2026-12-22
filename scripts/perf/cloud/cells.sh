@@ -355,6 +355,8 @@ cell() {
     echo "session=${SESSION}"
     echo "ref=${CURRENT_REF}"
     [ -z "${CELL_ARM:-}" ] || echo "arm=${CELL_ARM}"
+    # A build named here never counts an append; summarize.py reads accepted bytes for it.
+    for kv in ${NO_APPEND_COUNTER_REFS:-}; do case "${CURRENT_REF}" in "${kv}"*) echo "append_counter=none"; break ;; esac; done
     echo "loadgen_ref=$(cat "${here}/sessions/${SESSION}.loadgen-ref" 2>/dev/null || echo "${LOADGEN_SPEC:-}")"
     echo "generators=${gens[*]}"
     echo "args=$*"

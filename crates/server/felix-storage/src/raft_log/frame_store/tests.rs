@@ -1352,6 +1352,134 @@ fn an_append_records_the_storage_append_metrics() {
     assert_eq!(seen.get(APPEND_BYTES_TOTAL), Some(&bytes));
 }
 
+/// One record, as [`put`] writes it.
+fn one_record(mark: RecordMark) -> AppendRecord {
+    AppendRecord {
+        payload: bytes::Bytes::from_static(b"x"),
+        timestamp_micros: 0,
+        mark,
+        publisher: None,
+        headers: None,
+    }
+}
+
+/// Append the borrowed frames a broker's append builds from `records`, and
+/// return what was recorded and the bytes the segment grew by.
+fn count_append(store: &FrameStore, records: &[AppendRecord]) -> (Flushes, f64) {
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let mut log = store.inner.log.write();
+    let start = (log.next_offset(), log.next_switched());
+    let frames = super::writer::frames(records, log.next_index(), start, &writers).expect("frames");
+    let before = log.active().size_bytes();
+    let appends = Flushes::default();
+    metrics::with_local_recorder(&appends, || log.append(&frames).expect("append"));
+    let grew = (log.active().size_bytes() - before) as f64;
+    (appends, grew)
+}
+
+/// **The broker's borrowed frames are counted as owned ones are**: a blank
+/// holds no record, and a batch entry each of its own.
+#[test]
+fn an_append_of_borrowed_frames_counts_their_records() {
+    use crate::metrics_names::{APPEND_BATCH_RECORDS, APPEND_BYTES_TOTAL, APPEND_RECORDS_TOTAL};
+
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let mut packed = crate::segment::frame::PackedRecords::with_capacity(2, 2);
+    for payload in [b"a", b"b"] {
+        packed.push(0, payload, None, None);
+    }
+    let (count, payload) = packed.finish();
+    let batch = AppendRecord {
+        payload,
+        ..one_record(RecordMark::Batch(crate::log::EntryBatch {
+            count,
+            sequenced: false,
+            producer_id: 0,
+            sequence: 0,
+        }))
+    };
+    let blank = AppendRecord {
+        payload: bytes::Bytes::new(),
+        ..one_record(RecordMark::GenerationStart)
+    };
+    let (appends, grew) = count_append(&store, &[one_record(RecordMark::None), blank, batch]);
+    let seen = appends.0.lock();
+    assert_eq!(seen.get(APPEND_RECORDS_TOTAL), Some(&vec![3.0]));
+    assert_eq!(seen.get(APPEND_BATCH_RECORDS), Some(&vec![3.0]));
+    assert_eq!(seen.get(APPEND_BYTES_TOTAL), Some(&vec![grew]));
+}
+
+/// **A sealed segment's append counts the seal tag**, which is on disk.
+#[test]
+fn a_sealed_append_counts_the_bytes_written_tag_included() {
+    use crate::metrics_names::APPEND_BYTES_TOTAL;
+
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    let mut config = frame_config(FsyncMode::OnCommit);
+    config.frames.segment_bytes = 1 << 20;
+    config.frames.keys = Some(crate::raft_log::frame_log::SegmentKeys::new(
+        crate::encryption::Keyring::create(b"t", tenant.public_key(), 0)
+            .expect("keyring")
+            .1,
+    ));
+    let sealed_dir = tempdir().expect("dir");
+    let sealed = FrameStore::open(sealed_dir.path(), "t/ns/raft/0", config).expect("open");
+    let clear_dir = tempdir().expect("dir");
+    let clear = open_store_unrolled(clear_dir.path(), FsyncMode::OnCommit);
+
+    let record = [one_record(RecordMark::None)];
+    let (_, clear_grew) = count_append(&clear, &record);
+    let (appends, grew) = count_append(&sealed, &record);
+    assert_eq!(
+        grew,
+        clear_grew + crate::segment::frame::SEAL_TAG_LEN as f64
+    );
+    assert_eq!(appends.0.lock().get(APPEND_BYTES_TOTAL), Some(&vec![grew]));
+}
+
+/// **A write the disk refused counts nothing.** The fault is process-wide, so
+/// it is armed in a child process that runs only this test.
+#[test]
+fn a_failed_append_counts_nothing() {
+    const CHILD: &str = "FELIX_TEST_FAILED_APPEND_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().expect("name").to_owned();
+        let out = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([name.as_str(), "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let records = [one_record(RecordMark::None)];
+    let mut log = store.inner.log.write();
+    let start = (log.next_offset(), log.next_switched());
+    let frames =
+        super::writer::frames(&records, log.next_index(), start, &writers).expect("frames");
+    let appends = Flushes::default();
+    crate::fault::set_write_failure(crate::fault::WriteFailure::Io);
+    let failed = metrics::with_local_recorder(&appends, || log.append(&frames));
+    crate::fault::set_write_failure(crate::fault::WriteFailure::None);
+    failed.expect_err("the write was refused");
+    assert!(appends.0.lock().is_empty(), "{:?}", appends.0.lock());
+}
+
 /// **A new segment and its spare start with a small reservation**, not a
 /// whole segment's blocks, which hundreds of shards on one disk would run
 /// out of.

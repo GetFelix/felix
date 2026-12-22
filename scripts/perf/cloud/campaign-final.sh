@@ -518,17 +518,18 @@ trim_text() {
   esac
 }
 
-# kv_nums: summarize.py --kv on stdin -> "append ingress drops cores", empty without a steady window.
-# append is "-" for a build with no append counter.
+# kv_nums: summarize.py --kv on stdin -> "append ingress drops cores publish", empty without a
+# steady window. append is "-" for a build declared to have no append counter, and "!" when a
+# build that should count read zero.
 kv_nums() {
-  awk -F= '{ v[$1] = $2 } END { if (v["ss_append_mb_s"] != "") a = sprintf("%.1f", v["ss_append_mb_s"]); else if (v["append_counter"] == "missing") a = "-"; if (a != "") printf "%s %.1f %.0f %.2f\n", a, v["ss_ingress_mb_s"], v["ss_drops_s"], v["ss_cores"] }'
+  awk -F= '{ v[$1] = $2 } END { if (v["ss_append_mb_s"] != "") a = sprintf("%.1f", v["ss_append_mb_s"]); else if (v["append_counter"] == "missing") a = "-"; else if (v["append_counter"] == "zero") a = "!"; if (a != "") printf "%s %.1f %.0f %.2f %.1f\n", a, v["ss_ingress_mb_s"], v["ss_drops_s"], v["ss_cores"], v["ss_publish_mb_s"] }'
 }
 self_test() {
   local got
-  got="$(printf 'ss_append_mb_s=12.34\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\n' | kv_nums)"
-  [ "${got}" = "12.3 100.0 3 7.50" ] || { echo "!! self-test: kv_nums gave '${got}'" >&2; return 1; }
-  got="$(printf 'ss_append_mb_s=\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\nappend_counter=missing\n' | kv_nums)"
-  [ "${got}" = "- 100.0 3 7.50" ] || { echo "!! self-test: kv_nums without an append counter gave '${got}'" >&2; return 1; }
+  got="$(printf 'ss_append_mb_s=12.34\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\nss_publish_mb_s=80.04\n' | kv_nums)"
+  [ "${got}" = "12.3 100.0 3 7.50 80.0" ] || { echo "!! self-test: kv_nums gave '${got}'" >&2; return 1; }
+  got="$(printf 'ss_append_mb_s=\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\nss_publish_mb_s=80.04\nappend_counter=missing\n' | kv_nums)"
+  [ "${got}" = "- 100.0 3 7.50 80.0" ] || { echo "!! self-test: kv_nums without an append counter gave '${got}'" >&2; return 1; }
   [ -z "$(printf '' | kv_nums)" ] || { echo "!! self-test: kv_nums on empty input" >&2; return 1; }
   grep -q -- '"--kv"' "${here}/summarize.py" || { echo "!! self-test: summarize.py has no --kv" >&2; return 1; }
   echo "self-test: kv parsing ok"
@@ -820,7 +821,7 @@ def f(rs):
     return "/".join(str(int(st.median([r.get(k, 0) for r in rs]))) for k in ("p50", "p99", "p999")) if rs else "-"
 print("ack p50/p99/p999 us %s" % f(a) + (", delivery %s" % f(d) if d else ""))'
 }
-# cell_nums <dir>: append ingress drops cores
+# cell_nums <dir>: append ingress drops cores publish
 cell_nums() { python3 -I "${here}/summarize.py" --kv "$1" 2>/dev/null | kv_nums; }
 # ack_proof <dir>: what the broker process ran with and what the commit path did during the cell.
 # FELIX_ACK_ON_COMMIT comes from /proc/<pid>/environ at the cell's start; syncs is the delta of
@@ -868,20 +869,22 @@ ack_proof() {
   echo "${line}"
 }
 headline() {
-  local dir="$1" a i d c
+  local dir="$1" a i d c pb
   case "$(basename "${dir}")" in
     l1-*|*-l1-*|*lat-*) echo "$(ackpcts "${dir}"); $(ack_proof "${dir}")"; return ;;
   esac
-  read -r a i d c <<<"$(cell_nums "${dir}")"
+  read -r a i d c pb <<<"$(cell_nums "${dir}")"
   if [ -z "${a}" ]; then echo "no steady window; $(ackpcts "${dir}"); $(ack_proof "${dir}")"; return; fi
+  if [ "${a}" = "!" ]; then echo "NOT VALID: the append counter stayed at zero; see NO_APPEND_COUNTER_REFS; $(ackpcts "${dir}")"; return; fi
   local app="append ${a} MB/s"
-  [ "${a}" != - ] || app="no append counter (ingress is accepted bytes, not bytes on disk)"
+  [ "${a}" != - ] || app="no append counter, accepted publish ${pb} MB/s (not bytes on disk)"
   echo "${app}, ingress ${i} MB/s, drops ${d}/s, cores ${c}; $(ackpcts "${dir}"); $(ack_proof "${dir}")"
 }
-metric() {   # metric <cell> <mem|dur>: the number the gate compares
-  local a i d c
-  read -r a i d c <<<"$(cell_nums "${OUT}/cells/$1")"
-  [ "$2" = dur ] && echo "${a}" || echo "${i}"
+metric() {   # metric <cell> <mem|dur|accepted>: the number the gate compares, empty if the cell is not valid
+  local a i d c pb
+  read -r a i d c pb <<<"$(cell_nums "${OUT}/cells/$1")"
+  [ "${a}" != "!" ] || return 0
+  case "$2" in dur) echo "${a}" ;; accepted) echo "${pb}" ;; *) echo "${i}" ;; esac
 }
 
 # stop_nats_for_felix: what interleave.sh and nats-latency.sh do before a Felix cell.
@@ -946,7 +949,11 @@ gate_check() {
     if [ "${m}" = dur ]; then
       for t in $(seq 1 "${GATE_TRIALS}"); do
         for c in "s0-new-${lbl}-t${t}" "s0-p9-${lbl}-t${t}"; do
-          if is_done "${c}" && [ "$(metric "${c}" dur)" = - ]; then by=mem; fi
+          is_done "${c}" || continue
+          case "$(cell_nums "${OUT}/cells/${c}")" in
+            "- "*) by=accepted ;;
+            "! "*) plog "  gate ${c} NOT VALID: the append counter stayed at zero (see NO_APPEND_COUNTER_REFS)" ;;
+          esac
         done
       done
     fi
@@ -965,7 +972,7 @@ d = (n / o - 1) * 100 if o else 0.0
 print("%s: new %.1f p9 %.1f MB/s, %+.1f%% (new %s, p9 %s)%s" % (lab, n, o, d, "/".join("%.1f" % x for x in new), "/".join("%.1f" % x for x in old), "  SLOWER" if d < -pct else ""))
 sys.exit(1 if d < -pct else 0)' "${lbl}" "${nv}" "${ov}" "${GATE_PCT}" "${GATE_TRIALS}")"
     case $? in 0) ;; 2) incomplete=1 ;; *) bad=1 ;; esac
-    [ "${by}" = "${m}" ] || line="${line} [both sides accepted bytes, not appended: a build has no append counter]"
+    [ "${by}" = "${m}" ] || line="${line} [both sides accepted publish bytes, not appended: a build has no append counter]"
     plog "  gate ${line}"
   done
   if [ "${bad}" = 1 ] || [ "${incomplete}" = 1 ]; then

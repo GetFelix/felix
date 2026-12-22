@@ -255,7 +255,8 @@ will not see `felix_storage_append_duration_seconds`, `felix_storage_read_*`,
 `felix_storage_recovery_*`, `felix_storage_replica_state_*`,
 `felix_storage_retention_*`, `felix_storage_offload_*`,
 `felix_storage_segment_roll_*`, `felix_storage_segment_count`,
-`felix_storage_unsynced_bytes`, `felix_storage_open_sealed_segments` or
+`felix_storage_unsynced_bytes`, `felix_storage_open_sealed_segments`,
+`felix_storage_index_write_failures_total` or
 `felix_storage_producer_state_rebuilt_total`. For a shard's retention use
 `felix_broker_raft_retention_trims_refused_total`.
 

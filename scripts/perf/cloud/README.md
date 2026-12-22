@@ -407,10 +407,14 @@ running, less its first and last 10%. Generators do not start together, finish
 together or get equal shares, so summing their averages or dividing a
 before/after delta by the cell's length both miss by a wide margin; those older
 figures stay in the table for comparison, and cells recorded before the series
-existed are marked `legacy`. A broker build with no append counter on Raft
-streams gets ingress MB/s as the number for its durable cells, labelled
-`ingress (no append counter)`: that is what it accepted, not what it wrote to
-disk, so compare it only with another build's ingress. Fire-and-forget publishes also make the client's
+existed are marked `legacy`. A durable cell whose append counter stayed at zero
+while publishes were accepted is not valid. A build with no append counter on
+Raft streams (v0.8.0, for one) must be named in
+`NO_APPEND_COUNTER_REFS="<sha or prefix> ..."`, for the run or when
+summarizing results already recorded. Its durable cells then report accepted
+publish payload MB/s, labelled `accepted (no append counter)`: not what it
+wrote to disk, so compare it only with another build's accepted payload.
+Fire-and-forget publishes also make the client's
 figure an enqueue rate. Durable cells start from a wiped
 `/data/felix` and dropped page cache (`WIPE_DURABLE=1`; off in session C and in `run-ab.sh`, where
 a whole-cluster wipe under live replicas is its own experiment). `fio-baseline.sh`

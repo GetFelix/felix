@@ -399,17 +399,18 @@ trim_text() {
   esac
 }
 
-# kv_nums: summarize.py --kv on stdin -> "append ingress drops cores", empty without a steady window.
-# append is "-" for a build with no append counter.
+# kv_nums: summarize.py --kv on stdin -> "append ingress drops cores publish", empty without a
+# steady window. append is "-" for a build declared to have no append counter, and "!" when a
+# build that should count read zero.
 kv_nums() {
-  awk -F= '{ v[$1] = $2 } END { if (v["ss_append_mb_s"] != "") a = sprintf("%.1f", v["ss_append_mb_s"]); else if (v["append_counter"] == "missing") a = "-"; if (a != "") printf "%s %.1f %.0f %.2f\n", a, v["ss_ingress_mb_s"], v["ss_drops_s"], v["ss_cores"] }'
+  awk -F= '{ v[$1] = $2 } END { if (v["ss_append_mb_s"] != "") a = sprintf("%.1f", v["ss_append_mb_s"]); else if (v["append_counter"] == "missing") a = "-"; else if (v["append_counter"] == "zero") a = "!"; if (a != "") printf "%s %.1f %.0f %.2f %.1f\n", a, v["ss_ingress_mb_s"], v["ss_drops_s"], v["ss_cores"], v["ss_publish_mb_s"] }'
 }
 self_test() {
   local got
-  got="$(printf 'ss_append_mb_s=12.34\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\n' | kv_nums)"
-  [ "${got}" = "12.3 100.0 3 7.50" ] || { echo "!! self-test: kv_nums gave '${got}'" >&2; return 1; }
-  got="$(printf 'ss_append_mb_s=\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\nappend_counter=missing\n' | kv_nums)"
-  [ "${got}" = "- 100.0 3 7.50" ] || { echo "!! self-test: kv_nums without an append counter gave '${got}'" >&2; return 1; }
+  got="$(printf 'ss_append_mb_s=12.34\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\nss_publish_mb_s=80.04\n' | kv_nums)"
+  [ "${got}" = "12.3 100.0 3 7.50 80.0" ] || { echo "!! self-test: kv_nums gave '${got}'" >&2; return 1; }
+  got="$(printf 'ss_append_mb_s=\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\nss_publish_mb_s=80.04\nappend_counter=missing\n' | kv_nums)"
+  [ "${got}" = "- 100.0 3 7.50 80.0" ] || { echo "!! self-test: kv_nums without an append counter gave '${got}'" >&2; return 1; }
   [ -z "$(printf '' | kv_nums)" ] || { echo "!! self-test: kv_nums on empty input" >&2; return 1; }
   grep -q -- '"--kv"' "${here}/summarize.py" || { echo "!! self-test: summarize.py has no --kv" >&2; return 1; }
   echo "self-test: kv parsing ok"
@@ -883,7 +884,7 @@ for l in sys.stdin:
         out.append("%s %.0f op/s p50/p99/p999 %s/%s/%s us" % (op, o.get("throughput_op_s", 0), lat.get("p50"), lat.get("p99"), lat.get("p999")))
     print("; ".join(out))'
 }
-# cell_nums <dir>: append ingress drops cores
+# cell_nums <dir>: append ingress drops cores publish
 cell_nums() { python3 -I "${here}/summarize.py" --kv "$1" 2>/dev/null | kv_nums; }
 
 
@@ -939,7 +940,7 @@ warn_forwarded() {
 }
 
 headline() {
-  local dir="$1" a i d c base copies="3 copies"
+  local dir="$1" a i d c pb base copies="3 copies"
   base="$(basename "${dir}")"
   # An in-memory stream is ephemeral and not replicated: one copy, on the leader.
   case "${base}" in *-mem-*) copies="1 copy, in memory" ;; esac
@@ -948,10 +949,11 @@ headline() {
     *qcache*) echo "$(cachenums "${dir}"); $(balance "${dir}")"; return ;;
     *-lat-*|*-latp-*) echo "$(ackpcts "${dir}"); $(balance "${dir}")"; return ;;
   esac
-  read -r a i d c <<<"$(cell_nums "${dir}")"
+  read -r a i d c pb <<<"$(cell_nums "${dir}")"
   if [ -z "${a}" ]; then echo "no steady window; $(ackpcts "${dir}")"; return; fi
+  if [ "${a}" = "!" ]; then echo "NOT VALID: the append counter stayed at zero; see NO_APPEND_COUNTER_REFS; $(ackpcts "${dir}")"; return; fi
   local app="append ${a} MB/s (cluster, ${copies})"
-  [ "${a}" != - ] || app="no append counter (ingress is accepted bytes, not bytes on disk)"
+  [ "${a}" != - ] || app="no append counter, accepted publish ${pb} MB/s (not bytes on disk)"
   echo "${app}, ingress ${i} MB/s, drops ${d}/s, cores ${c}; $(ackpcts "${dir}"); $(fwd_line "${dir}"); $(balance "${dir}")"
 }
 
@@ -1084,8 +1086,11 @@ for path in glob.glob(cdir + "/felixperf-broker-*.series.tsv"):
                 sec = int(cur[0])
                 into[sec] = into.get(sec, 0.0) + (cur[1] - was[1]) / (cur[0] - was[0])
             prev[key] = cur
-# A build with no append counter on Raft streams: follow what was accepted.
-no_counter = not any(bins.values()) and any(accepted.values())
+# A build declared to have no append counter: follow what was accepted.
+stuck = not any(bins.values()) and any(accepted.values())
+no_counter = stuck and sys.argv[4:] == ["1"]
+if stuck and not no_counter:
+    print("NOT VALID: the append counter stayed at zero (see NO_APPEND_COUNTER_REFS)"); sys.exit(0)
 if no_counter:
     bins = accepted
 if not bins:
@@ -1331,7 +1336,7 @@ echo __RUNOK__" > "${dir}/kill.txt" 2>&1 ) &
   cp "${OUT}/rf3/${name}.inspect-before.txt" "${OUT}/rf3/${name}.inspect-after.txt" "${dir}/" 2>/dev/null
   {
     echo "victim=${victim} kill_t=${k0:-none} restart_t=${r0:-none} planned_kill_t=${kt}"
-    if [ -n "${k0}" ] && [ -n "${r0}" ]; then python3 -I -c "${FAIL_PY}" "${dir}" "${k0}" "${r0}"; else echo "no kill timestamps (see kill.txt)"; fi
+    if [ -n "${k0}" ] && [ -n "${r0}" ]; then python3 -I -c "${FAIL_PY}" "${dir}" "${k0}" "${r0}" "$(python3 -I "${here}/summarize.py" --declared-no-counter "${dir}")"; else echo "no kill timestamps (see kill.txt)"; fi
     python3 -I -c "${LOSS_PY}" "${dir}" "${dir}/${name}.inspect-before.txt" "${dir}/${name}.inspect-after.txt"
     cat "${dir}/catchup.txt"
   } > "${dir}/failover.txt" 2>&1

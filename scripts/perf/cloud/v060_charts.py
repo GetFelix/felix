@@ -103,12 +103,14 @@ def load(root):
         if not r.get("done") or r.get("legacy"):
             continue
         if r.get("append_counter"):
-            print(f"{d.name}: no append counter; append charts leave it out", file=sys.stderr)
+            print(f"{d.name}: no append counter; append charts leave it out, and the NATS chart "
+                  "marks it as accepted, not stored", file=sys.stderr)
         ack, dl = latencies(d)
         groups.setdefault(group, []).append({
             "payload": r.get("ss_publish_mb_s"),
             "stored": r.get("ss_payload_mb_s"),
             "append": r.get("ss_append_mb_s"),
+            "no_append": r.get("append_counter") == "missing",
             "cores": r.get("ss_cores"),
             "shed": shed_pct(d),
             "ack": ack,
@@ -441,10 +443,19 @@ def stored(g, group):
     return vs if len(vs) == len(g.get(group, [])) and vs else vals(g, group, "payload")
 
 
+def nats_caveat(g, pair, felix, caveat):
+    """Says so when a durable pair's Felix bar is what was accepted, against what NATS stored."""
+    if pair.startswith(("dur-", "per-")) and any(t["no_append"] for t in g.get(felix, [])):
+        return f"{caveat}; Felix accepted, not stored"
+    return caveat
+
+
 def chart_nats(g, out, done):
     rows = []
     for pair, p, label, caveat in NATS_PAIRS:
-        f = stored(g, f"ab-felix-{pair}-p{p}-k48")
+        felix = f"ab-felix-{pair}-p{p}-k48"
+        f = stored(g, felix)
+        caveat = nats_caveat(g, pair, felix, caveat)
         n = stored(g, f"ab-nats-{pair}-p{p}-s48")
         if f and n:
             ratio = st.mean(f) / st.mean(n)
