@@ -28,6 +28,9 @@ if [ "${FORCE:-0}" != 1 ]; then
   done
 fi
 
+# A build from scratch outlasts a campaign's limit for one call.
+[ -z "${RUNCMD_TIMEOUT:-}" ] || export RUNCMD_TIMEOUT=2700
+
 # Checkout, build and install in one remote script; the target dir is kept, so
 # only the workspace crates rebuild.
 script="set -e
@@ -35,6 +38,8 @@ H=/home/felix; D=\$H/felix
 as_felix() { sudo -u felix env HOME=\$H PATH=\$H/.cargo/bin:/usr/bin:/bin \"\$@\"; }
 as_felix git -C \$D fetch -q --depth 1 origin ${sha}
 as_felix git -C \$D checkout -q --detach FETCH_HEAD
+# A release pins its own compiler, and rustup may be set not to fetch one on demand.
+(cd \$D && as_felix \$H/.cargo/bin/rustup toolchain install) >/dev/null 2>&1 || true
 cd \$D && as_felix env CARGO_TARGET_DIR=\$H/target \$H/.cargo/bin/cargo build --release --locked -q -p felix-loadgen
 install -m 0755 \$H/target/release/felix-loadgen /usr/local/bin/felix-loadgen
 printf '%s %s\n' '${ref}' \"\$(as_felix git -C \$D rev-parse HEAD)\" > /etc/felix/loadgen.ref
