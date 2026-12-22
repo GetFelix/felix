@@ -5,4 +5,9 @@
   `outcome_unknown(&err)` is true in Rust, Python and TypeScript raise
   `OutcomeUnknownError`, C# throws `OutcomeUnknown` and C reports
   `FELIX_STATUS_OUTCOME_UNKNOWN`. A keyed batch reports it per piece, and an
-  idempotent producer reports it too.
+  idempotent producer reports it too, also when the same batch is sent again in a
+  later call. A `PublishRefused` can still be downcast in Rust. In Python and
+  TypeScript the call reports the unknown outcome and the next call the refusal.
+- A publish still waiting for its acknowledgement when `finish` times out now
+  reports an unknown outcome (#4045). It read as a lost connection, or as a
+  plain error.

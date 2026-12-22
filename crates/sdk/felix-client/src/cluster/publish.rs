@@ -8,7 +8,9 @@ use anyhow::Result;
 use felix_wire::{AckMode, RecordHeaders};
 
 use super::retry::Pace;
-use super::{Attempt, Client, Doubt, Next, Retrying, ShardKey, next_step, wants_reconnect};
+use super::{
+    Attempt, Client, Doubts, Next, Retrying, ShardKey, Unsettled, next_step, wants_reconnect,
+};
 use crate::client::Connection;
 use crate::publish::{AckOutcome, Blocks, IdempotentProducer, Width, split_records};
 
@@ -224,8 +226,8 @@ impl Client {
         ack: AckMode,
     ) -> Result<Option<u64>> {
         let started = std::time::Instant::now();
-        let mut last: Option<anyhow::Error> = None;
-        let mut doubt: Option<Doubt> = None;
+        let mut last: Option<Unsettled> = None;
+        let mut doubts = Doubts::default();
         let mut retrying = Retrying::default();
         let mut at_least = Duration::ZERO;
         let mut client = self.client().await;
@@ -245,7 +247,7 @@ impl Client {
                 }
                 tokio::time::sleep(delay).await;
                 if let Err(err) = self.reconnect(&client).await {
-                    last = Some(err.context("no broker answered"));
+                    last = Some(doubts.failed(err.context("no broker answered")));
                     continue;
                 }
                 client = self.client().await;
@@ -253,13 +255,13 @@ impl Client {
             match publish_once(&client, tenant_id, namespace, stream, payload.clone(), ack).await {
                 Ok(acked) => return Ok(acked.offset),
                 Err(err) => {
-                    doubt = Doubt::of(&err).or(doubt);
+                    let err = doubts.failed(err);
                     let attempt = Attempt {
                         resend_ambiguous: true,
                         ..Attempt::default()
                     };
                     match retrying.next(&err, attempt) {
-                        Next::Fail => return Err(Doubt::settle(doubt, err).context("not retried")),
+                        Next::Fail => return Err(doubts.settle(err).context("not retried")),
                         // Never produced: this path does not use the owner cache.
                         Next::Reroute => at_least = Duration::ZERO,
                         Next::Backoff { at_least: asked } => at_least = asked,
@@ -269,8 +271,8 @@ impl Client {
             }
         }
 
-        let last = last.unwrap_or_else(|| anyhow::anyhow!("publish failed"));
-        Err(Doubt::settle(doubt, last).context(format!(
+        let last = last.unwrap_or_else(|| doubts.failed(anyhow::anyhow!("publish failed")));
+        Err(doubts.settle(last).context(format!(
             "gave up after {:?} and at most {} attempts across {} endpoints",
             started.elapsed(),
             self.policy.attempts.max(1),

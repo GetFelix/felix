@@ -53,14 +53,41 @@ pub struct ShardPublish {
     pub outcome: Result<Option<u64>>,
 }
 
-impl ShardPublish {
-    /// Report a failed piece as ambiguous when an earlier attempt may have
-    /// written any of its records.
-    fn settle(&mut self, doubts: &[Option<Doubt>]) {
-        let earlier = self.records.iter().find_map(|&i| doubts[i].clone());
-        if let Err(last) = &mut self.outcome {
-            let error = std::mem::replace(last, anyhow::Error::msg(""));
-            *last = Doubt::settle(earlier, error);
+/// A piece that failed and may be sent again.
+struct FailedPiece {
+    shard: u32,
+    records: Vec<usize>,
+    error: anyhow::Error,
+}
+
+/// What the attempts of a batch left in doubt, by record, because a retry can
+/// split the records differently. A failed piece gets into the report only
+/// through [`Self::settle`].
+struct RecordDoubts(Vec<Option<Doubt>>);
+
+impl RecordDoubts {
+    fn failed(&mut self, shard: u32, records: Vec<usize>, error: anyhow::Error) -> FailedPiece {
+        if let Some(doubt) = Doubt::of(&error) {
+            for &record in &records {
+                self.0[record] = Some(doubt.clone());
+            }
+        }
+        FailedPiece {
+            shard,
+            records,
+            error,
+        }
+    }
+
+    fn settle(&self, piece: FailedPiece) -> ShardPublish {
+        let earlier = piece.records.iter().find_map(|&i| self.0[i].clone());
+        ShardPublish {
+            shard: piece.shard,
+            records: piece.records,
+            outcome: Err(match earlier {
+                Some(doubt) => doubt.settle(piece.error),
+                None => piece.error,
+            }),
         }
     }
 }
@@ -245,10 +272,9 @@ impl Client {
         let mut pending: Vec<usize> = (0..records.len()).collect();
         // Failed pieces waiting for the next attempt, kept so the last
         // attempt's errors can be reported if the policy gives up.
-        let mut held: Vec<ShardPublish> = Vec::new();
+        let mut held: Vec<FailedPiece> = Vec::new();
         let mut retrying = Retrying::default();
-        // By record, because a retry can split the records differently.
-        let mut doubts: Vec<Option<Doubt>> = vec![None; records.len()];
+        let mut doubts = RecordDoubts(vec![None; records.len()]);
         // What the broker asked to wait at least, from the last attempt.
         let mut at_least = Duration::ZERO;
         for attempt in 0..attempts {
@@ -269,38 +295,28 @@ impl Client {
                 .await;
             pending = Vec::new();
             at_least = Duration::ZERO;
-            for mut piece in sent {
-                if let Err(err) = &piece.outcome
-                    && let Some(doubt) = Doubt::of(err)
-                {
-                    for &record in &piece.records {
-                        doubts[record] = Some(doubt.clone());
+            for piece in sent {
+                let piece = match piece.outcome {
+                    Ok(_) => {
+                        report.shards.push(piece);
+                        continue;
                     }
-                }
-                let again = match &piece.outcome {
-                    Ok(_) => false,
-                    Err(err) => {
-                        let attempt = Attempt {
-                            resend_ambiguous: true,
-                            ..Attempt::default()
-                        };
-                        match retrying.next(err, attempt) {
-                            Next::Fail => false,
-                            Next::Reroute => true,
-                            Next::Backoff { at_least: asked } => {
-                                at_least = at_least.max(asked);
-                                true
-                            }
-                        }
-                    }
+                    Err(err) => doubts.failed(piece.shard, piece.records, err),
                 };
-                if again {
-                    pending.extend(piece.records.iter().copied());
-                    held.push(piece);
-                } else {
-                    piece.settle(&doubts);
-                    report.shards.push(piece);
+                let attempt = Attempt {
+                    resend_ambiguous: true,
+                    ..Attempt::default()
+                };
+                match retrying.next(&piece.error, attempt) {
+                    Next::Fail => {
+                        report.shards.push(doubts.settle(piece));
+                        continue;
+                    }
+                    Next::Reroute => {}
+                    Next::Backoff { at_least: asked } => at_least = at_least.max(asked),
                 }
+                pending.extend(piece.records.iter().copied());
+                held.push(piece);
             }
             if pending.is_empty() {
                 break;
@@ -309,10 +325,9 @@ impl Client {
             pending.sort_unstable();
         }
         // Out of attempts or time: what was still pending failed.
-        for piece in &mut held {
-            piece.settle(&doubts);
-        }
-        report.shards.append(&mut held);
+        report
+            .shards
+            .extend(held.into_iter().map(|piece| doubts.settle(piece)));
         report.shards.sort_by_key(|piece| piece.shard);
         report
     }

@@ -109,7 +109,7 @@ impl Publisher {
             t_histogram!("client_pub_enqueue_wait_ns").record(enqueue_ns as f64);
         }
         let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx.await.context("binary batch response dropped")?;
+        let answer = response_rx.await.map_err(answer_dropped)?;
         cancelled.answered();
         answer
     }
@@ -181,9 +181,7 @@ impl Publisher {
             t_histogram!("client_pub_enqueue_wait_ns").record(enqueue_ns as f64);
         }
         let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx
-            .await
-            .context("acked binary batch response dropped")?;
+        let answer = response_rx.await.map_err(answer_dropped)?;
         cancelled.answered();
         self.forget_width_if_gone(tenant_id, namespace, stream, key, &answer);
         answer
@@ -234,12 +232,20 @@ impl Publisher {
             .await
             .context("enqueue publish to a named shard")?;
         let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx
-            .await
-            .context("publish to a named shard response dropped")?;
+        let answer = response_rx.await.map_err(answer_dropped)?;
         cancelled.answered();
         answer
     }
+}
+
+/// The error of a publish whose writer stopped without answering it, as when
+/// [`Publisher::finish`] times out and aborts the writer. It had been handed
+/// over, so it may have been written.
+pub(super) fn answer_dropped(_: oneshot::error::RecvError) -> anyhow::Error {
+    crate::AckLost {
+        reason: "the publish stream was stopped before the broker answered".to_string(),
+    }
+    .into()
 }
 
 /// Counts a publish whose caller went away between the enqueue and the answer.

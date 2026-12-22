@@ -44,7 +44,7 @@ use crate::telemetry::maybe_append_publish_ts_batch;
 #[cfg(feature = "telemetry")]
 use crate::timings;
 use routing::{Routed, STREAM_SHARD_CACHE_CAPACITY, StreamShardCache};
-use send::CancelledAfterEnqueue;
+use send::{CancelledAfterEnqueue, answer_dropped};
 #[cfg(test)]
 pub(crate) use writer::PublishRequest as TestPublishRequest;
 use writer::PublishRequest;
@@ -324,7 +324,7 @@ impl Publisher {
             t_histogram!("client_pub_enqueue_wait_ns").record(enqueue_ns as f64);
         }
         let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx.await.context("binary batch response dropped")?;
+        let answer = response_rx.await.map_err(answer_dropped)?;
         cancelled.answered();
         answer.map(|_| ())
     }
@@ -433,9 +433,7 @@ impl Publisher {
                 )
                 .await?;
             let cancelled = CancelledAfterEnqueue::armed();
-            let answer = response_rx
-                .await
-                .context("idempotent binary batch response dropped")?;
+            let answer = response_rx.await.map_err(answer_dropped)?;
             cancelled.answered();
             answer.map(|acked| acked.offset)
         }
@@ -543,14 +541,7 @@ impl Publisher {
                             match response_rx.await {
                                 Ok(Ok(answer)) => acked.push(answer.offset),
                                 Ok(Err(first)) => return (acked, Err(first)),
-                                Err(_) => {
-                                    return (
-                                        acked,
-                                        Err(anyhow::anyhow!(
-                                            "idempotent binary batch response dropped"
-                                        )),
-                                    );
-                                }
+                                Err(dropped) => return (acked, Err(answer_dropped(dropped))),
                             }
                         }
                         return (acked, Err(err));
@@ -566,12 +557,7 @@ impl Publisher {
             match answer {
                 Ok(Ok(answer)) => acked.push(answer.offset),
                 Ok(Err(err)) => return (acked, Err(err)),
-                Err(_) => {
-                    return (
-                        acked,
-                        Err(anyhow::anyhow!("idempotent binary batch response dropped")),
-                    );
-                }
+                Err(dropped) => return (acked, Err(answer_dropped(dropped))),
             }
         }
     }

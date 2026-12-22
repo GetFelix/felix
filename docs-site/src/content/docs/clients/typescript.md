@@ -517,6 +517,9 @@ await producer.publishBatches("t1", "default", "orders", [
   until the first one settles. After `publishBatches` fails, the batches already
   acknowledged stay acknowledged; call again with the same batches to send only
   the rest.
+- The producer retries inside a call. If one attempt may have landed and the
+  next is refused, the call rejects with `OutcomeUnknownError`, and the next
+  call rejects with the `PublishRefusedError`. The batch may still be in the log.
 - A refusal ends the producer on that stream. `PublishRefusedError` means the
   broker will not append and a re-send cannot fix it. `err.reason` is
   `"sequence_gap"` (`err.expected` is the sequence it wanted),

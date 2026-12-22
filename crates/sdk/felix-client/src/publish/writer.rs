@@ -458,6 +458,10 @@ pub(crate) async fn run_publisher_writer_with_limit(
             }
         }
     }
+    // Queued behind the finish, so never written: refused rather than dropped,
+    // which would read as a lost answer.
+    rx.close();
+    drain_publish_queue(&mut rx, "this publisher was finished; nothing was sent").await;
     // Every answer is settled by now, so no read holds the stream.
     let Some((mut recv, _)) = idle.take() else {
         anyhow::bail!("publish stream closed with an answer still being read");
