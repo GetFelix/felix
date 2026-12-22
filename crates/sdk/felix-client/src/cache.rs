@@ -14,7 +14,9 @@ pub use versioned::{CacheConditionResult, LeaseToken, LeaseWrite, VersionedValue
 pub use watch::{CacheChange, CacheWatch, CacheWatchFilter, CacheWatchItem};
 
 pub(crate) use watch::filter_fields;
-pub(crate) use worker::{CacheRequest, CacheWorker, is_write, run_cache_worker_with_limit};
+pub(crate) use worker::{
+    CacheRequest, CacheWorker, Ended, is_write, refuse_queued, run_cache_worker_with_limit,
+};
 
 #[cfg(test)]
 mod tests;

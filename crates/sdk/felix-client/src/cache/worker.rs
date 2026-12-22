@@ -5,7 +5,6 @@
 //! matching them is just a request-id check. Callers reach a worker through a
 //! bounded queue, which is what pushes back when it falls behind.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
@@ -66,6 +65,18 @@ pub(crate) enum CacheRequest {
     },
 }
 
+/// Why a worker stopped using its stream.
+#[derive(Debug)]
+pub(crate) enum Ended {
+    /// Nothing can send it another request.
+    Finished,
+    /// The broker would not read a frame over its limit. The connection is
+    /// fine, so another stream on it can take the next request.
+    FrameRefused,
+    /// The stream failed.
+    Failed,
+}
+
 impl CacheRequest {
     fn refuse(self, message: &'static str) {
         let refusal = anyhow::anyhow!(message);
@@ -83,11 +94,11 @@ pub(crate) async fn run_cache_worker_with_limit(
     conn_index: usize,
     mut send: SendStream,
     mut recv: RecvStream,
-    mut rx: mpsc::Receiver<CacheRequest>,
-    cache_conn_counts: Arc<Vec<AtomicUsize>>,
+    rx: &mut mpsc::Receiver<CacheRequest>,
+    cache_conn_counts: &[AtomicUsize],
     max_frame_bytes: usize,
     mut renewal: Option<Renewal>,
-) {
+) -> Ended {
     // Single writer for a cache stream; handles sequential request/response pairs.
     let sample = crate::telemetry::t_should_sample();
     #[cfg(not(feature = "telemetry"))]
@@ -99,6 +110,7 @@ pub(crate) async fn run_cache_worker_with_limit(
     }
     let mut frame_scratch = BytesMut::with_capacity(64 * 1024);
     debug!(conn_index, "cache worker started");
+    let mut ended = Ended::Finished;
     while let Some(request) = rx.recv().await {
         debug!(conn_index, "cache worker received request");
         // Requests run one at a time, so nothing is in flight to settle first.
@@ -136,19 +148,24 @@ pub(crate) async fn run_cache_worker_with_limit(
             }
         }
 
-        if let Err(err) = result {
-            debug!(conn_index, error = %err, "cache worker request failed");
+        if let Err(why) = result {
+            debug!(conn_index, ?why, "cache worker request failed");
+            ended = why;
             break;
         }
     }
-    // Still queued, so never written: refused rather than dropped, which would
-    // read as a lost answer.
+    let _ = send.finish();
+    debug!(conn_index, "cache worker exited");
+    ended
+}
+
+/// Refuse what is still queued for a worker that has stopped. None of it was
+/// written, and dropping it would read as a lost answer.
+pub(crate) async fn refuse_queued(mut rx: mpsc::Receiver<CacheRequest>) {
     rx.close();
     while let Some(request) = rx.recv().await {
         request.refuse("the cache stream lost its connection; nothing was sent");
     }
-    let _ = send.finish();
-    debug!(conn_index, "cache worker exited");
 }
 
 /// Whether `message` may change something on the broker.
@@ -202,7 +219,7 @@ async fn handle_cache_request(
     request: CacheRequest,
     frame_scratch: &mut BytesMut,
     max_frame_bytes: usize,
-) -> Result<()> {
+) -> Result<(), Ended> {
     let sample = crate::telemetry::t_should_sample();
     match request {
         CacheRequest::Put {
@@ -348,14 +365,11 @@ async fn handle_cache_request(
 /// A refusal the broker sent back is a whole answer, so the stream is still in
 /// step and the worker keeps going, unless it refused to read the frame.
 /// Anything else may have left half a frame on it, so the worker stops.
-fn stream_outcome(err: &anyhow::Error) -> Result<()> {
-    if err
-        .downcast_ref::<crate::error::BrokerError>()
-        .is_some_and(|refusal| !refusal.ended_stream())
-    {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("cache stream failed"))
+fn stream_outcome(err: &anyhow::Error) -> Result<(), Ended> {
+    match err.downcast_ref::<crate::error::BrokerError>() {
+        Some(refusal) if refusal.ended_stream() => Err(Ended::FrameRefused),
+        Some(_) => Ok(()),
+        None => Err(Ended::Failed),
     }
 }
 

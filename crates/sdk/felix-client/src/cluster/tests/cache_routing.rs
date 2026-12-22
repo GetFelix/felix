@@ -1,11 +1,12 @@
 //! Where a [`Client`]'s cache requests go, against stub brokers.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use felix_wire::{ErrorCode, ErrorDetail, Message, ShardOwner};
+use felix_wire::{AckMode, ErrorCode, ErrorDetail, Message, ShardOwner};
 
-use super::stub_broker::StubBroker;
+use super::stub_broker::{STREAM_SHARDS, StubBroker};
 use crate::cluster::{Client, ReconnectPolicy};
 use crate::test_support::{build_client_config_with_overrides, build_server_config};
 
@@ -164,7 +165,7 @@ async fn an_owner_that_lost_the_shard_sends_the_put_through_the_entry() -> Resul
 }
 
 /// **An owner that would not read an oversized put still takes the next one.**
-/// The refusal ends the cache stream, so the connection holding it is replaced.
+/// The refusal ends the cache stream, so another is opened in its place.
 #[tokio::test]
 #[serial_test::serial]
 async fn an_oversized_put_does_not_spoil_the_owner() -> Result<()> {
@@ -197,5 +198,64 @@ async fn an_oversized_put_does_not_spoil_the_owner() -> Result<()> {
     }
     assert_eq!(owner.cache_requests(), 16);
     assert_eq!(entry.cache_requests(), 0);
+    Ok(())
+}
+
+/// **A put too large to read replaces its stream and not the connection.**
+/// Publishes hold that connection too, and `finish` only reaches the ones the
+/// client still holds, so publishes on a replaced one would not be flushed.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_oversized_put_keeps_the_publishes_finish_must_flush() -> Result<()> {
+    for owned in [true, false] {
+        let (entry, owner, cert) = entry_and_owner(success)?;
+        let broker = if owned { &owner } else { &entry };
+        broker.limit_frames(16 * 1024);
+        // Under the stream's width, or publishes stay with the entry broker.
+        let shards = if owned { STREAM_SHARDS } else { 0 };
+        let owners = (0..shards).map(|shard| ShardOwner {
+            shard,
+            node_id: Some("broker-2".into()),
+            addr: Some(owner.addr.to_string()),
+            generation: 1,
+            unavailable: None,
+        });
+        entry.set_cache_owners(owners.collect());
+        let cluster = Client::connect_with_policy(
+            &[entry.addr],
+            "localhost",
+            build_client_config_with_overrides(cert, 1)?,
+            fast_policy(),
+        )
+        .await?;
+        let publish = async |payload: &str| {
+            let payload = payload.as_bytes().to_vec();
+            cluster
+                .publish("t1", "default", "orders", payload, AckMode::None)
+                .await
+        };
+
+        publish("before").await?;
+        let held = cluster.connect_to(broker.addr).await?;
+        cluster
+            .cache_put("t1", "default", "c", "k", vec![0; 64 * 1024].into(), None)
+            .await
+            .expect_err("the broker does not read it");
+        assert!(
+            Arc::ptr_eq(&held, &cluster.connect_to(broker.addr).await?),
+            "owned {owned}: the connection was replaced"
+        );
+        publish("after").await?;
+        cluster.finish().await?;
+
+        // The stub reads a stream on its own time.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while broker.batches().len() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let sent: Vec<_> = broker.batches().into_iter().map(|(_, sent)| sent).collect();
+        assert_eq!(sent, [["before"], ["after"]], "owned {owned}");
+        assert!(publish("late").await.is_err(), "owned {owned}: not ended");
+    }
     Ok(())
 }
