@@ -73,8 +73,8 @@ groups:
           description: "A revoked token is accepted for new sessions until it expires. Check the control plane."
           runbook_url: "https://docs.getfelix.dev/features/observability/#alert-rules"
       - alert: FelixRaftShardOpenFailed
-        # Each assignment pass tries the open again, which outlasts a failure
-        # that clears by itself.
+        # The open is tried again at least once a minute unless it is slow,
+        # which outlasts a failure that clears by itself.
         expr: felix_broker_raft_shards_open_failed > 0
         for: 5m
         labels:

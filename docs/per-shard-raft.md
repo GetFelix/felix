@@ -3172,10 +3172,16 @@ entries above it, so its log is cut to the snapshot:
 - A backup defers snapshots the same way. Reading `GET /backup/offsets`
   makes every cache member on the broker defer for ten minutes
   (`RuntimeConfig::backup_hold`), counted from before the offsets are read, so
-  a copy of the log taken in that time can be cut back to them. The listener
-  has no authentication, so repeated requests cannot stop snapshots for good:
-  a member that has deferred for twenty minutes takes one. Forced snapshots
-  are still taken. The hold is in memory, so a restart drops it, and
+  a copy of the log taken in that time can be cut back to them. The request
+  first waits, five seconds at most, for snapshots already being built. The
+  listener has no authentication, so the hold has bounds: a member snapshots
+  all the same once it has deferred for twenty minutes, once its log has
+  gained 1 GiB (`backup_hold_shard_bytes`), or once the broker's held logs
+  have gained 5 GiB together and its own the most
+  (`backup_hold_broker_bytes`). Each is logged and counted in
+  `felix_broker_raft_backup_holds_ended_total`. A deferred snapshot is taken
+  when the hold lapses even if the cache has gone quiet, which openraft alone
+  would not ask for. The hold is in memory, so a restart drops it, and
   `restore-point --check` finds a copy that was spoiled.
 - Encoding a snapshot and parsing one are CPU work. Across all groups on a
   broker, at most half the cores (at least one) do it at once. The rest
@@ -8407,11 +8413,11 @@ before `save_vote` returns in every mode.
 
 | Change | Where | Test |
 |---|---|---|
-| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:413` `rotates_on_crash`, `run_state.rs:183` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
+| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:414` `rotates_on_crash`, `run_state.rs:183` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:158` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
-| Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:175` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:532` `mark_batched` | the mark never names an unsynced id |
+| Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:186` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:532` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
-| Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:259` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
+| Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:261` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
 | The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |

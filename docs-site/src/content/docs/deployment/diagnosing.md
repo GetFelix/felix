@@ -597,6 +597,10 @@ its files are sealed.
 - `refuse: segment S at byte P: ...`: damage in bytes that may hold
   acknowledged records. Startup will not cut them, because that would silently
   drop records a client was told are stored.
+- `refuse: segment S at byte 0: entries M to N are missing...`: every record
+  there is sound, but the snapshot and the log do not meet, so the shard cannot rebuild its
+  state. A segment file was lost, or the directory is a copy made while the
+  broker was purging its log. Copy it again.
 - `(records fail their checksum, see below)`: startup would open the shard, but
   a record in a sealed segment does not verify. Startup only checks a sealed
   segment from its last index entry on; reads of the damaged records fail

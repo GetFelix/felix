@@ -52,10 +52,11 @@ async fn put_many(member: &Member, from: u64, count: u64) {
     }
 }
 
-fn point_of(member: &Member, key: &ShardKey) -> Manifest {
+async fn point_of(member: &Member, key: &ShardKey) -> Manifest {
     let read = member
         .shards
         .backup_members()
+        .await
         .into_iter()
         .find(|read| read.key == *key)
         .expect("listed");
@@ -105,13 +106,14 @@ async fn a_busy_cache_copied_after_the_point_can_be_restored() {
     let net = Arc::new(Loopback::default());
     let (member, sessions) = busy_cache(&net, Duration::from_secs(5)).await;
     put_many(&member, 0, 20).await;
-    let manifest = point_of(&member, &sessions);
+    let manifest = point_of(&member, &sessions).await;
     put_many(&member, 20, 40).await;
     let backup = tempfile::tempdir().expect("tempdir");
     copy_live(member.root.path(), backup.path());
     let caches = Some("broker-a");
     assert_eq!(
-        check_copies(&manifest, caches, backup.path()).expect("the copy can be cut back"),
+        check_copies(&manifest, caches, backup.path(), &LogConfig::default())
+            .expect("the copy can be cut back"),
         1
     );
 
@@ -124,7 +126,7 @@ async fn a_busy_cache_copied_after_the_point_can_be_restored() {
         written += 20;
         std::fs::remove_dir_all(late.path()).expect("clear");
         copy_live(member.root.path(), late.path());
-        match check_copies(&manifest, caches, late.path()) {
+        match check_copies(&manifest, caches, late.path(), &LogConfig::default()) {
             Err(err) => break err,
             Ok(_) => assert!(tokio::time::Instant::now() < deadline, "never snapshotted"),
         }
@@ -148,13 +150,15 @@ async fn a_copy_spoiled_by_a_snapshot_is_reported() {
     let net = Arc::new(Loopback::default());
     let (member, sessions) = busy_cache(&net, Duration::ZERO).await;
     put_many(&member, 0, 20).await;
-    let manifest = point_of(&member, &sessions);
+    let manifest = point_of(&member, &sessions).await;
     put_many(&member, 20, 60).await;
     EngineShards::shutdown(&*member.shards).await;
-    let err = check_copies(&manifest, None, member.root.path()).expect_err("spoiled");
+    let err = check_copies(&manifest, None, member.root.path(), &LogConfig::default())
+        .expect_err("spoiled");
     assert!(err.to_string().contains("1 of 1 logs"), "{err}");
 
     let empty = tempfile::tempdir().expect("tempdir");
-    let err = check_copies(&manifest, None, empty.path()).expect_err("nothing there");
+    let err = check_copies(&manifest, None, empty.path(), &LogConfig::default())
+        .expect_err("nothing there");
     assert!(err.to_string().contains("nothing to check"), "{err}");
 }

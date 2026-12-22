@@ -1,6 +1,7 @@
 //! Cutting a Raft copy back to a backup point.
 
 use crate::log::{Index, Offset};
+use openraft::RaftLogReader;
 use openraft::storage::RaftLogStorage;
 use tempfile::TempDir;
 
@@ -12,6 +13,8 @@ use crate::raft_log::RaftLog;
 use crate::raft_log::snapshot::{self, SnapshotId, StoredSnapshot};
 use crate::raft_log::tests::writes::append_flushed;
 use crate::raft_log::tests::{Codec, Types, log_id, normal};
+
+mod usable;
 
 const SPACING: u64 = 4096;
 
@@ -56,7 +59,59 @@ async fn restore_copy(
         restored.is_ok(),
         "checked as {checked:?}, restored as {restored:?}"
     );
+    if restored.is_ok() {
+        assert_a_member_opens(&before, dir, ends).await;
+    }
     restored
+}
+
+/// Open a clone of the cut copy as a member does and read what openraft
+/// reads at start: every entry above the purged id, and every one above the
+/// snapshot. `before` is the copy as the check saw it.
+async fn assert_a_member_opens(
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    cut: &Path,
+    ends: Option<crate::raft_log::SnapshotEnd>,
+) {
+    let dir = tempfile::tempdir().expect("dir");
+    for (path, bytes) in files(cut) {
+        std::fs::write(dir.path().join(path.file_name().expect("name")), bytes).expect("write");
+    }
+    let names = || before.keys().collect::<Vec<_>>();
+    let log = super::frame_open(dir.path(), "t/ns/raft/0").expect("open");
+    let raft = RaftLog::<Types, Codec, crate::raft_log::FrameStore>::on_frames(
+        log,
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("a Raft log");
+    let snapshots = match ends {
+        Some(ends) => crate::raft_log::SnapshotStore::open_reading_ends(dir.path(), ends),
+        None => crate::raft_log::SnapshotStore::open(dir.path()),
+    }
+    .expect("snapshots");
+    raft.start_after_snapshot(&snapshots).await.expect("start");
+    raft.purge_within(&snapshots)
+        .expect("purged past the snapshot");
+    let state = raft.log_state().await.expect("state");
+    let next = |index: Option<u64>| index.map_or(0, |index| index + 1);
+    let end = next(state.last_log_id.map(|id| id.index));
+    let covered = snapshots.covers().map(|id| id.index.get());
+    let purged = state.last_purged_log_id.map(|id| id.index);
+    for from in [next(purged), next(covered)] {
+        let held = raft
+            .reader()
+            .try_get_log_entries(from..end)
+            .await
+            .expect("read");
+        assert_eq!(
+            held.len() as u64,
+            end.saturating_sub(from),
+            "entries {from}..{end} of {:?}",
+            names()
+        );
+    }
+    raft.frame_store().close().await.expect("close");
 }
 
 /// A copy holding entries 0..=9 of term 1, all committed.
@@ -157,7 +212,11 @@ async fn a_copy_re_formed_past_the_point_refuses_the_cut() {
     let file = epoch_file::EpochFile {
         incarnation: 0,
         bases: vec![EpochBase {
-            base_last: None,
+            base_last: Some(epoch_file::EpochLogId {
+                index: 5,
+                epoch: 0,
+                term: 1,
+            }),
             first_index: 6,
             first_offset: None,
             lost_end: None,
@@ -445,6 +504,16 @@ async fn a_point_is_cut_at_the_entry_that_starts_at_its_offset() {
     log.reset_to_at_for_tests(Index::new(4), 2)
         .await
         .expect("reset");
+    let below = StoredSnapshot {
+        last: Some(SnapshotId {
+            term: 1,
+            index: Index::new(3),
+        }),
+        meta: bytes::Bytes::new(),
+        data: bytes::Bytes::new(),
+    };
+    snapshot::store_in(dir.path(), None, &below).expect("snapshot");
+    crate::raft_log::store_purged(dir.path(), Index::new(3), 1, 2, false).expect("purged");
     log.append_for_tests(Index::new(4), records(1), 1)
         .await
         .expect("entry 4");
@@ -520,7 +589,16 @@ async fn re_formed_copy() -> TempDir {
         },
     )
     .expect("epoch");
-    // The install's purge at the gap's end keeps the base below it.
+    // The start's snapshot at the gap's end; its purge keeps the base below.
+    let at_the_gaps_end = StoredSnapshot {
+        last: Some(SnapshotId {
+            term: 2,
+            index: Index::new(99),
+        }),
+        meta: bytes::Bytes::new(),
+        data: bytes::Bytes::new(),
+    };
+    snapshot::store_in(dir.path(), None, &at_the_gaps_end).expect("snapshot");
     raft.purge(log_id(2, 99)).await.expect("purge");
     append_flushed(&mut raft, &[normal(3, 100, "e"), normal(3, 101, "e")]).await;
     raft.frame_store().close().await.expect("close");

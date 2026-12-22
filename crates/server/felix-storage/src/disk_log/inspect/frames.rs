@@ -6,10 +6,12 @@ use std::path::Path;
 use super::{Action, ShardReport, Startup};
 use crate::disk_log::{VoteFile, carried_floor, durable_mark, engine_marker};
 use crate::encryption::Keyring;
+use crate::error::{Corruption, CorruptionKind, CorruptionSite};
+use crate::log::Index;
 use crate::log::LogConfig;
 use crate::raft_copy::copy_file;
 use crate::raft_log::frame_store::{FrameStoreConfig, epochs, saved_committed};
-use crate::raft_log::{frame_log, purged_point, snapshot};
+use crate::raft_log::{frame_log, missing_entries, purged_point, reserved, snapshot};
 use crate::{Result, StorageError};
 
 /// What the Raft copy in `dir` holds and what an open would do with it. A
@@ -31,12 +33,7 @@ pub(super) fn inspect(dir: &Path, label: &str, config: &LogConfig) -> Result<Sha
         )));
     }
     let mut unchecked = Vec::new();
-    if keys.is_none() && snapshot::sealed_in(dir)? {
-        unchecked.push(snapshot::FILE_NAME.to_string());
-    } else {
-        snapshot::read(dir, keys)?;
-    }
-    purged_point(dir)?;
+    reserved::load_reservation(dir)?;
     if keys.is_none() && carried_floor::sealed_in(dir)? {
         unchecked.push(carried_floor::FILE_NAME.to_string());
     } else {
@@ -45,13 +42,45 @@ pub(super) fn inspect(dir: &Path, label: &str, config: &LogConfig) -> Result<Sha
     VoteFile::open(dir)?;
     saved_committed(dir)?;
     let frames = FrameStoreConfig::from(config).frames;
-    let mut report = frame_log::examine(dir, label, &frames, epochs(dir)?)?;
+    let gaps = epochs(dir)?;
+    let (mut report, next) = frame_log::examine(dir, label, &frames, gaps.clone())?;
     report.unchecked.append(&mut unchecked);
     if copy.is_some() && report.segments.is_empty() {
         return Err(StorageError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{} holds a Raft copy whose log is gone", dir.display()),
         )));
+    }
+    // In the order opposite to a purge's, which stores the snapshot, then
+    // the id, then removes segments: on a live volume one that runs meanwhile
+    // leaves no hole here.
+    let purged = purged_point(dir)?.map(|id| id.index);
+    let snapshot = if keys.is_none() && snapshot::sealed_in(dir)? {
+        report.unchecked.push(snapshot::FILE_NAME.to_string());
+        // What it covers is not known, so only the log and the id are compared.
+        purged
+    } else {
+        snapshot::read(dir, keys)?
+            .and_then(|stored| stored.last)
+            .map(|id| id.index)
+    };
+    // The frames open over a hole; the member that reads them does not.
+    if !matches!(report.startup, Startup::Refuse(_))
+        && let (Some(first), Some(next)) = (report.segments.first(), next)
+        && let Some((needed, found)) =
+            missing_entries(dir, (Index::new(first.id), next), purged, snapshot, &gaps)?
+    {
+        report.startup = Startup::Refuse(Corruption {
+            kind: CorruptionKind::EntriesMissing {
+                first: needed.get(),
+                last: found.get() - 1,
+            },
+            site: CorruptionSite {
+                shard: Some(label.to_owned()),
+                segment: Some(first.id),
+                position: Some(0),
+            },
+        });
     }
     if copy.is_some() && durable_mark::left_poisoned(dir)? {
         report.actions = vec![Action::ReplaceCopy];

@@ -70,7 +70,9 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     };
     let manifest = Manifest::read(&point)?;
     if let Some(copy) = check {
-        let checked = check_copies(&manifest, node.as_deref(), &copy)?;
+        // The settings a restore on this broker would open the copy with.
+        let config = DurableStorageConfig::from_env()?.map_or_else(LogConfig::default, |d| d.log);
+        let checked = check_copies(&manifest, node.as_deref(), &copy, &config)?;
         println!(
             "all {checked} logs in {} can be restored to point {:?}",
             copy.display(),
@@ -97,7 +99,12 @@ pub async fn run(args: Vec<String>) -> Result<()> {
 
 /// Check that every log [`restore`] would cut under `root` can be cut, writing
 /// nothing. Returns how many there are; the error names each that cannot.
-pub(crate) fn check_copies(manifest: &Manifest, node: Option<&str>, root: &Path) -> Result<usize> {
+pub(crate) fn check_copies(
+    manifest: &Manifest,
+    node: Option<&str>,
+    root: &Path,
+    config: &LogConfig,
+) -> Result<usize> {
     let plan = manifest.plan(node, root)?;
     if plan.is_empty() {
         bail!(
@@ -108,7 +115,7 @@ pub(crate) fn check_copies(manifest: &Manifest, node: Option<&str>, root: &Path)
     let mut failed = 0;
     for cut in &plan {
         let shard = &cut.shard;
-        if let Err(err) = check_one(cut, root) {
+        if let Err(err) = check_one(cut, root, config) {
             failed += 1;
             println!("{} {:?}: {err:#}", shard.label(), cut.kind);
         }
@@ -125,7 +132,7 @@ pub(crate) fn check_copies(manifest: &Manifest, node: Option<&str>, root: &Path)
     Ok(plan.len())
 }
 
-fn check_one(cut: &Cut, root: &Path) -> Result<()> {
+fn check_one(cut: &Cut, root: &Path, config: &LogConfig) -> Result<()> {
     let shard = &cut.shard;
     let dir = log_dir(root, cut.kind, shard);
     if !engine_marker::claimed_for_raft(&dir, &shard.label())? {
@@ -139,7 +146,7 @@ fn check_one(cut: &Cut, root: &Path) -> Result<()> {
         &shard.label(),
         cut.offset,
         records_term(cut),
-        &LogConfig::default(),
+        config,
         Some(snapshot_end_reader(shard.kind)),
     )?;
     Ok(())

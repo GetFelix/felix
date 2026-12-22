@@ -106,7 +106,7 @@ which matters when you have many small shards. Retention runs every
 `FELIX_DURABLE_RETENTION_INTERVAL_SECONDS` (60), so usage overshoots between
 passes.
 
-Leave room for three things the formula leaves out:
+Leave room for four things the formula leaves out:
 
 - **A Quorum follower that is down.** Retention keeps records a majority has
   not acknowledged, so a shard grows past its bound until the follower returns.
@@ -117,6 +117,12 @@ Leave room for three things the formula leaves out:
   a segment until its archived copy is read back. `felix_storage_offload_held_bytes`
   is the space this is costing. See
   [Local disk is filling while offload is on](/deployment/diagnosing/#local-disk-is-filling-while-offload-is-on).
+- **A backup under way.** Reading a broker's backup offsets holds its cache
+  snapshots back for ten minutes, and the caches' logs grow by what is written
+  meanwhile: up to 1 GiB for a shard and 5 GiB for the broker, a tenth of the
+  chart's default 50 GiB volume. Past either, snapshots resume and
+  `felix_broker_raft_backup_holds_ended_total` counts it. Anyone who can reach
+  the metrics port can start a hold, so keep that space free on every broker.
 
 A cache shard snapshots its state and drops the log below the snapshot. The
 storage knobs are under

@@ -582,4 +582,7 @@ async fn a_sealed_copy_checked_without_its_key_is_refused() {
     let keyed = config.keyed_in(&dir).expect("the copy's keys");
     check(&keyed, 4).expect("a sound copy");
     check(&keyed, 60).expect_err("past the end");
+    crate::raft_copy::restore_copy(root.path(), &dir, "t/ns/orders/0", 4, Some(1), config, None)
+        .await
+        .expect("a sound copy is cut");
 }

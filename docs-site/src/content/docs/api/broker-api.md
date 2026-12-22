@@ -1108,7 +1108,8 @@ Besides QUIC, each broker serves plain HTTP on its metrics listener
 (`FELIX_BROKER_METRICS_BIND`, `0.0.0.0:8080` by default): `/metrics`, `/live`,
 `/ready` (see
 [Observability](/features/observability/)) and the one below. The
-listener has no authentication, so everything on it is read-only.
+listener has no authentication, so it changes nothing, except that reading
+the backup offsets holds cache snapshots back for a while.
 
 ### Backup offsets
 
@@ -1148,7 +1149,10 @@ only when a majority of each voter set answered. Only the member that leads
 and serves its term gives a `shards` entry.
 
 A request also holds the broker's cache snapshots back for ten minutes, so the
-logs can be copied while they still reach below these offsets. See
+logs can be copied while they still reach below these offsets. The logs may
+gain at most 5 GiB in that time, or 1 GiB for one shard, before snapshots
+resume. If a snapshot is being built when the request arrives, the answer waits
+for it, up to five seconds. See
 [what a backup point does not guarantee](/deployment/backup-and-restore/#what-it-does-not-guarantee).
 
 `felixctl backup-point` is what reads this; see

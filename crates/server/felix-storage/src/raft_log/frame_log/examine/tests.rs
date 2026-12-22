@@ -30,7 +30,7 @@ fn copy_of(files: &BTreeMap<PathBuf, Vec<u8>>, to: &Path) {
 /// Checks on the way that the examiner changed nothing.
 fn both(dir: &Path, config: &FrameLogConfig) -> (Result<ShardReport>, Result<FrameLog>) {
     let before = tree(dir);
-    let report = examine(dir, LABEL, config, Vec::new());
+    let report = examine(dir, LABEL, config, Vec::new()).map(|(report, _)| report);
     assert_eq!(tree(dir), before, "the examination changed the directory");
     let opened = tempdir().expect("dir");
     copy_of(&before, opened.path());
@@ -174,13 +174,15 @@ fn a_sealed_log_is_checked_without_its_key_and_says_so() {
     filled_sealed(whole.path(), &keys, 12);
     let files = tree(whole.path());
 
-    let report = examine(whole.path(), LABEL, &config(), Vec::new()).expect("report");
+    let (report, next) = examine(whole.path(), LABEL, &config(), Vec::new()).expect("report");
+    assert_eq!(next, Some(Index::new(13)));
     assert_eq!(report.startup, Startup::Clean);
     assert_eq!(report.actions, []);
     assert!(report.segments.len() > 2, "{report:?}");
     assert_eq!(report.unchecked.len(), report.segments.len());
     assert!(report.unchecked[0].ends_with(".frames"), "{report:?}");
-    let keyed = examine(whole.path(), LABEL, &sealed_config(&keys), Vec::new()).expect("report");
+    let (keyed, _) =
+        examine(whole.path(), LABEL, &sealed_config(&keys), Vec::new()).expect("report");
     assert_eq!(keyed.startup, Startup::Clean);
     assert_eq!(keyed.actions, []);
 
@@ -198,7 +200,7 @@ fn a_sealed_log_is_checked_without_its_key_and_says_so() {
             let report = examine(dir.path(), LABEL, &config(), Vec::new());
             let open = open_sealed(dir.path(), &keys);
             let refused = match &report {
-                Ok(report) => matches!(report.startup, Startup::Refuse(_)),
+                Ok((report, _)) => matches!(report.startup, Startup::Refuse(_)),
                 Err(_) => true,
             };
             let place = format!("{} byte {at}", path.display());

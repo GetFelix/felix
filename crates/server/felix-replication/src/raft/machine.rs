@@ -34,7 +34,7 @@ use openraft::{EntryPayload, OptionalSend};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, watch};
 
-use super::backup_hold::{BackupHold, PutOff};
+use super::backup_hold::{BackupHold, Building, MemberHold};
 use super::cache::{CacheState, CacheWatch, Cut, Writes, cache_snapshot_end};
 use super::codec::{ShardCodec, StoredMembership, invalid};
 use super::commit::{self, Commits, Holds, Skips};
@@ -92,8 +92,7 @@ pub(crate) struct Machine {
     /// What this member has applied, and so knows committed.
     commits: Commits,
     /// Puts this member's cache snapshots off while a backup copies its log.
-    backup_hold: Option<Arc<BackupHold>>,
-    put_off: Option<PutOff>,
+    backup_hold: Option<(Arc<BackupHold>, Arc<MemberHold>)>,
     /// `commits` as the read bound and the commit waits see it, moved once
     /// per run of applied entries.
     published: watch::Sender<Commits>,
@@ -207,7 +206,6 @@ impl Machine {
             carry_offsets: Arc::new(|| false),
             commits,
             backup_hold: None,
-            put_off: None,
             published,
             applied,
             skips: skips.clone(),
@@ -940,6 +938,8 @@ pub(crate) struct Builder {
     log: Option<FrameStore>,
     /// The Raft log, synced before a snapshot is stored.
     raft_log: Option<FrameStore>,
+    /// Counts a cache snapshot as under way until it is stored.
+    _building: Option<Building>,
     /// Set for a purge snapshot: the entry it is written at, below the
     /// applied one, and the log it folds the state up to there from.
     purge: Option<(
@@ -1231,7 +1231,7 @@ impl Machine {
     /// could hold entries past the id, and a member that restored it would
     /// apply them twice. The cut copies nothing; encoding it is the cost,
     /// and happens in the build, off this task.
-    fn builder(&self, cut: Option<Cut>) -> Builder {
+    fn builder(&self, cut: Option<Cut>, building: Option<Building>) -> Builder {
         let purge = self
             .purge_at
             .lock()
@@ -1251,6 +1251,7 @@ impl Machine {
                 .map(|groups| groups.read().table().clone()),
             log: self.log.clone(),
             raft_log: self.raft_log.clone(),
+            _building: building,
             #[cfg(test)]
             fold_gate: Arc::clone(&self.fold_gate),
         }
@@ -1262,9 +1263,12 @@ impl Machine {
         self.carry_offsets = gate;
     }
 
-    /// Put cache snapshots off while `hold` says so.
-    pub(crate) fn hold_for_backup(&mut self, hold: Arc<BackupHold>) {
-        self.backup_hold = Some(hold);
+    /// Put cache snapshots off while `hold` says so. Returns this member's
+    /// part in it.
+    pub(crate) fn hold_for_backup(&mut self, hold: Arc<BackupHold>) -> Arc<MemberHold> {
+        let member = Arc::<MemberHold>::default();
+        self.backup_hold = Some((hold, Arc::clone(&member)));
+        member
     }
 
     /// Let the purge driver ask for a stream snapshot below the applied
@@ -1461,30 +1465,37 @@ impl RaftStateMachine<ShardTypes> for Machine {
         // have to finish the fold on this task, holding apply and reads.
         // Deferring is safe: openraft asks again `cache_snapshot_every`
         // entries later and the log is purged later. Only a forced build
-        // (one a follower or a restart needs) takes the cut regardless.
-        // A backup under way defers it the same way ([`BackupHold`]).
+        // takes the cut regardless, and openraft forces one only when a
+        // start finds the log purged past the stored snapshot. A backup
+        // under way defers it the same way ([`BackupHold`]).
+        let mut building = None;
         let cut = match &self.cache {
             Some(cache) => {
                 let mut state = cache.write();
                 if !force && state.layered() {
                     return None;
                 }
-                if !force
-                    && let Some(hold) = &self.backup_hold
-                    && hold.puts_off(&mut self.put_off)
-                {
-                    return None;
+                if let Some((hold, member)) = &self.backup_hold {
+                    building = Some(match force {
+                        true => member.building(),
+                        false => hold.build(member)?,
+                    });
                 }
                 Some(state.cut())
             }
             None => None,
         };
-        Some(self.builder(cut))
+        Some(self.builder(cut, building))
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         let cut = self.cache.as_ref().map(|cache| cache.write().cut());
-        self.builder(cut)
+        let building = self
+            .backup_hold
+            .as_ref()
+            .filter(|_| cut.is_some())
+            .map(|(_, member)| member.building());
+        self.builder(cut, building)
     }
 
     async fn install_snapshot(

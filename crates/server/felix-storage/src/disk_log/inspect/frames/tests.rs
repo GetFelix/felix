@@ -7,6 +7,7 @@ use crate::StorageId;
 use crate::disk_log::inspect::{Action, RecordsQuery, Startup, first_damage, inspect_shard};
 use crate::disk_log::inspect::{ShardReport, read_records};
 use crate::encryption::{KEYRING_FILE, Keyring, SegmentKeys};
+use crate::error::CorruptionKind;
 use crate::log::LogConfig;
 use crate::raft_copy::{CopyFile, copy_file};
 use crate::raft_log::tests::writes::append_flushed;
@@ -60,6 +61,24 @@ async fn rot_in_a_raft_copy_is_damage() {
     let report = examine(dir.path()).expect("report");
     let damage = report.segments[0].damage.as_ref().expect("damage");
     assert!(!damage.tail);
+}
+
+/// **A log whose oldest segment is gone is refused.** The frames that are
+/// left are sound and open, but the member that replays them does not start.
+#[tokio::test]
+async fn a_missing_oldest_segment_is_refused() {
+    let dir = raft_copy().await;
+    std::fs::remove_file(first_segment(dir.path())).expect("remove");
+    let report = examine(dir.path()).expect("report");
+    let next = report.segments[0].id;
+    let Startup::Refuse(detail) = &report.startup else {
+        panic!("{report:?}");
+    };
+    let missing = CorruptionKind::EntriesMissing {
+        first: 0,
+        last: next - 1,
+    };
+    assert_eq!(detail.kind, missing);
 }
 
 /// **What cannot be checked is an error, never a clean shard.**
