@@ -3,12 +3,13 @@ package felix
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/GetFelix/felix/sdks/go/internal/native"
 )
 
-// ErrClosed matches the error of a call on a [Client] or [Subscription] that
-// this program closed, before or during the call.
+// ErrClosed matches the error of a call on a [Client], or on something opened
+// with one, that this program closed before or during the call.
 var ErrClosed = errors.New("client or subscription closed")
 
 // Code is the class of a failure. A Code is itself an error, so
@@ -17,8 +18,8 @@ type Code int32
 
 // The codes have the values of the C ABI's FELIX_STATUS_*.
 const (
-	// ErrSubscriptionEnded: the subscription is over and delivers no more.
-	// [Error.EndReason] says why.
+	// ErrSubscriptionEnded: the subscription or watch came to an end and
+	// delivers no more. [Error.EndReason] says why.
 	ErrSubscriptionEnded Code = 2
 	// ErrCanceled: the call was cancelled and left nothing behind. The error
 	// also matches the context's error or [ErrClosed], whichever ended it.
@@ -48,6 +49,14 @@ const (
 	ErrOutcomeUnknown Code = 27
 	// ErrUnsupported: the broker does not support the call. Nothing was sent.
 	ErrUnsupported Code = 28
+	// ErrLagged: the reader fell behind and the broker dropped records that a
+	// durable stream or a cache still holds. The subscription or watch is over.
+	// Open another after the last event, or from [Error.ResumeFrom] if there
+	// was none.
+	ErrLagged Code = 29
+	// ErrDropped: the reader fell behind on an in-memory stream, and the
+	// dropped records cannot be read again. The subscription is over.
+	ErrDropped Code = 30
 )
 
 var codeText = map[Code]string{
@@ -64,6 +73,8 @@ var codeText = map[Code]string{
 	ErrOverloaded:        "broker overloaded",
 	ErrOutcomeUnknown:    "outcome unknown",
 	ErrUnsupported:       "not supported by the broker",
+	ErrLagged:            "fell behind",
+	ErrDropped:           "fell behind, and records were lost",
 }
 
 // Error describes the class.
@@ -89,6 +100,9 @@ const (
 	// RetryIfIdempotent: it may have been applied. Send it again only if doing
 	// it twice is harmless.
 	RetryIfIdempotent
+	// RetrySubscribe: the subscription or watch is over, and reading from it
+	// again returns the same error. Open a new one.
+	RetrySubscribe
 )
 
 // String returns the name the Felix documentation uses for the class.
@@ -102,6 +116,8 @@ func (r Retry) String() string {
 		return "retry_after"
 	case RetryIfIdempotent:
 		return "outcome_unknown"
+	case RetrySubscribe:
+		return "subscribe_again"
 	}
 	return fmt.Sprintf("Retry(%d)", int(r))
 }
@@ -119,9 +135,29 @@ type Error struct {
 	Cursor *Cursor
 	// EndReason is set for [ErrSubscriptionEnded].
 	EndReason EndReason
+	// Broker is what the broker said, or nil when the failure did not come
+	// from a broker.
+	Broker *BrokerError
 	// Err is the context's error or [ErrClosed] when that is what ended the
 	// call, else nil.
 	Err error
+
+	resumeFrom native.Offset
+	over       bool // The subscription or watch that returned this is finished.
+}
+
+// BrokerError is a broker's account of a refusal.
+type BrokerError struct {
+	// Code is the broker's name for the failure, such as "invalid_request".
+	// It is finer than [Error.Code]: several of them are [ErrFailed].
+	Code string
+	// Reason says more about the code. It may be empty.
+	Reason string
+	// LimitBytes is the limit the request exceeded, or 0.
+	LimitBytes uint64
+
+	retry Retry
+	pause time.Duration
 }
 
 func (e *Error) Error() string {
@@ -144,18 +180,32 @@ func (e *Error) Is(target error) bool { return target == error(e.Code) }
 // Unwrap returns Err.
 func (e *Error) Unwrap() error { return e.Err }
 
-// Retry says whether the call can be sent again.
-func (e *Error) Retry() Retry {
+// Retry says whether the call can be sent again, and how long the broker asked
+// to wait first. The pause is 0 when it named none: with [RetryAfterPause],
+// choose one.
+func (e *Error) Retry() (class Retry, pause time.Duration) {
+	switch {
+	case e.Code == ErrOutcomeUnknown:
+		return RetryIfIdempotent, 0
+	case e.EndReason == EndedStreamDeleted || e.EndReason == EndedAtEnd:
+		return RetryFatal, 0
+	case e.over:
+		return RetrySubscribe, 0
+	case e.Broker != nil:
+		return e.Broker.retry, e.Broker.pause
+	}
 	switch e.Code {
 	case ErrConnection, ErrShardUnavailable:
-		return RetryNow
+		return RetryNow, 0
 	case ErrOverloaded:
-		return RetryAfterPause
-	case ErrOutcomeUnknown:
-		return RetryIfIdempotent
+		return RetryAfterPause, 0
 	}
-	return RetryFatal
+	return RetryFatal, 0
 }
+
+// ResumeFrom is the first offset that was dropped. ok is true only for
+// [ErrLagged].
+func (e *Error) ResumeFrom() (offset uint64, ok bool) { return e.resumeFrom.N, e.resumeFrom.Valid }
 
 // Cursor says why a start offset was refused and where to start instead.
 type Cursor struct {
@@ -198,7 +248,7 @@ func (r EndReason) String() string {
 }
 
 func newError(op string, f *native.Failure) *Error {
-	e := &Error{Op: op, Code: Code(f.Status), Message: f.Message}
+	e := &Error{Op: op, Code: Code(f.Status), Message: f.Message, resumeFrom: f.ResumeFrom}
 	switch {
 	case f.Context != nil:
 		e.Err = f.Context
@@ -209,7 +259,27 @@ func newError(op string, f *native.Failure) *Error {
 		c := Cursor(*f.Cursor)
 		e.Cursor = &c
 	}
+	if b := f.Broker; b != nil {
+		e.Broker = &BrokerError{
+			Code: b.Code, Reason: b.Reason, LimitBytes: b.LimitBytes,
+			retry: brokerRetry(b.Retry),
+			pause: time.Duration(b.RetryAfterMS) * time.Millisecond,
+		}
+	}
 	return e
+}
+
+// brokerRetry maps the ABI's FELIX_RETRY_* values.
+func brokerRetry(class uint32) Retry {
+	switch class {
+	case 1, 3: // Another broker has to take it, which the client looks up again.
+		return RetryNow
+	case 2:
+		return RetryAfterPause
+	case 4:
+		return RetryIfIdempotent
+	}
+	return RetryFatal
 }
 
 func invalid(op, message string) *Error {

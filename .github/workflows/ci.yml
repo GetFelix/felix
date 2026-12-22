@@ -107,7 +107,7 @@ jobs:
         uses: ./.github/actions/code-changed
         with:
           ignore: '.*'
-          keep: '^sdks/go/|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|testing/felix-conformance)/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
+          keep: '^sdks/go/|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|testing/felix-cluster|testing/felix-conformance)/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
 
       # The docs checks need only Python, so a docs-only change runs them too.
       - id: docs

@@ -1,7 +1,9 @@
 package felix
 
 import (
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"strings"
 	"time"
@@ -19,6 +21,9 @@ type Config struct {
 	Tenant string
 	// Token is a Felix token. The client cannot renew it: streams opened
 	// after it expires, including those a reconnect opens, are refused.
+	//
+	// Printing, logging or JSON-encoding a Config hides it. fmt cannot do so
+	// for a Config held in an unexported field of another struct.
 	Token string
 
 	// ServerName is the name the broker's certificate must carry. The default
@@ -68,7 +73,7 @@ const (
 	QueueBlock QueuePolicy = 1
 	// QueueDropNew drops the arriving event. On a durable stream the client
 	// then resubscribes and reads it again. On an in-memory stream the
-	// subscription fails with [ErrFailed], since the event is gone.
+	// event is gone, and the subscription ends with [ErrDropped].
 	QueueDropNew QueuePolicy = 2
 )
 
@@ -124,6 +129,27 @@ type Tuning struct {
 	ConnectTimeout time.Duration // One connection attempt (10 s).
 	FinishTimeout  time.Duration // Flushing a closing producer (60 s).
 }
+
+// redacted has the fields of a Config and none of its methods.
+type redacted Config
+
+func (cfg Config) redact() redacted {
+	if cfg.Token != "" {
+		cfg.Token = "[redacted]"
+	}
+	return redacted(cfg)
+}
+
+// Format prints the Config without its token.
+func (cfg Config) Format(f fmt.State, verb rune) {
+	fmt.Fprintf(f, fmt.FormatString(f, verb), cfg.redact())
+}
+
+// LogValue logs the Config without its token.
+func (cfg Config) LogValue() slog.Value { return slog.AnyValue(cfg.redact()) }
+
+// MarshalJSON encodes the Config without its token.
+func (cfg Config) MarshalJSON() ([]byte, error) { return json.Marshal(cfg.redact()) }
 
 func (cfg *Config) native() (*native.Config, error) {
 	if len(cfg.Addrs) == 0 {
@@ -193,11 +219,20 @@ func (cfg *Config) native() (*native.Config, error) {
 		{"Config.Tuning.ConnectTimeout", t.ConnectTimeout, &out.ConnectTimeoutMS},
 		{"Config.Tuning.FinishTimeout", t.FinishTimeout, &out.FinishTimeoutMS},
 	} {
-		if d.from < 0 {
-			return nil, fmt.Errorf("%s is negative", d.what)
+		ms, err := millis(d.what, d.from)
+		if err != nil {
+			return nil, err
 		}
-		// Up, so that a duration below a millisecond does not become the default.
-		*d.to = uint64(math.Ceil(float64(d.from) / float64(time.Millisecond)))
+		*d.to = ms
 	}
 	return out, nil
+}
+
+// millis rounds up, so that a duration below a millisecond does not become 0,
+// which means the default or no limit.
+func millis(what string, d time.Duration) (uint64, error) {
+	if d < 0 {
+		return 0, fmt.Errorf("%s is negative", what)
+	}
+	return uint64(math.Ceil(float64(d) / float64(time.Millisecond))), nil
 }

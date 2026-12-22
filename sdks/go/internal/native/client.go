@@ -118,6 +118,14 @@ func felixgoOnConnect(call C.uintptr_t, err *C.felixgo_error, client *C.FelixCli
 	complete(call, err, h)
 }
 
+// Flush waits for every publish already made to be sent, and ends publishing.
+func (c *Client) Flush(ctx context.Context) *Failure {
+	_, failure := invoke[struct{}](ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
+		return C.felixgo_flush((*C.FelixClient)(ptr), cancel, call, err)
+	})
+	return failure
+}
+
 // StreamName is a stream's tenant, namespace and name as C strings end to end
 // in Go memory, so that a publish does not allocate them again.
 type StreamName struct {
@@ -152,6 +160,10 @@ func (n *StreamName) pointers() (tenant, ns, stream *C.char) {
 	at := func(i int) *C.char { return (*C.char)(unsafe.Pointer(&n.text[i])) }
 	return at(0), at(n.ns), at(n.stream)
 }
+
+// cString is s with a NUL, in Go memory, for a call that only reads it before
+// returning. The caller has checked s with CheckText.
+func cString(s string) *C.char { return (*C.char)(unsafe.Pointer(&append([]byte(s), 0)[0])) }
 
 // Offset is a log offset the broker may not have reported.
 type Offset struct {

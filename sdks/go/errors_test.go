@@ -1,9 +1,13 @@
 package felix
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/GetFelix/felix/sdks/go/internal/native"
@@ -26,7 +30,7 @@ func TestErrorMatchesItsCodeAndItsCause(t *testing.T) {
 		}
 	}
 	var e *Error
-	if !errors.As(err, &e) || e.Code != ErrOutcomeUnknown || e.Retry() != RetryIfIdempotent {
+	if !errors.As(err, &e) || e.Code != ErrOutcomeUnknown {
 		t.Errorf("errors.As gave %+v", e)
 	}
 	const want = "saving the order: felix: publish to t/n/s: outcome unknown: maybe: context deadline exceeded"
@@ -47,7 +51,7 @@ func TestRetryClasses(t *testing.T) {
 		ErrSubscriptionEnded: RetryFatal,
 		Code(999):            RetryFatal,
 	} {
-		if got := (&Error{Code: code}).Retry(); got != want {
+		if got, _ := (&Error{Code: code}).Retry(); got != want {
 			t.Errorf("%v: got %v, want %v", code, got, want)
 		}
 	}
@@ -74,5 +78,36 @@ func TestConfigIsChecked(t *testing.T) {
 	out, err := good.native()
 	if err != nil || out.Addrs != "a:1,b:2" || out.ReconnectDeadlineMS != 1 {
 		t.Errorf("got %+v, %v", out, err)
+	}
+}
+
+func TestTheTokenIsNotPrinted(t *testing.T) {
+	const secret = "s3cret-token"
+	cfg := Config{Addrs: []string{"broker:5000"}, Tenant: "acme", Token: secret}
+	type service struct{ Felix Config }
+
+	var out bytes.Buffer
+	for _, value := range []any{cfg, &cfg, service{cfg}, &service{cfg}, []Config{cfg}} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q"} {
+			fmt.Fprintf(&out, verb+"\n", value)
+		}
+		fmt.Fprintln(&out, value)
+		slog.New(slog.NewTextHandler(&out, nil)).Info("starting", "config", value)
+		slog.New(slog.NewJSONHandler(&out, nil)).Info("starting", "config", value)
+		if err := json.NewEncoder(&out).Encode(value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if strings.Contains(out.String(), secret) {
+		t.Errorf("the token is in:\n%s", out.String())
+	}
+	if n := strings.Count(out.String(), "acme"); n < 40 {
+		t.Errorf("the rest of the Config is printed %d times in:\n%s", n, out.String())
+	}
+
+	// Reading a Config from JSON still works.
+	var read Config
+	if err := json.Unmarshal([]byte(`{"Tenant":"acme","Token":"s3cret-token"}`), &read); err != nil || read.Token != secret {
+		t.Error(err, read)
 	}
 }

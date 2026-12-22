@@ -18,8 +18,9 @@ type Stream struct {
 type Ack int32
 
 const (
-	// AckNone returns once the record is sent. A failure after that is not
-	// reported.
+	// AckNone returns once the record is queued in the client. A failure after
+	// that is not reported, and [Client.Close] drops what is still queued:
+	// call [Client.Flush] first.
 	AckNone Ack = 0
 	// AckPerMessage waits for the broker to accept this record. It is the
 	// default for [Stream.Publish].
@@ -30,14 +31,11 @@ const (
 )
 
 // PublishResult is what the broker said about a published record.
-type PublishResult struct {
-	// Offset is the record's place in its shard's log. It means nothing
-	// unless HasOffset is true.
-	Offset uint64
-	// HasOffset is false with [AckNone], on a stream without a log, and when
-	// the broker acknowledged before writing.
-	HasOffset bool
-}
+type PublishResult struct{ offset native.Offset }
+
+// Offset is the record's place in its shard's log. ok is false with [AckNone],
+// on a stream without a log, and when the broker acknowledged before writing.
+func (r PublishResult) Offset() (offset uint64, ok bool) { return r.offset.N, r.offset.Valid }
 
 // PublishOption changes one publish.
 type PublishOption interface{ applyPublish(*publishOptions) }
@@ -75,15 +73,11 @@ func AtLeastOnce() PublishOption {
 	return publishFunc(func(o *publishOptions) { o.atLeastOnce = true })
 }
 
-// ShardOption is [WithShard], for publishing and subscribing.
-type ShardOption struct{ shard uint32 }
-
-// WithShard names the shard to publish to or subscribe to. The default is 0.
-// The broker refuses a shard the stream does not have.
-func WithShard(shard uint32) ShardOption { return ShardOption{shard} }
-
-func (s ShardOption) applyPublish(o *publishOptions)     { o.shard = &s.shard }
-func (s ShardOption) applySubscribe(o *subscribeOptions) { o.shard = s.shard }
+// WithShard names the shard to publish to. The broker refuses one the stream
+// does not have.
+func WithShard(shard uint32) PublishOption {
+	return publishFunc(func(o *publishOptions) { o.shard = &shard })
+}
 
 func (o *publishOptions) apply(opts []PublishOption) string {
 	for _, opt := range opts {
@@ -128,7 +122,7 @@ func (s *Stream) Publish(ctx context.Context, payload []byte, opts ...PublishOpt
 	if failure != nil {
 		return PublishResult{}, newError(op, failure)
 	}
-	return PublishResult{Offset: offset.N, HasOffset: offset.Valid}, nil
+	return PublishResult{offset}, nil
 }
 
 // PublishBatch sends records to one shard as a unit: the broker writes them
@@ -159,7 +153,7 @@ func (s *Stream) PublishBatch(ctx context.Context, payloads [][]byte, opts ...Pu
 func publishResults(offsets []native.Offset) []PublishResult {
 	results := make([]PublishResult, len(offsets))
 	for i, offset := range offsets {
-		results[i] = PublishResult{Offset: offset.N, HasOffset: offset.Valid}
+		results[i] = PublishResult{offset}
 	}
 	return results
 }

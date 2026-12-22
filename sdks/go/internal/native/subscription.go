@@ -54,6 +54,9 @@ type SubscriptionInfo struct {
 	CloseReason             int32
 }
 
+// CloseOpen is the CloseReason of a subscription that can still be read.
+const CloseOpen = C.FELIX_CLOSE_OPEN
+
 // Info reads the subscription's current state.
 func (s *Subscription) Info() (SubscriptionInfo, *Failure) {
 	ptr := s.enter()
@@ -105,6 +108,11 @@ func (s *Subscription) Next(ctx context.Context) (*Event, *Failure) {
 	if failure != nil {
 		return nil, failure
 	}
+	return takeEvent(event)
+}
+
+// takeEvent copies an event out of the library and frees it.
+func takeEvent(event *C.FelixEvent) (*Event, *Failure) {
 	defer func() {
 		C.felix_event_free(event)
 		live.events.Add(-1)

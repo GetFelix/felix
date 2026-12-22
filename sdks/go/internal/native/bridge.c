@@ -6,7 +6,7 @@
 #include "_cgo_export.h"
 
 /* The last error is this thread's, so it is copied before returning to Go. */
-static FelixStatus started(FelixStatus status, felixgo_error *error) {
+FelixStatus felixgo_started(FelixStatus status, felixgo_error *error) {
     if (status != FELIX_STATUS_OK) {
         const char *message = felix_last_error_message();
         error->status = status;
@@ -20,45 +20,66 @@ static FelixStatus started(FelixStatus status, felixgo_error *error) {
     return status;
 }
 
-static felixgo_error finished(FelixStatus status, const char *message) {
+felixgo_error felixgo_finished(FelixStatus status, const char *message) {
     felixgo_error error = {.status = status, .message = message};
-    if (status == FELIX_STATUS_CURSOR) error.has_cursor = felix_last_cursor_error(&error.cursor);
+    if (status != FELIX_STATUS_OK) {
+        error.has_cursor = felix_last_cursor_error(&error.cursor);
+        error.has_broker = felix_last_broker_error(&error.broker);
+        error.has_resume_from = felix_last_lag_error(&error.resume_from);
+    }
     return error;
 }
 
 static void on_connect(void *call, FelixStatus status, const char *message, FelixClient *client) {
-    felixgo_error error = finished(status, message);
+    felixgo_error error = felixgo_finished(status, message);
     felixgoOnConnect((uintptr_t)call, &error, client);
 }
 
 static void on_publish(void *call, FelixStatus status, const char *message, bool has_offset,
                        uint64_t offset) {
-    felixgo_error error = finished(status, message);
+    felixgo_error error = felixgo_finished(status, message);
     felixgoOnPublish((uintptr_t)call, &error, has_offset, offset);
 }
 
 static void on_batch(void *call, FelixStatus status, const char *message,
                      const FelixRecordResult *results, size_t count) {
-    felixgo_error error = finished(status, message);
+    felixgo_error error = felixgo_finished(status, message);
     felixgoOnBatch((uintptr_t)call, &error, (FelixRecordResult *)results, count);
 }
 
 static void on_subscribe(void *call, FelixStatus status, const char *message,
                          FelixSubscription *subscription) {
-    felixgo_error error = finished(status, message);
+    felixgo_error error = felixgo_finished(status, message);
     felixgoOnSubscribe((uintptr_t)call, &error, subscription);
 }
 
 static void on_event(void *call, FelixStatus status, const char *message, FelixEvent *event) {
-    felixgo_error error = finished(status, message);
+    felixgo_error error = felixgo_finished(status, message);
     felixgoOnEvent((uintptr_t)call, &error, event);
+}
+
+static void on_done(void *call, FelixStatus status, const char *message) {
+    felixgo_error error = felixgo_finished(status, message);
+    felixgoOnDone((uintptr_t)call, &error);
+}
+
+static void on_subscribe_all(void *call, FelixStatus status, const char *message,
+                             FelixShardedSubscription *subscription) {
+    felixgo_error error = felixgo_finished(status, message);
+    felixgoOnSubscribeAll((uintptr_t)call, &error, subscription);
+}
+
+static void on_shard_item(void *call, FelixStatus status, const char *message,
+                          FelixShardItemKind kind, uint32_t shard, FelixEvent *event) {
+    felixgo_error error = felixgo_finished(status, message);
+    felixgoOnShardItem((uintptr_t)call, &error, kind, shard, event);
 }
 
 FelixStatus felixgo_connect(const char *addrs, const char *tenant_id, const char *token,
                             const char *server_name, const char *ca_file,
                             const FelixConnectOptions *options, const FelixCancelToken *cancel,
                             uintptr_t call, felixgo_error *error) {
-    return started(felix_client_connect_with(addrs, tenant_id, token, server_name, ca_file,
+    return felixgo_started(felix_client_connect_with(addrs, tenant_id, token, server_name, ca_file,
                                              options, cancel, on_connect, (void *)call),
                    error);
 }
@@ -68,7 +89,7 @@ FelixStatus felixgo_publish(const FelixClient *client, const char *tenant_id, co
                             const uint8_t *key, size_t key_len, FelixAckMode ack,
                             FelixDelivery delivery, const FelixCancelToken *cancel,
                             uintptr_t call, felixgo_error *error) {
-    return started(felix_client_publish(client, tenant_id, ns, stream, payload, payload_len, key,
+    return felixgo_started(felix_client_publish(client, tenant_id, ns, stream, payload, payload_len, key,
                                         key_len, ack, delivery, cancel, on_publish,
                                         (void *)call),
                    error);
@@ -80,7 +101,7 @@ FelixStatus felixgo_publish_batch(const FelixClient *client, const char *tenant_
                                   size_t key_len, FelixAckMode ack,
                                   const FelixCancelToken *cancel, uintptr_t call,
                                   felixgo_error *error) {
-    return started(felix_client_publish_batch(client, tenant_id, ns, stream, data, lens, count,
+    return felixgo_started(felix_client_publish_batch(client, tenant_id, ns, stream, data, lens, count,
                                               key, key_len, ack, cancel, on_batch, (void *)call),
                    error);
 }
@@ -90,9 +111,14 @@ FelixStatus felixgo_publish_on_shard(const FelixClient *client, const char *tena
                                      const uint8_t *data, const size_t *lens, size_t count,
                                      FelixAckMode ack, const FelixCancelToken *cancel,
                                      uintptr_t call, felixgo_error *error) {
-    return started(felix_client_publish_on_shard(client, tenant_id, ns, stream, shard, data, lens,
+    return felixgo_started(felix_client_publish_on_shard(client, tenant_id, ns, stream, shard, data, lens,
                                                  count, ack, cancel, on_batch, (void *)call),
                    error);
+}
+
+FelixStatus felixgo_flush(const FelixClient *client, const FelixCancelToken *cancel,
+                          uintptr_t call, felixgo_error *error) {
+    return felixgo_started(felix_client_flush(client, cancel, on_done, (void *)call), error);
 }
 
 FelixStatus felixgo_subscribe(const FelixClient *client, const char *tenant_id, const char *ns,
@@ -106,19 +132,37 @@ FelixStatus felixgo_subscribe(const FelixClient *client, const char *tenant_id, 
                                                (void *)call)
                 : felix_client_subscribe(client, tenant_id, ns, stream, shard, start, start_offset,
                                          cancel, on_subscribe, (void *)call);
-    return started(status, error);
+    return felixgo_started(status, error);
 }
 
 FelixStatus felixgo_next(const FelixSubscription *subscription, const FelixCancelToken *cancel,
                          uintptr_t call, felixgo_error *error) {
-    return started(felix_subscription_next(subscription, -1, cancel, on_event, (void *)call),
+    return felixgo_started(felix_subscription_next(subscription, -1, cancel, on_event, (void *)call),
+                   error);
+}
+
+FelixStatus felixgo_subscribe_all(const FelixClient *client, const char *tenant_id,
+                                  const char *ns, const char *stream, const uint32_t *shards,
+                                  const uint64_t *offsets, size_t count, FelixStartKind start,
+                                  const FelixCancelToken *cancel, uintptr_t call,
+                                  felixgo_error *error) {
+    return felixgo_started(felix_client_resubscribe_sharded(client, tenant_id, ns, stream, shards, offsets,
+                                                    count, start, 0, cancel, on_subscribe_all,
+                                                    (void *)call),
+                   error);
+}
+
+FelixStatus felixgo_next_of_all(const FelixShardedSubscription *subscription,
+                                const FelixCancelToken *cancel, uintptr_t call,
+                                felixgo_error *error) {
+    return felixgo_started(felix_sharded_next(subscription, -1, cancel, on_shard_item, (void *)call),
                    error);
 }
 
 #define TRY(call)                                                 \
     do {                                                          \
         FelixStatus status_ = (call);                             \
-        if (status_ != FELIX_STATUS_OK) return started(status_, error); \
+        if (status_ != FELIX_STATUS_OK) return felixgo_started(status_, error); \
     } while (0)
 
 FelixStatus felixgo_read_event(const FelixEvent *event, felixgo_event *out,
@@ -151,4 +195,9 @@ FelixStatus felixgo_read_subscription(const FelixSubscription *subscription,
                                           &out->has_queue_capacity));
     TRY(felix_subscription_close_reason(subscription, &out->close_reason));
     return FELIX_STATUS_OK;
+}
+
+FelixStatus felixgo_read_shards(const FelixShardedSubscription *subscription, uint32_t *out,
+                                felixgo_error *error) {
+    return felixgo_started(felix_sharded_shards(subscription, out), error);
 }

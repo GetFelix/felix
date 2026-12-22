@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"math/rand/v2"
 	"runtime"
 	"sync"
@@ -39,24 +40,53 @@ func subscribe(t *testing.T, s *Stream, opts ...SubscribeOption) *Subscription {
 	return sub
 }
 
+func subscribeShard(t *testing.T, s *Stream, opts ...ShardSubscribeOption) *ShardSubscription {
+	t.Helper()
+	sub, err := s.SubscribeShard(t.Context(), 0, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sub
+}
+
+// publish writes payloads to shard 0 and returns the first one's offset.
+func publish(t *testing.T, s *Stream, payloads ...string) uint64 {
+	t.Helper()
+	var first uint64
+	for i, payload := range payloads {
+		result, err := s.Publish(t.Context(), []byte(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first, _ = result.Offset()
+		}
+	}
+	return first
+}
+
 func TestPublishAndSubscribe(t *testing.T) {
 	noLeaks(t)
 	c := connect(t)
 	defer c.Close()
 	echo := c.Stream("t", "n", "echo")
-	sub := subscribe(t, echo)
+	sub := subscribeShard(t, echo)
 	defer sub.Close()
 
-	first, err := echo.Publish(t.Context(), []byte("one"), WithKey(nil))
-	if err != nil || !first.HasOffset {
-		t.Fatal(first, err)
+	result, err := echo.Publish(t.Context(), []byte("one"), WithKey(nil))
+	first, ok := result.Offset()
+	if err != nil || !ok {
+		t.Fatal(result, err)
 	}
-	if start, ok := sub.StartOffset(); !ok || start != first.Offset {
-		t.Fatalf("start %d, %v; first %d", start, ok, first.Offset)
+	if start, ok := sub.StartOffset(); !ok || start != first {
+		t.Fatalf("start %d, %v; first %d", start, ok, first)
 	}
 	batch, err := echo.PublishBatch(t.Context(), [][]byte{[]byte("two"), nil, []byte("four")})
-	if err != nil || len(batch) != 3 || batch[2].Offset != first.Offset+3 {
+	if err != nil || len(batch) != 3 {
 		t.Fatal(batch, err)
+	}
+	if last, ok := batch[2].Offset(); !ok || last != first+3 {
+		t.Fatal(last, ok)
 	}
 	if _, err := echo.Publish(t.Context(), []byte("five"), WithShard(0)); err != nil {
 		t.Fatal(err)
@@ -67,8 +97,11 @@ func TestPublishAndSubscribe(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(ev.Payload) != want || ev.Payload == nil || !ev.HasOffset || ev.Offset != first.Offset+uint64(i) {
+		if string(ev.Payload) != want || ev.Payload == nil {
 			t.Fatalf("event %d: %+v", i, ev)
+		}
+		if offset, ok := ev.Offset(); !ok || offset != first+uint64(i) {
+			t.Fatalf("event %d is at %d, %v", i, offset, ok)
 		}
 		if string(ev.Key) != "order-17" || ev.Publisher != "alice" || ev.SkippedBefore != 4 ||
 			ev.SkipReason != SkipLostInReform || ev.Timestamp.UnixMicro() != 1700000000000001 {
@@ -108,7 +141,7 @@ func TestErrorsCarryTheLibrarysExplanation(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The cursor details are in the callback's thread.
-	_, err := c.Stream("t", "n", "echo").Subscribe(t.Context(), StartAt(1<<40))
+	_, err := c.Stream("t", "n", "echo").SubscribeShard(t.Context(), 0, StartAt(1<<40))
 	var e *Error
 	if !errors.As(err, &e) || e.Code != ErrCursor || e.Cursor == nil || !e.Cursor.InFuture ||
 		e.Cursor.Requested != 1<<40 || string(e.Cursor.TrimHeaders) != "trimmed-by" {
@@ -150,6 +183,8 @@ func TestContextEndsACall(t *testing.T) {
 	hang := c.Stream("t", "n", "hang")
 	sub := subscribe(t, c.Stream("t", "n", "echo"))
 	defer sub.Close()
+	shard := subscribeShard(t, c.Stream("t", "n", "echo"))
+	defer shard.Close()
 
 	for name, tc := range map[string]struct {
 		call func(context.Context) error
@@ -157,7 +192,12 @@ func TestContextEndsACall(t *testing.T) {
 	}{
 		"publish":   {func(ctx context.Context) error { _, err := hang.Publish(ctx, nil); return err }, ErrOutcomeUnknown},
 		"subscribe": {func(ctx context.Context) error { _, err := hang.Subscribe(ctx); return err }, ErrCanceled},
-		"next":      {func(ctx context.Context) error { _, err := sub.Next(ctx); return err }, ErrCanceled},
+		"subscribe to a shard": {func(ctx context.Context) error {
+			_, err := hang.SubscribeShard(ctx, 0)
+			return err
+		}, ErrCanceled},
+		"next of a shard": {func(ctx context.Context) error { _, err := shard.Next(ctx); return err }, ErrCanceled},
+		"next":            {func(ctx context.Context) error { _, err := sub.Next(ctx); return err }, ErrCanceled},
 		"connect": {func(ctx context.Context) error {
 			_, err := Connect(ctx, Config{Addrs: []string{"hang"}, Tenant: "t", Token: "k"})
 			return err
@@ -186,6 +226,7 @@ func TestACanceledReadLosesNothing(t *testing.T) {
 	echo := c.Stream("t", "n", "echo")
 	sub := subscribe(t, echo)
 	defer sub.Close()
+	last, started := uint64(0), false
 
 	const count = 300
 	var publisher sync.WaitGroup
@@ -198,8 +239,7 @@ func TestACanceledReadLosesNothing(t *testing.T) {
 	})
 	defer publisher.Wait()
 
-	next, _ := sub.StartOffset()
-	for end := next + count; next < end; {
+	for seen := 0; seen < count; {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Duration(rand.IntN(400))*time.Microsecond)
 		ev, err := sub.Next(ctx)
 		cancel()
@@ -207,10 +247,13 @@ func TestACanceledReadLosesNothing(t *testing.T) {
 		case errors.Is(err, context.DeadlineExceeded):
 		case err != nil:
 			t.Fatal(err)
-		case ev.Offset != next:
-			t.Fatalf("got offset %d, want %d", ev.Offset, next)
 		default:
-			next++
+			offset, _ := ev.Offset()
+			if started && offset != last+1 {
+				t.Fatalf("got offset %d after %d", offset, last)
+			}
+			last, started = offset, true
+			seen++
 		}
 	}
 }
@@ -220,7 +263,7 @@ func TestCloseDuringCalls(t *testing.T) {
 	for range 30 {
 		c := connect(t)
 		echo, hang := c.Stream("t", "n", "echo"), c.Stream("t", "n", "hang")
-		sub := subscribe(t, echo)
+		sub, shard := subscribe(t, echo), subscribeShard(t, echo)
 
 		var calls sync.WaitGroup
 		run := func(allowed Code, call func() error) {
@@ -241,7 +284,8 @@ func TestCloseDuringCalls(t *testing.T) {
 			run(ErrOutcomeUnknown, func() error { _, err := hang.Publish(t.Context(), []byte("x")); return err })
 			run(ErrOutcomeUnknown, func() error { _, err := echo.Publish(t.Context(), []byte("x")); return err })
 			run(ErrCanceled, func() error { _, err := sub.Next(t.Context()); return err })
-			run(ErrCanceled, func() error { _, err := sub.Stats(); return err })
+			run(ErrCanceled, func() error { _, err := shard.Next(t.Context()); return err })
+			run(ErrCanceled, func() error { _, err := shard.Stats(); return err })
 			run(ErrCanceled, func() error {
 				s, err := echo.Subscribe(t.Context())
 				if err == nil {
@@ -254,6 +298,7 @@ func TestCloseDuringCalls(t *testing.T) {
 		for range 3 {
 			calls.Go(func() { c.Close() })
 			calls.Go(func() { sub.Close() })
+			calls.Go(func() { shard.Close() })
 		}
 		calls.Wait()
 	}
@@ -323,12 +368,8 @@ func TestEvents(t *testing.T) {
 	c := connect(t)
 	defer c.Close()
 	echo := c.Stream("t", "n", "echo")
-	sent, err := echo.PublishBatch(t.Context(), [][]byte{{0}, {1}, {2}, {3}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := sent[0].Offset
-	sub := subscribe(t, echo, StartAt(first), EndBefore(first+4))
+	first := publish(t, echo, "\x00", "\x01", "\x02", "\x03")
+	sub := subscribeShard(t, echo, StartAt(first), EndBefore(first+4))
 	defer sub.Close()
 
 	var got []byte
@@ -352,13 +393,13 @@ func TestEvents(t *testing.T) {
 	if !bytes.Equal(got, []byte{0, 1, 2, 3}) {
 		t.Fatal(got)
 	}
-	_, err = sub.Next(t.Context())
+	_, err := sub.Next(t.Context())
 	if e := (*Error)(nil); !errors.As(err, &e) || e.Code != ErrSubscriptionEnded || e.EndReason != EndedAtEnd {
 		t.Fatal(err)
 	}
 
 	// Any other ending is an error, so a loop cannot mistake it for the end.
-	deleted := subscribe(t, c.Stream("t", "n", "deleted"))
+	deleted := subscribeShard(t, c.Stream("t", "n", "deleted"))
 	defer deleted.Close()
 	var errs []error
 	for _, err := range deleted.Events(t.Context()) {
@@ -393,11 +434,275 @@ func TestReadersShareASubscription(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				if _, twice := seen.LoadOrStore(ev.Offset, true); twice {
-					t.Errorf("offset %d was delivered twice", ev.Offset)
+				if _, twice := seen.LoadOrStore(string(ev.Payload), true); twice {
+					t.Errorf("%s was delivered twice", ev.Payload)
 				}
 			}
 		})
 	}
 	readers.Wait()
+}
+
+func classOf(err error) Retry {
+	var e *Error
+	if !errors.As(err, &e) {
+		return -1
+	}
+	class, _ := e.Retry()
+	return class
+}
+
+func TestTheBrokersAnswerDecidesTheRetry(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	for stream, want := range map[string]struct {
+		code   Code
+		class  Retry
+		pause  time.Duration
+		broker *BrokerError
+	}{
+		"ack-lost": {ErrOutcomeUnknown, RetryIfIdempotent, 0, nil},
+		"down":     {ErrConnection, RetryNow, 0, nil},
+		"busy":     {ErrOverloaded, RetryAfterPause, 250 * time.Millisecond, &BrokerError{Code: "overloaded", Reason: "tenant_rate"}},
+		"too-big":  {ErrFailed, RetryFatal, 0, &BrokerError{Code: "limit_exceeded", LimitBytes: 1024}},
+		// The status alone would say to send it again.
+		"gone": {ErrShardUnavailable, RetryFatal, 0, &BrokerError{Code: "shard_unavailable"}},
+	} {
+		_, err := c.Stream("t", "n", stream).Publish(t.Context(), nil)
+		var e *Error
+		if !errors.As(err, &e) || e.Code != want.code {
+			t.Errorf("%s: got %v", stream, err)
+			continue
+		}
+		if class, pause := e.Retry(); class != want.class || pause != want.pause {
+			t.Errorf("%s: retry %v after %v", stream, class, pause)
+		}
+		if (e.Broker == nil) != (want.broker == nil) {
+			t.Errorf("%s: broker %+v", stream, e.Broker)
+		} else if want.broker != nil && (e.Broker.Code != want.broker.Code ||
+			e.Broker.Reason != want.broker.Reason || e.Broker.LimitBytes != want.broker.LimitBytes) {
+			t.Errorf("%s: broker %+v", stream, e.Broker)
+		}
+		// A lost acknowledgement is not this program closing the client.
+		if errors.Is(err, ErrClosed) {
+			t.Errorf("%s: %v matches ErrClosed", stream, err)
+		}
+	}
+	// The details belong to one failure and do not stick to the thread.
+	for range 20 {
+		_, err := c.Stream("t", "n", "down").Publish(t.Context(), nil)
+		if e := (*Error)(nil); !errors.As(err, &e) || e.Broker != nil {
+			t.Fatalf("%v carries %+v", err, e.Broker)
+		}
+	}
+}
+
+// A failure that ends a subscription must not be followed by what looks like a
+// normal end.
+func TestAFailedSubscriptionStaysFailed(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	for name, tc := range map[string]struct {
+		code Code
+		opts []ShardSubscribeOption
+	}{
+		"mem-cut":  {ErrConnection, nil},
+		"mem-drop": {ErrDropped, nil},
+		"lag":      {ErrLagged, []ShardSubscribeOption{EndBefore(100)}},
+	} {
+		stream := c.Stream("t", "n", name)
+		sub := subscribeShard(t, stream, tc.opts...)
+		publish(t, stream, "a", "b")
+		ev, err := sub.Next(t.Context())
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		if _, ok := ev.Offset(); ok != (name == "lag") {
+			t.Errorf("%s: an offset, %v", name, ok)
+		}
+		var first error
+		for i := range 3 {
+			_, err := sub.Next(t.Context())
+			if i == 0 {
+				first = err
+			}
+			if !errors.Is(err, tc.code) || classOf(err) != RetrySubscribe || errors.Is(err, ErrSubscriptionEnded) || err != first {
+				t.Errorf("%s, read %d: got %v, %v", name, i, err, classOf(err))
+			}
+		}
+		if e := (*Error)(nil); name == "lag" && errors.As(first, &e) {
+			offset, _ := ev.Offset()
+			if from, ok := e.ResumeFrom(); !ok || from != offset+1 {
+				t.Errorf("resume from %d, %v", from, ok)
+			}
+		}
+		// The loop ends too, with that error.
+		var errs []error
+		for _, err := range sub.Events(t.Context()) {
+			errs = append(errs, err)
+		}
+		if len(errs) != 1 || errs[0] != first {
+			t.Errorf("%s: the loop gave %v", name, errs)
+		}
+		sub.Close()
+		if _, err := sub.Next(t.Context()); !errors.Is(err, ErrClosed) {
+			t.Errorf("%s, closed: got %v", name, err)
+		}
+	}
+
+	// One that the broker closed is over too, and can be opened again.
+	ended := subscribeShard(t, c.Stream("t", "n", "ended"))
+	defer ended.Close()
+	if _, err := ended.Next(t.Context()); !errors.Is(err, ErrSubscriptionEnded) || classOf(err) != RetrySubscribe {
+		t.Error(err)
+	}
+}
+
+func TestALostConnectionIsReadAcross(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	cut := c.Stream("t", "n", "cut")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	shard, all := subscribeShard(t, cut), subscribe(t, cut)
+	defer shard.Close()
+	defer all.Close()
+	publish(t, cut, "a", "b", "c")
+
+	for name, events := range map[string]func(context.Context) iter.Seq2[*Event, error]{
+		"one shard": shard.Events, "all shards": all.Events,
+	} {
+		var got string
+		var errs []error
+		for ev, err := range events(ctx) {
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if got += string(ev.Payload); len(got) == 3 {
+				break
+			}
+		}
+		if got != "abc" || len(errs) != 1 || classOf(errs[0]) != RetryNow {
+			t.Errorf("%s: got %q and %v", name, got, errs)
+		}
+	}
+}
+
+func TestSubscribeReadsEveryShard(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	wide := c.Stream("t", "n", "wide")
+	sub := subscribe(t, wide)
+	if sub.Shards() != 3 || len(sub.Positions()) != 0 {
+		t.Fatal(sub.Shards(), sub.Positions())
+	}
+	send := func(payload string, shards ...uint32) {
+		t.Helper()
+		for _, shard := range shards {
+			if _, err := wide.Publish(t.Context(), []byte(payload), WithShard(shard)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	collect := func(sub *Subscription, n int) map[uint32]string {
+		t.Helper()
+		got := map[uint32]string{}
+		for range n {
+			ev, err := sub.Next(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got[ev.Shard] += string(ev.Payload)
+		}
+		return got
+	}
+	send("a", 0, 1)
+	send("b", 1)
+	if got := collect(sub, 3); got[0] != "a" || got[1] != "ab" {
+		t.Fatal(got)
+	}
+	sub.Close()
+
+	// Each shard resumes on its own, and Positions outlives the subscription.
+	positions := sub.Positions()
+	if len(positions) != 2 {
+		t.Fatal(positions)
+	}
+	send("c", 0, 1, 2)
+	sub = subscribe(t, wide, ResumeAfter(positions), StartEarliest())
+	defer sub.Close()
+	if got := collect(sub, 3); got[0] != "c" || got[1] != "c" || got[2] != "c" {
+		t.Fatal(got)
+	}
+	if after := sub.Positions(); after[0] != positions[0]+1 || after[1] != positions[1]+1 || len(after) != 3 {
+		t.Fatal(positions, after)
+	}
+}
+
+func TestADeletedStreamEndsAfterItsEvents(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	stream := c.Stream("t", "n", "wide-deleted")
+	sub := subscribe(t, stream)
+	defer sub.Close()
+	publish(t, stream, "a", "b")
+	var got string
+	var last error
+	for ev, err := range sub.Events(t.Context()) {
+		if last = err; err == nil {
+			got += string(ev.Payload)
+		}
+	}
+	var e *Error
+	if got != "ab" || !errors.As(last, &e) || e.EndReason != EndedStreamDeleted || classOf(last) != RetryFatal {
+		t.Fatal(got, last)
+	}
+}
+
+func TestFlushKeepsUnacknowledgedRecords(t *testing.T) {
+	noLeaks(t)
+	for _, flush := range []bool{true, false} {
+		c := connect(t)
+		stream := c.Stream("t", "n", fmt.Sprint("flush-", flush))
+		sub := subscribe(t, stream)
+		for _, payload := range []string{"a", "b"} {
+			result, err := stream.Publish(t.Context(), []byte(payload), WithAck(AckNone))
+			if _, ok := result.Offset(); err != nil || ok {
+				t.Fatal(result, err)
+			}
+		}
+		if flush {
+			if err := c.Flush(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stream.Publish(t.Context(), nil); !errors.Is(err, ErrFailed) {
+				t.Errorf("publish after a flush: got %v", err)
+			}
+		}
+		c.Close()
+		var got string
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		for len(got) < 2 {
+			ev, err := sub.Next(ctx)
+			if err != nil {
+				break
+			}
+			got += string(ev.Payload)
+		}
+		cancel()
+		if want := map[bool]string{true: "ab", false: ""}[flush]; got != want {
+			t.Errorf("flush %v: got %q", flush, got)
+		}
+		sub.Close()
+		if err := c.Flush(t.Context()); !errors.Is(err, ErrClosed) {
+			t.Error(err)
+		}
+	}
 }

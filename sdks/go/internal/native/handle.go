@@ -64,7 +64,8 @@ func (h *Handle) leave() {
 	runtime.KeepAlive(h)
 }
 
-func (h *Handle) closed() bool {
+// Closed reports whether Close has been called.
+func (h *Handle) Closed() bool {
 	h.state.mu.RLock()
 	defer h.state.mu.RUnlock()
 	return h.state.ptr == nil

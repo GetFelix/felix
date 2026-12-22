@@ -19,7 +19,20 @@
 //
 // # Concurrency
 //
-// A [Client], [Stream] and [Subscription] are safe for concurrent use. Close
+// Every type with methods that take a context is safe for concurrent use. Close
 // can be called at any time and more than once: calls in progress return an
 // error that matches [ErrClosed].
+//
+// # Shards
+//
+// A stream is split into shards, each with its own order and offsets.
+// [Stream.Subscribe] reads all of them. [Stream.SubscribeShard] reads one, from
+// any offset. A publish goes to shard 0 unless [WithKey] or [WithShard] says
+// otherwise.
+//
+// # Not here yet
+//
+// Publishing with headers, conditional and idempotent publishes, a token that
+// renews itself, lease tokens, acting as another identity, and administration
+// are not bound yet.
 package felix

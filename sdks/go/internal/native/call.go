@@ -14,7 +14,6 @@ import (
 
 // Status codes this package makes decisions on. The rest pass through.
 const (
-	StatusClosed          = C.FELIX_STATUS_CLOSED
 	StatusCancelled       = C.FELIX_STATUS_CANCELLED
 	StatusInvalidArgument = C.FELIX_STATUS_INVALID_ARGUMENT
 	StatusOutcomeUnknown  = C.FELIX_STATUS_OUTCOME_UNKNOWN
@@ -25,6 +24,9 @@ type Failure struct {
 	Status  int32
 	Message string
 	Cursor  *Cursor
+	Broker  *BrokerError
+	// ResumeFrom is the first dropped offset, for StatusLagged.
+	ResumeFrom Offset
 	// Context is the context's error when the caller's context ended the call.
 	Context error
 	// HandleClosed says the client or subscription was closed on this side.
@@ -38,6 +40,14 @@ type Cursor struct {
 	Available   uint64
 	Trimmed     bool
 	TrimHeaders []byte
+}
+
+// BrokerError is what the broker said when it refused a call.
+type BrokerError struct {
+	Code, Reason string
+	Retry        uint32 // FELIX_RETRY_*
+	RetryAfterMS uint64 // 0 when the broker gave none
+	LimitBytes   uint64 // 0 when the broker gave none
 }
 
 // Counts of what the library or this package still holds, for leak tests.
@@ -130,7 +140,7 @@ func invoke[T any](ctx context.Context, h *Handle, start starter) (value T, fail
 		} else if h != nil {
 			// Only closing the handle cancels a call whose context is live. An
 			// unknown outcome can also be a lost acknowledgement.
-			f.HandleClosed = f.Status == StatusCancelled || h.closed()
+			f.HandleClosed = f.Status == StatusCancelled || h.Closed()
 		}
 	}
 	return c.value, c.failure
@@ -165,6 +175,22 @@ func borrowedFailure(cerr *C.felixgo_error) *Failure {
 			f.Cursor.TrimHeaders = copyBytes(cerr.cursor.trim_headers, cerr.cursor.trim_headers_len)
 		}
 	}
+	if cerr.has_broker {
+		f.Broker = &BrokerError{
+			Code:  C.GoString(cerr.broker.code),
+			Retry: uint32(cerr.broker.retry),
+		}
+		if cerr.broker.reason != nil {
+			f.Broker.Reason = C.GoString(cerr.broker.reason)
+		}
+		if cerr.broker.has_retry_after {
+			f.Broker.RetryAfterMS = uint64(cerr.broker.retry_after_ms)
+		}
+		if cerr.broker.has_limit {
+			f.Broker.LimitBytes = uint64(cerr.broker.limit_bytes)
+		}
+	}
+	f.ResumeFrom = Offset{uint64(cerr.resume_from), bool(cerr.has_resume_from)}
 	return f
 }
 
@@ -197,3 +223,6 @@ func bytePtr(b []byte) *C.uint8_t {
 }
 
 var emptyBytes [1]byte
+
+//export felixgoOnDone
+func felixgoOnDone(call C.uintptr_t, err *C.felixgo_error) { complete(call, err, struct{}{}) }
