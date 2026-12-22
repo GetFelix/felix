@@ -70,6 +70,7 @@ pub(crate) fn build_tracked_publish_context(
         share.saturating_mul(executors),
         share,
     ));
+    let (frame_bytes, frame_records) = config.event_frame_limits();
     let lanes = Arc::new(LaneWork {
         broker,
         peers: peers.clone(),
@@ -81,8 +82,8 @@ pub(crate) fn build_tracked_publish_context(
         forward_budget: config.forward_budget(),
         waiting: Arc::default(),
         event_frame: (
-            config.event_batch_max_bytes.min(CLAIM_MAX_BYTES),
-            config.event_batch_max_events.min(CLAIM_MAX_RECORDS),
+            frame_bytes.min(CLAIM_MAX_BYTES),
+            frame_records.min(CLAIM_MAX_RECORDS),
         ),
         work: work.clone(),
     });
@@ -676,8 +677,8 @@ impl LaneWork {
         }
     }
 
-    /// An ephemeral stream's publish has no flush to wait for, so it runs on
-    /// the executor; only a quorum wait is handed off.
+    /// An ephemeral stream's publish has no flush or quorum to wait for, so
+    /// it runs on the executor.
     async fn publish_in_memory(&self, mut job: PublishJob, lane: LaneGuard) {
         let PublishTarget::Resolved {
             handle,
