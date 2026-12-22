@@ -1,0 +1,8 @@
+- An at-least-once publish now reports an unknown outcome when any attempt may
+  have been written (#4045). The last attempt's error used to win, so a publish
+  whose acknowledgement was lost and whose retries then found no broker read as
+  "nothing was applied". This changes the error every client gets in that case:
+  `outcome_unknown(&err)` is true in Rust, Python and TypeScript raise
+  `OutcomeUnknownError`, C# throws `OutcomeUnknown` and C reports
+  `FELIX_STATUS_OUTCOME_UNKNOWN`. A keyed batch reports it per piece, and an
+  idempotent producer reports it too.
