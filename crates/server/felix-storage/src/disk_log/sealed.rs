@@ -308,6 +308,10 @@ impl SealedFiles {
         self.capacity.store(capacity.max(1), Ordering::Relaxed);
     }
 
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity.load(Ordering::Relaxed)
+    }
+
     /// How many sealed segments are held right now.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -423,7 +427,7 @@ impl SealedFiles {
         lru.entries.insert(key, (cached, used));
         lru.order.insert(used, key);
         metrics::gauge!(metrics_names::OPEN_SEALED_SEGMENTS).increment(1.0);
-        let capacity = self.capacity.load(Ordering::Relaxed);
+        let capacity = self.capacity();
         let budget = capacity.saturating_mul(INDEX_BYTES_PER_SLOT);
         while lru.entries.len() > 1 && (lru.entries.len() > capacity || lru.index_bytes > budget) {
             let Some((_, &oldest)) = lru.order.first_key_value() else {
