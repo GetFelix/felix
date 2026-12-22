@@ -7,7 +7,10 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use felix_client::{Client, ClusterSubscription, Event, StartPosition, Subscription};
+use felix_client::{
+    Client, ClusterSubscription, Event, StartPosition, Subscription, SubscriptionDropped,
+    SubscriptionLagged, SubscriptionLost,
+};
 
 pub(crate) enum Feed {
     Followed(ClusterSubscription),
@@ -49,6 +52,23 @@ impl Feed {
         match self {
             Self::Followed(subscription) => subscription.next_event().await,
             Self::Range(subscription) => subscription.next_event().await,
+        }
+    }
+
+    /// Whether `err`, from [`Self::next_event`], ended the feed for good.
+    ///
+    /// Reading on after one of these finds a closed queue, which reads as a
+    /// clean end. A followed subscription returns a loss or a drop only when it
+    /// has no offset to resume from; its other errors are failed resubscribes,
+    /// which the next read tries again.
+    pub(crate) fn ended_by(&self, err: &anyhow::Error) -> bool {
+        match self {
+            Self::Range(_) => true,
+            Self::Followed(_) => err.chain().any(|cause| {
+                cause.is::<SubscriptionDropped>()
+                    || cause.is::<SubscriptionLagged>()
+                    || cause.is::<SubscriptionLost>()
+            }),
         }
     }
 

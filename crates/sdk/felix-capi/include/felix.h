@@ -88,8 +88,12 @@ typedef struct FelixShardedSubscription FelixShardedSubscription;
 //
 // It follows the shard to whichever broker owns it, as the Rust client
 // does, and resubscribes after the last event if it falls behind, so a lag
-// is not reported. One read may be pending at a time. It must not be freed while
-// another thread is calling it.
+// is not reported. On an in-memory stream there is nothing to resume from: a
+// lag or a lost connection fails the read and ends the subscription, and
+// records published while the shard moves can be missed.
+//
+// One read may be pending at a time. It must not be freed while another
+// thread is calling it.
 typedef struct FelixSubscription FelixSubscription;
 
 // One request for a token, answered once.
@@ -580,6 +584,30 @@ typedef struct FelixCursorError {
   size_t trim_headers_len;
 } FelixCursorError;
 
+// What a caller may do after a broker's refusal.
+typedef uint32_t FelixRetry;
+
+// The broker's own account of a refusal. See `felix_last_broker_error`.
+typedef struct FelixBrokerError {
+  // The broker's error code, such as `"invalid_request"` or
+  // `"limit_exceeded"`. Never null. A newer broker can send one this
+  // library does not know; `retry` still says what to do.
+  const char *code;
+  // What the caller may do, a `FELIX_RETRY_*` value.
+  FelixRetry retry;
+  // Whether the broker suggested a wait, so `retry_after_ms` is meaningful.
+  bool has_retry_after;
+  // How long the broker suggests waiting before sending again.
+  uint64_t retry_after_ms;
+  // More about the code, such as why a shard is unavailable
+  // (`"not_ready"`). Null when the broker gave none.
+  const char *reason;
+  // Whether the broker named a limit, so `limit_bytes` is meaningful.
+  bool has_limit;
+  // The limit the request exceeded, in bytes.
+  uint64_t limit_bytes;
+} FelixBrokerError;
+
 // One record handed to a consumer by `felix_client_group_poll`.
 typedef struct FelixGroupRecord {
   // The offset to pass to ack, nack, extend and the other settles.
@@ -1030,6 +1058,24 @@ typedef void (*FelixTrimCallback)(void *user_data,
 // Remove a key from the stream's state. Reads `stream` and `key`.
 #define FELIX_COMMIT_DELETE 3
 
+// Nothing was applied; sending the request again is safe.
+#define FELIX_RETRY_NOW 1
+
+// Nothing was applied; wait before sending again, for `retry_after_ms` when
+// the broker gave one.
+#define FELIX_RETRY_AFTER 2
+
+// Nothing was applied; another broker has to take the request. The client
+// follows these itself, so one seen here is one it could not follow. Safe to
+// send again.
+#define FELIX_RETRY_REDIRECT 3
+
+// It may have been applied. Send it again only if it is idempotent.
+#define FELIX_RETRY_OUTCOME_UNKNOWN 4
+
+// Sending it again will fail the same way.
+#define FELIX_RETRY_FATAL 5
+
 // Retention or a trim removed them, or they held records the broker never
 // delivers. Nothing a publisher was told is stored went missing.
 #define FELIX_SKIP_REMOVED 0
@@ -1112,8 +1158,8 @@ typedef void (*FelixTrimCallback)(void *user_data,
 // A failure with no more specific class.
 #define FELIX_STATUS_ERROR 20
 
-// The broker could not be reached, the connection was lost mid-call, or the
-// broker is shutting down. Worth retrying.
+// The broker could not be reached, its name did not resolve, the connection
+// was lost mid-call, or the broker is shutting down. Worth retrying.
 #define FELIX_STATUS_CONNECTION 21
 
 // The token was rejected or lacks the permission the call needs. Retrying
@@ -1142,6 +1188,16 @@ typedef void (*FelixTrimCallback)(void *user_data,
 // still reported as `FELIX_STATUS_ERROR`.
 #define FELIX_STATUS_UNSUPPORTED 28
 
+// The subscription fell behind and records of a durable stream were dropped.
+// `felix_last_lag_error` gives the first dropped offset. Only a range reports
+// it: other subscriptions resume by themselves. The subscription is over.
+#define FELIX_STATUS_LAGGED 29
+
+// The subscription fell behind and records of an in-memory stream were
+// dropped. They cannot be read again, so state built from the stream is
+// incomplete. The subscription is over; subscribe again for what comes next.
+#define FELIX_STATUS_DROPPED 30
+
 // Only records published after the subscription is made.
 #define FELIX_START_LATEST 0
 
@@ -1165,6 +1221,13 @@ typedef void (*FelixTrimCallback)(void *user_data,
 // A subscription made with `felix_client_subscribe_range` delivered every
 // record below its `end`.
 #define FELIX_CLOSE_REACHED_END 3
+
+// A read failed and the subscription cannot go on: it was a range, or an
+// in-memory stream, which has no offset to resume from. Records may have been
+// missed, so this is not a normal end; subscribe again. Set as soon as the
+// failing read reports, so after a failed read `FELIX_CLOSE_OPEN` means the
+// next read tries again.
+#define FELIX_CLOSE_FAILED 4
 
 // The client's default, which drops the arriving item.
 #define FELIX_QUEUE_DEFAULT 0
@@ -1656,10 +1719,11 @@ void felix_cancel_token_free(struct FelixCancelToken *token);
 // `addrs` is one `host:port`, or several separated by commas; any reachable
 // one is enough and the rest are discovered. A name is resolved again whenever
 // no broker the client knows answers; one that does not resolve now completes
-// with `FELIX_STATUS_INVALID_ARGUMENT`. `tenant_id` and `token` are the
-// credentials. `server_name` is the name the broker certificate must carry,
-// `"localhost"` when null. `ca_file` is a PEM file of CA certificates to
-// trust; when null the operating system's trust store is used.
+// with `FELIX_STATUS_CONNECTION`, since a lookup can fail for a moment.
+// `tenant_id` and `token` are the credentials. `server_name` is the name the
+// broker certificate must carry, `"localhost"` when null. `ca_file` is a PEM
+// file of CA certificates to trust; when null the operating system's trust
+// store is used.
 //
 // `options` is null for the defaults, or a `FelixConnectOptions` with its
 // `size` set. A broker that does not negotiate an option leaves it absent on
@@ -1709,11 +1773,42 @@ FelixStatus felix_client_connect(const char *addrs,
 // once and a library thread finishes the teardown. Subscriptions made from
 // it keep working until they are freed.
 //
+// Records published with `FELIX_ACK_NONE` complete once queued, and freeing
+// the client drops any still in the queue. Call `felix_client_flush` first to
+// keep them.
+//
 // # Safety
 //
 // `client` is null or a pointer from a connect callback that has not been
 // freed, and no other thread is using it.
 void felix_client_free(struct FelixClient *client);
+
+// Write out every publish already accepted by this client, then stop
+// publishing through it.
+//
+// `callback` runs with `FELIX_STATUS_OK` once each of them has been written
+// and, if it asked for one, acknowledged. Call it before `felix_client_free`
+// after `FELIX_ACK_NONE` publishes. `FELIX_ACK_NONE` still gets no answer
+// from the broker, so this says the records were sent, not that they were
+// accepted.
+//
+// **Publishing through `client` ends here.** Later publishes fail, those of
+// an idempotent producer made from it included; everything else keeps
+// working. A client made from it with `felix_client_with_identity` publishes
+// on its own streams and needs a flush of its own. The wait is bounded by
+// `finish_timeout_ms`, after which the call fails.
+//
+// `cancel` is null or a token that stops the wait: the call then completes
+// with `FELIX_STATUS_CANCELLED` and queued records may be lost.
+//
+// # Safety
+//
+// `client` is a live client, `cancel` is null or a live token, and
+// `callback` is safe to call with `user_data` from any thread.
+FelixStatus felix_client_flush(const struct FelixClient *client,
+                               const struct FelixCancelToken *cancel,
+                               FelixDoneCallback callback,
+                               void *user_data);
 
 // List everywhere this client would try to reach the cluster: the seeds it
 // was given and the brokers it learned from them. A client given one seed
@@ -1930,6 +2025,39 @@ FelixStatus felix_client_state_get_on_shard(const struct FelixClient *client,
 //
 // `out` is null or valid for a write of a `FelixCursorError`.
 bool felix_last_cursor_error(struct FelixCursorError *out);
+
+// Fill `out` with what the broker said when it refused the last call on this
+// thread, and return true. Returns false, leaving `out` untouched, when the
+// last call succeeded or failed without a broker's code: a lost connection,
+// an argument refused here, or a broker too old to send codes.
+//
+// The status is a summary of this. A code without a status of its own
+// (`invalid_request`, `limit_exceeded`, `stale_width`, `stale_claim`) arrives
+// as `FELIX_STATUS_ERROR`, and only this says which it was and whether
+// sending the request again can help. A failed batch reports the refusal of
+// the record its status came from.
+//
+// Call it where the status is seen, as for `felix_last_cursor_error`. The
+// strings in `out` are valid until the next Felix call on the thread, or
+// until the callback returns; copy them to keep them.
+//
+// # Safety
+//
+// `out` is null or valid for a write of a `FelixBrokerError`.
+bool felix_last_broker_error(struct FelixBrokerError *out);
+
+// Write the first dropped offset to `out_resume_from` when the last call on
+// this thread failed with `FELIX_STATUS_LAGGED`, and return true. Returns
+// false, leaving it untouched, otherwise.
+//
+// To carry on without a gap, subscribe again after the last event received,
+// or from this offset if none was. Call it where the status is seen, as for
+// `felix_last_cursor_error`.
+//
+// # Safety
+//
+// `out_resume_from` is null or writable.
+bool felix_last_lag_error(uint64_t *out_resume_from);
 
 // The message for the last call on this thread that did not return
 // `FELIX_STATUS_OK`, or null if that call succeeded.
@@ -3177,10 +3305,11 @@ FelixStatus felix_client_subscribe(const struct FelixClient *client,
 // follows live delivery and stops at `end`.
 //
 // Unlike `felix_client_subscribe` it is not followed to a new owner and does
-// not resubscribe after falling behind: a read then fails, or the
-// subscription closes with `FELIX_CLOSE_ENDED`, and the caller subscribes
-// again from the offset after its last event. Everything else is as
-// `felix_client_subscribe`.
+// not resubscribe after falling behind: a read then fails, with
+// `FELIX_STATUS_LAGGED` when it fell behind and `FELIX_CLOSE_FAILED` as the
+// close reason, or the subscription closes with `FELIX_CLOSE_ENDED`, and the
+// caller subscribes again from the offset after its last event. Everything
+// else is as `felix_client_subscribe`.
 //
 // # Safety
 //
@@ -3209,6 +3338,11 @@ FelixStatus felix_client_subscribe_range(const struct FelixClient *client,
 // is already waiting. Only one read may be pending: a second returns
 // `FELIX_STATUS_INVALID_ARGUMENT`. The callback may start the next read.
 //
+// Any other status is a failed read. `felix_subscription_close_reason` then
+// says whether reading again can help (`FELIX_CLOSE_OPEN`) or the
+// subscription is over (`FELIX_CLOSE_FAILED`), as it is after
+// `FELIX_STATUS_LAGGED` and `FELIX_STATUS_DROPPED`.
+//
 // # Safety
 //
 // `subscription` is a live subscription, `cancel` is null or a live token,
@@ -3220,9 +3354,9 @@ FelixStatus felix_subscription_next(const struct FelixSubscription *subscription
                                     void *user_data);
 
 // Why the subscription ended: `FELIX_CLOSE_OPEN` while it is live, else
-// `FELIX_CLOSE_ENDED`, `FELIX_CLOSE_STREAM_DELETED` or
-// `FELIX_CLOSE_REACHED_END`. A read that returned
-// `FELIX_STATUS_CLOSED` has already set it.
+// `FELIX_CLOSE_ENDED`, `FELIX_CLOSE_STREAM_DELETED`,
+// `FELIX_CLOSE_REACHED_END` or `FELIX_CLOSE_FAILED`. A read that returned
+// `FELIX_STATUS_CLOSED`, or failed for good, has already set it.
 //
 // # Safety
 //

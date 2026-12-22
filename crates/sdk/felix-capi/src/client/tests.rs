@@ -6,7 +6,9 @@ use felix_client::Seed;
 use super::{ConnectOptions, Endpoints, FelixConnectOptions, parse_addrs, resolve_names};
 use crate::boundary::Failure;
 use crate::completion::Completion;
-use crate::status::{FELIX_STATUS_AUTH, FELIX_STATUS_INVALID_ARGUMENT, FELIX_STATUS_OK};
+use crate::status::{
+    FELIX_STATUS_AUTH, FELIX_STATUS_CONNECTION, FELIX_STATUS_INVALID_ARGUMENT, FELIX_STATUS_OK,
+};
 
 impl FelixConnectOptions {
     /// Every field off or zero, for a test to set what it names.
@@ -74,12 +76,12 @@ fn an_address_without_a_port_is_an_invalid_argument() {
     assert_eq!(failure.status, FELIX_STATUS_INVALID_ARGUMENT);
 }
 
-/// A name that does not resolve is still the caller's bad argument.
+/// The name can be right and the lookup fail for a moment.
 #[tokio::test]
-async fn a_name_that_does_not_resolve_is_an_invalid_argument() {
+async fn a_name_that_does_not_resolve_is_a_connection_failure() {
     let seeds = parse_addrs("felix.invalid:5000").expect("parse");
     let failure = resolve_names(&seeds).await.unwrap_err();
-    assert_eq!(failure.status, FELIX_STATUS_INVALID_ARGUMENT);
+    assert_eq!(failure.status, FELIX_STATUS_CONNECTION);
     assert!(
         failure.message.contains("could not resolve"),
         "{}",
@@ -125,11 +127,7 @@ fn endpoints_are_handed_over_as_strings() {
         ]));
     Completion::<Endpoints>::new(Some(listed), data)
         .unwrap()
-        .fail(Failure {
-            status: FELIX_STATUS_AUTH,
-            message: "denied".to_string(),
-            cursor: None,
-        });
+        .fail(Failure::new(FELIX_STATUS_AUTH, "denied".to_string()));
     let calls = calls.into_inner().unwrap();
     assert_eq!(
         calls[0],

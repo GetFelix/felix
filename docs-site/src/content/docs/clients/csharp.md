@@ -240,6 +240,10 @@ routes the record: records sharing a key share a shard and stay in order.
 `PublishBatchAsync` sends several records to one shard as a unit and returns each
 record's offset.
 
+A publish with `AckMode.None` completes once the record is queued, and disposing the
+client drops what is still in the queue. Await `FlushAsync()` first. It completes once
+everything queued has been written, and ends publishing through that client.
+
 `ReadAsync(timeout)` returns the next event, or null if the timeout passes; the
 subscription stays usable and nothing is lost. Enumerating it with `await foreach`
 reads until the broker ends the stream, and `CloseReason` then says whether the stream
@@ -376,7 +380,8 @@ if (range.CloseReason != CloseReason.ReachedEnd)
 
 A range below the committed tail is read from disk and never joins fanout. A range past the tail follows live
 delivery and stops at `end`. Unlike `SubscribeAsync`, a range is not followed to another broker and does not
-resubscribe after falling behind: a read then throws, or the subscription ends with `CloseReason.Ended`.
+resubscribe after falling behind: a read then throws, with status `Lagged` if it fell behind, or the
+subscription ends with `CloseReason.Ended`.
 Subscribe again from the offset after the last event. It needs a durable stream.
 
 ### Replay from an offset or a time
@@ -1049,6 +1054,43 @@ Failures are `FelixException`s whose `Status` is the C ABI's status code (`Auth`
 nothing was applied. `OutcomeUnknown` means a write may have landed, so resend only if
 it is idempotent. Cancellation is an `OperationCanceledException`, not a
 `FelixException`. See [Status codes](/clients/c/#status-codes). [Errors Across Clients](/clients/errors/) maps every broker code and retry class to the type each client raises.
+
+When a broker refused the call, `FelixException.Broker` holds what it said: the `Code`,
+the `Retry` class, how long to wait (`RetryAfter`), the `Reason` and the limit that was
+exceeded. It tells apart the codes that share `FelixStatus.Error`, and is null when no
+broker answered.
+
+```csharp
+try
+{
+    await client.PublishAsync("t1", "default", "orders", "hello"u8.ToArray());
+}
+catch (FelixException e) when (e.Broker is { Retry: RetryClass.RetryAfter } refused)
+{
+    await Task.Delay(refused.RetryAfter ?? TimeSpan.FromSeconds(1));
+    // ... publish it again
+}
+```
+
+### When a subscription cannot go on
+
+`SubscribeAsync` on a durable stream resumes by itself after falling behind or losing its
+connection. A range does not, and an in-memory stream has no offset to resume from. For
+those the read throws and `CloseReason` becomes `Failed`: subscribe again.
+
+- `Lagged`: a range fell behind. `FelixException.ResumeFrom` is the first dropped offset.
+  Subscribe after the last event you received, or from there if you received none.
+- `Dropped`: a subscription to an in-memory stream fell behind. The records are gone, so
+  rebuild any state you keep from the stream.
+- `Connection`: the connection was lost, and records may be missing.
+
+If a read throws and `CloseReason` is still `Open`, read again. An in-memory subscription
+can also miss records when its shard moves, and nothing reports that gap.
+
+Versions before 0.9.0 threw `Error` for the first two, and `InvalidArgument` for a broker
+name that does not resolve, which is now `Connection`. An at-least-once publish whose first
+attempt lost its acknowledgement and whose later attempts failed threw the last failure. It
+now throws `OutcomeUnknown`, so `IsRetryable` is false.
 
 ### When a start offset is refused
 
