@@ -1460,7 +1460,7 @@ finishes, and a start that cannot keep them fails (#2640):
 - a voter's saved commit is at or above the base's end, which the gap
   clause of the vouch rule relies on.
 
-`check_started` makes both checks (`crates/server/felix-storage/src/raft_copy/start.rs:596`
+`check_started` makes both checks (`crates/server/felix-storage/src/raft_copy/start.rs:630`
 `check_started`), after the steps that save the commit and the reservation,
 and before the `reform-building` marker goes. A start opens a `DiskLog`
 only: no start path opens a frame log.
@@ -4643,6 +4643,14 @@ holds the shard. A publish routed at a
 term the broker no longer serves is refused with nothing written. Readers
 at every level are bound by the commit index. A forwarded publish is
 checked against the term the owner serves now, not the one the sender saw.
+It names the stream's incarnation, and the owner refuses it with `StaleRoute`
+if its group is for another one: a stream created again starts its terms over
+("Naming the stream incarnation" in `docs/internal-protocol.md`).
+
+> `services/felix-broker-service/src/serving/forward/owner/tests/incarnation.rs`,
+> `a_publish_routed_to_the_deleted_stream_does_not_reach_the_new_one`,
+> `a_cache_op_routed_to_the_deleted_cache_does_not_reach_the_new_one` and
+> `a_recreation_between_the_check_and_the_proposal_is_not_written_to`.
 
 `FELIX_ACK_ON_COMMIT` does not apply to a shard on Raft. With it set to `0`
 a stream that is not on Raft, such as an in-memory one, is acknowledged when the publish is queued; a Raft
@@ -4683,12 +4691,29 @@ before the group has added it. Until its learner hears from the leader, the
 destination knows no leader to forward to. So while placement's leader is
 not among the voters the group's leader last reported for the shard, a
 broker with no member, or with a member that knows no leader and is not a
-reported voter, forwards to a reported voter instead (#3011). That voter
-knows the leader. Before any report, placement's leader is used as before.
+reported voter, forwards to a reported voter instead (#3011), one the
+cluster reports live if there is one. That voter knows the leader. Before
+any report, placement's leader is used as before.
+
+The control plane stores the reported voters without writing a change to the
+assignment feed, so the feed never says that the move finished. While the
+voters a broker holds leave out placement's leader, its shard watch takes a
+snapshot again, on the schedule withheld targets use ("Where a target comes
+from"), and requests go to the new leader once a snapshot shows it voting.
+Otherwise the brokers outside the new set would send clients to a voter of the
+old one until the shard's placement next changed (#3992).
 
 > `services/felix-broker-service/src/shards/raft/tests/seat_move.rs`,
 > `a_destination_with_no_member_forwards_to_a_reported_voter`,
-> `routes_skip_a_placed_leader_that_is_not_a_voter`.
+> `routes_skip_a_placed_leader_that_is_not_a_voter`,
+> `routes_prefer_a_live_voter_mid_move`,
+> `a_forward_outside_placement_names_the_stream_created_again`.
+> `services/felix-broker-service/src/shards/watch/tests.rs`,
+> `a_finished_moves_voters_are_read_again`,
+> `a_newly_waiting_shard_restarts_the_reread_backoff`.
+> `crates/testing/felix-cluster/tests/raft_shards/moves.rs`,
+> `brokers_outside_the_set_name_the_leader_a_raft_move_brought_in`,
+> `a_client_entering_outside_the_moved_set_is_served_with_an_old_voter_down`.
 
 When the broker stops, every member is stopped and its log closed before
 storage is flushed.
@@ -4840,25 +4865,25 @@ would cost a turn per message and keep a 64-message window slow. If the proposal
 its outcome unknown, the messages are settled in order: each is sent again
 on its own and answered from whichever log holds it by then.
 
-A member that does not lead the group forwards the whole batch to the
-leader in one forward, `RecordSequencedForwardPublish`, which marks each
+A broker that does not lead the group, whether or not it holds a copy,
+forwards the whole batch to the leader in one forward, `RecordSequencedForwardPublish`, which marks each
 message as its own batch at the next sequence, and the leader proposes them
 in one proposal, so the batch again costs one commit round trip
 plus the forward. That needs a leader that offers
-`RECORD_SEQUENCED_FORWARDS`; to any other, and from a broker that is not a
-member, each message is forwarded on its own under its sequence. A forward
+`RECORD_SEQUENCED_FORWARDS`; to any other, each message is forwarded on its
+own under its sequence. A forward
 that fails partway is answered as a lost leadership, and the sender sends
 each message again on its own, answered from the log. Until
 the cluster finalizes `raft_record_headers` an MQTT message, which always
 carries headers, is refused `record_headers_disabled`. While the shard has
-no leader (an election), a broker that is a member of its group waits for
+no leader (an election), the broker waits for
 one within the forward budget, as dispatch waits for a shard
 that is not ready, rather than refusing the message `not_owner`. So does a
-member that still names a leader that has died, or one elected that has not
+broker that still names a leader that has died, or one elected that has not
 opened its term: the forward fails with nothing written and is sent again
 until the next leader takes it or the budget is spent. A refusal
 that waiting cannot change, such as an anonymous connection's message for
-a shard led elsewhere, is answered at once. If a message partway through a
+a shard led elsewhere or a leader in a region this broker cannot forward to, is answered at once. If a message partway through a
 batch fails, the messages before it are acknowledged and only it and the
 ones after it get the refusal, or the closed connection when their outcome
 is unknown.
@@ -6582,16 +6607,20 @@ ends it writes no change, so a target read while withheld would never be
 sent again. A Raft broker's watch therefore takes a snapshot while a
 stream or cache shard it holds no target for is withheld: first after one sync
 interval (`FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`), then twice as long each
-time up to 30 seconds, and from the sync interval again once none is. It
-keeps long-polling between them, so placement changes still arrive at
-once. A shard whose target it already holds keeps that target through a
-withheld view and starts no re-reads. Each re-read reads every assignment
-and runs a routing pass, so a registered broker that stays down after a
-restore costs one such pass per broker every 30 seconds
-(`felix_broker_shard_watch_withheld_rereads_total`). A copy id
-report the control plane refused while the view was withheld goes again on
-the first tick after the view stops withholding, instead of waiting out its
-backoff.
+time up to 30 seconds. The backoff is per shard, so a stuck shard does not
+slow the reads for another, and a shard that stops and starts again within 30
+seconds carries its backoff on. A snapshot that fails is tried again on the
+same backoff. Long polls go on in between, so placement changes still arrive
+at once. A shard whose target is already held keeps it through a withheld view
+and starts no re-reads. The same re-reads bring in the voters a move ended on.
+Each one reads every assignment and runs a routing pass
+(`felix_broker_shard_watch_withheld_rereads_total`). One stuck shard costs
+each broker that every 30 seconds; a steady stream of moves can cost it up to
+once per sync interval.
+
+A copy id report the control plane refused while the view was withheld goes
+again on the first tick after the view stops withholding, instead of waiting
+out its backoff.
 
 The control plane takes ids from metadata level 41 for a durable stream's
 shard or a cache's shard on a cluster whose engine is Raft
