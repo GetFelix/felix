@@ -388,7 +388,7 @@ async fn a_raft_followers_message_for_an_unreachable_leader_waits_for_the_next()
     let follower = &members[(leader + 1) % 3];
     fixture::until("the follower knows its leader", || {
         matches!(
-            EngineShards::dispatch(&*follower.shards, &orders, &fixture::addr_of),
+            EngineShards::dispatch(&*follower.shards, &orders, &fixture::node_of),
             Some(Dispatch::Forward { .. })
         )
     })
