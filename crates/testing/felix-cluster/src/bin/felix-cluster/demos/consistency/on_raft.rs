@@ -37,7 +37,7 @@ pub(super) async fn consistency(pace: Duration) -> Result<()> {
     println!("  The only difference is `consistency`:");
     println!("    Quorum   acknowledged once a majority holds the record");
     println!("    Leader   acknowledged from the leader's own log while its lease");
-    println!("             holds, which is the default");
+    println!("             holds");
     beat(pace).await;
 
     let quorum = run("Quorum", StreamSpec::quorum(STREAM, 1, 3), pace).await?;
@@ -68,10 +68,10 @@ pub(super) async fn consistency(pace: Duration) -> Result<()> {
         println!("  \x1b[1mthose acknowledged records went with the leader\x1b[0m.");
     }
     println!();
-    println!("  `Leader` is the default because one round trip beats two and most");
-    println!("  streams would rather have the latency than the guarantee. Set");
-    println!("  `consistency: Quorum` on the ones that must keep every acknowledged");
-    println!("  record across a failover.");
+    println!("  `Quorum` is the default for a new stream: with at least three copies");
+    println!("  it keeps every acknowledged record across a failover. Set");
+    println!("  `consistency: Leader` on a stream that would rather have one round");
+    println!("  trip than two.");
 
     if !quorum.missing.is_empty() {
         bail!(

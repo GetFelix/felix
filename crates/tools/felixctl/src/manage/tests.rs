@@ -66,7 +66,7 @@ fn a_stream_with_no_flags_gets_the_documented_defaults() {
             "shards": 1,
             "replication_factor": 1,
             "retention": {"max_age_seconds": null, "max_size_bytes": null},
-            "consistency": "Leader",
+            "consistency": "Quorum",
             "delivery": "AtLeastOnce",
             "durable": true,
         })
@@ -188,7 +188,7 @@ fn cache_create_defaults_the_display_name_to_the_cache() {
             "display_name": "sessions",
             "shards": 1,
             "replication_factor": 1,
-            "consistency": "Leader",
+            "consistency": "Quorum",
         })
     );
     let Command::Cache(CacheCommand::Create(args)) = parse(&[

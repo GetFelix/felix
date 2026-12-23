@@ -16,8 +16,7 @@ mod tenant;
 
 pub use cache::{Cache, CacheChange, CacheChangeOp, CacheKey, CachePatchRequest, CacheTombstone};
 pub(crate) use cache::{
-    default_cache_consistency, default_cache_replication_factor, default_cache_shards,
-    deleted_cache_payload,
+    default_cache_replication_factor, default_cache_shards, deleted_cache_payload,
 };
 pub use delete_fence::{FencedShard, IssuedTargets, StreamDeleteFence};
 pub(crate) use felix_authz::validate_identifier;
@@ -41,10 +40,10 @@ pub use shard::{
     ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, ShardState, ShardSwitch,
     ShardValidationError,
 };
-pub(crate) use stream::default_replication_factor;
 pub(crate) use stream::deleted_stream_payload;
 pub use stream::{
     ConsistencyLevel, DeliveryGuarantee, RetentionPolicy, Stream, StreamChange, StreamChangeOp,
     StreamKey, StreamKind, StreamPatchRequest, StreamRouting, StreamTombstone,
 };
+pub(crate) use stream::{default_new_consistency, default_replication_factor};
 pub use tenant::{Tenant, TenantChange, TenantChangeOp};

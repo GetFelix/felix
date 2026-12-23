@@ -110,6 +110,11 @@ pub(crate) fn default_replication_factor() -> u32 {
     1
 }
 
+/// What a stream or cache is created with when the request names none.
+pub(crate) fn default_new_consistency() -> ConsistencyLevel {
+    ConsistencyLevel::Quorum
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
 pub struct StreamChange {
     pub seq: u64,

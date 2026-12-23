@@ -417,7 +417,7 @@ felixctl cache create [OPTIONS] <CACHE>
 | `--display-name` | `<TEXT>` | - | Display name [default: the cache name] |
 | `--shards` | `<N>` | `1` | Shards to split the keyspace across |
 | `--replication` | `<N>` | `1` | Brokers holding a copy of each shard, the leader included |
-| `--consistency` | `<LEVEL>` | `leader` | `quorum` acknowledges a write once a majority of the shard's copies hold it. One of `leader`, `quorum`. |
+| `--consistency` | `<LEVEL>` | `quorum` | `quorum` acknowledges a write once a majority of the shard's copies hold it, which survives a lost broker only with at least 3 copies. One of `leader`, `quorum`. |
 
 Examples:
 
@@ -1161,7 +1161,7 @@ felixctl stream create [OPTIONS] <STREAM>
 | `--shards` | `<N>` | `1` | Shards; fixed at creation |
 | `--replication` | `<N>` | `1` | Brokers holding a copy of each shard, the leader included. `quorum` needs at least 3 to mean anything |
 | `--kind` | `<KIND>` | `stream` | The kind the control plane records for the stream. One of `stream`, `queue`. |
-| `--consistency` | `<LEVEL>` | `leader` | `quorum` acknowledges a publish once a majority of the shard's copies hold it. One of `leader`, `quorum`. |
+| `--consistency` | `<LEVEL>` | `quorum` | `quorum` acknowledges a publish once a majority of the shard's copies hold it, which survives a lost broker only with at least 3 copies. One of `leader`, `quorum`. |
 | `--delivery` | `<GUARANTEE>` | `at-least-once` | The delivery guarantee readers get. One of `at-most-once`, `at-least-once`. |
 | `--durable` | `<BOOL>` | `true` | Keep records in an on-disk log. `false` keeps them in memory only. One of `true`, `false`. |
 | `--retention-secs` | `<SECS>` | - | Keep records this many seconds [default: the broker's own bound] |

@@ -184,7 +184,7 @@ else
 fi
 post_ok "$CP/v1/tenants/$TENANT/namespaces/$NAMESPACE/caches" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' <<JSON
-{ "cache": "perf", "display_name": "Perf" }
+{ "cache": "perf", "display_name": "Perf", "consistency": "Leader" }
 JSON
 # Replicated like the quorum streams, for the Quorum read path (lease or
 # majority round, depending on the fleet features).

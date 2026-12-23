@@ -68,6 +68,11 @@ pub struct StreamCreateRequest {
     #[serde(default = "crate::model::default_replication_factor")]
     pub replication_factor: u32,
     pub retention: RetentionPolicy,
+    /// `Quorum` holds each publish's acknowledgement until a majority of the
+    /// shard's replicas have it; `Leader` does not wait for them. Omitted
+    /// means `Quorum`. It protects against losing a broker only with a
+    /// `replication_factor` of at least 3.
+    #[serde(default = "crate::model::default_new_consistency")]
     pub consistency: ConsistencyLevel,
     pub delivery: DeliveryGuarantee,
     pub durable: bool,
@@ -98,8 +103,9 @@ pub struct CacheCreateRequest {
     #[serde(default = "crate::model::default_cache_replication_factor")]
     pub replication_factor: u32,
     /// `Quorum` holds each write's acknowledgement until a majority of the
-    /// shard's replicas have it. Omitted means `Leader`.
-    #[serde(default = "crate::model::default_cache_consistency")]
+    /// shard's replicas have it. Omitted means `Quorum`. It protects against
+    /// losing a broker only with a `replication_factor` of at least 3.
+    #[serde(default = "crate::model::default_new_consistency")]
     pub consistency: crate::model::ConsistencyLevel,
 }
 
@@ -113,7 +119,7 @@ impl Default for CacheCreateRequest {
             display_name: String::new(),
             shards: crate::model::default_cache_shards(),
             replication_factor: crate::model::default_cache_replication_factor(),
-            consistency: crate::model::default_cache_consistency(),
+            consistency: crate::model::default_new_consistency(),
         }
     }
 }
@@ -965,3 +971,6 @@ pub enum GroupingListing {
     All(Vec<crate::auth::rbac::policy_store::GroupingRule>),
     Page(GroupingListResponse),
 }
+
+#[cfg(test)]
+mod tests;

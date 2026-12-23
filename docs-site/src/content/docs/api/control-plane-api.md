@@ -534,6 +534,12 @@ Content-Type: application/json
   "consistency": "Leader", "delivery": "AtLeastOnce", "durable": true }
 ```
 
+`consistency` is `"Quorum"` when omitted. A publish to a `Quorum` stream is
+acknowledged only once a majority of the shard's replicas hold it; `"Leader"`
+does not wait for them. It protects against losing a broker only with a
+`replication_factor` of at least 3, and that still defaults to 1. With 2, a
+shard stops taking writes while either broker is down, at either level.
+
 `retention` bounds a durable stream's logs on every broker that holds one:
 `max_size_bytes` per shard log, `max_age_seconds` by the newest record of each
 segment. A bound left `null` is the broker's own (`FELIX_DURABLE_RETENTION_BYTES`,
@@ -616,7 +622,7 @@ tombstone, listed by `GET /v1/caches/snapshot` as `tombstones` with a `cache`
 field in place of `stream`, and carried on the cache's `Deleted` change as
 `deleted_through`.
 
-A cache takes `consistency` the same way, `"Leader"` when omitted. Under
+A cache takes `consistency` the same way, `"Quorum"` when omitted. Under
 `"Quorum"`, puts, deletes and counter adds are acknowledged only once a
 majority of the shard's replicas hold them. Gets confirm the leader with a
 read-index round.
@@ -632,7 +638,10 @@ Content-Type: application/json
 Creating a stream or cache that already exists with the same configuration
 answers `200` with the existing one, so a create is safe to retry. A different
 configuration under the same name is `409`. A stream's `routing` counts only
-when the request names it.
+when the request names it. `consistency` always counts, so re-creating a stream
+or cache that is `Leader` needs `"consistency": "Leader"` in the request. Before
+0.8 an omitted cache `consistency` meant `Leader`; a cache created that way keeps
+it.
 
 A tenant admin's token already carries the manage actions: exchange expands
 `tenant.manage:tenant:t1` to `ns.manage:namespace:t1/*`,

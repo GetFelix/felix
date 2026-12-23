@@ -1,11 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use felix_broker::Broker;
+use felix_broker::{Broker, ConsistencyLevel};
 use felix_replication::raft::GroupRuntime;
+use felix_storage::log::FsyncMode;
 use tokio_util::sync::CancellationToken;
 
-use super::super::tests::{INCARNATION, broker, cache_broker, key, open_root, until};
+use super::super::tests::{INCARNATION, broker, broker_at, cache_broker, key, open_root, until};
 use super::*;
 use crate::serving::quic::handlers::publish::{
     Authority, PublishRoute, StreamHandleCache, resolve_route, shard_key_at,
@@ -730,4 +731,39 @@ fn cache_writes_pack_only_with_both_features_finalized() {
     assert!(!with(&["raft_batch_entries"]));
     assert!(!with(&["raft_cache_batch_entries"]));
     assert!(with(&["raft_batch_entries", "raft_cache_batch_entries"]));
+}
+
+/// **`Quorum`, which a stream gets when it names no consistency, is
+/// acknowledged by a standalone broker**: the one copy is the majority, for a
+/// durable stream and for one kept in memory.
+#[tokio::test]
+async fn a_standalone_quorum_stream_is_acknowledged() {
+    for fsync in [FsyncMode::None, FsyncMode::OnCommit] {
+        let root = tempfile::tempdir().expect("tempdir");
+        let broker = broker_at(root.path(), 1, INCARNATION, ConsistencyLevel::Quorum, fsync).await;
+        broker
+            .register_stream(
+                "t1",
+                "ns",
+                "scratch",
+                felix_broker::StreamMetadata {
+                    durable: false,
+                    consistency: ConsistencyLevel::Quorum,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("scratch");
+        let (shards, engine, stop) = standalone(&broker);
+        led(&shards).await;
+        publish(&broker, &engine, &[b"durable"]).await;
+        let scratch = key("scratch", 0);
+        until("the feed serves the in-memory shard", || {
+            shards.memory().serves(&scratch)
+        })
+        .await;
+        publish_scratch(&broker, &engine, &[b"in-memory"]).await;
+        stop.cancel();
+        EngineShards::shutdown(&*shards).await;
+    }
 }

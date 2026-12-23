@@ -396,7 +396,7 @@ felixctl namespace rm payments --yes
 
 Streams and caches go in the current tenant and namespace, namespaces in the
 current tenant. `stream create` defaults to one shard, a replication factor
-of 1, `leader` consistency, `at-least-once` delivery, a durable log and the
+of 1, `quorum` consistency, `at-least-once` delivery, a durable log and the
 broker's own retention bounds:
 
 | Flag | Default | Meaning |
@@ -404,7 +404,7 @@ broker's own retention bounds:
 | `--shards` | 1 | Shard count, fixed at creation |
 | `--replication` | 1 | Brokers holding a copy of each shard, the leader included |
 | `--kind` | `stream` | The kind recorded for the stream, `stream` or `queue` |
-| `--consistency` | `leader` | `quorum` acknowledges once a majority of copies hold a record |
+| `--consistency` | `quorum` | `quorum` acknowledges once a majority of copies hold a record; `leader` does not wait for them |
 | `--delivery` | `at-least-once` | or `at-most-once` |
 | `--durable` | `true` | `false` keeps records in memory only |
 | `--retention-secs`, `--retention-bytes` | broker's bound | Age and per-shard size bounds |
@@ -412,7 +412,17 @@ broker's own retention bounds:
 | `--routing` | cluster default | `modulo` or `jump-hash`. Without the flag a stream gets `jump-hash` once the `jump_hash_routing` fleet feature is finalized, `modulo` before |
 
 `cache create` takes `--shards`, `--replication`, `--consistency` and
-`--display-name`. Creating a stream or cache that already exists with the
+`--display-name`, with the same defaults.
+
+`quorum` protects against losing a broker only with at least 3 copies, and
+`--replication` still defaults to 1. With 2 copies, a shard stops taking writes
+while either broker is down, at either level.
+
+Streams and caches created before 0.8, when the default was `leader`, keep their
+level. Running `create` again for one of them without `--consistency` asks for
+`quorum` and is refused as different settings; pass `--consistency leader`.
+
+Creating a stream or cache that already exists with the
 same settings succeeds and says so; with different settings it is refused
 with status 4. A tenant or namespace that already exists is refused too.
 
