@@ -15,6 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use felix_authz::{FelixTokenIssuer, Jwks, TenantId, TenantKeyCache, TenantKeyMaterial};
 use felix_broker::{Broker, CacheMetadata};
+use felix_broker_service::node::StandaloneGroups;
 use felix_broker_service::serving::auth::BrokerAuth;
 use felix_broker_service::serving::quic::{self, ClusterContext};
 use felix_client::{CacheWatchFilter, CacheWatchItem, ClientConfig, Connection};
@@ -46,15 +47,7 @@ struct Running {
     server: Arc<QuicServer>,
     broker: Arc<Broker>,
     task: tokio::task::JoinHandle<Result<()>>,
-    groups: Option<Groups>,
-}
-
-/// The Raft groups of a broker with durable storage: their feed, the tasks
-/// writing under the root, and the members to close on stop.
-struct Groups {
-    stop: CancellationToken,
-    writers: TaskTracker,
-    engine: felix_broker_service::node::StandaloneEngine,
+    groups: Option<StandaloneGroups>,
 }
 
 /// A broker with durable storage, which runs its cache as a Raft group of
@@ -75,23 +68,8 @@ async fn start_snapshotting(root: &std::path::Path, every: Option<u64>) -> Resul
     let storage =
         felix_broker::DurableStorage::open(root, config()).context("open durable storage")?;
     let broker = Arc::new(Broker::new(Box::new(cache)).with_durable_storage(storage));
-    let stop = CancellationToken::new();
-    let writers = TaskTracker::new();
-    let groups =
-        felix_broker_service::node::start_standalone_engine(&broker, None, every, &stop, &writers)?;
-    let running = serve(
-        broker,
-        ClusterContext {
-            engine: Arc::clone(&groups.engine),
-            ..Default::default()
-        },
-        Some(Groups {
-            stop,
-            writers,
-            engine: groups,
-        }),
-    )
-    .await?;
+    let groups = StandaloneGroups::start_with(&broker, None, every)?;
+    let running = serve(broker, groups.cluster(), Some(groups)).await?;
     running.until_the_group_serves().await?;
     Ok(running)
 }
@@ -106,7 +84,7 @@ async fn start_ephemeral() -> Result<Running> {
 async fn serve(
     broker: Arc<Broker>,
     cluster: ClusterContext,
-    groups: Option<Groups>,
+    groups: Option<StandaloneGroups>,
 ) -> Result<Running> {
     broker.register_tenant("t1").await?;
     broker.register_namespace("t1", "default").await?;
@@ -187,10 +165,7 @@ impl Running {
         let _ = self.task.await;
         drop(self.server);
         if let Some(groups) = self.groups {
-            groups.stop.cancel();
-            groups.writers.close();
-            groups.writers.wait().await;
-            groups.engine.shutdown().await;
+            groups.shutdown().await;
         }
         // A process going away takes its connections with it; aborting the
         // accept loop does not, so they would keep this broker's logs open.

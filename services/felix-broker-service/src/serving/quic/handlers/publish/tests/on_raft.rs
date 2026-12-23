@@ -10,6 +10,7 @@ use crate::shards::routing::{EngineShards, StreamEngine};
 use felix_storage::log::FsyncMode;
 
 use super::*;
+use crate::serving::quic::handlers::publish::route::DeclaredWidth;
 
 struct Leader {
     broker: Arc<Broker>,
@@ -45,7 +46,15 @@ async fn leader_of(
     let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
     fixture::take_formed(&shards, assigned).await;
     fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
-    let engine = Arc::new(StreamEngine::new(Some(fixture::ingress(&shards))));
+    let ingress = fixture::ingress(&shards);
+    // The stream's width, which a declared one is checked against.
+    let assignment = fixture::assigned(orders.clone(), fixture::INCARNATION);
+    let nodes = HashMap::default();
+    ingress.publish(
+        crate::shards::routing::routing_table_from(&fixture::assignments([assignment]), &nodes),
+        &nodes,
+    );
+    let engine = Arc::new(StreamEngine::new(Some(ingress)));
     engine.set_raft(Arc::clone(&shards));
     let config = BrokerConfig {
         pub_workers_per_conn: 1,
@@ -72,6 +81,22 @@ async fn leader_of(
 
 impl Leader {
     async fn publish_batch(&mut self, payloads: Vec<Bytes>, request_id: Option<u64>) {
+        self.publish_routed(payloads, None, None, request_id).await;
+    }
+
+    async fn publish(&mut self, payload: &[u8], request_id: Option<u64>) {
+        self.publish_batch(vec![Bytes::copy_from_slice(payload)], request_id)
+            .await;
+    }
+
+    /// Publish with a routing key, by a client that declared a width.
+    async fn publish_routed(
+        &mut self,
+        payloads: Vec<Bytes>,
+        key: Option<Bytes>,
+        declared: Option<&DeclaredWidth>,
+        request_id: Option<u64>,
+    ) {
         let ack = match request_id {
             Some(_) => felix_wire::AckMode::PerBatch,
             None => felix_wire::AckMode::None,
@@ -80,7 +105,7 @@ impl Leader {
         handle_publish_batch_message(
             &self.broker,
             &self.ctx,
-            None,
+            declared,
             &mut self.cache,
             &mut String::new(),
             false,
@@ -99,7 +124,7 @@ impl Leader {
             "orders".to_string(),
             payloads,
             None,
-            None,
+            key,
             None,
             request_id,
             Some(ack),
@@ -109,46 +134,6 @@ impl Leader {
         )
         .await
         .expect("batch handled");
-    }
-
-    async fn publish(&mut self, payload: &[u8], request_id: Option<u64>) {
-        let ack = match request_id {
-            Some(_) => felix_wire::AckMode::PerBatch,
-            None => felix_wire::AckMode::None,
-        };
-        let commit_acks = CommitAcks::for_test(&self.out_tx, Arc::new(Semaphore::new(8)));
-        handle_publish_batch_message(
-            &self.broker,
-            &self.ctx,
-            None,
-            &mut self.cache,
-            &mut String::new(),
-            false,
-            false,
-            AckEncoding::Binary,
-            &self.out_tx,
-            &Arc::new(AtomicUsize::new(0)),
-            &watch::channel(false).0,
-            &Arc::new(parking_lot::Mutex::new(
-                AckTimeoutState::new(Instant::now()),
-            )),
-            &watch::channel(false).0,
-            &commit_acks,
-            "t1".to_string(),
-            "ns".to_string(),
-            "orders".to_string(),
-            vec![Bytes::copy_from_slice(payload)],
-            None,
-            None,
-            None,
-            request_id,
-            Some(ack),
-            false,
-            String::new(),
-            None,
-        )
-        .await
-        .expect("publish handled");
     }
 
     /// Where `shard`'s committed records end.
@@ -347,5 +332,60 @@ async fn a_leader_stream_on_raft_answers_after_its_write_with_ack_on_commit_off(
         written(&leader) > batch,
         "answered before the record was written"
     );
+    EngineShards::shutdown(&*leader.shards).await;
+}
+
+/// **A keyed batch routed by a width the stream no longer has never reaches
+/// the group's log.** One that asked for an answer is told `stale_width`, the
+/// code a client drops its width on. The same batches by the stream's own
+/// width are written.
+#[tokio::test]
+async fn a_batch_routed_by_a_stale_width_is_not_proposed() {
+    let mut leader = leader(BrokerConfig::default().ack_durable_on_commit).await;
+    let key = Some(Bytes::from_static(b"customer-7"));
+    let current = DeclaredWidth {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "orders".to_string(),
+        shards: 1,
+        routing: Default::default(),
+    };
+    let stale = DeclaredWidth {
+        shards: 4,
+        ..current.clone()
+    };
+
+    let batch = |name| records(name, 1);
+    leader
+        .publish_routed(batch("stale-unacked"), key.clone(), Some(&stale), None)
+        .await;
+    leader
+        .publish_routed(batch("stale-acked"), key.clone(), Some(&stale), Some(7))
+        .await;
+    match leader.out_rx.recv().await.expect("an answer") {
+        Outgoing::PublishAck {
+            request_id, code, ..
+        } => assert_eq!(
+            (request_id, code.map(|(code, _)| code)),
+            (7, Some(felix_wire::ErrorCode::StaleWidth))
+        ),
+        other => panic!("not refused: {other:?}"),
+    }
+    leader
+        .publish_routed(batch("unacked"), key.clone(), Some(&current), None)
+        .await;
+    leader
+        .publish_routed(batch("acked"), key, Some(&current), Some(8))
+        .await;
+    leader.acknowledged(8).await;
+
+    // One lane writes them in order, so whatever was let through is here.
+    let stored = leader
+        .broker
+        .read_durable("t1", "ns", "orders", 0, 0, 1 << 20)
+        .await
+        .expect("read");
+    let stored: Vec<_> = stored.into_iter().map(|record| record.payload).collect();
+    assert_eq!(stored, ["unacked-0", "acked-0"]);
     EngineShards::shutdown(&*leader.shards).await;
 }

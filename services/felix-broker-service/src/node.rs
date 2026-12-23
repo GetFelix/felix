@@ -31,9 +31,12 @@ mod open_files;
 pub(crate) mod peer_dispatch;
 mod run_guard;
 mod shutdown;
+mod standalone;
 mod startup;
 pub(crate) mod storage;
 mod sync;
+
+pub use standalone::StandaloneGroups;
 
 use std::future::Future;
 use std::sync::Arc;

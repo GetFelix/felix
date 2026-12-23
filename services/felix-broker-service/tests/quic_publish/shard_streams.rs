@@ -94,7 +94,8 @@ impl TwoShards {
         )?;
         let broker =
             Arc::new(Broker::new(standalone::log_cache(dir.path())?).with_durable_storage(storage));
-        let groups = standalone::Standalone::start_routed(&broker, Some(leading_both_shards()))?;
+        let groups =
+            standalone::Standalone::start_with(&broker, Some(leading_both_shards()), None)?;
         broker.register_tenant("t1").await?;
         broker.register_namespace("t1", "default").await?;
         broker
