@@ -983,6 +983,7 @@ dependencies = [
  "felix-wire",
  "futures",
  "jsonwebtoken",
+ "kafka-protocol",
  "libc",
  "libmimalloc-sys",
  "metrics",
