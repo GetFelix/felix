@@ -260,8 +260,11 @@ fn a_cache_with_an_incarnation_is_found_in_that_incarnations_directories() {
 
 /// Write a shard's log as 0.7 did: plain segments, no `engine` file.
 pub(crate) async fn write_plain_log(root: &Path, kind: LogKind, manifest: &Manifest, index: usize) {
+    plain_log_in(&log_dir(root, kind, &manifest.shards[index])).await;
+}
+
+pub(crate) async fn plain_log_in(dir: &Path) {
     use felix_storage::log::{AppendOnlyLog, AppendRecord};
-    let dir = log_dir(root, kind, &manifest.shards[index]);
     let log = felix_storage::DiskLog::open(dir, "plain", LogConfig::default()).expect("open");
     let record = AppendRecord {
         payload: bytes::Bytes::from_static(b"record"),
@@ -381,16 +384,27 @@ async fn every_refused_log_is_named() {
     );
 }
 
-/// **A 0.7 log the restore would not cut is refused too**: the broker would
-/// not start with it there. Here the point has no shard for the node, so
-/// there is nothing to cut at all.
+/// **Every 0.7 log the restore would not cut is refused and named too**: the
+/// broker would not start with one there. Here the point has no shard for
+/// the node, so there is nothing to cut at all.
 #[tokio::test]
-async fn a_plain_log_outside_the_plan_is_refused() {
+async fn plain_logs_outside_the_plan_are_refused() {
     let root = tempfile::tempdir().expect("tempdir");
     let manifest = manifest();
-    write_plain_log(root.path(), LogKind::Stream, &manifest, 0).await;
+    let logs = [
+        (LogKind::Stream, 0),
+        (LogKind::Stream, 1),
+        (LogKind::Cache, 2),
+    ];
+    for (kind, index) in logs {
+        write_plain_log(root.path(), kind, &manifest, index).await;
+    }
     let refused = refused_untouched(&manifest, Some("nobody"), root.path()).await;
-    assert!(refused.contains("is not a Raft copy"), "{refused}");
+    for (kind, index) in logs {
+        let dir = log_dir(root.path(), kind, &manifest.shards[index]);
+        let named = format!("{} is not a Raft copy", dir.display());
+        assert!(refused.contains(&named), "{refused}");
+    }
 }
 
 /// **An incomplete copy is refused before storage opens**, so it can be

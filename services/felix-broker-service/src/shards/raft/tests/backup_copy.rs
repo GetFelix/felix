@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::restore::tests::{assert_untouched, refused_untouched, tree, write_plain_log};
+use crate::restore::tests::{
+    assert_untouched, plain_log_in, refused_untouched, tree, write_plain_log,
+};
 use crate::restore::{Manifest, check_copies};
 use crate::serving::cache_routing::{apply_cache_request, put_request};
 use crate::serving::forward::ForwardCredential;
@@ -311,4 +313,49 @@ async fn a_raft_copy_beside_a_plain_log_is_not_cut() {
         .await
         .expect("restore-point");
     assert_eq!(cut, 1);
+}
+
+/// A stopped broker's cache copy without its `raft-copy` file, the point it
+/// was taken at, and what a refusal says about it.
+async fn copy_without_its_copy_file() -> (Member, Manifest, String) {
+    let net = Arc::new(Loopback::default());
+    let (member, sessions) = busy_cache(&net, Duration::from_secs(60)).await;
+    put_many(&member, 0, 5).await;
+    let manifest = point_of(&member, &sessions).await;
+    EngineShards::shutdown(&*member.shards).await;
+    member.broker.shutdown_storage().await.expect("shutdown");
+    let copy_file = find(member.root.path(), "raft-copy").expect("a Raft copy");
+    std::fs::remove_file(&copy_file).expect("remove");
+    let shard = copy_file.parent().expect("shard").display();
+    let missing = format!("{shard} has no `raft-copy` file");
+    (member, manifest, missing)
+}
+
+/// **A Raft copy that lost its `raft-copy` file is refused before anything
+/// changes**: a broker does not start on a directory that holds one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raft_copy_without_its_copy_file_is_refused() {
+    let (member, manifest, missing) = copy_without_its_copy_file().await;
+    let refused = refused_untouched(&manifest, None, member.root.path()).await;
+    assert!(refused.contains(&missing), "{refused}");
+}
+
+/// **It is refused where the point does not name the shard too**, and does
+/// not hide a 0.7 log in a later directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raft_copy_without_its_copy_file_outside_the_plan_is_refused() {
+    let (member, _, missing) = copy_without_its_copy_file().await;
+    let root = member.root.path();
+    let nothing = manifest_of(Vec::new());
+    let refused = refused_untouched(&nothing, None, root).await;
+    assert!(refused.contains(&missing), "{refused}");
+
+    let old = root.join("counters").join("t1_ns_old_0-0123456789abcdef");
+    plain_log_in(&old).await;
+    let refused = refused_untouched(&nothing, None, root).await;
+    let plain = format!("{} is not a Raft copy", old.display());
+    assert!(
+        refused.contains(&missing) && refused.contains(&plain),
+        "{refused}"
+    );
 }

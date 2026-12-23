@@ -24,6 +24,7 @@ Gives the broker's data directory a new storage id, so every copy on it
 starts over as a new one. Run it with the broker stopped, after restoring the
 directory from a snapshot or a copy. A standalone broker then re-forms each
 shard from the restored data and gives out no offset it gave out before.
+A directory with data written by 0.7 is refused and left as it was.
 DIR defaults to FELIX_DURABLE_STORAGE_DIR.";
 
 /// Run `rotate-storage-id`; `args` starts after the subcommand.
@@ -72,6 +73,8 @@ fn rotate(root: &Path) -> Result<(StorageId, StorageId)> {
                 root.display()
             )
         })?;
+    // A broker would refuse to start on these, whatever the id.
+    crate::restore::ensure_servable(root, &crate::restore::unservable_logs(root)?)?;
     let id = crate::node::storage::rotate_storage_id(root)?;
     Ok((previous, id))
 }

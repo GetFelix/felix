@@ -2168,11 +2168,13 @@ the point and saves the point as committed. It refuses a copy that ends before
 the point, begins after it, or holds state past it that no cut takes back.
 Running it again on a restored copy changes nothing.
 
-Only a Raft copy can be restored. The restore looks at every log it would cut
-before storage opens. If one is a plain log, such as 0.7 wrote, or any other
-plain log is in the data directory, it refuses and changes nothing, storage id
-included (`a_log_that_is_not_a_raft_copy_is_refused_and_nothing_changes`).
-0.8 would not start on such a directory.
+Only a Raft copy can be restored. Before storage opens, the restore looks at
+every stream, cache and counter log in the data directory, whether the point
+names it or not. If one is a plain log, such as 0.7 wrote, or a Raft copy with no `raft-copy` file, it names
+them all and changes nothing, storage id included
+(`a_log_that_is_not_a_raft_copy_is_refused_and_nothing_changes`). 0.8 would not
+start on such a directory. `felix-broker rotate-storage-id` makes the same check
+(`a_directory_with_a_plain_log_is_refused`).
 
 Before it cuts any log, the restore gives the data directory a new storage id
 (see [Storage identity](#storage-identity)), so a restore that fails part way

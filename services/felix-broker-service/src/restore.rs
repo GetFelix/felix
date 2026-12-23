@@ -14,6 +14,7 @@
 //!
 //! The runbook is `docs-site/src/content/docs/deployment/backup-and-restore.md`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -116,29 +117,45 @@ async fn restore_root(
 /// Raft copy. Reads only.
 fn raft_plan(manifest: &Manifest, node: Option<&str>, root: &Path) -> Result<Vec<Cut>> {
     let plan = manifest.plan(node, root)?;
-    let mut refused: Vec<String> = plan
-        .iter()
-        .filter_map(|cut| {
-            let dir = log_dir(root, cut.kind, &cut.shard);
-            ensure_raft_copy(&dir, &cut.shard.label()).err()
-        })
-        .map(|err| format!("{err:#}"))
-        .collect();
-    // A log the point does not name stops the start just the same.
-    if refused.is_empty()
-        && let Some(dir) = felix_storage::raft_copy::hybrid_data_under(root)?
-        && let Err(err) = ensure_raft_copy(&dir, "a log outside the point")
-    {
-        refused.push(format!("{err:#}"));
+    let mut refused = unservable_logs(root)?;
+    for cut in &plan {
+        let dir = log_dir(root, cut.kind, &cut.shard);
+        if let Err(err) = ensure_raft_copy(&dir, &cut.shard.label()) {
+            refused.insert(dir, format!("{err:#}"));
+        }
     }
-    if !refused.is_empty() {
-        bail!(
-            "cannot restore {}, and nothing in it was changed:\n  {}",
-            root.display(),
-            refused.join("\n  ")
-        );
-    }
+    ensure_servable(root, &refused)?;
     Ok(plan)
+}
+
+/// The logs under `root` that a start refuses the whole root for, named by
+/// the point or not, and why.
+pub(crate) fn unservable_logs(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
+    let found = felix_storage::raft_copy::all_hybrid_data_under(root)?;
+    let why = |dir: PathBuf| {
+        let reason = match ensure_raft_copy(&dir, "a shard") {
+            Err(err) => format!("{err:#}"),
+            Ok(()) => format!(
+                "{} has no `raft-copy` file, so no broker opens it; copy it again",
+                dir.display()
+            ),
+        };
+        (dir, reason)
+    };
+    Ok(found.into_iter().map(why).collect())
+}
+
+/// Refuse `root` if anything in it was `refused`, naming each directory.
+pub(crate) fn ensure_servable(root: &Path, refused: &BTreeMap<PathBuf, String>) -> Result<()> {
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let reasons: Vec<&str> = refused.values().map(String::as_str).collect();
+    bail!(
+        "cannot restore {}, and nothing in it was changed:\n  {}",
+        root.display(),
+        reasons.join("\n  ")
+    )
 }
 
 /// Refuse `dir` unless a Raft member wrote it.

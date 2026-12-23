@@ -264,8 +264,9 @@ its whole data directory back, run one tool and start it, and it re-forms its
 own shards. See
 [Restoring a standalone broker](#restoring-a-standalone-broker).
 
-A backup taken on 0.7 cannot be restored on 0.8. `restore-point` refuses it
-before it changes anything, and names each directory that is not a Raft copy.
+A backup taken on 0.7 cannot be restored on 0.8. `restore-point` and
+`rotate-storage-id` refuse it before they change anything, and name each shard
+directory that is not a Raft copy.
 Restore that backup on 0.7.
 
 :::note[Offsets past the point]
@@ -331,8 +332,9 @@ offset gap above). Run these in order.
 
    The line marked `(raft)` is a Raft copy cut at the point, at the entry
    whose first record is at that offset. The command
-   first checks that every log it would cut is a Raft copy. If one is not,
-   or a log the point needs is missing, it changes nothing at all. It also
+   first checks that every stream, cache and counter log in the data directory
+   is a Raft copy a broker can open. If one is not, or a log the point needs is
+   missing, it changes nothing at all. It also
    refuses, and writes nothing to that copy, when the point falls inside an
    entry, when the copy holds a snapshot,
    a purge or a floor at or past the point: a copy taken after the point
