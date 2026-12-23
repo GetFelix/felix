@@ -60,8 +60,12 @@ fn apply_state(plans: &ReformPlans, id: &str, now: Instant) -> ReformApplyView {
     view.shards[0].apply.clone().expect("applied")
 }
 
+/// The whole log, committed, as a broker of this build reports it: with
+/// the offset after its last entry, which a restore holds to its point.
 fn whole(_: &str, probes: &BTreeSet<u64>) -> felix_storage::raft_copy::WireCopy {
-    copy(&LOG, Some(4), Some(2), probes)
+    let mut read = copy(&LOG, Some(4), Some(2), probes);
+    read.next_offset = Some(LOG.len() as u64);
+    read
 }
 
 #[test]
