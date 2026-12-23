@@ -2,7 +2,7 @@
 
 Status: proposed, nothing is built. Tracks
 [#3364](https://github.com/GetFelix/felix/issues/3364) and targets 0.9. It is
-not part of the 0.8 baseline. Code references are to `fca30e333`.
+not part of the 0.8 baseline. Code references are to main at `78ae62b0f`.
 
 Publishes and events travel as binary frames. Cache, counter and consumer group
 requests are still JSON: values are base64, which adds a third, and every
@@ -23,19 +23,22 @@ handle after a cache or group is opened once.
   incarnation is gone the broker answers `stale_handle` and does nothing.
 - A handle grants nothing. Every request is authorized with the names the
   handle stands for, and with the key for a cache.
-- Frames between brokers do not change, since they are already binary. A handle's
-  forward names the handle's incarnation, and the owner's check of it comes from
-  [#3998](https://github.com/GetFelix/felix/issues/3998).
+- Frames between brokers do not change, since they are already binary. A
+  handle's forward names the handle's incarnation, and 0.8 owners already check
+  it ([#3998](https://github.com/GetFelix/felix/issues/3998)).
 - Rare group administration, opening a watch and every other request stay JSON.
 - The Rust client has to keep its group streams open for the group half to pay.
   Today each group request opens and authenticates a stream of its own.
+- Handles are the larger half of the work and save 22 to 34 bytes a request.
+  Whether the first version should have them is [to decide](#to-decide).
 
 ## What the code does today
 
 A frame is a 12-byte header and a payload. With no flags set the payload is a
 JSON message (`client/message.rs:1369` `encode`). The messages this page is
-about start at `client/message.rs:661` `CachePut`, `client/message.rs:890` `CounterAdd`
-and `client/message.rs:984` `GroupPoll`. Their values go through a base64 serializer.
+about start at `client/message.rs:661` `CachePut`,
+`client/message.rs:890` `CounterAdd` and `client/message.rs:984` `GroupPoll`.
+Their values go through a base64 serializer.
 
 The broker reads one control stream frame at a time and finishes each request
 before it reads the next, a waiting group poll included. A frame with flags it
@@ -51,14 +54,14 @@ another. A refused permission closes the stream (`control/cache.rs:61` `Close`),
 and the `error` it sends carries no request id.
 
 A group request is authorized by group name
-(`control/authz.rs:124` `authorize_group`). Only the shard's leader serves it. Any other broker answers
-`not_leader` (`control/group.rs:880` `group_admit`), and nothing is forwarded
-(`serving/group_ops.rs:9` `forwarding`).
+(`control/authz.rs:124` `authorize_group`). Only the shard's leader serves it.
+Any other broker answers `not_leader` (`control/group.rs:880` `group_admit`),
+and nothing is forwarded (`serving/group_ops.rs:9` `forwarding`).
 
 The Rust client sends cache and counter requests over a pool of long-lived
 streams, one request at a time on each (`cache/worker.rs:4` `sequential`). Each
 group request gets a new stream, with its own `auth`
-(`client/groups.rs:721` `open_event_stream`).
+(`client/groups.rs:718` `open_event_stream`).
 
 ## Negotiation
 
@@ -112,6 +115,12 @@ A 0.7 peer is refused at `auth`, so only 0.8 and 0.9 can meet.
 | 0.9 | 0.8 | Today's frames after `auth`. `auth` carries `client_flags_ext: 6` where a 0.8 client sends `2`; the broker answers with the bits both sides have (`quic/codec.rs:45` `negotiated_ext`), so its `auth_ok` is the one it always sent |
 | 0.9, option off | 0.9 | Today's frames, `auth` included |
 | 0.9 | 0.9 | Binary for the operations below, JSON for the rest |
+
+A broker rolled back to 0.8 needs nothing special. Its connections drop, the
+client authenticates again, and the bit is not in the answer, so the client goes
+on in JSON. The handles went with the streams, and nothing about them is on
+disk. One check is lost: a settle sent as JSON cannot name the group it expects
+("The identity bytes"), so it is checked as every settle is today.
 
 The third row's one changed number is how any bit is offered and cannot be
 avoided. The 0.8 broker ignores a bit it does not know in an offer. The
@@ -219,9 +228,9 @@ stream that opened it negotiated the bit. The broker puts the changes already
 queued into one frame, up to its event batch byte limit, and never waits for
 more. That covers replayed and snapshot values as well as live changes. Every
 other frame on the stream stays JSON: `event_stream_hello`, and the last frames
-`cache_watch_lagged`, `shard_moved` and `error`. They come at most once each, and
-a reader tells them apart by the frame flags. The last frame is still written
-after every change queued before it.
+`cache_watch_lagged`, `shard_moved` and `error`. They come at most once each,
+and a reader tells them apart by the frame flags. The last frame is still
+written after every change queued before it.
 
 ### Limits
 
@@ -272,12 +281,13 @@ A poll for up to 32 records with a one-second wait, on handle 2, is 40 bytes:
 
 ### Sizes against today's JSON
 
-Counted in whole frames, headers included. The JSON side follows the serializer's
-field order and compact form, checked against the `cache_put`, `cache_get` and
-`cache_value` vectors in `crates/protocol/felix-wire/tests/vectors/`. The names
-are tenant `acme`, namespace `canvas`, cache `boards`, key `board-42/cursor/7`;
-and for the group, namespace `default`, stream `jobs`, shard 0, group `workers`.
-Request ids have four digits and record offsets five.
+Counted in whole frames, headers included. The JSON side follows the
+serializer's field order and compact form, checked against the `cache_put`,
+`cache_get` and `cache_value` vectors in
+`crates/protocol/felix-wire/tests/vectors/`. The names are tenant `acme`,
+namespace `canvas`, cache `boards`, key `board-42/cursor/7`; and for the group,
+namespace `default`, stream `jobs`, shard 0, group `workers`. Request ids have
+four digits and record offsets five.
 
 | Frame | JSON | Binary | Saved |
 | --- | --- | --- | --- |
@@ -299,9 +309,10 @@ Opening the cache costs 51 bytes and its answer 37, so the open is paid back by
 the first put or get with its answer. Opening the group costs 63 and 54 when the
 group already exists.
 
-A group request today also pays for its stream. For tenant `acme` the Rust client's
-`auth` is 154 bytes plus the token, and `auth_ok` is about 130. Next to that, the frame
-itself is the smaller part, which is why the client half matters.
+A group request today also pays for its stream. For tenant `acme` the Rust
+client's `auth` is 154 bytes plus the token, and `auth_ok` is about 130. Next
+to that, the frame itself is the smaller part, which is why the client half
+matters.
 
 ### Where each current field goes
 
@@ -349,32 +360,37 @@ concurrent settles on separate streams (see "The client").
 
 Decided: `cache_watch` and `cache_watch_started`, the group administration
 requests (list, discard and redrive dead letters, seek, describe, delete,
-configure), and every request not named above stay JSON on the same streams. They
-are rare, they name what they act on, and a person reading a capture is helped by
-that. They can take an op number later if one becomes hot. A new op number needs
-its own negotiated bit, since a broker that has only `EXT_BINARY_OP` would refuse
-it.
+configure), and every request not named above stay JSON on the same streams.
+They are rare, they name what they act on, and a person reading a capture is
+helped by that. They can take an op number later if one becomes hot. A new op
+number needs its own negotiated bit, since a broker that has only
+`EXT_BINARY_OP` would refuse it.
 
 ## Handles
 
 ### Scope and numbering
 
 Decided: a handle belongs to one control stream. Authentication, revocation and
-request order are all per stream, and a client that takes up a new token moves to
-a new stream and must already forget what it declared on the old one
+request order are all per stream, and a client that takes up a new token moves
+to a new stream and must already forget what it declared on the old one
 (`connection/renewal.rs:113` `forget`). A handle shared by a connection would
 outlive the credential it was opened under.
 
-Decided: the client chooses the number, from 1 to 1,024. Because the broker reads
-a stream in order, the client can write the open and the first request together
-and pay no extra round trip. A number the broker assigned would cost one. Handle 0
-names nothing and is refused. A closed or stale number may be opened again.
+Decided: the client chooses the number, from 1 to 1,024. Because the broker
+reads a stream in order, the client can write the open and the first request
+together and pay no extra round trip. A number the broker assigned would cost
+one. Handle 0 names nothing and is refused. A closed or stale number may be
+opened again.
 
 A stream holds at most 1,024 handles, and a connection at most 4,096 across its
-streams, so a client cannot make the broker keep names without bound. At the
-4 KiB open limit that is 16 MiB for a connection in the worst case. Past the
-connection limit an open is answered `limit_exceeded`. The client closes the
-handle it has used least recently, and falls back to JSON if that does not help.
+streams. Their names together take at most 1 MiB on a connection, which is 256
+bytes for each. The count alone would allow 16 MiB, since an open may be 4 KiB.
+The broker does not cap a principal's connections, so this bounds one
+connection and not the broker. It is small beside what a connection may already
+make the broker buffer, which by default is at least one whole frame of 16 MiB
+(`felix-broker-service/src/config.rs:399` `pub_recv_windows`). Past any of the
+three an open is answered `limit_exceeded`. The client closes the handle it has
+used least recently, and falls back to JSON if that does not help.
 
 Decided: after a refused open the number names nothing, whatever the reason and
 whatever it named before. Opening a number that is in use is refused with
@@ -401,55 +417,65 @@ standalone broker, and such a name can be created again at 0
 number, kept in memory, each time a name goes from unregistered to registered,
 and a handle to a cache at incarnation 0 is bound to that number as well.
 
-The cache can be replaced between the registry check and the operation. Decided:
-the handle's incarnation goes with the operation to the function that applies it,
-and is compared there with the incarnation of the group the operation is about to
-use. Both a local and a forwarded operation end in `raft::apply`
-(`cache_routing/raft.rs:78` `apply`), which finds the shard's group by name
-alone. The group and its incarnation have to be read in one lookup, for Raft and
-memory groups alike. Reads are checked like writes: a get on a stale handle must
-not return a value from the new cache.
+The cache can be replaced between the registry check and the operation. So the
+incarnation has to be compared with the group the operation is about to use,
+found in one lookup. The owner of a forward does this already, for reads as well
+as writes: it looks the group up once, compares its incarnation with the one the
+forward names (`forward/owner.rs:951` `other_incarnation`), and applies the
+operation to that same group (`cache_routing/raft.rs:95` `apply_to`).
 
-This page assumes the forwarded half is already in place. #3998 is planned for
-0.8.0. With it, the broker that forwards names the incarnation it resolved the
-request against, and a Raft owner compares that with the group it is about to
-use and refuses a mismatch with nothing applied. Two things are left for handles:
+```mermaid
+flowchart LR
+    C[Client] -->|"handle 1, key"| B[Broker holding the handle]
+    B -->|"the shard is here"| L["Look the group up once,<br/>compare incarnations, apply"]
+    B -->|"the shard is elsewhere:<br/>names and the handle's incarnation"| O["Owner: look the group up once,<br/>compare incarnations, apply"]
+    L -->|"not the same"| R["Look at the registry"]
+    O -->|"not the same"| R
+    R -->|"cache gone or replaced"| S[stale_handle]
+    R -->|"unchanged: a broker is behind"| U["shard_unavailable, retry"]
+```
 
-- A handle's operation names the incarnation the handle is bound to, and not the
-  one the route or the registry gives at that moment. Either of those may already
-  be the new cache's.
-- A local operation makes the same comparison.
+Two things are left for handles:
 
-On a refusal, the broker holding the handle looks at its registry again. If the
-cache is gone or replaced there, it answers `stale_handle`. If not, one of the two
-brokers has not caught up, and it answers `shard_unavailable` with retry class
-`retry`.
+- Today a forward names the incarnation its route gives
+  (`serving/forward.rs:382` `named_incarnation`). A handle's operation names the
+  one the handle is bound to, because the route may already be the new cache's.
+- A local operation finds the group by name and compares only its term
+  (`cache_routing/raft.rs:79` `apply`). For a handle it does what the owner
+  does. A cache in memory has no term, so its incarnation is compared under the
+  lock the operation takes.
 
-A cache at incarnation 0 has only the check on the broker the client is connected
-to, against the number kept in memory. That broker learns of a delete and
-re-creation from its feed, or, on a lone broker, when it happens. A request that
-reaches it before then can land in the new cache, including one sent after the
-re-creation. A JSON request for such a cache has the same limit.
+On a refusal, the broker holding the handle looks at its registry again before
+it sends the forward another time. If the cache is gone or replaced there, it
+answers `stale_handle`. If not, one of the two brokers has not caught up, and
+it answers `shard_unavailable` with retry class `retry`.
+
+A cache at incarnation 0 has only the check on the broker the client is
+connected to, against the number kept in memory. That broker learns of a delete
+and re-creation from its feed, or, on a lone broker, when it happens. A request
+that reaches it before then can land in the new cache, including one sent after
+the re-creation. A JSON request for such a cache has the same limit.
 
 #### Groups
 
-A group handle is bound to the incarnation of the stream, which is compared with
-the shard's group in the lookup that finds it, and to the consumer group's
-creation token (`queue/entry.rs:142` `CreationToken`).
-Every member of the shard holds the token in its group table
-(`queue/table.rs:29` `cre`), so it survives a change of leader. A group's writes
-already carry it, and a write whose token no longer matches is dropped when it is
-applied (`queue/table.rs:278` `stale`). The handle check runs under the lock that
-the operation holds on the group's tracker (`queue/raft.rs:1750` `current_with`),
+A group handle is bound to the incarnation of the stream, which is compared
+with the shard's group in the lookup that finds it, and to the consumer group's
+creation token (`queue/entry.rs:142` `CreationToken`). Every member of the
+shard holds the token in its group table (`queue/table.rs:29` `cre`), so it
+survives a change of leader. A group's writes already carry it, and a write
+whose token no longer matches is dropped when it is applied
+(`queue/table.rs:278` `stale`). The handle check runs under the lock that the
+operation holds on the group's tracker (`queue/raft.rs:1750` `current_with`),
 so a seek or delete cannot come between the check and the operation.
 
-Acks need one more step. The ack that takes the lock writes every ack queued for
-the group, and a queued ack holds only its offset (`queue/raft.rs:199` `QueuedAck`).
-Checking the token of the ack that holds the lock would let the others through
-unchecked. Decided: `QueuedAck` carries the token its handle expects, none for a
-JSON ack, and `queue/raft.rs:738` `write_acks` checks each one. One that does not
-match is left out of the proposal and told to ask again, as an ack that cannot be
-taken is today. It then takes the lock itself and is answered `stale_handle`.
+Acks need one more step. The ack that takes the lock writes every ack queued
+for the group, and a queued ack holds only its offset
+(`queue/raft.rs:199` `QueuedAck`). Checking the token of the ack that holds the
+lock would let the others through unchecked. Decided: `QueuedAck` carries the
+token its handle expects, none for a JSON ack, and
+`queue/raft.rs:738` `write_acks` checks each one. One that does not match is
+left out of the proposal and told to ask again, as an ack that cannot be taken
+is today. It then takes the lock itself and is answered `stale_handle`.
 
 A waiting
 poll checks again on each pass, so one that waits across a delete is answered
@@ -461,9 +487,9 @@ creation is written (`queue/raft.rs:252` `created`). Until then an empty poll
 leaves it unbound.
 
 A settle on an unbound handle is refused with `stale_handle` and does nothing,
-even if a poll on another stream has created the group since. No record was handed
-out under what the handle names, and binding it at that point could bind it to a
-group other than the one the record came from.
+even if a poll on another stream has created the group since. No record was
+handed out under what the handle names, and binding it at that point could bind
+it to a group other than the one the record came from.
 
 A seek also gives the group a new token, so it makes open handles stale. A seek
 voids every claim, so the settles that are refused had nothing left to settle. A
@@ -471,18 +497,18 @@ poll pays one more round trip.
 
 ### The identity bytes
 
-A client settles records on a different stream from the one it polls on, because a
-waiting poll holds its stream. A settle stream's handle might be opened after the
-group was deleted and created again, and an old ack would then reach the new
-group.
+A client settles records on a different stream from the one it polls on,
+because a waiting poll holds its stream. A settle stream's handle might be
+opened after the group was deleted and created again, and an old ack would then
+reach the new group.
 
-Decided: the broker returns the incarnation as opaque bytes, in the opened answer
-and in the group records answer that binds the handle. An open may name the
-identity it expects, and is answered `stale_handle` if the cache or group is not
-that one. A cache's identity is its incarnation (8 bytes). A group's is the
-stream's incarnation, then the token's term, index and origin (25 bytes). A
-client must not read meaning into them. The in-memory number for incarnation 0 is
-not sent, because another broker or a restart would not know it.
+Decided: the broker returns the incarnation as opaque bytes, in the opened
+answer and in the group records answer that binds the handle. An open may name
+the identity it expects, and is answered `stale_handle` if the cache or group
+is not that one. A cache's identity is its incarnation (8 bytes). A group's is
+the stream's incarnation, then the token's term, index and origin (25 bytes). A
+client must not read meaning into them. The in-memory number for incarnation 0
+is not sent, because another broker or a restart would not know it.
 
 ### What the client does with a stale handle
 
@@ -510,10 +536,10 @@ the client opens a new one and decides what may be sent again.
 ### Authorization
 
 Decided: every request is authorized when it is handled, by the same functions
-and in the same order as its JSON form. The handle supplies the tenant, namespace
-and names, and the stream's credential supplies the grants. This cannot be done
-once at open: a grant may cover one key or a prefix of keys in a cache, so the
-answer depends on the request.
+and in the same order as its JSON form. The handle supplies the tenant,
+namespace and names, and the stream's credential supplies the grants. This
+cannot be done once at open: a grant may cover one key or a prefix of keys in a
+cache, so the answer depends on the request.
 
 | Request | Checked at each request |
 | --- | --- |
@@ -528,7 +554,8 @@ The checks at open exist so that opening does not tell a principal which caches
 exist. A principal without a grant gets `forbidden` whether or not the name
 exists. Passing them allows nothing later. The cache check needs a new question
 on the permission matcher, because
-`felix-authz/src/matcher.rs:97` `allows_cache_keys` asks about one key or prefix.
+`felix-authz/src/matcher.rs:97` `allows_cache_keys` asks about one key or
+prefix.
 
 A forwarded operation carries the caller's token, and the owner verifies and
 authorizes it again, as now.
@@ -546,25 +573,26 @@ brokers by its own capability set
 (`internal/capabilities.rs:12` `PeerCapabilities`). It names the cache in full.
 Group requests are not forwarded.
 
-Decided: internal frames do not change, and a handle never leaves the broker that
-holds it. A handle shared between brokers would add state to every peer
+Decided: internal frames do not change, and a handle never leaves the broker
+that holds it. A handle shared between brokers would add state to every peer
 connection to save about 30 bytes, and the owner needs the names to authorize.
 
-A handle's promise behind a forward depends on the owner making the check, and an
-owner that skips it reports success, so the sender has to know beforehand. This
-page assumes that #3998 ships in 0.8.0 with a new peer capability that means "this
-broker checks the incarnation on Raft forwards, reads included". 0.9 then adds
-that capability to `PeerCapabilities::BASELINE`, which a broker already requires
-of every peer it connects to (`pool/connection.rs:276` `BASELINE`). A 0.9 broker
-therefore never forwards to an owner without the check, and the new bit needs no
-upgrade order: a 0.9 broker serves it beside 0.8 brokers. If the capability does
-not ship in 0.8.0, the check needs a fleet feature in 0.9, and a clustered broker
-must hold `EXT_BINARY_OP` back until that is finalized.
+A handle's promise behind a forward depends on the owner making the check. An
+owner that skips it reports success, so the sender has to know beforehand. Every
+0.8.0 broker makes it and says so with a capability bit
+(`internal/capabilities.rs:117` `RAFT_FORWARD_INCARNATION`), which nothing
+requires yet. Decided: 0.9 adds the bit to `PeerCapabilities::BASELINE`, which a
+broker already requires of every peer it connects to
+(`pool/connection.rs:276` `BASELINE`). A 0.9 broker then never forwards to an
+owner without the check, and it serves the new layout beside 0.8.0 brokers with
+no upgrade order. The price is that an early 0.8 preview, which has no such bit,
+cannot share a cluster with 0.9. It has to go to 0.8.0 first, and the upgrade
+notes have to say so.
 
 ## The client
 
-Cache workers fit as they are. Each worker owns a stream, so it keeps the handles
-for that stream and clears them when the stream is replaced.
+Cache workers fit as they are. Each worker owns a stream, so it keeps the
+handles for that stream and clears them when the stream is replaced.
 
 Decided: the Rust client keeps idle group streams for reuse, and one request has
 a stream to itself until it is answered. A request takes an idle stream or opens
@@ -577,51 +605,52 @@ Settles do not share a stream, for two reasons.
   streams wait for the group's lock together and go out in a few proposals. The
   same 64 on one stream would each wait for the commit before.
 - A JSON `error` or `not_leader` names no request, and `stale_claim` and
-  `not_leader` are ordinary answers to a settle. With one request on a stream, the
-  answer needs no matching. A `forbidden`, which closes the stream, fails only the
-  request that earned it.
+  `not_leader` are ordinary answers to a settle. With one request on a stream,
+  the answer needs no matching. A `forbidden`, which closes the stream, fails
+  only the request that earned it.
 
 The binary form removes the second reason and leaves the first. Sharing would
-need the broker to run settles from one stream at the same time, which would also
-put handle opens and closes out of order with them. It is not part of this work.
+need the broker to run settles from one stream at the same time, which would
+also put handle opens and closes out of order with them. It is not part of this
+work.
 
-A stream is kept only after an answer that is not an `error`. One whose request was
-dropped before its answer is closed, so a late answer cannot be taken for another
-request's.
+A stream is kept only after an answer that is not an `error`. One whose request
+was dropped before its answer is closed, so a late answer cannot be taken for
+another request's.
 
 #### Whose streams they are
 
-A stream is authenticated as one user. `Connection::with_identity` gives each user
-a `Connection` of its own over the same QUIC connections
-(`client/identity.rs:100` `event_node`). Decided: idle streams are kept with the
-QUIC connection they are on, filed under the credentials that opened them, and a
-request is only ever given one opened with its own credentials and their current
-token. Dropping an identity's `Connection` closes its idle streams.
+A stream is authenticated as one user. `Connection::with_identity` gives each
+user a `Connection` of its own over the same QUIC connections
+(`client/identity.rs:100` `event_node`). Decided: idle streams are kept with
+the QUIC connection they are on, filed under the credentials that opened them,
+and a request is only ever given one opened with its own credentials and their
+current token. Dropping an identity's `Connection` closes its idle streams.
 
 A QUIC connection has credit for 1,024 streams by default
-(`felix-transport/src/config.rs:11` `DEFAULT_MAX_STREAMS`), shared by every user
-and by subscriptions. So the bound is on the QUIC connection: at most 64 idle
-streams across all identities. Past that, the one idle longest is closed, whoever
-it belongs to. An idle stream also closes after a minute. While idle it does not
-count toward the connection's load, so it cannot make the client open another
-connection for a subscription.
+(`felix-transport/src/config.rs:11` `DEFAULT_MAX_STREAMS`), shared by every
+user and by subscriptions. So the bound is on the QUIC connection: at most 64
+idle streams across all identities. Past that, the one idle longest is closed,
+whoever it belongs to. An idle stream also closes after a minute. While idle it
+does not count toward the connection's load, so it cannot make the client open
+another connection for a subscription.
 
-When a new stream finds no credit (`connection/node.rs:197` `credit`), the client
-closes the idle streams on that connection before it adds a connection or waits.
-The credit comes back once the broker has closed its side.
+When a new stream finds no credit (`connection/node.rs:197` `credit`), the
+client closes the idle streams on that connection before it adds a connection
+or waits. The credit comes back once the broker has closed its side.
 
 #### Checking a stream before reuse
 
-A stream can die while it is idle. A request written to a dead one would fail with
-an unknown outcome, and a dropped connection would do that once for each stream
-it held. The broker may also have ended the stream with an `error`, such as
-`revoked`, which the next request would read as its own answer.
+A stream can die while it is idle. A request written to a dead one would fail
+with an unknown outcome, and a dropped connection would do that once for each
+stream it held. The broker may also have ended the stream with an `error`, such
+as `revoked`, which the next request would read as its own answer.
 
 Decided: when a stream is taken, it is discarded if its QUIC connection has a
-`close_reason`, or if one poll of its receive side returns anything at all: data,
-the end of the stream, or an error. The broker sends nothing unasked on a healthy
-stream. The client moves on to the next idle stream, and opens a new one when none
-is left. A stream close to its token's expiry is discarded too.
+`close_reason`, or if one poll of its receive side returns anything at all:
+data, the end of the stream, or an error. The broker sends nothing unasked on a
+healthy stream. The client moves on to the next idle stream, and opens a new
+one when none is left. A stream close to its token's expiry is discarded too.
 
 The stream can still die between the check and the write. Then the outcome is
 unknown and is reported so, as today. A `revoked` that arrives in that gap is a
@@ -636,12 +665,13 @@ own concurrency. This comes before the binary frames and is measured apart from
 them.
 
 The Python, Node.js and C bindings wrap the Rust client and the C# client binds
-the C library, so all four get the change when they are rebuilt, with no code for
-the layout. Python and TypeScript build `GroupRecord` values themselves
+the C library, so all four get the change when they are rebuilt, with no code
+for the layout. Python and TypeScript build `GroupRecord` values themselves
 (`felix-python/src/types.rs:95` `GroupRecord`,
-`felix-typescript/src/group_admin.rs:12` `GroupRecord`), so that struct keeps its
-fields. The option to turn the offer off is added to each binding's client
-options. A client written against `docs/protocol.md` alone keeps working in JSON.
+`felix-typescript/src/group_admin.rs:12` `GroupRecord`), so that struct keeps
+its fields. The option to turn the offer off is added to each binding's client
+options. A client written against `docs/protocol.md` alone keeps working in
+JSON.
 
 ## Malformed input
 
@@ -665,26 +695,27 @@ stream at the start of the next frame.
 
 Fuzzing adds a `binary_op` target beside the five in
 `crates/protocol/felix-wire/fuzz/fuzz_targets/`, with seeds and a row in the
-nightly fuzz workflow. It checks that any body decodes or errors, that a decoded
-operation encodes back to the same bytes, and that a count never exceeds what the
-body could hold. The `frame` target gets seeds for the new flags, and
-`binary_payload` checks that a batch frame with the new bit is refused. The handle
-table gets a property test on the broker: random opens, closes, uses, deletes and
-re-creations against a small model, asserting that no request is ever applied to
-an incarnation its handle was not opened for.
+nightly fuzz workflow. It checks that any body decodes or errors, that a
+decoded operation encodes back to the same bytes, and that a count never
+exceeds what the body could hold. The `frame` target gets seeds for the new
+flags, and `binary_payload` checks that a batch frame with the new bit is
+refused. The handle table gets a property test on the broker: random opens,
+closes, uses, deletes and re-creations against a small model, asserting that no
+request is ever applied to an incarnation its handle was not opened for.
 
 ## Conformance
 
-Golden vectors, written by hand from this page: each request and answer, with and
-without its optional fields, and an `auth` pair with the bit.
+Golden vectors, written by hand from this page: each request and answer, with
+and without its optional fields, and an `auth` pair with the bit.
 
 Scenarios for the suite, which today sends raw JSON cache requests
-(`suite/raw.rs:84` `run_cache`) and no raw group requests:
+(`suite/raw.rs:83` `run_cache`) and no raw group requests:
 
 - the first four pairings above exchange today's bytes, and an operation frame
   that was not negotiated is refused and the stream goes on
-- the same operation gives the same result in both forms, both ways round: written
-  in JSON and read in binary, and the reverse, for each row of the field table
+- the same operation gives the same result in both forms, both ways round:
+  written in JSON and read in binary, and the reverse, for each row of the
+  field table
 - open and use in one write; a failed open with a request behind it; a number in
   use opened for another cache, with a put behind it that reaches neither; close
   and reopen; both limits
@@ -697,16 +728,17 @@ Scenarios for the suite, which today sends raw JSON cache requests
 - revocation ends the stream and its handles
 - a group handle on a broker that is not the leader answers not leader; a cache
   handle keeps working while its shard moves (cluster suite)
-- a lease token, a conditional put that is refused, a missing key, an empty value,
-  a delayed nack, a named consumer with reclaim, and skipped records with a reason
+- a lease token, a conditional put that is refused, a missing key, an empty
+  value, a delayed nack, a named consumer with reclaim, and skipped records
+  with a reason
 - each malformed case above
 
 ## Measuring the gain
 
 The frame sizes are exact and are pinned by the vectors. What they are worth in
-throughput and latency is not known, and this page does not predict it. On a small
-cache write the log append and the replication round may cost far more than the
-JSON.
+throughput and latency is not known, and this page does not predict it. On a
+small cache write the log append and the replication round may cost far more
+than the JSON.
 
 The load generator already has cache, counter, watch and queue scenarios. Each
 gets an option to turn the bit off. Runs are paired: the same build, brokers and
@@ -722,11 +754,11 @@ and bytes on the wire per operation.
 | Counter add | a request that is nearly all names |
 | Cache watch with small values, 1 and 100 watchers | the change frame |
 
-The release gate's cache cells use 1 KiB values, where the saving is smallest, so
-a 100-byte cell is added. The work ships if the binary arm is no slower in any
-cell and the small-value cells improve by more than the spread between trials. If
-the encoding shows no gain beyond that spread, the bit stays off by default and
-the result is recorded here.
+The release gate's cache cells use 1 KiB values, where the saving is smallest,
+so a 100-byte cell is added. The work ships if the binary arm is no slower in
+any cell and the small-value cells improve by more than the spread between
+trials. If the encoding shows no gain beyond that spread, the bit stays off by
+default and the result is recorded here.
 
 ## Slices
 
@@ -736,20 +768,22 @@ until slice 5, so nothing before that changes a frame on the wire.
 1. Keep group streams open in the Rust client. JSON only. Tests: a dropped
    request does not leak its answer, settles do not wait behind a poll or each
    other, and a `forbidden` fails one request. After the event connection drops
-   with streams idle, the next settles succeed with no `AckLost`. A stream revoked
-   while idle is discarded and its error reaches no request. Two identities on one
-   connection never get each other's streams and together keep to the bound. A new
-   subscription that finds no credit does not wait for the idle timeout. A new token
-   is taken up.
-   Measured on its own with 1 and 64 acks in flight. It must not be slower at 64.
+   with streams idle, the next settles succeed with no `AckLost`. A stream
+   revoked while idle is discarded and its error reaches no request. Two
+   identities on one connection never get each other's streams and together
+   keep to the bound. A new subscription that finds no credit does not wait for
+   the idle timeout. A new token is taken up. Measured on its own with 1 and 64
+   acks in flight. It must not be slower at 64.
 2. The codec. The bit, encoders and decoders, `stale_handle`, the split of
    accepted extension bits, vectors, the fuzz target, and the layout in
    `docs/protocol.md` marked as not yet served.
 3. Handles and cache operations on the broker. The table and its limits, the
-   handle's incarnation named on a forward and checked on a local operation, the
-   capability in the 0.9 baseline, caches and counters, the matcher question for
-   opens. Tests: the property test, and delete and re-create with a put and a get
-   behind it, on a local and a forwarded shard. Needs #3998.
+   handle's incarnation named on a forward and checked on a local operation,
+   the capability in the 0.9 baseline, caches and counters, the matcher
+   question for opens. Tests: the property test, and delete and re-create with
+   a put and a get behind it, on a local and a forwarded shard, on Raft and in
+   memory; and that a 0.9 broker does not connect to a peer without the
+   capability.
 4. Group operations on the broker. Binding, the identity bytes, the token
    check under the tracker lock and for each queued ack, not leader. Tests: a
    stale and a current ack queued together, where only the current one is
@@ -767,17 +801,57 @@ until slice 5, so nothing before that changes a frame on the wire.
 Slices 1 and 2 are independent. 3 needs 2; 4 needs 3; 5 needs 4; 6 needs 5; 7
 needs 1 and 6.
 
+## To decide
+
+**Do handles belong in the first version?** The issue asks for them, and the
+page above designs them. What it did not compare is a binary frame that carries
+the names each time:
+
+| Frame | JSON | Binary with names | Binary with a handle |
+| --- | --- | --- | --- |
+| cache put, 100-byte value | 294 | 171 | 149 |
+| cache put, 1,024-byte value | 1,526 | 1,095 | 1,073 |
+| cache get | 133 | 67 | 45 |
+| counter add | 145 | 75 | 53 |
+| group poll | 168 | 74 | 40 |
+| group ack | 150 | 70 | 36 |
+
+Answers are the same with names or handles, because an answer names nothing in
+either. So most of the saving is the binary layout. The handle saves a further
+22 bytes a cache request and 34 a group request with these names, more with
+longer ones.
+
+What the handle costs is most of this page: a table and its limits on every
+stream, a new error code, the client's retry rules, opens to authorize without
+telling what exists, and the identity bytes. It saves the broker little work,
+since each request is still authorized by name. It does give one thing besides
+bytes, which is that a settle or a versioned put cannot reach a cache or group
+that was created again under the same name. A request with names could carry the
+expected identity as an optional field and give the same.
+
+Recommendation: ship the names form first, as handle 0 with the names at the
+start of the body, and measure it. Add handles behind a second extension bit if
+the paired runs show that they gain more than the spread between trials. If the
+maintainers would rather keep handles in the first version, the page stands as
+it is.
+
+**Should 0.9 refuse a peer that does not check incarnations?** Recommendation:
+yes, as "Between brokers" says. The other way is to refuse the new layout while
+any peer lacks the bit, which leaves the weaker check in place for JSON.
+
 ## What stays open
 
-- An ack names only an offset in the client's interface. The client attaches the
-  identity of its latest poll of that group. If a process polls the old group, the
-  group is replaced, and the process polls the new one, a late ack for an old record
-  carries the new identity. It is refused only if the new group has not handed out that offset,
-  which is today's behavior. Closing this needs settle calls that take the
-  delivered record, which is a change to every client's interface.
-- Incarnation 0 has gaps. The window described under "What a handle is bound to"
-  remains for caches and streams that have no incarnation. So does the settle case
-  on a standalone broker whose stream is deleted and created again, if the new group
-  happens to get the same token.
+- An ack names only an offset in the client's interface. The client attaches
+  the identity of its latest poll of that group. If a process polls the old
+  group, the group is replaced, and the process polls the new one, a late ack
+  for an old record carries the new identity. It is refused only if the new
+  group has not handed out that offset, which is today's behavior. Closing this
+  needs settle calls that take the delivered record, which is a change to every
+  client's interface.
+- Incarnation 0 has gaps. The window described under "What a handle is bound
+  to" remains for caches and streams that have no incarnation. So does the
+  settle case on a standalone broker whose stream is deleted and created again,
+  if the new group happens to get the same token.
 - The limits of 1,024 and 4,096 handles are a judgment. An application with
-  more caches in use than that keeps working through closes and JSON, but slower.
+  more caches in use than that keeps working through closes and JSON, but
+  slower.
