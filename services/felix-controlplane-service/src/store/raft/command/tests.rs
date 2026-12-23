@@ -665,6 +665,7 @@ fn a_self_reform_epoch_start_is_refused_below_level_55() {
             dead: Default::default(),
             starts: Default::default(),
         },
+        settle_target: false,
     });
     assert_eq!(op_of(&record).as_deref(), Some(REFORM_ALONE_OP));
     assert!(depends_on_level(&record));
@@ -768,6 +769,7 @@ fn a_reform_epoch_start_is_refused_below_level_51() {
             dead: Default::default(),
             starts: Default::default(),
         },
+        settle_target: false,
     });
     let level = super::super::REFORM_EPOCH_LEVEL;
     assert!(METADATA_VERSION >= level);

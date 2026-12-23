@@ -2806,7 +2806,7 @@ async fn stored_set(cluster: &Cluster) -> (String, Vec<String>, Vec<String>) {
         .control_plane
         .as_ref()
         .expect("control plane running")
-        .store
+        .live_store()
         .list_shard_assignments()
         .await
         .expect("assignments");
@@ -2837,7 +2837,7 @@ async fn voters_become(cluster: &Cluster, want: &[String], within: Duration) {
             .control_plane
             .as_ref()
             .expect("control plane running")
-            .store
+            .live_store()
             .list_shard_assignments()
             .await
             .expect("assignments")
@@ -3520,7 +3520,7 @@ async fn assignment_of(
         .control_plane
         .as_ref()
         .expect("control plane running")
-        .store
+        .live_store()
         .list_shard_assignments()
         .await
         .expect("assignments")

@@ -2,7 +2,7 @@
 //! operator read, the epoch write, then a start round. Every step is asked
 //! on the survey channel, so the control plane still never calls a broker.
 //! `docs/per-shard-raft.md`, "Applying a plan".
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 use felix_storage::raft_copy::{
@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::{ROUND_TIMEOUT, ReformAnswer, ReformPlans, ReformSurvey, ShardSurvey, SurveyKind};
-use crate::model::{RaftEpochBase, RaftLogId, ReformEpochStart, ShardKey};
-use crate::store::memory::InMemoryStore;
+use crate::model::{RaftEpochBase, RaftLogId, ReformEpochStart, ShardAssignment, ShardKey};
+use crate::store::memory::{InMemoryStore, epoch_target_waits};
 use crate::store::propose::Propose;
-use crate::store::writes;
+use crate::store::raft::{REFORM_EPOCH_LEVEL, REFORM_TARGET_LEVEL};
+use crate::store::{StoreError, StoreResult, writes};
 
 /// One shard's line of an applied plan.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -151,14 +152,84 @@ fn ended(state: &'static str, reason: impl Into<String>) -> Phase {
     }
 }
 
+/// What the epoch write needs besides the copies, read before any copy is
+/// stopped: a write refused later leaves the copies stopped until the plan is
+/// applied again. The write checks the acknowledgements once more.
+pub(super) struct Ready {
+    level: u16,
+    unacked: Vec<String>,
+    shards: HashMap<ShardKey, ShardAssignment>,
+}
+
+impl Ready {
+    /// `Err` holds why no shard's epoch can be written now.
+    pub(super) async fn read(
+        store: &InMemoryStore,
+        port: &dyn Propose,
+    ) -> StoreResult<Result<Self, String>> {
+        let level = match writes::epoch_start_level(port, REFORM_EPOCH_LEVEL).await {
+            Ok(level) => level,
+            Err(StoreError::Conflict(why)) => return Ok(Err(why)),
+            Err(err) => return Err(err),
+        };
+        let shards = store.list_shard_assignments().await?;
+        Ok(Ok(Self {
+            level,
+            unacked: store.placement_unacked().await,
+            shards: shards.into_iter().map(|s| (s.key.clone(), s)).collect(),
+        }))
+    }
+
+    /// Why `shard`'s epoch cannot be written with a target that names the
+    /// copies its brokers hold, if it needs a new one.
+    fn refuses(&self, shard: &ShardSurvey, planned: &PlanView) -> Option<String> {
+        let voters = planned.voters.iter().cloned().collect();
+        self.shards
+            .get(&shard.key)
+            .filter(|held| held.incarnation == shard.incarnation)
+            .filter(|held| held.group_epoch() == shard.epoch)
+            .filter(|held| held.epoch_target_due(&voters))?;
+        // An epoch started with the old group's target may never get another
+        // one: its leader's voters are too few for any later copy id.
+        if self.level < REFORM_TARGET_LEVEL {
+            return Some(format!(
+                "the control plane is at metadata version {}, and brokers of this shard hold \
+                 copies its Raft target does not name, which a re-form replaces only from \
+                 version {REFORM_TARGET_LEVEL}; {}",
+                self.level,
+                crate::store::UPGRADE_HINT
+            ));
+        }
+        (!self.unacked.is_empty()).then(|| epoch_target_waits(&self.unacked))
+    }
+}
+
 impl ReformPlans {
-    /// Apply plan `id`: every shard it marked `reform` starts its stop
-    /// round, except one whose plan needs the loss accepted and is not in
-    /// `accept_loss`. Returns how many started. A shard already being
-    /// applied, or started, is left as it is; one whose apply ended without
-    /// a write is applied again, since its stopped copies stay stopped.
+    /// [`Self::apply_when`] with every shard ready.
+    #[cfg(test)]
     pub(crate) fn apply(
         &self,
+        id: &str,
+        accept_loss: &[ShardKey],
+        now: Instant,
+    ) -> Result<usize, String> {
+        let ready = Ready {
+            level: REFORM_TARGET_LEVEL,
+            unacked: Vec::new(),
+            shards: HashMap::new(),
+        };
+        self.apply_when(&ready, id, accept_loss, now)
+    }
+
+    /// Apply plan `id`: every shard it marked `reform` starts its stop
+    /// round, except one whose plan needs the loss accepted and is not in
+    /// `accept_loss`, and one `ready` refuses. Returns how many started. A
+    /// shard already being applied, or started, is left as it is; one whose
+    /// apply ended without a write is applied again, since its stopped
+    /// copies stay stopped.
+    pub(super) fn apply_when(
+        &self,
+        ready: &Ready,
         id: &str,
         accept_loss: &[ShardKey],
         now: Instant,
@@ -207,6 +278,8 @@ impl ReformPlans {
                     "skipped",
                     "the plan may lose acknowledged records; name the shard with --accept-loss",
                 )
+            } else if let Some(why) = ready.refuses(shard, planned) {
+                ended("failed", format!("no copy was asked to stop: {why}"))
             } else {
                 applying += 1;
                 shard.round += 1;
@@ -296,7 +369,13 @@ impl ReformPlans {
                     started: BTreeSet::new(),
                 }
             }
-            Err(why) => ended("failed", format!("the epoch write was refused: {why}")),
+            Err(why) => ended(
+                "failed",
+                format!(
+                    "the epoch write was refused: {why}; nothing was written, and the copies \
+                     stay stopped until this plan or a new one is applied"
+                ),
+            ),
         };
     }
 }

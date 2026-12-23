@@ -718,6 +718,7 @@ fn commands() -> Vec<MetaCommand> {
                 dead: BTreeSet::from([s("b")]),
                 starts: any_map(wire_start()),
             },
+            settle_target: true,
         },
         MetaCommand::StartAloneEpoch {
             key: shard_key(),
@@ -740,6 +741,7 @@ fn commands() -> Vec<MetaCommand> {
                 dead: BTreeSet::from([s("b")]),
                 starts: any_map(wire_start()),
             },
+            settle_target: true,
         },
         MetaCommand::RecordStreamStopped {
             node_id: s("b"),

@@ -164,6 +164,11 @@ pub(crate) const RAFT_NATIVE_FLOOR_LEVEL: u16 = 62;
 /// that finalize needs.
 pub(crate) const RAFT_BATCH_ENTRIES_LEVEL: u16 = 63;
 
+/// The metadata level whose members write a re-formed epoch's first target
+/// in the write that starts the epoch
+/// (`MetaCommand::StartReformedEpoch::settle_target`).
+pub(crate) const REFORM_TARGET_LEVEL: u16 = 64;
+
 /// The metadata level whose members keep every Raft target ordered in a
 /// shard's epoch (`ShardAssignment::raft_ordered`).
 pub(crate) const RAFT_ORDERED_LEVEL: u16 = 39;

@@ -371,6 +371,9 @@ offset gap above). Run these in order.
    A shard is `blocked`, with the reason, if the point does not name it, names
    another incarnation of it, or no restored copy ends at the point. Fix the
    cause (usually a missing or uncut leader copy) and plan again.
+   A reason that names brokers that did not answer means the plan waited
+   30 s for them. Check that they run and reach the control plane, look for
+   a warning about refused re-form reports in their logs, and plan again.
    The new epoch starts at 2^14 offsets per millisecond of the control
    plane's clock at plan time, plus a gap (`--offset-gap N`, 2^40 by
    default). That keeps a later restore, from this backup or an older one,
@@ -393,6 +396,32 @@ offset gap above). Run these in order.
    ```
 
    It prints each shard as `started` once its group has formed.
+
+   A shard can also end as `failed` with `no copy was asked to stop` and the
+   reason. Fix the cause and apply the same plan again. If the control
+   plane no longer holds the plan, plan again.
+
+   - *A broker has not acknowledged the placement incarnation.* After a
+     metadata restore every registered broker has to hear from the control
+     plane first, including one that holds none of these shards. Start it, or
+     check that it reaches the control plane. If it is gone for good, delete
+     its node:
+
+     ```bash
+     curl -X DELETE -H "Authorization: Bearer $OPERATOR_TOKEN" \
+       http://controlplane:8443/v1/nodes/broker-4
+     ```
+
+     `felixctl node deregister` is not enough, because it keeps the node's
+     record. The delete is refused while a shard still names the broker.
+     In that case start a new broker with the same `FELIX_NODE_ID` and an
+     empty data directory, then plan again.
+   - *The control plane is at an older metadata version.* Finish upgrading
+     every control-plane member, then plan again.
+
+   If the whole command fails because a control-plane member has not answered
+   with its metadata version, start that member, or remove it from the
+   control plane if it is gone, and apply the plan again.
 
 7. **Verify.**
 
