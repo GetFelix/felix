@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797994227044,
+  "lastUpdate": 1798000376316,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89232,6 +89232,58 @@ window.BENCHMARK_DATA = {
             "range": "34487.97",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1507384.26\nmean: 1521829.28\nstdev: 34487.97\ncv: 2.27%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "45628391928aefc7fd5a03f4caa1f17548284b3d",
+          "message": "broker: test the guarantees #4005 lists on a Raft shard (#4074)\n\nSeveral guarantees of durable streams were tested only on a broker that\nappends to the stream directly, a route no real broker takes. They are now\ntested on a Raft shard, and each test fails when its guard is removed.\nnode::StandaloneGroups replaces three copies of the same test setup.\n\nPart of #4071. Closes #4005.\n\nSpec-Unaffected: tests and test fixtures only.",
+          "timestamp": "2026-12-23T04:22:25Z",
+          "tree_id": "a753168db448fb08f9037ecc7d9ecb27701ba016",
+          "url": "https://github.com/GetFelix/felix/commit/45628391928aefc7fd5a03f4caa1f17548284b3d"
+        },
+        "date": 1798000375526,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 359998.55,
+            "range": "17994.59",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 359998.55\nmean: 362729.84\nstdev: 17994.59\ncv: 4.96%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 359998.55,
+            "range": "17994.59",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 359998.55\nmean: 362729.84\nstdev: 17994.59\ncv: 4.96%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 82856.61,
+            "range": "7384.75",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 82856.61\nmean: 78406.09\nstdev: 7384.75\ncv: 9.42%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 828566.08,
+            "range": "73847.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 828566.08\nmean: 784060.85\nstdev: 73847.53\ncv: 9.42%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
