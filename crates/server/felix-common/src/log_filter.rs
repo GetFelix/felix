@@ -50,7 +50,7 @@ mod tests {
             assert!(
                 tracing::enabled!(target: "openraft::core::heartbeat::failure_log", Level::INFO)
             );
-            assert!(tracing::enabled!(target: "felix_broker_service", Level::INFO));
+            assert!(tracing::enabled!(target: "felix::node", Level::INFO));
         });
     }
 }
