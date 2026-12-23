@@ -157,6 +157,9 @@ pub enum WriteError {
     QuorumTimeout,
     /// Leadership moved after the write and before a majority held it.
     LeadershipLost,
+    /// The batch holds more records or bytes than the shard takes in one
+    /// write. Nothing was written, and the same batch is always refused.
+    TooLarge,
 }
 
 /// One record batch for [`Cluster::produce`].

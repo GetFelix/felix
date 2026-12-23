@@ -104,6 +104,13 @@ impl BrokerCluster {
             kind: ShardKind::Stream,
         }
     }
+
+    /// Whether `handle`'s stream is written only by its shard's Raft group,
+    /// as every durable stream is on a broker that runs Raft. True too while
+    /// the shard closes, when the group is gone and the stream still open.
+    fn written_on_raft(&self, handle: &StreamHandle) -> bool {
+        self.replication.runs_raft() && handle.is_durable()
+    }
 }
 
 #[async_trait]
@@ -296,10 +303,12 @@ impl Cluster for BrokerCluster {
         permit: &WritePermit,
         produce: Produce<'_>,
     ) -> Option<Result<Proposed, ProduceError>> {
-        let key = Self::key(shard);
-        if !self.replication.on_raft(&key) {
+        if !self.written_on_raft(handle) {
             return None;
         }
+        // Its group may have closed since the write was admitted. That is
+        // refused as not the leader, with nothing written.
+        let key = Self::key(shard);
         Some(
             self.produce_on_raft(broker, &key, handle, permit.generation(), produce)
                 .await,
@@ -313,8 +322,10 @@ impl Cluster for BrokerCluster {
         outcome: &PublishOutcome,
         _generation: u64,
     ) -> Result<(), WriteError> {
-        // `produce` answered at what the level asks for, or later.
-        if self.replication.on_raft(&Self::key(shard)) {
+        // `produce` answered at what the level asks for, or later. A group
+        // that closed since does not undo that, and an error here would have
+        // the producer write the batch again.
+        if self.written_on_raft(handle) {
             return Ok(());
         }
         let serving = self.replication.serving();
@@ -445,11 +456,12 @@ fn raft_proposed<T>(
     }
 }
 
-/// A proposed batch that was not committed in time, or whose leader moved
-/// first, as a hybrid write whose quorum wait ended the same way.
+/// A proposed batch that was not committed in time, whose leader moved first,
+/// or that the group can never take.
 fn commit_failure(err: CommitError) -> ProduceError {
     ProduceError::Write(match err {
         CommitError::TimedOut { .. } => WriteError::QuorumTimeout,
+        CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. } => WriteError::TooLarge,
         _ => WriteError::LeadershipLost,
     })
 }

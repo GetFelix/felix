@@ -70,6 +70,7 @@ pub(crate) fn build_tracked_publish_context(
         share.saturating_mul(executors),
         share,
     ));
+    let (frame_bytes, frame_records) = config.event_frame_limits();
     let lanes = Arc::new(LaneWork {
         broker,
         peers: peers.clone(),
@@ -80,6 +81,10 @@ pub(crate) fn build_tracked_publish_context(
         // than the waiter's -- see `BrokerConfig::forward_budget`.
         forward_budget: config.forward_budget(),
         waiting: Arc::default(),
+        event_frame: (
+            frame_bytes.min(CLAIM_MAX_BYTES),
+            frame_records.min(CLAIM_MAX_RECORDS),
+        ),
         work: work.clone(),
     });
     for (index, partition) in scheduler.partitions().iter().enumerate() {
@@ -241,6 +246,8 @@ struct LaneWork {
     quorum_timeout: Duration,
     forward_budget: Duration,
     waiting: Arc<Waiting>,
+    /// Most payload bytes and records one event frame carries.
+    event_frame: (usize, usize),
     work: TaskTracker,
 }
 
@@ -528,7 +535,7 @@ impl LaneWork {
     }
 
     /// Move the plain publishes queued on `lane` behind the one being
-    /// proposed into its proposal, as many as fit. They become one batch:
+    /// proposed, or written in memory, into its batch, as many as fit. They become one batch:
     /// consecutive offsets, one answer at the point the last record reaches,
     /// sliced per publish by [`settle_group`].
     ///
@@ -548,15 +555,25 @@ impl LaneWork {
     ) {
         let mut bytes = payload_bytes(payloads);
         let mut records = payloads.len();
-        let records_publishers = self.broker.records_publishers();
-        let taken = lane.take_more(CLAIM_MAX_JOBS - 1, |next, _| {
+        // An in-memory stream names the publisher to its subscribers whether or
+        // not durable ones record it.
+        let one_publisher = !handle.is_durable() || self.broker.records_publishers();
+        // An in-memory batch stays within one event frame, which every
+        // subscriber shares. A larger one is encoded again for each of them.
+        let (min_queued, limits) = if handle.is_durable() {
+            (0, (CLAIM_MAX_BYTES, CLAIM_MAX_RECORDS))
+        } else {
+            (IN_MEMORY_MIN_QUEUED, self.event_frame)
+        };
+        let taken = lane.take_more(min_queued, CLAIM_MAX_JOBS - 1, |next, _| {
             let joins = joins_raft_proposal(
                 next,
                 handle,
                 term,
                 publisher,
-                records_publishers,
+                one_publisher,
                 (bytes, records),
+                limits,
                 &self.waiting,
             );
             if joins {
@@ -660,9 +677,9 @@ impl LaneWork {
         }
     }
 
-    /// An ephemeral stream's publish has no flush to wait for, so it runs on
-    /// the executor; only a quorum wait is handed off.
-    async fn publish_in_memory(&self, job: PublishJob, lane: LaneGuard) {
+    /// An ephemeral stream's publish has no flush or quorum to wait for, so
+    /// it runs on the executor.
+    async fn publish_in_memory(&self, mut job: PublishJob, lane: LaneGuard) {
         let PublishTarget::Resolved {
             handle,
             shard,
@@ -672,6 +689,28 @@ impl LaneWork {
         else {
             unreachable!("only local publishes are written here")
         };
+        let mut payloads = std::mem::take(&mut job.payloads);
+        let mut members = vec![GroupMember {
+            response: job.response.take(),
+            acked_on_enqueue: job.acked_on_enqueue,
+            records: payloads.len(),
+        }];
+        // Held until the fanout is done, as each job's own would be.
+        let mut permits = Vec::new();
+        // What queued behind this publish while the lane was busy is written
+        // with it, so its publishers are answered together.
+        if shard.is_some() && job.headers.is_none() && !payloads.is_empty() {
+            self.take_queued_on_raft(
+                handle,
+                *generation,
+                &lane,
+                job.publisher.as_ref(),
+                &mut payloads,
+                &mut members,
+                &mut permits,
+            );
+            metrics::histogram!(PUBLISH_CLAIM_JOBS).record(members.len() as f64);
+        }
         // The authoritative lease check. Everything
         // between admission and here can take arbitrarily long -- a full
         // queue, a slow fsync, a suspended process -- so a lease that was
@@ -683,7 +722,7 @@ impl LaneWork {
                 .write_in_memory(
                     shard.as_ref(),
                     *generation,
-                    &job.payloads,
+                    &payloads,
                     job.headers.as_deref(),
                 )
                 .await
@@ -694,12 +733,7 @@ impl LaneWork {
             Ok(turn) => turn,
             Err(refused) => {
                 drop(lane);
-                settle(
-                    job.response,
-                    job.acked_on_enqueue,
-                    shard.as_ref(),
-                    Err(refused),
-                );
+                settle_group(members, shard.as_ref(), Err(refused));
                 return;
             }
         };
@@ -707,25 +741,18 @@ impl LaneWork {
         // level, and before the fanout, as a durable publish is. The lane and
         // the group's turn are held until the fanout is done: they keep an
         // in-memory stream's deliveries in publish order.
-        let response = job.response;
-        let acked_on_enqueue = job.acked_on_enqueue;
         let turn_ref = &turn;
         let answer = |published: felix_broker::Result<felix_broker::PublishOutcome>| {
             let result = published
                 .map(|outcome| first_offset(&outcome))
                 .map_err(Into::into);
-            settle(
-                response,
-                acked_on_enqueue,
-                shard.as_ref(),
-                turn_ref.answer(result),
-            );
+            settle_group(members, shard.as_ref(), turn_ref.answer(result));
         };
         match self
             .broker
             .claim_publish(
                 handle,
-                &job.payloads,
+                &payloads,
                 job.publisher.as_ref(),
                 job.headers.as_deref(),
             )
@@ -740,6 +767,7 @@ impl LaneWork {
         }
         drop(turn);
         drop(lane);
+        drop(permits);
     }
 
     async fn publish_idempotent(&self, job: PublishJob, lane: LaneGuard) {
@@ -831,6 +859,9 @@ impl LaneWork {
 
 /// Most publishes one claim takes from its lane, the first included.
 const CLAIM_MAX_JOBS: usize = 64;
+/// In-memory publishes are grouped once this many wait on the lane. A write to
+/// memory is cheap, so grouping two or three costs more than it saves.
+const IN_MEMORY_MIN_QUEUED: usize = 8;
 /// Most payload bytes the publishes joining a claim may bring it to. The first
 /// is claimed whatever its size.
 const CLAIM_MAX_BYTES: usize = 1024 * 1024;
@@ -839,7 +870,9 @@ const CLAIM_MAX_BYTES: usize = 1024 * 1024;
 /// Raft proposal takes. Past it the whole proposal would be refused.
 const CLAIM_MAX_RECORDS: usize = felix_replication::raft::MAX_BATCH_RECORDS;
 
-/// Publishes per Raft proposal. Close to 1 means the lanes are not backing up.
+/// Publishes per Raft proposal or in-memory write. Close to 1 means the
+/// lanes are not backing up, or in memory that fewer than
+/// [`IN_MEMORY_MIN_QUEUED`] wait.
 const PUBLISH_CLAIM_JOBS: &str = "felix_broker_publish_claim_jobs";
 
 /// One publish in a proposal that carries several.
@@ -896,11 +929,11 @@ fn settle_group(members: Vec<GroupMember>, shard: Option<&ShardKey>, result: sup
 ///   the group moved past is refused, and must be refused alone.
 /// - it has no headers and at least one record. A batch stores headers one
 ///   per record; an empty publish claims no offset.
-/// - its publisher is the first's, when publishers are recorded: a batch
-///   stores one publisher on every record.
-/// - the proposal stays within [`CLAIM_MAX_BYTES`], far below the Raft
-///   record limit, and [`CLAIM_MAX_RECORDS`], so joining cannot make the
-///   batch too large. A first publish past either is proposed alone, and
+/// - its publisher is the first's, when `one_publisher`: a batch carries one
+///   publisher for every record.
+/// - the proposal stays within the limits, at most [`CLAIM_MAX_BYTES`], far
+///   below the Raft record limit, and [`CLAIM_MAX_RECORDS`], so joining
+///   cannot make the batch too large. A first publish past either is proposed alone, and
 ///   refused alone if the group cannot take it.
 /// - its connection has no idempotent batch waiting for a turn on the
 ///   shard: its later publishes queue behind that batch ([`Waiting`]).
@@ -911,13 +944,15 @@ fn settle_group(members: Vec<GroupMember>, shard: Option<&ShardKey>, result: sup
 /// member is answered at the point it would be alone. Every refusal of one
 /// publish (authorisation, quotas, rates, payload size) happens at
 /// admission, before it is queued.
+#[allow(clippy::too_many_arguments)]
 fn joins_raft_proposal(
     next: &PublishJob,
     handle: &felix_broker::StreamHandle,
     term: u64,
     publisher: Option<&Bytes>,
-    records_publishers: bool,
+    one_publisher: bool,
     (bytes, records): (usize, usize),
+    (max_bytes, max_records): (usize, usize),
     waiting: &Waiting,
 ) -> bool {
     let PublishTarget::Resolved {
@@ -933,9 +968,9 @@ fn joins_raft_proposal(
         && *generation == term
         && next.headers.is_none()
         && !next.payloads.is_empty()
-        && (!records_publishers || next.publisher.as_ref() == publisher)
-        && bytes + payload_bytes(&next.payloads) <= CLAIM_MAX_BYTES
-        && records + next.payloads.len() <= CLAIM_MAX_RECORDS
+        && (!one_publisher || next.publisher.as_ref() == publisher)
+        && bytes + payload_bytes(&next.payloads) <= max_bytes
+        && records + next.payloads.len() <= max_records
         && place_of(next).is_none_or(|place| !waiting.holds(place))
 }
 

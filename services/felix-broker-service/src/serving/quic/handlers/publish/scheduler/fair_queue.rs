@@ -153,6 +153,11 @@ impl<K: Clone + Eq + Hash, T> FairQueue<K, T> {
         }
     }
 
+    /// Jobs waiting on `lane`, not counting the one running.
+    pub(crate) fn queued_on(&self, lane: &K) -> usize {
+        self.lanes.get(lane).map_or(0, |entry| entry.jobs.len())
+    }
+
     /// Take up to `max` more jobs from the front of `lane`, which must be busy,
     /// for whoever is running it, while `take` accepts the next one. `take`
     /// sees each job and its cost.

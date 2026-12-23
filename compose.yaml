@@ -39,7 +39,6 @@ services:
       FELIX_BOOTSTRAP_DEV_TOKENS: "true"
       # A day, so a felixctl token copied to the host does not expire mid-session.
       FELIX_EXCHANGE_TOKEN_TTL_SECONDS: "86400"
-      RUST_LOG: info
     ports:
       - "127.0.0.1:8443:8443"  # REST API
       - "127.0.0.1:8081:8080"  # metrics, /ready
@@ -138,7 +137,6 @@ services:
       FELIX_TLS_CERT_EXPORT: /var/lib/felix/broker-cert.pem
       # Durable streams, consumer groups and cache watches need a log on disk.
       FELIX_DURABLE_STORAGE_DIR: /var/lib/felix/data
-      RUST_LOG: info
     ports:
       - "127.0.0.1:5000-5003:5000-5003/udp"  # client QUIC, one port per listener
       - "127.0.0.1:8080:8080"                # metrics, /live, /ready
