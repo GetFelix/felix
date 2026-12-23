@@ -217,9 +217,12 @@ the next starts when it ends, and the round's time takes the place of `R` in
 the bounds below.
 
 The answer covers the tenants that have a limit and a shard assigned to this
-broker, with the limit, the total, the same per namespace, and `settled`. It
-holds at most 1024 tenant and namespace rows. When there are more it carries a
-cursor, which the broker sends back as `answers_after` at once.
+broker, with the limit, the total, the same per namespace, and `settled`. For
+each shard of theirs assigned to this broker it also gives the bytes and the
+term that the total holds. It holds at most 1024 rows of all kinds, and the
+leader builds every page of one answer from one copy of its table. When there
+are more it carries a cursor, which the broker sends back as `answers_after` at
+once.
 
 Every complete answer has a version, and the broker echoes the version of the
 last one it applied as `answer_version`. If that is the last version the leader
@@ -229,55 +232,60 @@ leader change. A full answer replaces what the broker had, so a limit that was
 removed goes too.
 
 After a control-plane leader change the broker keeps the higher of the total it
-had and the new one until the total is settled or two intervals have passed. By
-then every shard that has a leader has reported, and the rest count at their
-carried size. So space freed elsewhere is credited even when one shard never
-gets a leader back.
+had and the new one until the total is settled or two intervals have passed.
+Each total stays with the shard figures it came with, and the broker compares
+the two estimates. By then every shard that has a leader has reported, and the
+rest count at their carried size. So space freed elsewhere is credited even
+when one shard never gets a leader back.
 
 ### The broker's estimate
 
-A broker keeps, per tenant, a counter of the bytes it has admitted on shards it
-leads, times their replicas. Its estimate is
+The total a broker is sent holds one figure for each shard. For the shards it
+holds a copy of, the broker knows something newer, so it corrects the total:
 
 ```text
-estimate = total in the last answer + (counter now - counter when that report was taken)
+local    = size of its copy's log now + pending
+estimate = total in the last answer
+         + sum over shards it leads of   (local - figure) x replicas
+         + sum over shards it follows of max(0, local - figure) x replicas
 ```
 
-A write is admitted when `estimate + cost <= limit`. The add comes first and
-the comparison after, so two concurrent writes cannot both take the last bytes.
-A write that fails the comparison takes its cost off again, from the tenant's
-counter and the namespace's. A write that passes one limit and fails the other
-takes it off both. Without this, a producer that keeps retrying would use up
-the headroom with writes that were never made. Two writes that race for the
-last bytes may both be refused; either is safe to send again.
+`size` is counted as under [What is counted](#what-is-counted), with the 1 MiB
+minimum. `pending` is what the broker has admitted on the shard and not yet
+appended. A write leaves `pending` when it is in the log or has failed, so a
+failed write costs nothing afterwards. On a shard the broker leads, the
+correction can be negative, when a purge has made the log shorter than the
+total says. On a shard it follows, the copy may only raise the total, since a
+follower can be behind. The broker keeps the sum as a running figure, so a
+write does not walk the shards.
+
+A write is admitted when `estimate + cost <= limit`. The comparison and the add
+to `pending` are one step, under one lock for the tenant and its namespaces.
+A write that does not fit is never added, so a producer that keeps retrying
+uses up no headroom, and nobody else sees its cost even for a moment.
 `cost` is the encoded size of the entry in the log, times the replicas: 44
 bytes for the frame, 20 for each record, the payloads, keys and headers, the
 publisher id where the stream records it, 16 bytes for an idempotent producer's
 tag, 16 for the seal of an encrypted segment, and for an atomic commit its
 state updates. The updates are not in the event that `propose` receives, so
 they are added from the `ops` beside it (`broker/commit.rs:135` `HeldCommit`).
-A write that passes the check and then fails is not taken off; the next answer
-corrects it. Consumer-group writes are not checked here, but they add to the
-counter like any other write.
+Consumer-group writes are not checked here. They show in the size of the log.
 
-**Taking over a shard.** The old leader's counter goes with it. So a broker
-counts the bytes appended to each copy it holds for a tenant with a limit. A
-purge never lowers that count. When the broker starts to lead a shard, it adds
-what was appended to its copy since its last answer, times the replicas.
+**A change of leader.** The same formula covers it. The new leader's log takes
+the place of the old leader's figure. So a follower that catches up on bytes
+already reported counts them once. A broker that stops leading a shard still
+holds the copy, so what it let in stays counted, also with the control plane
+down. A purge needs no rule of its own: what is no longer in the log is no
+longer used.
 
-The change in the copy's size would not do. A follower purges on its own
-schedule, often after the leader's report has already left those bytes out of
-the total. Subtracting them again would cancel appends that nobody has
-reported. Counting appends alone can count too much, when a purge freed bytes
-that are still in the total, and the next answer corrects that.
+It has two costs. A follower purges on its own tick, so after a trim its broker
+can count the freed bytes for up to one retention tick longer. And a shard the
+answer has no figure for counts as zero in it. That is right for a new shard. A
+copy placed on this broker after the answer is counted twice until the next
+one.
 
-Without the count, each leader change would forget up to a report's worth of
-writes, and with the control plane down each would hand the tenant its headroom
-again. It still misses what the old leader reported too early to include and
-the copy already held when the answer arrived. That is the term `T` below.
-
-A tenant whose shards are all led by one broker, with no change of leader, has
-no staleness error at all. Staleness is only about what *other* brokers admitted.
+A tenant whose shards are all led by one broker therefore has no staleness
+error at all. Staleness is only about what *other* brokers admitted.
 
 ### Staleness and overshoot
 
@@ -294,15 +302,14 @@ its estimate, so usage exceeds the limit by at most what the others added
 unseen:
 
 ```text
-overshoot <= (sum over brokers j other than b of w_j) x F x S  +  T  +  I  +  X
+overshoot <= (sum over brokers j other than b of w_j) x F x S  +  I  +  X
 ```
 
 | Term | Meaning |
 | --- | --- |
 | `w_j` | The tenant's log bytes per second on shards broker `j` leads |
 | `F` | Replication factor |
-| `T` | For each shard that changed leader since `b`'s last answer: up to `w x F x (R + d)`, where `w` is the old leader's bytes per second on that shard |
-| `I` | Bytes charged before a report was taken and not yet in the log it measured, times `F` |
+| `I` | Bytes other brokers had admitted and not yet appended when they reported, times `F` |
 | `X` | Entries that are not refused at the limit: consumer-group writes up to their allowance ("What still works"), trims, Raft's own |
 
 The rate limit does not bound `w_j` today. It charges payload bytes, so a flood
@@ -332,12 +339,11 @@ against the limit, so during the window it can admit at most the headroom `H_j`
 it was told of at the window's start:
 
 ```text
-overshoot <= sum over brokers j other than b of min(w_j x F x S, H_j)  +  T  +  I  +  X
+overshoot <= sum over brokers j other than b of min(w_j x F x S, H_j)  +  I  +  X
 ```
 
-So the total is never more than `N - 1` times the largest headroom, plus `T`,
-`I` and `X`. While the control plane is up, `T` goes away with the next answer.
-While it is down, `T` stays.
+So the total is never more than `N - 1` times the largest headroom, plus `I`
+and `X`.
 
 **Worked example.** Six brokers, replication factor 3, QUIC publishers, 50
 MiB/s of encoded bytes per broker, `R` = 5 s, `d` = 1 s. `S` is 11 s, and 12 s
@@ -370,15 +376,14 @@ first report under its new leader.
 their own growth. Refusing writes because the control plane is down was
 rejected: publishing does not depend on it today. While nobody can reach it,
 the rate term grows with the outage and the headroom bound is what holds: at
-most `(N - 1) x H`, plus `T` for each leader change. When only one broker is cut off, it stops at the headroom
+most `(N - 1) x H`. When only one broker is cut off, it stops at the headroom
 it was last told of, and the others do not see what it adds. That one broker
 adds at most its own `H`, for however long it is cut off, and the others stay
 within the rate term.
 
-The last answer is also written to a small file in the data directory, with the
-last log index of each of the broker's copies at that time. A broker restarted
-during the outage then still enforces. It finds its own growth again by
-counting what its logs hold after those indexes. The file is
+The last answer is also written to a small file in the data directory, shard
+figures included. A broker restarted during the outage then still enforces,
+since the sizes it swaps in come from its logs. The file is
 written beside the old one and renamed over it, so a crash leaves one or the
 other. If the disk is full the old file stays, which makes the limit stale and
 not absent. With no file, or one that does not read, the broker enforces nothing
@@ -457,9 +462,9 @@ takes over.
 
 - Entries A accepted are in the log and B commits them, whatever B's estimate.
 - B already has an answer for the tenant, because answers go to every broker
-  that is assigned one of its shards. It adds what was appended to its own
-  copy since that answer ("Taking over a shard"), and its report at the new
-  term replaces A's.
+  that is assigned one of its shards. It puts its own copy's size in the place
+  of A's figure ("A change of leader"), and its report at the new term
+  replaces A's.
 - B may accept for a moment what A refused, or refuse what A would have
   accepted. Both are within the bound above.
 - A refused batch took no sequence. A producer that sends the same batch to B
@@ -485,14 +490,16 @@ limit. Let `M` be the smaller of 64 MiB and one sixteenth of the limit.
 
 | | Condition |
 | --- | --- |
-| Becomes full | `estimate >= limit - M`, tested on every write and every new total |
+| Becomes full | `estimate >= limit - M`, tested after each write is admitted or refused, and on every new total |
 | Stops being full | `estimate < limit - 2M`, tested only when a new total arrives |
 
-The gap between the two lines keeps the state from flapping. A standalone
-broker tests both against its own count. The state does not change what a
-publish gets: a small publish that still fits is accepted while the tenant is
-full. A large one can be refused before the tenant is full; group writes then
-use the room that is left and no more, since they count towards the estimate.
+A refused write is not in the estimate, so one oversized publish cannot make a
+tenant full. The gap between the two lines keeps the state from flapping. A
+standalone broker tests both against its own count. The state does not change
+what a publish gets: a small publish that still fits is accepted while the
+tenant is full. A large one can be refused before the tenant is full; group
+writes then use the room that is left and no more, since they count towards the
+estimate.
 
 Reads, subscriptions, replays, group polls within the allowance below,
 `describe`, trims, stream and cache deletes, cache gets and cache deletes.
@@ -510,23 +517,25 @@ around the quota: a seek to the start and a new round of acks writes entries
 without publishing anything.
 
 **Decided:** while the tenant or namespace is full, a leader refuses `seek`,
-`redrive`, `configure` and an explicit group create. Everything a poll, an ack, a nack, a claim extension,
-a dead letter, a discard, a group delete or a planned transfer writes is
-accepted.
+`redrive`, `configure` and an explicit group create. Everything a poll, an ack,
+a nack, a claim extension, a dead letter, a discard, a group delete or a
+planned transfer writes is accepted.
 
 **Decided:** those writes have a *group allowance*. While a tenant is full,
 each broker meters the group bytes it writes for the tenant, times the
 replicas, and takes off, down to zero, what purges free of the tenant's logs on
-the shards it leads. When the meter reaches 1 GiB, a leader there also refuses
-polls, discards and group deletes. Acks, nacks, claim extensions, explicit dead
-letters and planned transfers go on. The meter is cleared when the tenant stops
-being full. A full namespace has a meter of its own, under the same rules.
+the shards it leads. The allowance `A` is one sixteenth of the limit, at least
+1 MiB and at most 1 GiB. When the meter reaches `A`, a leader there also
+refuses polls, discards and group deletes. Acks, nacks, claim extensions,
+explicit dead letters and planned transfers go on. The meter is cleared when
+the tenant stops being full. A full namespace has a meter of its own, under the
+same rules.
 
 The meter ignores the tenant's total. A publish overshoot, or a limit set below
 what the tenant already holds, can put the total far past any fixed line
 without one group write, and polls would then stop with unread records left.
 The meter is kept per broker, so over `N` brokers the allowance adds up to at
-most `N` GiB, plus 1 GiB for each time a broker restarts or a shard moves while
+most `N x A`, plus `A` for each time a broker restarts or a shard moves while
 the tenant is full.
 
 Discards and group deletes are refused with polls because neither frees log
@@ -562,9 +571,9 @@ one counter and bounds the total.
 
 **Decided:** QUIC clients get `limit_exceeded` with the retry class
 `retry_after`, `detail.reason` = `storage_quota` or `namespace_storage_quota`,
-and `retry_after_ms` = 30000. A publish needs no new client code: a client follows
-the class, and one that predates the reason still sees `limit_exceeded`. The
-idempotent producer is the exception, described below.
+and `retry_after_ms` = 30000. A publish needs no new client code: a client
+follows the class, and one that predates the reason still sees
+`limit_exceeded`. The idempotent producer is the exception, described below.
 
 `retry_after` is right because nothing was applied and the same request can
 succeed later without the client changing it, once retention or a trim frees
@@ -603,6 +612,11 @@ when all of these hold:
   written". A timeout or a lost connection is such an end.
 - The batch is not a re-send of one already in doubt.
 - It is the only batch of the call still unanswered.
+
+The client already reads all of these as "nothing was written" for the second
+condition: their retry class is not `outcome_unknown`
+(`publish/idempotent.rs:1167` `applied_nothing`). What it lacks is the step
+that frees the sequence.
 
 Then the next call may send a different batch under that sequence. In every
 other case the batch stays in doubt. The second condition matters because an
@@ -681,10 +695,42 @@ what every live member has. A pass starts only when it would purge another
 record or let a sealed segment go, so that each group write behind the tail
 does not cost a snapshot on every tick.
 
+**Store the floor before the entry that set it goes.** Today's bound never
+reaches the trim entry behind the floor. The new one does. After that purge the
+log forgets the trim (`raft_log/frame_store.rs:1756` `keep_head`,
+`disk_log/head.rs:180` `prune_below`). The floor is rebuilt at open only from
+trim entries and the `raft-floor` file (`disk_log/head/frames.rs:32`
+`rebuild`), and that file is written today only by a snapshot install
+(`raft/machine.rs:1206` `keep_floor`) or a re-form. A member that purged its
+own log would have no floor: the trim's headers would be gone, its next purge
+snapshot would fail (`raft/machine.rs:1127`), and a re-form that read its copy
+could give out an offset again. The record log rules this out by never deleting
+the trim that set its floor (`disk_log/head.rs:202` `delete_bound`).
+
+**Decided:** every purge of a stream log that holds a trim first writes the
+floor in force and its headers to `raft-floor`, with `carry_floor`, synced. It
+does so before it records the purged id or drops anything, whoever asked for
+the purge. If the write fails, nothing is purged. That floor covers every trim
+the purge can take, since a trim asks for no floor above its own offset.
+
+| A crash | What the member opens with |
+| --- | --- |
+| Before the floor is synced | The log as it was. |
+| After it, before the purged id is recorded | The trim entry and the file. |
+| After the purged id, before the files are removed | The file. The entries are hidden. |
+| After the removal | The file. |
+
+A re-form reads `raft-floor` without a keyring (`raft_copy/reform.rs:274`), so
+it cannot open a sealed one. Today few copies of an encrypted shard have the
+file. After this change every trimmed and purged one does, so slice 2 has to
+give that read the keys.
+
 No member loses an entry that another still needs:
 
 - Every entry purged holds no record at or above the floor. Reads below the
   floor are already refused.
+- The floor and headers are in `raft-floor` before the entry that set them
+  goes, as above.
 - The member has applied it, and writes its snapshot first. The snapshot holds
   what the entries without records did: the group table, the floor and the
   trim's headers, the producer table, the offset rule and the membership.
@@ -699,10 +745,15 @@ No member loses an entry that another still needs:
 
 The TLA+ model for this is `docs/formal/FelixRaftStreamPurge.tla` with the
 offset switch on. Its bound is already the one above, so the code is stricter
-than the model. The head trim model, `FelixHeadTrim.tla`, gives every trim an
-offset and cannot show this case. Before slice 2 is implemented, the stream
-purge model needs:
+than the model. It does not show the floor problem: each member's floor there
+is a value that a purge cannot touch, and a restart takes it from the snapshot.
+The head trim model, `FelixHeadTrim.tla`, gives every trim an offset and cannot
+show this case. Before slice 2 is implemented, the stream purge model needs:
 
+- the floor's storage: a member's floor comes only from the trim entries it
+  still holds and a stored floor, which is what a restart and a re-form read; a
+  purge writes the stored floor before it drops, with a crash between the two;
+  and a configuration without that write fails;
 - a group write entry that takes no offset and changes the tables, so that the
   tables check covers it;
 - a reachability configuration where a member purges an entry that sits at the
@@ -753,13 +804,13 @@ active segment that has passed its age bound is a follow-up. Sealing for the
 size bound was rejected: a cut at the new boundary would hide records written a
 moment ago.
 
-A crash between the steps loses nothing. Each member seals, snapshots and then
-purges, in that order, and each step is one the log already takes and recovers
-from today. A member that stops halfway finds the same floor or snapshot when it
-is back, and its next tick goes on.
+A crash between the steps loses nothing. Each member seals, snapshots, stores
+the floor and then purges, in that order, and each step is one the log already
+takes and recovers from today. A member that stops halfway finds the same floor
+or snapshot when it is back, and its next tick goes on.
 
-Freeing space needs a little space: a snapshot, a new segment, a trim's entry.
-On a disk that is already full they fail, and a member whose appends fail stops
+Freeing space needs a little space: a snapshot, a new segment, a trim's entry, the
+floor file. On a disk that is already full they fail, and a member whose appends fail stops
 after 60 seconds as it does today. That is why the disk guard has to stop
 writes while there is still room, and why a quota alone does not protect a
 disk.
@@ -954,33 +1005,37 @@ For each refusal test, the check is removed once to see the test fail.
 1. **Refusals and the local disk guard.** `StorageRefused` with every mapping:
    QUIC, forwards (codes 16 and 17, the feature `storage_refusals`), Kafka and
    MQTT for all three reasons, so slice 5 adds no mapping. The free-space
-   warning, the reserve, the check on every path in the table above, the full state,
-   the group refusals and the allowance, and the producer rule under "The
-   error". The upgrade note. Tests: a low disk refuses a
-   publish and takes no offset; a refused commit leaves the stream trimmable;
-   an ack, a poll of a new group, a trim on both paths, a delete and a planned
-   transfer pass; a seek is refused; with the allowance spent a poll is refused
-   before it claims anything, and an ack and an extension pass; with half of
-   the reserve gone the same holds; a follower with a low disk appends; a
-   forwarded refusal is not re-sent; MQTT answers a refusal and not an unknown
-   outcome; with no reserve set nothing is refused; every client library reads
-   the error; a producer refused once sends a different batch next, and one
-   with an unanswered earlier attempt does not.
+   warning, the reserve, the check on every path in the table above, the full
+   state, the group refusals and the allowance, and the producer rule under
+   "The error". The upgrade note. Tests: a low disk refuses a publish and takes
+   no offset; a refused commit leaves the stream trimmable; an ack, a poll of a
+   new group, a trim on both paths, a delete and a planned transfer pass; a
+   seek is refused; with the allowance spent a poll is refused before it claims
+   anything, and an ack and an extension pass; with half of the reserve gone
+   the same holds; a follower with a low disk appends; a forwarded refusal is
+   not re-sent; MQTT answers a refusal and not an unknown outcome; with no
+   reserve set nothing is refused; every client library reads the error; a
+   producer refused once sends a different batch next, and one with an
+   unanswered earlier attempt does not.
 2. **Freeing space.** The model additions and then the changes under "Getting
-   space back", and the retention and trim sections of `docs/durable-storage.md` with them. Tests: a
-   trim to the tail leaves about 1 MiB on every member, although the trim entry
-   and group entries follow the last record; a learner pulls a re-formed base
-   after such a purge; a log without the marker is not sealed; a small
-   `retention_bytes` still does not empty the log; a trim to the tail during a
-   pending seal frees the segment a tick later with no new publish; group
-   entries behind a floor at the tail are freed; many small trims make at most
-   one segment per 1 MiB written; a cache snapshot taken at the entry count,
-   with a few deletes after it, does not stop the tick from freeing the
-   segment; deletes in a small cache free its space within a tick; a broker with
-   retention off still frees what a trim covered; an idle
-   cache is snapshotted once; a member that was down through each of these
-   catches up. This one touches the log, so it gets the crash and history
-   suites and a paired benchmark.
+   space back", and the retention and trim sections of
+   `docs/durable-storage.md` with them. Tests: a trim to the tail leaves about
+   1 MiB on every member, although the trim entry and group entries follow the
+   last record; a learner pulls a re-formed base after such a purge; a member
+   restarted after purging its own trim entry keeps the floor and headers and
+   can build the next snapshot; a re-form that reads that copy gives out no
+   offset again, encrypted or not; a crash on each side of the floor write and
+   of the purge keeps the floor; a backup point restore of such a copy still
+   judges it; a log without the marker is not sealed; a small `retention_bytes`
+   still does not empty the log; a trim to the tail during a pending seal frees
+   the segment a tick later with no new publish; group entries behind a floor
+   at the tail are freed; many small trims make at most one segment per 1 MiB
+   written; a cache snapshot taken at the entry count, with a few deletes after
+   it, does not stop the tick from freeing the segment; deletes in a small
+   cache free its space within a tick; a broker with retention off still frees
+   what a trim covered; an idle cache is snapshotted once; a member that was
+   down through each of these catches up. This one touches the log, so it gets
+   the crash and history suites and a paired benchmark.
 3. **Measuring, reports and totals.** Shard sizes with the 1 MiB minimum, the
    endpoint, the table and its checkpoint at version 69, `settled`, usage
    `GET`, `disk_low` and the majority rule. Tests: the sum matches the files
@@ -994,20 +1049,21 @@ For each refusal test, the check is removed once to see the test fail.
    feature `storage_quotas`, the create check. Tests: 409 below version 70 and
    before the finalize; a tenant administrator cannot set the tenant's limit;
    an export and import keep limits.
-5. **Enforcement for streams.** The estimate, the full state, the answer file, the rate limit
-   charging encoded bytes, and commits (#4000). Tests: a refused publish leaves
-   its sequence usable and the estimate unchanged; a tenant refused just under
-   its limit is full; a takeover after a follower's purge still counts the
-   appends; a held batch is still answered; `cost` equals the bytes
-   the log grew by, state updates included; a full tenant can read, ack, trim
-   and write again; leadership that moves back and forth with the control plane
-   down does not pass the bound; a limit set below the usage does not stop
-   polls, and a trim refills the allowance; a leader killed while its tenant is
-   at the limit loses no acknowledged record and its members' logs match; the
-   overshoot in a simulated cluster stays under the formula; a pipelined
-   producer ends with every batch once. A paired benchmark shows no cost with
-   no limit set. Kafka and MQTT are checked with the real client libraries the
-   test suites use.
+5. **Enforcement for streams.** The estimate, the full state, the answer file,
+   the rate limit charging encoded bytes, and commits (#4000). Tests: a refused
+   publish leaves its sequence usable and the estimate unchanged; a tenant
+   refused just under its limit is full; a takeover by a follower that caught
+   up after the last answer counts nothing twice, and a broker that loses
+   leadership still counts what it let in, both with the control plane down;
+   a held batch is still answered; `cost` equals the bytes the log grew by,
+   state updates included; a full tenant can read, ack, trim and write again;
+   leadership that moves back and forth with the control plane down does not
+   pass the bound; a limit set below the usage does not stop polls, and a trim
+   refills the allowance; a leader killed while its tenant is at the limit
+   loses no acknowledged record and its members' logs match; the overshoot in a
+   simulated cluster stays under the formula; a pipelined producer ends with
+   every batch once. A paired benchmark shows no cost with no limit set. Kafka
+   and MQTT are checked with the real client libraries the test suites use.
 6. **Caches and counters.** The check before `write_cache`. Tests: deletes at
    the limit free space; a counter add is refused and a get is not.
 7. **Namespace limits and standalone brokers**, and the status of this page,
@@ -1074,10 +1130,11 @@ usage metric shows it. Revisit it if a real workload does this.
   transient condition. Slice 1 decides with the clients in hand.
 - Whether `M`, the distance from the limit at which a tenant is full, is right.
   It comes from no measurement either.
-- Whether 1 GiB is a good group allowance. It comes from no measurement. Queues
-  of very small records, each acked on its own, are the case to look at: an ack
-  can take as much log as the record it finishes, so trimming refills little,
-  and such a queue can still get stuck with unread records.
+- Whether a sixteenth of the limit, up to 1 GiB, is a good group allowance. It
+  comes from no measurement. Queues of very small records, each acked on its
+  own, are the case to look at: an ack can take as much log as the record it
+  finishes, so trimming refills little, and such a queue can still get stuck
+  with unread records.
 - What the reports of tens of thousands of busy shards cost the control-plane
   leader. At 1024 shards a request, 10,000 changing shards are ten requests
   every 5 s.
