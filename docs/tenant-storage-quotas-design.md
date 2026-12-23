@@ -302,7 +302,7 @@ its estimate, so usage exceeds the limit by at most what the others added
 unseen:
 
 ```text
-overshoot <= (sum over brokers j other than b of w_j) x F x S  +  I  +  X
+overshoot <= (sum over brokers j other than b of w_j) x F x S  +  I  +  X  +  C
 ```
 
 | Term | Meaning |
@@ -311,6 +311,7 @@ overshoot <= (sum over brokers j other than b of w_j) x F x S  +  I  +  X
 | `F` | Replication factor |
 | `I` | Bytes other brokers had admitted and not yet appended when they reported, times `F` |
 | `X` | Entries that are not refused at the limit: consumer-group writes up to their allowance ("What still works"), trims, Raft's own |
+| `C` | Space freed while the control plane is down and then credited more than once (below) |
 
 The rate limit does not bound `w_j` today. It charges payload bytes, so a flood
 of one-byte publishes writes at least 65 bytes for each byte charged.
@@ -339,11 +340,20 @@ against the limit, so during the window it can admit at most the headroom `H_j`
 it was told of at the window's start:
 
 ```text
-overshoot <= sum over brokers j other than b of min(w_j x F x S, H_j)  +  I  +  X
+overshoot <= sum over brokers j other than b of min(w_j x F x S, H_j)  +  I  +  X  +  C
 ```
 
-So the total is never more than `N - 1` times the largest headroom, plus `I`
-and `X`.
+So the total is never more than `N - 1` times the largest headroom, plus `I`,
+`X` and `C`.
+
+**Freed space, credited twice.** With no new totals, one purge can be spent
+more than once. A leader counts what a purge freed, as its copy's size less the
+figure in the total, and lets writes to another shard use that room. It then
+loses leadership. The next leader of the purged shard counts the same freed
+space. If it holds no copy of the shard that was written, it does not see those
+writes, and it lets in as much again. Over repeated moves in one outage, `C` is
+about `(N - 1) x D`, where `D` is the bytes freed during the outage, times the
+replicas. `C` is zero while no purge happens, and new totals end it.
 
 **Worked example.** Six brokers, replication factor 3, QUIC publishers, 50
 MiB/s of encoded bytes per broker, `R` = 5 s, `d` = 1 s. `S` is 11 s, and 12 s
@@ -376,10 +386,10 @@ first report under its new leader.
 their own growth. Refusing writes because the control plane is down was
 rejected: publishing does not depend on it today. While nobody can reach it,
 the rate term grows with the outage and the headroom bound is what holds: at
-most `(N - 1) x H`. When only one broker is cut off, it stops at the headroom
-it was last told of, and the others do not see what it adds. That one broker
-adds at most its own `H`, for however long it is cut off, and the others stay
-within the rate term.
+most `(N - 1) x H`, plus `C`. When only one broker is cut off, it stops at the
+headroom it was last told of, and the others do not see what it adds. That one
+broker adds at most its own `H`, for however long it is cut off, and the others
+stay within the rate term.
 
 The last answer is also written to a small file in the data directory, shard
 figures included. A broker restarted during the outage then still enforces,
@@ -627,12 +637,16 @@ and after its retries run out.
 When several batches are unanswered, the producer keeps them all, and the next
 call must send the same batches again or abandon them.
 
-The change is in the Rust client's producer. The Python, TypeScript and C
-clients drive that producer, and the .NET client uses the C one, so they get it
-with no change of their own; each needs a test. A client written separately has
-to follow the same rule, so `docs/protocol.md` states it. An older client
-stays in doubt after a quota refusal until it re-sends the same batch with room
-to spare, or abandons it.
+The change is in the Rust client's producer. Widening `refused_unapplied`
+(`publish/idempotent.rs:1176` `refused_unapplied`) is not enough. The cluster
+path calls it only for `stale_width`. A quota or `disk_low` refusal leaves by
+one of two other exits: an answer that is not retried, or retries that run out
+or are given up because the wait is too long. Both exits must call it with
+`!ambiguous`. The Python, TypeScript and C clients drive that producer, and the
+.NET client uses the C one, so they get it with no change of their own; each
+needs a test. A client written separately has to follow the same rule, so
+`docs/protocol.md` states it. An older client stays in doubt after a quota
+refusal until it re-sends the same batch with room to spare, or abandons it.
 
 | Protocol | Answer to the quota |
 | --- | --- |
@@ -1007,16 +1021,17 @@ For each refusal test, the check is removed once to see the test fail.
    MQTT for all three reasons, so slice 5 adds no mapping. The free-space
    warning, the reserve, the check on every path in the table above, the full
    state, the group refusals and the allowance, and the producer rule under
-   "The error". The upgrade note. Tests: a low disk refuses a publish and takes
-   no offset; a refused commit leaves the stream trimmable; an ack, a poll of a
-   new group, a trim on both paths, a delete and a planned transfer pass; a
-   seek is refused; with the allowance spent a poll is refused before it claims
-   anything, and an ack and an extension pass; with half of the reserve gone
-   the same holds; a follower with a low disk appends; a forwarded refusal is
-   not re-sent; MQTT answers a refusal and not an unknown outcome; with no
-   reserve set nothing is refused; every client library reads the error; a
-   producer refused once sends a different batch next, and one with an
-   unanswered earlier attempt does not.
+   "The error", with `refused_unapplied` called with `!ambiguous` at both of
+   the cluster path's exits. The upgrade note. Tests: a low disk refuses a
+   publish and takes no offset; a refused commit leaves the stream trimmable;
+   an ack, a poll of a new group, a trim on both paths, a delete and a planned
+   transfer pass; a seek is refused; with the allowance spent a poll is refused
+   before it claims anything, and an ack and an extension pass; with half of
+   the reserve gone the same holds; a follower with a low disk appends; a
+   forwarded refusal is not re-sent; MQTT answers a refusal and not an unknown
+   outcome; with no reserve set nothing is refused; every client library reads
+   the error; a producer refused once sends a different batch next, and one
+   with an unanswered earlier attempt does not.
 2. **Freeing space.** The model additions and then the changes under "Getting
    space back", and the retention and trim sections of
    `docs/durable-storage.md` with them. Tests: a trim to the tail leaves about
