@@ -399,23 +399,36 @@ quorum failures, UDP `RcvbufErrors`/`InErrors`, datagrams per listener port);
 a 1 Hz sampler's CPU and append-rate summary on every broker and generator,
 and each broker's raw 1 Hz series (`<broker>.series.tsv`: append and publish
 bytes, bytes per listener port, UDP datagrams and `RcvbufErrors`, process CPU
-ticks); the instrument's output, with wall-clock `gen.start`/`gen.end` around
+ticks, the writes, flushes and busy time of the disks under `/data` from
+`/proc/diskstats`, and the broker's sums and counts of syncs and of waits for
+the Raft log's room, with its unsynced bytes; a metric the build does not export
+is `NA`); the instrument's output, with wall-clock `gen.start`/`gen.end` around
 it. `summarize.py` writes `cells.csv` and `summary.md`.
 **Steady-state broker append MB/s is the throughput number**: the median
 one-second rate, summed over brokers, over the window when every generator was
-running, less its first and last 10%. Generators do not start together, finish
+running, less its first and last 10% (10 s at most). Generators do not start together, finish
 together or get equal shares, so summing their averages or dividing a
 before/after delta by the cell's length both miss by a wide margin; those older
 figures stay in the table for comparison, and cells recorded before the series
 existed are marked `legacy`. A durable cell whose append counter stayed at zero
 while publishes were accepted is not valid. A build with no append counter on
-Raft streams (v0.8.0, for one) must be named by commit SHA, or a prefix of it,
+Raft streams (0.8 without #4063, for one) must be named by commit SHA, or a prefix of it,
 since that is how cells label builds; a tag name does not match. Set it before
 any run that includes such a build, for example
-`NO_APPEND_COUNTER_REFS="be0c1bad2" ./campaign-final.sh`, or the run's gate
-fails; results already recorded take it when summarized. Its durable cells then report accepted
+`NO_APPEND_COUNTER_REFS="$BUILD_SHA" ./campaign-final.sh`, or its durable cells
+are not valid; results already recorded take it when summarized. Its durable cells then report accepted
 publish payload MB/s, labelled `accepted (no append counter)`: not what it
 wrote to disk, so compare it only with another build's accepted payload.
+The last two columns of the summary are the client (`plain` or
+`cluster`) and, per trial, the seconds of the steady window that ran under half of full
+speed, the rate that one second in ten exceeds.
+With several brokers, a second in which any one of them ran under half its own full speed counts too.
+Each cell with such seconds has a table of the disks and waits around them under "Mid-run pauses".
+"Rejected cells" counts the cells that are not valid, with the reason, and the earlier tries of
+cells that ran again (`cells-invalid/`). A cell whose series did not come home is one of them,
+of Felix or NATS.
+Reading `/metrics` once a second is safe: a scrape does not hold up the threads that record. The
+whole pass costs under 2% of one core, the same on every arm.
 Fire-and-forget publishes also make the client's
 figure an enqueue rate. Durable cells start from a wiped
 `/data/felix` and dropped page cache (`WIPE_DURABLE=1`; off in session C and in `run-ab.sh`, where
@@ -445,6 +458,8 @@ release write-up needs (all default to `0`/empty, which is the full plan):
 | `RAB_ONLY_HEADLINE=1` | Keep only the three headline shapes and the latency cells in the paired arm. |
 | `SKIP_NATS_TUNE=1` | Drop the NATS stream-count tune; the pairings use `KEYS` (48) streams. |
 | `PAGE_ONLY=1` | Replace the plan with two trials of every figure on the website, the v0.6.2 pairs and the NATS pairings. It sets the `SKIP_*` knobs above and takes no trim. |
+| `PAGE_CORE=1` | `PAGE_ONLY=1` cut to batch 64 at 256 B and 4 KiB, in memory and durable: two trials of each on both arms, and two of each beside NATS. No latency, batch 1, 64 KiB or fire-and-forget figure is measured. |
+| `PAUSE_ONLY=1` | Replace the plan with `PAUSE_TRIALS` (2) of the three durable shapes that have paused mid-run, on `BUILD_SHA` alone. See "Chasing a pause" below. |
 | `SMOKE_ONLY=1` | With a baseline: stop after the smoke cells and their check. |
 
 **The baseline arm.** With a baseline, every Felix cell name starts with its version:
@@ -455,6 +470,32 @@ broker refuses the v0.6.2 client and a 0.8 client refuses a v0.6.2 broker, with 
 broker as with three. Each switch wipes the broker's data, restarts the control plane
 empty and seeds again. The checks and `identity.txt` are those of the cluster campaign
 ([Paired baseline](#paired-baseline)).
+
+**A 0.8 build needs #4080.** Before it, the default client of 0.8 sent everything to one of a
+broker's listeners, so the run would measure one core. `session.sh` and both campaigns refuse a
+`BUILD_SHA` from 0.8 on whose changelog does not name the fix, before anything is created, and
+`session.sh` refuses such a `BROKER_REFS` or `LOADGEN_REF` (default `main`) too. They read this checkout, so `git fetch` the commit
+first. Measure the commit that has every fix of the release; the baseline is v0.6.2, and there is
+no arm for 0.8 without them.
+
+**The clients differ by arm.** On this single broker the v0.6.2 throughput cells run the load
+generator's plain client, a pooled client per publisher, and the 0.8 cells `--cluster`, one client
+per generator. Each is what its own release's load generator does without a flag, and the published
+0.6 figures came from the plain one. The v0.6.2 docs already recommended the cluster client to
+users, but in v0.6.2 it holds one connection to a broker and so uses one of its four listeners.
+The latency cells with one publish in flight (`l1-*`) use the `pubsub` scenario, which publishes
+through the cluster client in both releases at batch 1. `client_mode` in `meta.env` has the client
+each cell uses, and a cell whose generators report the other one is not valid.
+
+**A busy listener spoils a cell.** One core reads each listener, so a cell whose packets all go to
+one of four measures that core. An ingest cell is not valid when a broker's busiest listener takes
+more than an even share plus 15 points: 40% of four listeners, 65% of two. With 64 pooled
+publishers placed at random on four listeners the busiest takes about 31%, and more than 40% in
+1 or 2 cells in 100, so the limit passes ordinary bad luck. A cell is not valid either when a
+broker bound another number of listeners than the cell asked for, or has no packet count for one of
+them. Not judged: cells with one publish in flight, where no listener is near its limit, and cells
+kept to one shard. `LISTENER_REPORT_ONLY="v062"` (arms, or `all`) keeps the lopsided cells and marks
+them in the summary, `cells.csv`, the tables and the charts. It does not excuse a missing count.
 
 **Durable cells** start on a stream that was just deleted and created again, on a trimmed
 disk, with or without a baseline. Before 0.8 they wiped `/data/felix`. That no longer works
@@ -468,9 +509,13 @@ prints `PASS` or `FAIL` for each of these, in the progress log and `smoke-check.
   time, and every broker passed the fio gate
 - in each arm, the brokers and control plane run its build, its fleet features are on, and
   all generators have the same loadgen, which differs between the arms
+- in each arm, the durable cell appended what it took in, unless `NO_APPEND_COUNTER_REFS` names
+  the build
 - in each arm, no send failed, at most 1% were forwarded, every broker fsynced, and the
   acks came from as many shards as planned (48 on the single broker). That cell gives the
   loadgen no shard count, so it uses the one the broker reports
+- in each arm, every broker bound the listeners the plan asks for and counted packets on each, and
+  none took more than its limit of that cell
 
 No measured cell starts without `PASS` on every line, and the check runs again on every start.
 
@@ -479,7 +524,8 @@ NATS pairings, then the cluster with its v0.6.2 pairs, two trials each. The dry 
 $25.2 and $16.2, $41.4 together. That includes provisioning, builds, setup, the smoke cells,
 disks and the address. Load `session.env` first, and check that `az bicep version` works;
 without it `session.sh` stops before creating anything. Run the second session after the
-first is torn down.
+first is torn down. If `BUILD_SHA` has no append counter on Raft streams (0.8 without #4063), also
+export `NO_APPEND_COUNTER_REFS=$BUILD_SHA`.
 
 ```bash
 export MAX_SPEND=45 PAGE_ONLY=1 BASELINE_REF=v0.6.2 BUILD_SHA=<40-char sha>
@@ -502,6 +548,49 @@ nohup ./campaign-rf3.sh --trim=0 &
 To stay under $42 the plan leaves out the fire-and-forget cells (the page shows them only
 against NATS), the curve at 4 in flight, plain keys, the NATS tune and latency, and on the
 cluster the batch-1 shapes and all latency but durable 256 B.
+
+**Chasing a pause.** Some durable cells have run at under half speed for 3 to 10 seconds with
+nothing in the broker's log. `PAUSE_ONLY=1` repeats those shapes with the same broker settings and
+preparation, on a build with every fix, and records why if one pauses:
+
+```bash
+export SESSION=<name> BUILD_SHA=<40-char sha> PAUSE_ONLY=1 MAX_SPEND=<dollars, with what the ledger holds>
+LOCATION=centralus BROKER_COUNT=1 BROKER_VM_SIZE=Standard_L8as_v4 USE_LOCAL_NVME=true LOADGEN_COUNT=4 SHARDS=48 \
+  BROKER_REFS=$BUILD_SHA LOADGEN_REF=$BUILD_SHA TEARDOWN_AFTER_H=3 ./session.sh
+./campaign-final.sh --dry-run
+nohup caffeinate -is ./campaign-final.sh &   # macOS: caffeinate keeps this machine awake
+./teardown.sh
+```
+
+`remote/stall-watch.py` runs beside the broker during each cell. Twice a second it takes every
+broker thread in uninterruptible sleep, with its kernel stack, its system call and the file it is
+working on, and the same for the volume's journal thread. Once a second it takes each drive's
+reads, writes and flushes with their times, the journal's commit times, the I/O pressure, and the
+broker's metrics that changed. Before and after the cell it keeps the whole metrics page, the free
+space and the segment files. The record comes home as `<broker>.stall.jsonl.gz`, and `summary.md`
+sets each pause beside the rest of its cell under "Mid-run pauses":
+
+- the flush time of one or more drives goes up: the drives were slow
+- the journal's commit time goes up while the drives' times do not, and threads wait in
+  `jbd2_log_wait_commit` or `jbd2_log_wait_for_space`: the file system's journal
+- most syncs stay fast and a few are long, with the same thread on the same file throughout: one
+  shard held up every publisher
+
+The broker's sync histogram has no buckets, only quantiles over about the last minute, so use the
+threads' waits to tell the last case from the first.
+
+Each cell publishes for `CELL_SECS` (300 here, 600 at most), since a cell costs about six minutes
+around its load however long that is. The first pause seen came after 312 GB of durable cells, so
+`PREWRITE_GB` (350, 0 for none) of plain sequential writes go to the new drives first, with Felix
+stopped, and are deleted; the usual trim follows. `summary.md` has each drive's rate for every
+second of them under "Pre-write": a pause there is the drives' own. It is not the history of the
+run that paused, which was many cells with a trim and syncs each.
+
+The first cell is also the smoke check: the others do not start unless it brought the record home
+with readable stacks. The listener rule holds here as in any other run. The record comes home through
+blob storage; if that fails, a file over `FETCH_CHUNK_MAX_BYTES` (150,000) stays on the VM, since the
+fallback takes 3,000 bytes a call, and the cell is not valid. When the money runs out the campaign stops, and the report covers the cells
+that ran. Each cell's `*.fresh.txt` has what the trim before it freed and how long that took.
 
 The campaign starts and repairs the deallocated session, runs the preflight, records
 the system facts, then runs a gate (the pinned build against preview.9 on the
@@ -701,6 +790,13 @@ client refuses a broker without the 0.8 baseline, and a 0.8 broker refuses an ol
 client. The difference between arms therefore includes the client. `loadgen_ref` in
 each cell's `meta.env` names the one used.
 
+**Clients.** Both arms run `--cluster`, which publishes to each shard's leader. The v0.6.2 cluster
+client holds one connection to a broker, so it really uses one of each broker's two listeners,
+where the 0.8 client spreads over both. Its cells stand (`LISTENER_REPORT_ONLY` is `v062`
+by default here), and the summary marks each of them. Say so wherever the v0.6.2 cluster figures are
+published: they are what that release's client gets, not all its broker could take. The 0.8 arm has
+no such exception.
+
 **Fleet features.** A new v0.6.2 cluster turns on nine fleet features at its first
 registration, but only if no stream or cache exists yet. This harness creates its
 caches first, so it finalizes the same nine itself (`BASELINE_FEATURES`). Without
@@ -745,7 +841,8 @@ any pair is incomplete.
 `python3 -m unittest scripts/perf/cloud/test_rf3_baseline.py` and `test_campaign_final.py`
 beside it run whole campaigns against a pretend cluster, with no cloud access. The second
 covers the timeouts, the spend stop and deallocation in both campaigns, and `test_session.py`
-what `session.sh` and `teardown.sh` leave behind when they fail.
+what `session.sh` and `teardown.sh` leave behind when they fail. `test_pauses.py` runs both
+samplers against a pretend `/proc` and checks the pause reports.
 
 ### What is committed, and what is not
 
