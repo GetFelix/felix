@@ -297,7 +297,10 @@ and shards may still be wrapped to the missing one. The answer wins for
 versions both have and for which is current. A version leaves memory and the
 copy only once an answer names it retired and a census of this process,
 started after that, finds nothing under it (the salvage rule in
-[`tenant-key-retirement-design.md`](tenant-key-retirement-design.md)). A tenant whose keys do not open
+[`tenant-key-retirement-design.md`](tenant-key-retirement-design.md)). If the
+copy cannot be written, the broker writes it again with the next answer, and
+includes every version the failed write would have added, even one that answer
+no longer lists. A tenant whose keys do not open
 keeps what it had and is logged. A shard opens only when its tenant's status is
 known: a tenant with a held key is sealed, one the control plane says has no key
 is plaintext, and one the broker has not heard of is refused as unavailable
@@ -336,8 +339,10 @@ is asked about anew.
 Each Raft copy names its tenant, and each open of its log takes the
 keyring in the directory it settles on (`docs/storage-format.md`,
 "`keyring`: a shard's wrapped data keys"). The code is in
-`services/felix-broker-service/src/cluster/tenant_keys.rs` and
-`services/felix-broker-service/src/node/encryption.rs`.
+`services/felix-broker-service/src/node/encryption.rs` and
+`services/felix-broker-service/src/cluster/tenant_keys.rs`. Its module
+`tenant_keys/answers.rs` takes each answer and lists the steps in order, with
+the reason for each.
 
 ## Rotation and re-encryption
 
