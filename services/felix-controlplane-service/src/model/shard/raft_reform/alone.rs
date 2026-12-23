@@ -31,6 +31,9 @@ pub(crate) struct AloneFacts {
     /// The fleet finalized `raft_reform_offsets`
     /// ([`ShardAssignment::start_reform`]).
     pub(crate) offsets: bool,
+    /// The start also writes the epoch's first target
+    /// ([`ShardAssignment::start_reform`]).
+    pub(crate) settle_target: bool,
 }
 
 /// Whether every node in `nodes` is `node`.
@@ -135,7 +138,7 @@ impl ShardAssignment {
         {
             return Err(not_alone("the stored target names another broker"));
         }
-        self.start_reform(start, facts.offsets)?;
+        self.start_reform(start, facts.offsets, facts.settle_target)?;
         Ok(true)
     }
 }
