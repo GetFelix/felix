@@ -610,7 +610,7 @@ so that it registers with the control plane, which needs every broker's report
 before it retires an old tenant key. Set them before adding a root key.
 
 Retiring a tenant key version (`DELETE /v1/tenants/{t}/encryption-keys/{kid}`)
-needs every control-plane member at metadata level 67 and every broker on a
+needs every control-plane member at metadata level 68 and every broker on a
 0.9 build, which reports `tenant_key_retire`: until then each retire is
 refused with `409` and nothing changes. A broker before 0.9 would drop a
 retired version it still needs. See

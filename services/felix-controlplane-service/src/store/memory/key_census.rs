@@ -163,14 +163,14 @@ fn check(
     };
     let build = crate::store::raft::command::METADATA_VERSION;
     // Advisory at apply under Raft: the floor is already raised there, and
-    // the proposer and leader refuse the command below 67.
+    // the proposer and leader refuse the command below 68.
     if level.is_none_or(|level| level.min(build) < TENANT_KEY_RETIRE_LEVEL) {
         blocking.push(block(None, RetireBlockReason::MetadataLevel));
     }
     if keys.current == kid {
         blocking.push(block(None, RetireBlockReason::Current));
     }
-    // A version replaced before level 66 counts as replaced at 1, the first
+    // A version replaced before level 67 counts as replaced at 1, the first
     // seq any answer carries.
     let superseded = version.superseded_seq.max(1);
     let mut counted: Vec<_> = nodes

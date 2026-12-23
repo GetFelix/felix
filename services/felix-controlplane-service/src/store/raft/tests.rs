@@ -190,7 +190,7 @@ async fn satisfies_the_key_census_contract() {
     }
 }
 
-/// A member below level 64 would drop the command, and its copy of the
+/// A member below level 65 would drop the command, and its copy of the
 /// store would have no keys for a tenant every other member encrypts.
 #[tokio::test]
 async fn an_encryption_key_waits_for_every_member() {
@@ -217,18 +217,18 @@ async fn an_encryption_key_waits_for_every_member() {
         )
         .await;
     assert!(
-        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 64")),
+        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 65")),
         "{refused:?}"
     );
     assert_eq!(applied(), before, "the refused key reached the log");
 }
 
-/// A member below level 65 would drop the reseal and keep a sealed form
+/// A member below level 66 would drop the reseal and keep a sealed form
 /// that brokers holding only the new root cannot open.
 #[tokio::test]
 async fn a_reseal_waits_for_every_member() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (store, _version) = store_with_member_at(dir.path(), 64).await;
+    let (store, _version) = store_with_member_at(dir.path(), 65).await;
     store
         .create_tenant(crate::model::Tenant {
             tenant_id: "enc".to_string(),
@@ -247,33 +247,33 @@ async fn a_reseal_waits_for_every_member() {
             },
         )
         .await
-        .expect("level 64 adds");
+        .expect("level 65 adds");
     let applied = || store.member().handle.status().last_applied_index;
     let before = applied();
     let refused = store
         .reseal_tenant_encryption_key("enc", "k", "t".to_string())
         .await;
     assert!(
-        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 65")),
+        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 66")),
         "{refused:?}"
     );
     assert_eq!(applied(), before, "the refused reseal reached the log");
 }
 
-/// Below level 66 a group keeps the older rules for every write the key
-/// census changes, since a member at 65 would apply them the old way: no
+/// Below level 67 a group keeps the older rules for every write the key
+/// census changes, since a member at 66 would apply them the old way: no
 /// counter, no census, a node with no storage id is not declared, a delete
 /// needs no declaration, and only the registering node id is checked.
 #[tokio::test]
 async fn the_key_census_waits_for_every_member() {
     use crate::store::contract::nodes::node;
     let dir = tempfile::tempdir().expect("tempdir");
-    let (store, _version) = store_with_member_at(dir.path(), 65).await;
+    let (store, _version) = store_with_member_at(dir.path(), 66).await;
     let applied = || store.member().handle.status().last_applied_index;
     let before = applied();
     let refused = store.start_tenant_key_counter().await;
     assert!(
-        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 66")),
+        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 67")),
         "{refused:?}"
     );
     assert_eq!(applied(), before, "the refused start reached the log");
@@ -319,7 +319,7 @@ async fn the_key_census_waits_for_every_member() {
     let before = applied();
     let refused = store.record_tenant_key_census("old-a", census).await;
     assert!(
-        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 66")),
+        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 67")),
         "{refused:?}"
     );
     assert_eq!(applied(), before, "the refused census reached the log");
@@ -334,7 +334,7 @@ async fn the_key_census_waits_for_every_member() {
     store
         .register_node(moved)
         .await
-        .expect("a dead disk under another node id, as level 65 allows");
+        .expect("a dead disk under another node id, as level 66 allows");
 
     store
         .register_node(node("old-c", 7803))
@@ -351,16 +351,16 @@ async fn the_key_census_waits_for_every_member() {
     store
         .delete_node("old-c")
         .await
-        .expect("a delete with no declaration, as level 65 allows");
+        .expect("a delete with no declaration, as level 66 allows");
 }
 
-/// A member at level 66 cannot decode a retire and would keep the sealed
+/// A member at level 67 cannot decode a retire and would keep the sealed
 /// version the others removed, so the retire is refused before the log
 /// and the read check names the level.
 #[tokio::test]
 async fn a_key_retire_waits_for_every_member() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (store, _version) = store_with_member_at(dir.path(), 66).await;
+    let (store, _version) = store_with_member_at(dir.path(), 67).await;
     store.start_tenant_key_counter().await.expect("start");
     store
         .create_tenant(crate::model::Tenant {
@@ -398,7 +398,7 @@ async fn a_key_retire_waits_for_every_member() {
     let before = applied();
     let refused = store.retire_tenant_encryption_key("enc", "k1", 1).await;
     assert!(
-        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 67")),
+        matches!(&refused, Err(StoreError::Conflict(message)) if message.contains("metadata version 68")),
         "{refused:?}"
     );
     assert_eq!(applied(), before, "the refused retire reached the log");
@@ -2734,14 +2734,14 @@ async fn an_older_member_joins_a_group_with_nothing_finalized() {
 /// refuse the incarnated entries the others apply, so it is refused before
 /// the membership changes: at a lower level, without a reported level, and
 /// without an answer. One at the group's level joins. The finalize, proposed
-/// in a group at 65, also carries the level 50 counter flag, so the group is
+/// in a group at 66, also carries the level 50 counter flag, so the group is
 /// at 50.
 #[tokio::test]
 async fn a_member_below_a_finalized_level_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // A member at 65 keeps the registration below level 66, so the floor
+    // A member at 66 keeps the registration below level 67, so the floor
     // below is the finalize's.
-    let (store, _held) = store_with_member_at(dir.path(), 65).await;
+    let (store, _held) = store_with_member_at(dir.path(), 66).await;
     let feature = felix_common::fleet::STREAM_INCARNATIONS.name();
     store
         .register_node(crate::store::contract::nodes::with_features(

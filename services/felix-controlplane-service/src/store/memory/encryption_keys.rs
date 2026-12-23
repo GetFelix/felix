@@ -52,7 +52,7 @@ pub(crate) const MAX_KEYS_PER_TENANT: usize = 16;
 /// as the tenant is deleted cannot outlive it; the tenants lock is taken
 /// first, as a delete takes it.
 ///
-/// With `count` (level 66) the key counter goes up, starting from 1 if it
+/// With `count` (level 67) the key counter goes up, starting from 1 if it
 /// had not started, and the version `key` replaces records the new value as
 /// its `superseded_seq`: a census taken against keys at or above it was
 /// taken by a broker that no longer makes keyrings wrapped to that version.

@@ -4,7 +4,7 @@ Status: implemented in 0.9.0 (#3953), all seven steps of the plan below:
 the census counts keyrings and offloaded segments by version, keyrings are
 made and rewrapped only under keys from a control-plane answer of the
 running process, brokers send their census, and an operator retires a
-version at metadata level 67 once every node's census clears it. It extends "Rotation and re-encryption"
+version at metadata level 68 once every node's census clears it. It extends "Rotation and re-encryption"
 in [`encryption-at-rest-design.md`](encryption-at-rest-design.md), which
 explains the keys involved.
 
@@ -421,7 +421,7 @@ metadata replica decides the same way against the same state, as the
 16-version cap is. The proposer checks them too, to answer early. A retire
 answers 409 with the blocking list when:
 
-- any metadata member is below level 67, the retire command's own level;
+- any metadata member is below level 68, the retire command's own level;
 - any node record not declared dead does not report the
   `tenant_key_retire` feature, which a
   broker reports once it handles `retired` versions and the salvage rule
@@ -450,7 +450,7 @@ is truly gone is declared dead
 (`POST /v1/nodes/{node_id}/declare-dead`). Today that refuses a later
 registration only under the same node id and storage id
 (`dead_registration` in `store/memory/nodes.rs`), so the same disk could
-still come back under another `FELIX_NODE_ID`. At level 66 a storage id
+still come back under another `FELIX_NODE_ID`. At level 67 a storage id
 declared dead is refused under any node id.
 
 A storage id can also change under the disk. A broker whose data
@@ -458,7 +458,7 @@ directory became an older copy of itself rotates its storage id before it
 registers (`rotate_storage_id_after` in
 `services/felix-broker-service/src/node/storage.rs`), and the registration
 body carries only the new id. A dead disk coming back that way would pass
-the check. So at level 66 a registration also carries the id it rotated
+the check. So at level 67 a registration also carries the id it rotated
 from (the `replaced-storage` marker the rotation writes), and is refused if
 that id was declared dead.
 
@@ -471,13 +471,13 @@ bring a declared-dead disk back.
 
 Today `declare_node_dead` also refuses a node that reported no storage id,
 which would leave such a node blocking every retire as `never_reported`
-for good. At level 66 it is declared dead by node id alone: its record
+for good. At level 67 it is declared dead by node id alone: its record
 names no data directory, and a registration under that node id with no
 storage id is already refused once the node is declared dead. It can then
 be deleted.
 
 A node record can be deleted only once the node is declared dead. At
-level 66 any other delete is refused (409). Deleting a down node's record
+level 67 any other delete is refused (409). Deleting a down node's record
 takes its keyrings out of the check while its disk could still come back,
 and no census makes that safe: a census is a snapshot, and a node that
 reported none can make a keyring under the current version before it
@@ -492,8 +492,8 @@ the sequence at which it stopped being current (`superseded_seq`). A census
 taken from keys at or above that sequence was taken by a broker that no
 longer made keyrings wrapped to the old version, and the creation lock
 above makes sure every keyring it made earlier was counted. A version that
-stopped being current before level 66 counts as superseded at sequence 1,
-the first one any level-66 answer carries.
+stopped being current before level 67 counts as superseded at sequence 1,
+the first one any level-67 answer carries.
 
 ### What a retire changes
 
@@ -504,9 +504,9 @@ snapshot or export taken after the retire cannot open it. A retire of a
 version already retired answers 200 with the same state, so a retried call
 is harmless. An unknown version answers 404.
 
-The command and the tombstone need level 67. A member at 66 refuses an
+The command and the tombstone need level 68. A member at 67 refuses an
 entry it does not know, so the reports and the rest of step 6 of the plan
-can ship and finalize at 66 in one release while retire waits for a later
+can ship and finalize at 67 in one release while retire waits for a later
 one.
 
 The 16-version cap counts versions that are not retired, so a retire frees
@@ -593,13 +593,13 @@ from before the import and is refused.
 An import today replaces the node records with the backup's
 (`store/memory/export.rs`), so a node registered after the backup was
 taken has no record afterwards. If it is down at the import, nothing would
-make it report, and its disk would drop out of the check. So at level 66 an
+make it report, and its disk would drop out of the check. So at level 67 an
 import keeps every node record the store holds that the backup lacks, with
 its census cleared, and such a node blocks as `never_reported` until it
 registers and reports, or is declared dead (a delete needs that first). An import also replaces the
 set of declared-dead directories with the backup's today
-(`store/memory/export.rs`); at level 66 it keeps the union of both, and the
-refusal matches on storage id alone, so declarations made before level 66
+(`store/memory/export.rs`); at level 67 it keeps the union of both, and the
+refusal matches on storage id alone, so declarations made before level 67
 still count. A version retired
 after the backup was taken comes back with its sealed form; that is
 harmless, and it can be retired again. Like an erase, a retire is complete
@@ -685,8 +685,8 @@ that has since restarted, a node deleted between its report and the retire,
 an import. That is the kind of property the existing models in
 `docs/formal/` check well, and a retire that is wrong loses data for good.
 So a small model, `FelixTenantKeyRetire.tla`, comes before the reports
-ship at level 66: a fence it finds missing can then still change what
-level 66 records, without a migration.
+ship at level 67: a fence it finds missing can then still change what
+level 67 records, without a migration.
 
 It models two nodes, two tenants and three versions each, so the key
 counter can be moved by the other tenant's rotation and a tenant can be
@@ -789,7 +789,7 @@ metadata level. Step 7 is the only one that can lose data.
    is still written as version 1, so a 0.8 broker can open it.
 5. **The TLA+ model** and its configurations, with a pointer from this
    page. Its findings change steps 6 and 7 before either is written.
-6. **Reports at level 66.** The key counter and `superseded_seq`, the
+6. **Reports at level 67.** The key counter and `superseded_seq`, the
    census call with its fencing and `behind`, the census cleared by a
    registration and by an import, the import's report floor, its keeping
    of node records the backup lacks and the union of declared-dead
@@ -804,7 +804,7 @@ metadata level. Step 7 is the only one that can lose data.
    of a node not declared dead is refused, even with an empty census; an
    import keeps a node record and a dead declaration the backup lacks; the
    retirement check names each reason.
-7. **Retire at level 67.** It depends on #3978, the broker's per-version
+7. **Retire at level 68.** It depends on #3978, the broker's per-version
    merge of its copy and held keys, which is being fixed on its own. Then
    the `tenant_key_retire`
    feature brokers report, the retire command with its checks in apply,
@@ -821,4 +821,4 @@ If 0.9 runs short, it ships steps 1 to 6 or fewer, and a later release
 adds step 7 at its own level. Every field steps 4 and 6 add has a default
 that means "not known yet", and every rule treats "not known" as blocking,
 so nothing written by 0.9 needs to be migrated, and a 0.9 member finalized
-at level 66 can never be handed a retire it cannot apply.
+at level 67 can never be handed a retire it cannot apply.

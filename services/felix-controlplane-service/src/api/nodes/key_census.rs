@@ -23,7 +23,7 @@ use crate::store::StoreError;
         (status = 204, description = "The census is held for the node's registration"),
         (status = 400, description = "Malformed storage_id", body = crate::api::types::ErrorResponse),
         (status = 404, description = "Node is not registered", body = crate::api::types::ErrorResponse),
-        (status = 409, description = "The census is from another registration or storage id, names a key seq the store did not answer since the last import, or a control-plane member is below metadata version 66", body = crate::api::types::ErrorResponse)
+        (status = 409, description = "The census is from another registration or storage id, names a key seq the store did not answer since the last import, or a control-plane member is below metadata version 67", body = crate::api::types::ErrorResponse)
     )
 )]
 /// Report the broker's last census of its keyrings.

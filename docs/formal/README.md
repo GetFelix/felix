@@ -844,7 +844,7 @@ registered, run by a workflow, nor listed there.
 | `FelixTenantKeyRetireFleetDead.cfg` | two brokers, a restore with or without a rotation, a disk started under a third node id, a declare-dead | pass the same |
 | `FelixTenantKeyRetireFleetImport.cfg` | two brokers, a declare-dead, a record delete and an import of a control-plane backup | pass the same (21.7M distinct states, 17 minutes) |
 | `FelixTenantKeyRetireFleetImportOneDisk.cfg` | one disk under two node ids in turn, a declare-dead, a record delete and an import | pass the same |
-| `FelixTenantKeyRetireLevels.cfg` | one broker from metadata level 65, a key that may fail to open | pass the same |
+| `FelixTenantKeyRetireLevels.cfg` | one broker from metadata level 66, a key that may fail to open | pass the same |
 | `FelixTenantKeyRetireReachRetire.cfg` | witness: a version is retired | violate `NeverRetires` |
 | `FelixTenantKeyRetireReachSalvage.cfg` | witness: a broker runs registered on a disk restored with a keyring under a retired version | violate `NeverSalvages` |
 | `FelixTenantKeyRetireFleetCreate.cfg` | two brokers, a keyring made, a restart, a declare-dead and a record delete | pass the same |
@@ -3796,7 +3796,7 @@ open), and takes a census: it walks the locations one at a time in any order,
 re-reads those in the change log, and ends under the exclusive creation lock.
 Restarts, restores of an earlier disk backup with or without a storage id
 rotation, a disk started under another node id, declare-dead, record deletes,
-imports and the metadata levels from 65 are actions too.
+imports and the metadata levels from 66 are actions too.
 
 Two invariants hold over every disk whose broker runs registered.
 `KeysKept`: each keyring on it, any it is making and each offloaded entry of it

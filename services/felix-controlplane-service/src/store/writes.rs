@@ -302,7 +302,7 @@ pub(crate) async fn register_node_in_fleet(
     if node.status.storage_id.is_some() && level < STORAGE_IDENTITY_LEVEL {
         node.status.storage_id = None;
     }
-    // Below level 66 nothing refuses a dead id by storage alone; the leader
+    // Below level 67 nothing refuses a dead id by storage alone; the leader
     // drops it too (`settle_for_level`).
     if level < crate::store::raft::TENANT_KEY_REPORTS_LEVEL {
         replaced = None;
@@ -354,7 +354,7 @@ pub(crate) async fn declare_node_dead(
     match port
         .propose(MetaCommand::DeclareNodeDead {
             node_id: node_id.to_string(),
-            // Set by `settle_for_level` from level 66.
+            // Set by `settle_for_level` from level 67.
             unstored: false,
         })
         .await?
@@ -1220,7 +1220,7 @@ pub(crate) async fn add_tenant_encryption_key(
     tenant_id: &str,
     key: crate::model::TenantEncryptionKey,
 ) -> StoreResult<crate::model::TenantEncryptionKeys> {
-    // Below level 64 the proposal is refused with the upgrade hint. From 66
+    // Below level 65 the proposal is refused with the upgrade hint. From 67
     // `settle_for_level` sets `count`.
     match port
         .propose(MetaCommand::AddTenantEncryptionKey {
@@ -1235,7 +1235,7 @@ pub(crate) async fn add_tenant_encryption_key(
     }
 }
 
-/// Start the tenant key counter. Refused below level 66.
+/// Start the tenant key counter. Refused below level 67.
 pub(crate) async fn start_tenant_key_counter(port: &dyn Propose) -> StoreResult<u64> {
     match port.propose(MetaCommand::StartTenantKeyCounter {}).await? {
         MetaResponse::Count { count } => Ok(count),
@@ -1243,7 +1243,7 @@ pub(crate) async fn start_tenant_key_counter(port: &dyn Propose) -> StoreResult<
     }
 }
 
-/// Keep a broker's tenant key census. Refused below level 66.
+/// Keep a broker's tenant key census. Refused below level 67.
 pub(crate) async fn record_tenant_key_census(
     port: &dyn Propose,
     node_id: &str,
@@ -1258,7 +1258,7 @@ pub(crate) async fn record_tenant_key_census(
 }
 
 /// Retire a tenant key version, checked again at apply. Refused below
-/// level 67.
+/// level 68.
 pub(crate) async fn retire_tenant_encryption_key(
     port: &dyn Propose,
     tenant_id: &str,
@@ -1284,7 +1284,7 @@ pub(crate) async fn reseal_tenant_encryption_key(
     kid: &str,
     sealed: String,
 ) -> StoreResult<crate::model::TenantEncryptionKeys> {
-    // Below level 65 the proposal is refused with the upgrade hint.
+    // Below level 66 the proposal is refused with the upgrade hint.
     match port
         .propose(MetaCommand::ResealTenantEncryptionKey {
             tenant_id: tenant_id.to_string(),

@@ -416,7 +416,7 @@ Each entry names a reason, and per node the node id:
 
 | Reason | What it means | What clears it |
 | --- | --- | --- |
-| `metadata_level` | a control-plane member runs a build before metadata level 67 | upgrade every member |
+| `metadata_level` | a control-plane member runs a build before metadata level 68 | upgrade every member |
 | `current` | the version is the tenant's current one | rotate first: `POST /v1/tenants/{tenant}/encryption-keys` |
 | `no_nodes` | no node is registered, so nothing has been proven | start the brokers |
 | `old_build` | the node runs a build that would not keep a retired version it still needs | upgrade the broker |

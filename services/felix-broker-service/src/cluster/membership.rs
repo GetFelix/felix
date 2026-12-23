@@ -91,7 +91,7 @@ struct RegistrationRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     storage_id: Option<String>,
     /// The id the directory ran under before its last rotation, so a
-    /// control plane at metadata level 66 refuses a disk declared dead under
+    /// control plane at metadata level 67 refuses a disk declared dead under
     /// it. Omitted when the directory has not rotated.
     #[serde(skip_serializing_if = "Option::is_none")]
     replaced_storage_id: Option<String>,

@@ -153,7 +153,7 @@ pub struct InMemoryStore {
     tenant_signing_keys: Arc<RwLock<HashMap<String, TenantSigningKeys>>>,
     /// Per-tenant encryption keys for storage at rest, sealed.
     tenant_encryption_keys: Arc<RwLock<HashMap<String, crate::model::TenantEncryptionKeys>>>,
-    /// The tenant key counter and the report floor (level 66). Taken after
+    /// The tenant key counter and the report floor (level 67). Taken after
     /// the tenant keys and after the nodes, never before either.
     tenant_key_counter: Arc<RwLock<KeyCounter>>,
     /// Per-tenant RBAC policy rules.
@@ -1557,7 +1557,7 @@ struct NodeState {
     censuses: std::collections::BTreeMap<String, crate::model::TenantKeyCensus>,
 }
 
-/// The tenant key counter, which every key add raises from level 66, and the
+/// The tenant key counter, which every key add raises from level 67, and the
 /// lowest `seq` a census may carry, set by an import.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct KeyCounter {
