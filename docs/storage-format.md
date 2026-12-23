@@ -1457,10 +1457,11 @@ alone: they trim segments in place and never replace the directory.
 A truncation or rebuild that would discard a record held below the commit
 offset is refused with `StorageError::BelowCommit`.
 
-The one thing that lowers the commit offset is a restore to a backup point
-(`DiskLog::restore_to`), run offline against a copy: it writes the lowered
-offset here first, then cuts the log to it. See `docs/durable-storage.md`,
-"Restoring to a backup point".
+The one thing that lowers the commit offset is `DiskLog::restore_to`: it
+writes the lowered offset here first, then cuts the log to it. 0.7 restored to
+a backup point with it, and no 0.8 command calls it. 0.8 cuts a Raft copy with
+`raft_copy::restore_copy`; see `docs/durable-storage.md`, "Restoring to
+a backup point".
 
 ## `engine`: which engine writes the directory
 

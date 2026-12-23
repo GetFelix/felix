@@ -2141,15 +2141,13 @@ torn write over them is cut as before (`a_torn_last_write_is_cut`).
 
 ## Restoring to a backup point
 
-This section is about the record log. A Raft shard's copy is cut by
-`raft_copy::restore_copy`, and `raft_copy::check_copy` says, reading only,
-whether it could be: `restore-point --check` runs it on a copy just made.
-
 A backup point (see
 `docs-site/src/content/docs/deployment/backup-and-restore.md`) records one
-committed offset per shard log. The shard's directories are copied while its
-broker keeps writing, so the copy usually holds more than the point, and
-`felixctl data restore-point` cuts it back with `DiskLog::restore_to`.
+committed offset per shard. The shard's directory is copied while its broker
+keeps writing, so the copy usually holds more than the point, and
+`felixctl data restore-point` cuts it back with `raft_copy::restore_copy`.
+`raft_copy::check_copy` says, reading only, whether a copy could be cut:
+`restore-point --check` runs it on a copy just made.
 
 Copying a live shard is safe because **records are never rewritten**. Once a
 record below the point is in a segment, those bytes are final: later appends
@@ -2158,25 +2156,25 @@ preallocation reserves blocks without moving the file size. A copy taken after
 the point therefore holds every byte below it, and whatever it caught past it,
 a torn last record included, is either repaired by recovery on open or cut by
 the restore. The small files are copied before the segments, so none of them
-claims more than the segments copied after them hold. A Raft shard's
-directory holds `.frames` segments and its own small files (`frames.mark`,
-`ballot`, `raft-purged` and others), and the runbook copies all of it
+claims more than the segments copied after them hold. A shard's directory
+holds `.frames` segments and its own small files (`frames.mark`, `ballot`,
+`raft-purged` and others), and the runbook copies all of it
 (`the_documented_copy_takes_a_whole_raft_shard_directory`).
-`felixctl data restore-point` cuts a Raft copy with `restore_copy`; the rest
-of this section is about the record log, whose small files (`durable.mark`,
-`replica`, `epochs`, `producers`) the cut rewrites or rebuilds.
 
-`restore_to(offset)` is truncation with one difference. Ordinary truncation
-refuses to cut below the commit offset (`StorageError::BelowCommit`), because
-those records were acknowledged on a majority and this copy may be the last
-one. A restore goes back in time on purpose, so it first lowers the commit
-offset to `offset` and writes the `replica` file, then drops the suffix
-through the same path truncation takes, which also cuts `epochs`, rewinds
-`durable.mark` and rebuilds `producers`. It refuses a copy that ends before
-`offset` (incomplete) or begins after it (retention or compaction dropped what
-the point still had) with `StorageError::OutsideLog`, rather than padding or
-emptying it. Lowering first makes an interrupted restore safe to run again, and
-running it again on a restored log changes nothing.
+Ordinary truncation refuses to cut below the commit offset, because those
+records were acknowledged on a majority and this copy may be the last one. A
+restore goes back in time on purpose. `restore_copy` drops the entries past
+the point and saves the point as committed. It refuses a copy that ends before
+the point, begins after it, or holds state past it that no cut takes back.
+Running it again on a restored copy changes nothing.
+
+Only a Raft copy can be restored. Before storage opens, the restore looks at
+every stream, cache and counter log in the data directory, whether the point
+names it or not. If one is a plain log, such as 0.7 wrote, or a Raft copy with no `raft-copy` file, it names
+them all and changes nothing, storage id included
+(`a_log_that_is_not_a_raft_copy_is_refused_and_nothing_changes`). 0.8 would not
+start on such a directory. `felix-broker rotate-storage-id` makes the same check
+(`a_directory_with_a_plain_log_is_refused`).
 
 Before it cuts any log, the restore gives the data directory a new storage id
 (see [Storage identity](#storage-identity)), so a restore that fails part way
