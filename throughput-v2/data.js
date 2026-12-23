@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798040156379,
+  "lastUpdate": 1798042662884,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89596,6 +89596,58 @@ window.BENCHMARK_DATA = {
             "range": "11861.20",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1029655.85\nmean: 1031245.42\nstdev: 11861.20\ncv: 1.15%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eeb0ec363abb686be189338646ff961824466778",
+          "message": "storage, controlplane: a re-form answer reaches the metadata leader with its probed indexes (#4100) (#4108)\n\nPort of #4104 from release/0.8 (refs #4100).\n\nWith control-plane metadata in Raft, brokers' answers to a re-form survey were passed to the leader in a form it could not decode, so every plan blocked after 30 s, and a restored cluster could not be put back in service. The answers now decode. A blocked plan names the brokers that did not answer, and a broker logs a refused report as a warning. A cluster test re-forms a group with the metadata in Raft.\n\nSpec-Unaffected: decoding of a survey answer and the wording of a refusal; no modelled behaviour changes",
+          "timestamp": "2026-12-23T15:56:11Z",
+          "tree_id": "13aec0d8c458a782f60b50afe8fe62bc055a01cf",
+          "url": "https://github.com/GetFelix/felix/commit/eeb0ec363abb686be189338646ff961824466778"
+        },
+        "date": 1798042662061,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 341672.2,
+            "range": "7306.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 341672.20\nmean: 344449.56\nstdev: 7306.35\ncv: 2.12%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 341672.2,
+            "range": "7306.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 341672.20\nmean: 344449.56\nstdev: 7306.35\ncv: 2.12%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 78266.27,
+            "range": "5601.84",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 78266.27\nmean: 76620.20\nstdev: 5601.84\ncv: 7.31%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 782662.7,
+            "range": "56018.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 782662.70\nmean: 766202.01\nstdev: 56018.42\ncv: 7.31%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
