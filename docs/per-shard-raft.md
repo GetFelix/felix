@@ -1034,7 +1034,9 @@ tests check only the voters, not that the new epoch's learners catch up.
 > `a_group_whose_relaxed_followers_lose_power_re_forms_with_every_ack`,
 > `a_group_whose_only_other_copy_was_lost_re_forms_from_the_copy_left`.
 
-**A restore from a backup point is a re-form.** A whole-cluster restore
+**A restore from a backup point is a re-form.** Every control-plane member
+runs 0.8.0 for the whole restore, since a re-form writes its epoch's target
+only at metadata level 64. A whole-cluster restore
 rotates every broker's storage id, so every Raft copy comes back with a new
 copy id and no vote, and the shard does not form again (#2620). The restore
 runs as a re-form from the backup point rather than as a separate
@@ -1075,7 +1077,9 @@ mechanism:
 - `felix-broker restore-point` rotates the storage id and cuts each
   restored leader copy back to the point. The point is an offset, so the
   cut ends at the last entry that starts at it, keeping blanks that take no
-  offset there, and a point inside an entry is refused. The checks made
+  offset there, and a point inside an entry is refused. A trim written after
+  the point and before the next record takes no offset either, so it is kept
+  and applies (#4112). The checks made
   before the copy is opened compare offsets: a snapshot or purged id that
   ends past the point refuses it. The ones that need an index run on the
   opened log. The copy's saved commit is set to the cut index (one past the
@@ -1089,8 +1093,8 @@ mechanism:
   leader copy as the only copy holding the base and every other broker as
   empty, so the plan re-forms from the restored copy. It is marked: the
   votes of the rotated copies are unknown, so applying it needs
-  `--accept-loss`, and what it loses is exactly what was acknowledged after
-  the point. A shard the point does not name, names at another incarnation,
+  `--accept-loss`, and what it loses is what was acknowledged after the
+  point, plus whatever such a trim removed. A shard the point does not name, names at another incarnation,
   or whose base does not end at the point's offset is blocked with the
   reason: below the point the base would drop acknowledged records, above
   it keep ones the point left out. The base is chosen by index and the

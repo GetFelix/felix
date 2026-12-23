@@ -72,6 +72,10 @@ the leader's log. See
   committed offset is its leader's acknowledged tail, which a failover could
   have lost; the point captures what the leader held, not what would have
   survived.
+- **A trim just after the point can apply too.** If retention trimmed a shard
+  just after its offset was read, the restore can apply that trim. Records that
+  could be read at the point are then missing
+  ([#4112](https://github.com/GetFelix/felix/issues/4112)).
 - **A copy taken too late is refused.** A shard's group snapshots its state
   and drops the log below the snapshot. A copy taken after a snapshot past the
   point cannot be cut back to the point, and the restore refuses it. Caches
@@ -302,7 +306,8 @@ A Raft shard has no leader to copy back into. The restore cuts the leader's
 copy at the point, wipes every other copy, and re-forms each group from the
 cut copy, with `felixctl raft reform` and the point. Anything acknowledged
 after the point is gone, and its offsets are not given out again (see the
-offset gap above). Run these in order.
+offset gap above). Every control-plane member must run 0.8.0 for the whole
+restore. Do not roll one back while it is under way. Run these in order.
 
 1. **Stop every broker, and restore the control plane's metadata** from the
    backup taken at or after the point. Skip the metadata restore if the control
