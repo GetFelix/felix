@@ -27,7 +27,7 @@ use felix_keys::{HybridPrivateKey, KeyId};
 
 use super::super::census::{FRAME_COPY_SUFFIX, SKIPPED_DIRS};
 use super::super::keyring::{KEYRING_FILE, Keyring, KeyringError};
-use super::{KeyringSource, Wait, WrapKey, scope};
+use super::{KeyringSource, WrapKey, scope};
 use crate::disk_log::layout::{KEPT_DIR, kept_of};
 
 /// What [`KeyringSource::rewrap_at_rest`] did.
@@ -75,9 +75,6 @@ enum Standing {
         tenant: String,
         current: Arc<HybridPrivateKey>,
     },
-    /// On an older version, waiting for the node's copy to hold the current
-    /// one ([`Wait::Copy`]).
-    Held,
     /// On a version this node cannot rewrap from or to.
     Stuck,
 }
@@ -88,10 +85,7 @@ impl KeyringSource {
     /// both held. A count of keyrings on such versions is what a pass at
     /// rest can bring down.
     pub fn rewrappable(&self, version: KeyId) -> bool {
-        matches!(
-            self.standing(version),
-            Standing::Older { .. } | Standing::Held
-        )
+        matches!(self.standing(version), Standing::Older { .. })
     }
 
     fn standing(&self, version: KeyId) -> Standing {
@@ -108,7 +102,6 @@ impl KeyringSource {
                 },
                 None => Standing::Stuck,
             },
-            WrapKey::NotYet(Wait::Copy) => Standing::Held,
             // Unknown, plaintext or unanswered: never rewritten, least of
             // all in the clear.
             WrapKey::NotYet(_) | WrapKey::Never => Standing::Stuck,
@@ -152,7 +145,7 @@ impl KeyringSource {
             if let Some(version) = version_in(&dir) {
                 match self.standing(version) {
                     Standing::Current => {}
-                    Standing::Older { .. } | Standing::Held => done.skip(Some(version)),
+                    Standing::Older { .. } => done.skip(Some(version)),
                     Standing::Stuck => done.skip(None),
                 }
             }
@@ -169,13 +162,6 @@ impl KeyringSource {
                 }
                 Ok(Rewrap::Current | Rewrap::Open) => {}
                 Ok(Rewrap::Skipped { unreachable }) => done.skip(unreachable),
-                // The current key changed under the pass and the copy lacks
-                // the new one. Every keyring waits, so the rest is left to
-                // the pass that follows the write.
-                Ok(Rewrap::Held) => {
-                    done.whole = false;
-                    break;
-                }
                 Err(err) => {
                     tracing::warn!(dir = %dir.display(), error = %err, "could not rewrap a keyring at rest to its tenant's current key");
                     done.failed += 1;
@@ -200,7 +186,6 @@ impl KeyringSource {
         let version = keyring.tenant_key();
         match self.standing(version) {
             Standing::Current => return Ok(Rewrap::Current),
-            Standing::Held => return Ok(Rewrap::Held),
             Standing::Stuck => return Ok(Rewrap::Skipped { unreachable: None }),
             Standing::Older { .. } => {}
         }
@@ -224,7 +209,6 @@ impl KeyringSource {
         };
         let (older, tenant, current) = match self.standing(keyring.tenant_key()) {
             Standing::Current => return Ok(Rewrap::Current),
-            Standing::Held => return Ok(Rewrap::Held),
             Standing::Stuck => return Ok(Rewrap::Skipped { unreachable: None }),
             Standing::Older {
                 older,
@@ -248,11 +232,7 @@ enum Rewrap {
     Done,
     Current,
     Open,
-    /// Waits for the node's copy ([`Wait::Copy`]).
-    Held,
-    Skipped {
-        unreachable: Option<KeyId>,
-    },
+    Skipped { unreachable: Option<KeyId> },
 }
 
 /// The version the keyring in `dir` is wrapped to, if it reads.

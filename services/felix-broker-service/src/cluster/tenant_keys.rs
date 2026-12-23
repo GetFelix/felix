@@ -38,8 +38,8 @@
 //!
 //! The same goes for a key version a listed tenant's entry leaves out.
 //! [`answers`] takes each answer: it merges it with the copy, opens the
-//! keys, writes the copy and only then lets keyrings move to a new current
-//! key. This file fetches, holds the opened keys and answers for them.
+//! keys, writes the copy and only then makes a new current key the one
+//! keyrings are made under. This file fetches, holds the opened keys and answers for them.
 //!
 //! A version leaves memory and the copy only once the control plane names
 //! it retired and a complete census of this process, started after that
@@ -143,13 +143,6 @@ const RETIRED_STILL_HELD: &str = "felix_tenant_keys_retired_still_held";
 /// Retired versions dropped from memory and from the copy.
 const RETIRED_DROPPED_TOTAL: &str = "felix_tenant_keys_retired_dropped_total";
 
-/// 1 while rewraps wait for the copy in the data directory to hold a new
-/// current key.
-const REWRAPS_HELD: &str = "felix_tenant_keys_rewraps_held";
-
-/// How long rewraps may wait on the copy before the broker warns.
-const REWRAPS_HELD_WARN_AFTER: Duration = Duration::from_secs(60);
-
 /// The gap between two rewraps at rest: each syncs a file, so a pass over
 /// thousands of closed shards runs at 64 a second.
 const REWRAP_AT_REST_PACE: Duration = Duration::from_micros(1_000_000 / 64);
@@ -219,6 +212,20 @@ pub(crate) struct CensusReport {
 struct Held {
     current: Option<KeyId>,
     keys: HashMap<KeyId, Arc<HybridPrivateKey>>,
+}
+
+/// What [`TenantKeyStore::open_keys`] opened, for
+/// [`TenantKeyStore::use_keys`].
+#[derive(Default)]
+struct Opened {
+    /// Every tenant of the answer, with those kept from the copy.
+    tenants: Vec<String>,
+    /// Those the control plane listed.
+    listed: Vec<String>,
+    /// The current key of each tenant whose keys opened.
+    current: HashMap<String, KeyId>,
+    /// Listed tenants with a key that did not open.
+    failed: HashSet<String>,
 }
 
 impl Held {
@@ -408,13 +415,8 @@ pub(crate) struct TenantKeyStore {
     rewrap_wanted: Notify,
     /// Which answers applied, for a census's `keys_seq` and `behind`.
     applied: Mutex<Applied>,
-    /// A tenant's current key changed since the last rewrap pass, and the
-    /// copy in the data directory holds the new one.
+    /// A tenant's current key changed since the last rewrap pass.
     current_changed: AtomicBool,
-    /// A tenant's current key changed and the copy holding it is not yet
-    /// written. No rewrap runs meanwhile: a keyring moved to a key the copy
-    /// lacks would not open after a restart with the control plane down.
-    unwritten: AtomicBool,
     /// Keyrings on each rewrappable version that the last whole pass at
     /// rest could not reach, `None` before one. A census counting the same
     /// for every version asks for no walk.
@@ -466,7 +468,6 @@ impl TenantKeyStore {
             rewrap_wanted: Notify::new(),
             applied: Mutex::new(Applied::default()),
             current_changed: AtomicBool::new(false),
-            unwritten: AtomicBool::new(false),
             unreachable_at_rest: Mutex::new(None),
             at_rest_wanted: AtomicBool::new(false),
             census_wanted: Notify::new(),
@@ -527,29 +528,6 @@ impl TenantKeyStore {
         if done.whole {
             metrics::gauge!(REWRAP_AT_REST_SKIPPED).set(done.skipped as f64);
         }
-    }
-
-    /// `copy` was written to the data directory. Once it holds every
-    /// tenant's current key as held here, as any of its versions, a current
-    /// key change may be rewrapped to; a copy written from an older merge
-    /// does not count. Which version the copy names current does not
-    /// matter: one whose newest key did not open here still holds the one
-    /// that did.
-    pub(crate) fn written(&self, copy: &Snapshot) {
-        // Kept until the hold is lifted, so no key changes in between.
-        let held = self.held.read();
-        let holds_current = held.iter().all(|(tenant, held)| {
-            held.current.is_none_or(|current| {
-                let kid = current.to_string();
-                copy.tenants
-                    .get(tenant)
-                    .is_some_and(|entry| entry.keys.iter().any(|key| key.kid == kid))
-            })
-        });
-        if holds_current && self.unwritten.swap(false, Ordering::AcqRel) {
-            self.current_changed.store(true, Ordering::Release);
-        }
-        self.rewrap_wanted.notify_one();
     }
 
     /// Make new keyrings only while `may` answers true. Set once; a later
@@ -630,7 +608,7 @@ impl TenantKeyStore {
     /// answer: its tenants open their keyrings but get no new or rewrapped
     /// one. An offline tool takes its copy this way.
     pub(crate) fn apply_copy(&self, snapshot: &Snapshot) -> Result<(), Vec<anyhow::Error>> {
-        self.apply_answer(snapshot, &Kept::default(), None, false)
+        self.apply_answer(snapshot, &Kept::default(), false)
     }
 
     /// Take `snapshot` as what the control plane says now.
@@ -648,32 +626,52 @@ impl TenantKeyStore {
     /// tenant opens without it.
     #[cfg(test)]
     fn apply_dropped(&self, snapshot: &Snapshot, kept: &Kept) -> Result<(), Vec<anyhow::Error>> {
-        self.apply_answer(snapshot, kept, None, true)
+        self.apply_answer(snapshot, kept, true)
     }
 
-    /// [`Self::apply_dropped`] for an answer of `GET /v1/encryption-keys`
-    /// that carried `seq`: each tenant it lists that opened is recorded as
-    /// applied at `seq`, and each that did not as behind. `answered` is
-    /// false for the copy read at start, whose tenants then get no new or
-    /// rewrapped keyring until an answer applies for them.
+    /// Open the keys of `snapshot` and use them at once. Only for keys the
+    /// copy in the data directory holds already.
     fn apply_answer(
         &self,
         snapshot: &Snapshot,
         kept: &Kept,
-        seq: Option<u64>,
         answered: bool,
     ) -> Result<(), Vec<anyhow::Error>> {
+        let (opened, errors) = self.open_keys(snapshot, kept);
+        self.use_keys(opened, None, answered);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Open the keys of `snapshot` and hold them, without a change to which
+    /// is current: a keyring on one opens, and none is made or moved to one.
+    /// A tenant `snapshot` lists is not plaintext from here on, so until
+    /// [`Self::use_keys`] a shard of one that had no key is refused.
+    fn open_keys(&self, snapshot: &Snapshot, kept: &Kept) -> (Opened, Vec<anyhow::Error>) {
         let mut errors = Vec::new();
-        let mut failed = HashSet::new();
-        let mut opened = HashMap::new();
+        let mut opened = Opened {
+            tenants: snapshot.tenants.keys().cloned().collect(),
+            listed: snapshot
+                .tenants
+                .keys()
+                .filter(|tenant| !kept.tenants.contains(*tenant))
+                .cloned()
+                .collect(),
+            ..Opened::default()
+        };
+        let mut keys = Vec::new();
         {
             let held = self.held.read();
             for (tenant, sealed) in &snapshot.tenants {
                 let (sealed, preopened) =
                     self.without_unopened_versions(tenant, sealed, kept, held.get(tenant));
                 match self.open_tenant(tenant, &sealed, held.get(tenant), preopened) {
-                    Ok(next) => {
-                        opened.insert(tenant.clone(), next);
+                    Ok((current, next)) => {
+                        opened.current.insert(tenant.clone(), current);
+                        keys.push((tenant.clone(), next));
                     }
                     Err(err) if kept.tenants.contains(tenant) => {
                         if self.first_unopened(tenant) {
@@ -690,7 +688,7 @@ impl TenantKeyStore {
                         }
                     }
                     Err(err) => {
-                        failed.insert(tenant.clone());
+                        opened.failed.insert(tenant.clone());
                         errors.push(err);
                     }
                 }
@@ -698,61 +696,62 @@ impl TenantKeyStore {
         }
         let mut held = self.held.write();
         let mut plaintext = self.plaintext.write();
-        let mut unresolved = self.unresolved.lock();
         // Listed means the control plane says it has a key, whether or not
         // that key opened here.
         let mut listed = self.listed.write();
-        for tenant in snapshot.tenants.keys() {
+        for tenant in &opened.tenants {
             plaintext.remove(tenant);
-            unresolved.remove(tenant);
             listed.insert(tenant.clone());
         }
-        drop(listed);
+        for (tenant, keys) in keys {
+            held.entry(tenant).or_default().keys = keys;
+        }
+        (opened, errors)
+    }
+
+    /// Make each current key of `opened` the one keyrings are made under and
+    /// moved to. The caller has written them to the copy: a keyring on a key
+    /// the copy lacks may never open again after a restart. `answered` is
+    /// false for the copy read at start, whose tenants get no new or
+    /// rewrapped keyring until an answer counts for them. With `seq`, of a
+    /// whole answer, each tenant it lists that opened is recorded as applied
+    /// at `seq`, and each that did not as behind.
+    fn use_keys(&self, opened: Opened, seq: Option<u64>, answered: bool) {
+        let mut held = self.held.write();
+        {
+            let mut unresolved = self.unresolved.lock();
+            for tenant in &opened.tenants {
+                unresolved.remove(tenant);
+            }
+        }
         // A listed tenant whose key did not open stays unknown, so it is
         // still refused; only a tenant that opened is resolved.
-        self.status.resolved(
-            opened
-                .keys()
-                .filter(|tenant| snapshot.tenants.contains_key(*tenant)),
-        );
-        let newly_answered: Vec<String> = if answered {
-            opened
-                .keys()
-                .filter(|tenant| !kept.tenants.contains(*tenant))
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        for (tenant, next) in opened {
-            if held
-                .get(&tenant)
-                .is_none_or(|before| before.current != next.current)
-            {
-                self.unwritten.store(true, Ordering::Release);
-            }
-            held.insert(tenant, next);
+        self.status.resolved(opened.current.keys());
+        let mut changed = false;
+        for (tenant, current) in &opened.current {
+            let held = held.entry(tenant.clone()).or_default();
+            changed |= held.current != Some(*current);
+            held.current = Some(*current);
         }
-        // After the keys it names are held: a tenant read as answered reads
-        // the answer's current key.
-        self.answered.write().extend(newly_answered);
+        if answered {
+            // Under the same lock as the keys: a tenant read as answered
+            // reads the answer's current key.
+            let applied = opened
+                .listed
+                .iter()
+                .filter(|tenant| opened.current.contains_key(*tenant));
+            self.answered.write().extend(applied.cloned());
+        }
         drop(held);
-        drop(plaintext);
-        drop(unresolved);
-        // After the keys are held: a census that reads this `seq` makes no
+        // After the current keys: a census that reads this `seq` makes no
         // keyring under a version the answer superseded.
         if let Some(seq) = seq {
-            let listed = snapshot
-                .tenants
-                .keys()
-                .filter(|tenant| !kept.tenants.contains(*tenant));
-            self.answered(seq, listed, &failed);
+            self.answered(seq, &opened.listed, &opened.failed);
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
+        if changed {
+            self.current_changed.store(true, Ordering::Release);
         }
+        self.rewrap_wanted.notify_one();
     }
 
     /// Record an answer at `seq` that listed `listed`, of which `failed` did
@@ -1088,15 +1087,15 @@ impl TenantKeyStore {
         moved
     }
 
-    /// `tenant`'s keys after `sealed`: what `before` held, plus every key not
-    /// held yet, opened. `preopened` are keys of `sealed` already opened.
+    /// `tenant`'s current key and all its keys after `sealed`: what `before`
+    /// held, plus every key not held yet, opened. `preopened` are keys of `sealed` already opened.
     fn open_tenant(
         &self,
         tenant: &str,
         sealed: &Tenant,
         before: Option<&Held>,
         preopened: HashMap<KeyId, Arc<HybridPrivateKey>>,
-    ) -> Result<Held> {
+    ) -> Result<(KeyId, HashMap<KeyId, Arc<HybridPrivateKey>>)> {
         let context = SealedTenantKey::context(&self.cluster, tenant);
         let mut keys = before.map(|held| held.keys.clone()).unwrap_or_default();
         keys.extend(preopened);
@@ -1127,12 +1126,13 @@ impl TenantKeyStore {
                 current = Some(id);
             }
         }
-        anyhow::ensure!(
-            current.is_some(),
-            "tenant {tenant}: the current key {} is not among its keys",
-            sealed.current
-        );
-        Ok(Held { current, keys })
+        let current = current.with_context(|| {
+            format!(
+                "tenant {tenant}: the current key {} is not among its keys",
+                sealed.current
+            )
+        })?;
+        Ok((current, keys))
     }
 }
 
@@ -1172,11 +1172,9 @@ impl TenantKeys for TenantKeyStore {
         if self.current(tenant).is_some() {
             return TenantStatus::Encrypts;
         }
-        // Held without a usable current key: not plaintext.
-        if self.held.read().contains_key(tenant) {
-            return TenantStatus::Unknown;
-        }
-        if self.plaintext.read().contains(tenant) {
+        // Held without a current key, its first one waiting for the copy to
+        // be written: not plaintext.
+        if !self.held.read().contains_key(tenant) && self.plaintext.read().contains(tenant) {
             return TenantStatus::Plaintext;
         }
         self.refused(tenant);
@@ -1195,19 +1193,14 @@ impl TenantKeys for TenantKeyStore {
             // changes them all under the write lock.
             let held = self.held.read();
             match held.get(tenant).map(Held::current_key) {
-                // Held without a usable current key: not plaintext.
-                Some(None) => return WrapKey::NotYet(Wait::Status),
+                // Its first key waits for the copy to be written: not
+                // plaintext.
+                Some(None) => Wait::Status,
                 Some(Some(current)) => {
                     if from == Some(current.public_key().id()) {
                         return WrapKey::Already;
                     }
                     if self.answered.read().contains(tenant) {
-                        // A new keyring does not wait for the copy. One made
-                        // before the write lands does not open after a
-                        // restart with the control plane down (#4067).
-                        if from.is_some() && self.unwritten.load(Ordering::Acquire) {
-                            return WrapKey::NotYet(Wait::Copy);
-                        }
                         return WrapKey::This(Arc::clone(current));
                     }
                     Wait::Answer
@@ -1397,29 +1390,11 @@ pub(crate) async fn follow(
 /// kept copies. Not every pass walks: that reads every keyring on disk, and
 /// a pass runs after every refresh.
 async fn rewraps(store: Arc<TenantKeyStore>, roots: Vec<PathBuf>, shutdown: CancellationToken) {
-    let mut held_since: Option<(Instant, bool)> = None;
     loop {
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = store.rewrap_wanted.notified() => {}
         }
-        // Asked again once the copy is written.
-        if store.unwritten.load(Ordering::Acquire) {
-            metrics::gauge!(REWRAPS_HELD).set(1.0);
-            let (since, warned) = held_since.get_or_insert((Instant::now(), false));
-            if !*warned && since.elapsed() >= REWRAPS_HELD_WARN_AFTER {
-                *warned = true;
-                tracing::warn!(
-                    "keyring rewraps are held: the tenant keys copy in the data directory \
-                     does not yet hold a new current key, so no keyring moves to it"
-                );
-            }
-            continue;
-        }
-        if held_since.take().is_some_and(|(_, warned)| warned) {
-            tracing::info!("keyring rewraps resume: the tenant keys copy holds the current keys");
-        }
-        metrics::gauge!(REWRAPS_HELD).set(0.0);
         let changed = store.current_changed.swap(false, Ordering::AcqRel);
         let at_rest = store.at_rest_wanted.swap(false, Ordering::AcqRel) || changed;
         let pass = Arc::clone(&store);

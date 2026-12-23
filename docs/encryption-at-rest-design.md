@@ -300,7 +300,9 @@ started after that, finds nothing under it (the salvage rule in
 [`tenant-key-retirement-design.md`](tenant-key-retirement-design.md)). If the
 copy cannot be written, the broker writes it again with the next answer, and
 includes every version the failed write would have added, even one that answer
-no longer lists. A tenant whose keys do not open
+no longer lists. Until it is written, no new key is used for a keyring, so a
+restart from the copy opens every shard; a tenant whose first key is waiting
+has its new shards refused, never opened in the clear. A tenant whose keys do not open
 keeps what it had and is logged. A shard opens only when its tenant's status is
 known: a tenant with a held key is sealed, one the control plane says has no key
 is plaintext, and one the broker has not heard of is refused as unavailable

@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tempfile::tempdir;
@@ -298,32 +297,6 @@ fn a_tenant_key_rotation_rewraps_open_keyrings_and_keeps_their_data_keys() {
     drop(reopened);
     let again = source.open(dir.path(), "t1").unwrap().unwrap();
     assert_eq!(again.current().key_ids().count(), 2);
-}
-
-/// While the node's copy lacks the new current key no keyring moves to it,
-/// by a pass or as its shard opens, and each still counts as on an older
-/// key. A new keyring does not wait.
-#[test]
-fn keyrings_wait_for_the_copy_and_count_as_older_meanwhile() {
-    let held = Arc::new(TestKeys::default());
-    let old = held.rotate("t1");
-    let root = tempdir().unwrap();
-    let source = source(&held);
-    let keys = source.open(&root.path().join("a"), "t1").unwrap().unwrap();
-    drop(source.open(&root.path().join("b"), "t1").unwrap().unwrap());
-
-    held.copy_behind.store(true, Ordering::SeqCst);
-    let new = held.rotate("t1");
-    assert_eq!(source.rewrap_open_shards(), Rewrapped::default());
-    let opened = source.open(&root.path().join("b"), "t1").unwrap().unwrap();
-    assert_eq!(opened.wrapped_to(), Some(old));
-    assert_eq!(source.wrapped_to_older_keys().values().sum::<usize>(), 2);
-    let made = source.open(&root.path().join("c"), "t1").unwrap().unwrap();
-    assert_eq!(made.wrapped_to(), Some(new));
-
-    held.copy_behind.store(false, Ordering::SeqCst);
-    assert_eq!(source.rewrap_open_shards().rewrapped, 2);
-    assert_eq!(keys.wrapped_to(), Some(new));
 }
 
 #[test]
