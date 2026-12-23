@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798020615442,
+  "lastUpdate": 1798032266279,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89440,6 +89440,58 @@ window.BENCHMARK_DATA = {
             "range": "22454.09",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1245892.31\nmean: 1245051.75\nstdev: 22454.09\ncv: 1.80%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "005aa9b660f6a9a0e7c8e506a91be5770b63db94",
+          "message": "Port the 0.8 fixes of 12/22 and 12/23 to main (#4098)\n\nPorts to main of the fixes that went into release/0.8 on 12/22 and 12/23. #4091 needs no port, because its code came from main.\n\n- #4083: the default log level no longer logs every Raft heartbeat (#4082).\n- #4068: queued in-memory publishes are written together (#4066).\n- #4084: Kafka says \"not leader\" while a shard closes, and \"too large\" past the Raft limits (#4076). On main the size limits are mapped from `WriteFailure`.\n- #4086: restore-point refuses a backup that is not a Raft copy (#4085), and still takes encrypted copies.\n- #4090: a Raft shard whose group has closed refuses reads (#4088).\n- #4080: the default client spreads its publishes over all of a broker's listeners (#4078).\n\nSpec-Unaffected: the same changes as on release/0.8; none alters a vote, lease, commit or membership step that the models cover",
+          "timestamp": "2026-12-23T12:11:07Z",
+          "tree_id": "d03ebb353e4143d4f5e52c246fbadd8f017beefc",
+          "url": "https://github.com/GetFelix/felix/commit/005aa9b660f6a9a0e7c8e506a91be5770b63db94"
+        },
+        "date": 1798032265497,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 358537.53,
+            "range": "10603.01",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 358537.53\nmean: 356741.77\nstdev: 10603.01\ncv: 2.97%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 358537.53,
+            "range": "10603.01",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 358537.53\nmean: 356741.77\nstdev: 10603.01\ncv: 2.97%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83199.3,
+            "range": "671.44",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83199.30\nmean: 83135.64\nstdev: 671.44\ncv: 0.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 831993.02,
+            "range": "6714.44",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 831993.02\nmean: 831356.43\nstdev: 6714.44\ncv: 0.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
