@@ -133,6 +133,7 @@ tempfile = { workspace = true }
 # The Kafka tests run kcat in a container.
 tokio = { workspace = true, features = ["process", "test-util"] }
 serial_test = { workspace = true }
+socket2 = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 # The tests use the demo signing key; see the `demo` feature. The broker a

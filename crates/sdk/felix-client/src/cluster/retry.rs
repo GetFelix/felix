@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use felix_wire::{ErrorCode, RetryClass};
 
-use crate::{AckLost, BrokerError};
+use crate::client::Connection;
+use crate::{AckLost, BrokerError, PublishRefused};
 
 /// How long `not_found` stays worth retrying, counted from the first one an
 /// operation got.
@@ -475,6 +476,16 @@ pub(crate) fn wants_reconnect(error: &anyhow::Error) -> bool {
         Some(broker) => broker.code == ErrorCode::Draining,
         None => true,
     }
+}
+
+/// Whether a publish failed because one of the broker's listeners lost its
+/// connection, which `client` replaces by itself. Replacing the client instead
+/// would leave publishes in flight on the old one, to be overtaken by later
+/// ones.
+pub(crate) async fn lost_only_a_listener(client: &Connection, error: &anyhow::Error) -> bool {
+    !error.is::<BrokerError>()
+        && !error.is::<PublishRefused>()
+        && client.lost_only_a_listener().await
 }
 
 /// Whether an uncoded error is worth another attempt.

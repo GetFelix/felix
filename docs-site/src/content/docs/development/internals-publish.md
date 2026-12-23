@@ -54,10 +54,14 @@ pub async fn publish(
    order, so a stalled shard's window slots, held until it answers, would
    starve the others on its stream, and one stream's shards on separate streams spread
    over the client's connections and listeners. Past `publish_shard_streams`
-   (16) shards, `select_worker()` picks one of the pool's
-   `PublishWorker`s, either round-robin or by hashing `(tenant_id, namespace,
-   stream)` (`PublishSharding::HashStream`, the mode that keeps a stream's
-   messages on one QUIC stream, preserving order). The hash result is cached
+   (4) shards, a broker with several listeners gets the rest of a stream's
+   shards spread over one pooled `PublishWorker` per listener. `PoolLanes`
+   (`publish/lanes.rs`) gives each shard its writer in the order the shards are
+   first published to, and never changes it. With one listener,
+   `select_worker()` picks one of the pool's `PublishWorker`s for the whole
+   stream by hashing `(tenant_id, namespace, stream)`
+   (`PublishSharding::HashStream`, which preserves each shard's order), or the
+   next one round-robin. The hash result is cached
    per-connection in `stream_cache: Mutex<StreamShardCache>` so repeat
    publishes to the same stream skip re-hashing.
 
