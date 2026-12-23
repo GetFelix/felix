@@ -61,9 +61,11 @@ export FELIX_QUIC_LISTENERS=4          # binds 5000, 5001, 5002, 5003
   throughput ceiling, measured at ~88% of one core while the rest of the
   machine idled. Separate ports are separate sockets, which are separate
   drivers.
-- The broker advertises the port set during authentication, and a client
-  spreads its connection pools across it. A client that predates this ignores
-  the advertisement and keeps using the single address it dialled.
+- The broker advertises the port set during authentication, and clients spread
+  over it. A `Client` connects to the other listeners as its publishes need
+  them; one that only subscribes stays on the port it dialled. A `Connection`
+  spreads its pools. A client that predates this keeps using the single address
+  it dialled.
 - **Why the default stops at half the cores**: on an 8-vCPU Azure broker,
   4 listeners measured 4099 MB/s and 8 measured 3437 MB/s. Past half the
   cores, listeners contend with the broker's own threads.
@@ -1089,7 +1091,7 @@ export FELIX_CACHE_WATCH_MAX_BYTES_TOTAL="268435456"
 
 ### `FELIX_CLUSTER_CONN_POOL`
 
-**Description**: The most QUIC connections a `Client` opens to one broker. It starts with one, shared by every kind of traffic and every role the broker plays, and opens more only when those are saturated.
+**Description**: The most QUIC connections a `Client` opens to one broker. It starts with one, shared by every kind of traffic and every role the broker plays, and opens one more for each further listener its publishes use, and others only when those are saturated.
 
 **Type**: Positive integer (count)
 
@@ -1447,7 +1449,7 @@ back to "unlimited".
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `FELIX_MAX_CONNECTIONS_PER_IP` | `512` | Client QUIC connections one source IP may hold across all of this broker's QUIC listeners. The next one is refused before its handshake (the client sees a QUIC connection refusal) and counted in `felix_quic_connections_refused_total{reason="per_ip_limit"}`. Applies alongside the broker-wide `FELIX_MAX_CLIENT_CONNECTIONS`. IPv4-mapped IPv6 addresses count as the IPv4 address. `0` is unlimited. A `Client` uses one connection per broker; a `Connection` uses 4 at connect, one per subscription up to 8, and 8 more once it uses the cache, so the default admits about 100 subscribing `Connection`s from one host. |
+| `FELIX_MAX_CONNECTIONS_PER_IP` | `512` | Client QUIC connections one source IP may hold across all of this broker's QUIC listeners. The next one is refused before its handshake (the client sees a QUIC connection refusal) and counted in `felix_quic_connections_refused_total{reason="per_ip_limit"}`. Applies alongside the broker-wide `FELIX_MAX_CLIENT_CONNECTIONS`. IPv4-mapped IPv6 addresses count as the IPv4 address. `0` is unlimited. A `Client` uses one connection per broker, or up to one per listener if it publishes; a `Connection` uses 4 at connect, one per subscription up to 8, and 8 more once it uses the cache, so the default admits about 100 subscribing `Connection`s from one host. |
 | `FELIX_TENANT_PUBLISH_BYTES_PER_SEC` | `0` | Payload bytes per second every tenant may publish, unless `FELIX_TENANT_PUBLISH_QUOTAS` names it. `0` is unlimited. |
 | `FELIX_TENANT_PUBLISH_MSGS_PER_SEC` | `0` | Messages per second every tenant may publish, the same way. Either rate refuses on its own. |
 | `FELIX_TENANT_PUBLISH_QUOTAS` | unset | Per-tenant rates that replace the defaults: comma-separated `tenant:bytes_per_sec:msgs_per_sec`, `0` meaning unlimited, e.g. `acme:10485760:5000,beta:0:100`. A tenant named twice fails startup. |

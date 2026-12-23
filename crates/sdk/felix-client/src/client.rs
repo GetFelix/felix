@@ -63,6 +63,9 @@ pub struct Connection {
 
     // Publish worker pool: multiple streams, each with one writer.
     publish_workers: Arc<Vec<PublishWorker>>,
+    // The rest of that pool, opened as publishes need it, when the broker has
+    // several listeners to spread it over. `None` when it is all open.
+    publish_pool_streams: Option<Arc<ShardStreams>>,
     publish_sharding: PublishSharding,
     publish_admission: Arc<PublishAdmission>,
     // Shared by every publisher from this client, so a stream keeps one

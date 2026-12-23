@@ -41,7 +41,8 @@ pub(crate) const DEFAULT_PUB_SHARD_STREAMS: usize = 4;
 pub(crate) const DEFAULT_EVENT_CONN_POOL: usize = 8;
 pub(crate) const DEFAULT_CACHE_CONN_POOL: usize = 8;
 /// A cluster client's ceiling per broker. It starts at one connection; this
-/// only bounds how far saturation can grow it.
+/// only bounds how far saturation and the broker's listeners can grow it.
+/// Twice the most listeners a broker binds by default.
 pub(crate) const DEFAULT_CLUSTER_CONN_POOL: usize = 8;
 /// Matches the transport's default stream limit, so by default the broker's
 /// stream credit is what triggers a second connection.

@@ -58,7 +58,8 @@ impl PublishSharding {
     }
 }
 
-/// The writer a publish goes to: one from the pool, or its shard's own.
+/// The writer a publish goes to: one from the pool, or one opened on demand,
+/// which is usually its shard's own.
 pub(super) enum Selected<'a> {
     Pooled(&'a PublishWorker),
     Shard(Arc<PublishWorker>),
@@ -160,7 +161,7 @@ impl Publisher {
         // one writer, so there is nothing for a stale width to split. With
         // them, the pool carries the shards past the cap beside the shards
         // that have streams, and is checked like they are.
-        let worker = self.select_worker(tenant_id, namespace, stream)?;
+        let worker = self.select_worker(tenant_id, namespace, stream).await?;
         let declaration = declaration.filter(|_| {
             self.inner
                 .shard_streams
@@ -168,7 +169,7 @@ impl Publisher {
                 .is_some_and(|streams| streams.enabled())
         });
         Ok(Routed {
-            worker: Selected::Pooled(worker),
+            worker,
             declaration,
         })
     }
@@ -193,7 +194,7 @@ impl Publisher {
             });
         }
         Ok(Routed {
-            worker: Selected::Pooled(self.select_worker(tenant_id, namespace, stream)?),
+            worker: self.select_worker(tenant_id, namespace, stream).await?,
             declaration: None,
         })
     }
@@ -249,18 +250,45 @@ impl Publisher {
         }
     }
 
-    pub(super) fn select_worker(
+    /// The pooled writer for a publish to `stream`.
+    ///
+    /// In a pool that opens on demand, a slot whose writer has exited gets a
+    /// new one. The old writer failed everything it held, so nothing on the
+    /// slot is reordered.
+    pub(super) async fn select_worker(
         &self,
         tenant_id: &str,
         namespace: &str,
         stream: &str,
-    ) -> Result<&PublishWorker> {
+    ) -> Result<Selected<'_>> {
         let workers = &self.inner.workers;
-        if workers.is_empty() {
+        let on_demand = self.inner.pool_streams.as_ref();
+        let count = on_demand.map_or(workers.len(), |streams| streams.cap());
+        if count == 0 {
             return Err(anyhow::anyhow!("publish pool is empty"));
         }
-        let worker_count = workers.len();
-        let index = match self.inner.sharding {
+        let index = self.pool_index(tenant_id, namespace, stream, count);
+        let Some(streams) = on_demand else {
+            return live_from(workers, index).map(Selected::Pooled);
+        };
+        if let Some(worker) = workers.get(index).filter(|worker| !worker.tx.is_closed()) {
+            return Ok(Selected::Pooled(worker));
+        }
+        streams
+            .pooled(index)
+            .await?
+            .map(Selected::Shard)
+            .ok_or_else(|| anyhow::anyhow!("this client's publish streams are finished"))
+    }
+
+    fn pool_index(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        worker_count: usize,
+    ) -> usize {
+        match self.inner.sharding {
             PublishSharding::RoundRobin => {
                 self.inner.rr.fetch_add(1, Ordering::Relaxed) % worker_count
             }
@@ -268,7 +296,7 @@ impl Publisher {
                 if let Ok(mut cache) = self.inner.stream_cache.try_lock() {
                     if let Some(index) = cache.get(StreamKeyRef::new(tenant_id, namespace, stream))
                     {
-                        return live_from(workers, index);
+                        return index;
                     }
                     let index = hash_stream_index(
                         &self.inner.stream_hasher,
@@ -278,7 +306,7 @@ impl Publisher {
                         worker_count,
                     );
                     cache.insert(StreamKey::new(tenant_id, namespace, stream), index);
-                    return live_from(workers, index);
+                    return index;
                 }
                 hash_stream_index(
                     &self.inner.stream_hasher,
@@ -288,8 +316,7 @@ impl Publisher {
                     worker_count,
                 )
             }
-        };
-        live_from(workers, index)
+        }
     }
 }
 

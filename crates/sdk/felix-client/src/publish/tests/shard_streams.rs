@@ -143,9 +143,10 @@ async fn past_the_cap_shards_fall_back_to_the_pool() {
         panic!("a shard past the cap got a stream of its own");
     };
     // The pool slot is the one the stream hashes to, so it stays put.
-    let expected = f
+    let expected = &*f
         .publisher
         .select_worker("t", "ns", "orders")
+        .await
         .expect("pool") as *const PublishWorker;
     assert_eq!(pooled, expected);
     // Shards that already hold a stream keep it.

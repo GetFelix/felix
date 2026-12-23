@@ -100,6 +100,7 @@ impl Connection {
             event_node: Arc::clone(&self.event_node),
             worker_connections,
             publish_workers: Arc::new(vec![publish_worker]),
+            publish_pool_streams: None,
             publish_sharding: self.publish_sharding,
             publish_admission: Arc::new(PublishAdmission::new(settings.publish_inflight_bytes)),
             publish_stream_hasher: ahash::RandomState::new(),

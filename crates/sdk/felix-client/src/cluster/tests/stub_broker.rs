@@ -299,6 +299,12 @@ impl StubBroker {
         self.drop_connections();
     }
 
+    /// Name `ports` as this broker's listeners from now on. Several stubs
+    /// sharing a certificate stand in for one broker's listeners.
+    pub(super) fn name_listeners(&self, ports: Vec<u16>) {
+        *self.seen.listener_ports.lock().unwrap() = Some(ports);
+    }
+
     /// Close every client connection, as a broker that lost its network
     /// would, while still accepting new ones.
     pub(super) fn drop_connections(&self) {
@@ -361,6 +367,8 @@ struct Seen {
     named: Arc<Mutex<Vec<Named>>>,
     /// How many more event streams to reset before their hello is written.
     lost_hellos: Arc<AtomicUsize>,
+    /// The ports `AuthOk` names.
+    listener_ports: Arc<Mutex<Option<Vec<u16>>>>,
 }
 
 impl Default for Seen {
@@ -393,6 +401,7 @@ impl Default for Seen {
             offers: Arc::default(),
             named: Arc::default(),
             lost_hellos: Arc::default(),
+            listener_ports: Arc::default(),
         }
     }
 }
@@ -540,7 +549,7 @@ async fn serve_stream(
                     ),
                     server_features_hi: (features_hi != 0).then_some(features_hi),
                     server_flags_ext,
-                    listener_ports: None,
+                    listener_ports: seen.listener_ports.lock().unwrap().clone(),
                     publish_window: None,
                 };
                 write_message(&mut *send.lock().await, answer).await?;

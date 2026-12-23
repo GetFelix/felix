@@ -241,7 +241,10 @@ impl Client {
                     break;
                 }
                 tokio::time::sleep(delay).await;
-                if let Err(err) = self.reconnect(&client).await {
+                let keep = last
+                    .as_ref()
+                    .is_some_and(|err| lost_only_a_listener(&client, err));
+                if !keep && let Err(err) = self.reconnect(&client).await {
                     last = Some(err.context("no broker answered"));
                     continue;
                 }
@@ -480,6 +483,9 @@ impl Client {
                 Err(err)
             }
             Err(err) if !wants_reconnect(&err) => Err(err),
+            // Replacing the client would leave the other shards' publishes in
+            // flight on the old one, to be overtaken by later ones.
+            Err(err) if lost_only_a_listener(&client, &err) => Err(err),
             Err(err) => {
                 // Reconnect before returning, so the caller's next publish does
                 // not repeat this failure against the same dead broker.
@@ -492,6 +498,12 @@ impl Client {
             }
         }
     }
+}
+
+/// Whether a publish failed because one of the broker's listeners lost its
+/// connection, which `client` replaces by itself.
+fn lost_only_a_listener(client: &Connection, error: &anyhow::Error) -> bool {
+    error.downcast_ref::<crate::BrokerError>().is_none() && client.lost_only_a_listener()
 }
 
 /// Whether the broker refused a frame for its size, which closes the stream

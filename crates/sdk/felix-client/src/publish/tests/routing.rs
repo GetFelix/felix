@@ -85,15 +85,16 @@ fn stream_cache_eviction_preserves_recent_entries() {
     assert_eq!(cache.get(StreamKeyRef::new("t1", "ns", "c")), Some(2));
 }
 
-fn selected_index(publisher: &crate::publish::Publisher, stream: &str) -> usize {
+async fn selected_index(publisher: &crate::publish::Publisher, stream: &str) -> usize {
     let selected = publisher
         .select_worker("t", "ns", stream)
+        .await
         .expect("select worker");
     publisher
         .inner
         .workers
         .iter()
-        .position(|worker| std::ptr::eq(worker, selected))
+        .position(|worker| std::ptr::eq(worker, &*selected))
         .expect("selected worker is in the pool")
 }
 
@@ -102,9 +103,11 @@ fn selected_index(publisher: &crate::publish::Publisher, stream: &str) -> usize 
 /// listener, so a shared pick piles a whole load generator onto one port.
 #[tokio::test]
 async fn separate_clients_spread_one_stream_across_the_pool() {
-    let picks: std::collections::HashSet<usize> = (0..32)
-        .map(|_| selected_index(&make_publisher(PublishSharding::HashStream, 4), "orders"))
-        .collect();
+    let mut picks = std::collections::HashSet::new();
+    for _ in 0..32 {
+        let publisher = make_publisher(PublishSharding::HashStream, 4);
+        picks.insert(selected_index(&publisher, "orders").await);
+    }
     assert!(
         picks.len() > 1,
         "32 clients all hashed one stream to worker {picks:?}"
@@ -133,12 +136,12 @@ async fn kill_worker(publisher: &crate::publish::Publisher, index: usize) {
 #[tokio::test]
 async fn a_dead_worker_is_skipped_and_its_streams_stay_together() {
     let publisher = make_publisher(PublishSharding::HashStream, 4);
-    let first = selected_index(&publisher, "orders");
+    let first = selected_index(&publisher, "orders").await;
     kill_worker(&publisher, first).await;
 
-    let moved = selected_index(&publisher, "orders");
+    let moved = selected_index(&publisher, "orders").await;
     assert_ne!(moved, first, "a stream stayed on a dead writer");
-    assert_eq!(selected_index(&publisher, "orders"), moved);
+    assert_eq!(selected_index(&publisher, "orders").await, moved);
     publisher
         .publish("t", "ns", "orders", b"p".to_vec(), AckMode::None)
         .await
@@ -149,5 +152,5 @@ async fn a_dead_worker_is_skipped_and_its_streams_stay_together() {
             kill_worker(&publisher, index).await;
         }
     }
-    assert!(publisher.select_worker("t", "ns", "orders").is_err());
+    assert!(publisher.select_worker("t", "ns", "orders").await.is_err());
 }

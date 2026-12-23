@@ -69,7 +69,8 @@ pub struct ClientConfig {
     /// Most connections a [`crate::Client`] opens to one broker.
     ///
     /// It starts with one, shared by every kind of traffic and every role
-    /// that broker plays, and opens another only when the streams on the
+    /// that broker plays. It opens one for each further listener of the
+    /// broker as its publishes need them, and another when the streams on the
     /// existing ones are saturated. The `*_conn_pool` sizes above apply to a
     /// [`crate::Connection`] built with [`crate::Connection::connect`].
     pub cluster_conn_pool: usize,

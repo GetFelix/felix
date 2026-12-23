@@ -659,12 +659,11 @@ impl Publisher {
         &self,
         handles: &mut Vec<tokio::task::JoinHandle<Result<()>>>,
     ) -> Result<()> {
-        let own = self
-            .inner
-            .shard_streams
-            .as_ref()
-            .map(|streams| streams.close())
-            .unwrap_or_default();
+        let own: Vec<_> = [&self.inner.shard_streams, &self.inner.pool_streams]
+            .into_iter()
+            .flatten()
+            .flat_map(|streams| streams.close())
+            .collect();
         for worker in self
             .inner
             .workers
@@ -808,6 +807,9 @@ impl Publisher {
 
 pub(crate) struct PublisherInner {
     pub(crate) workers: Arc<Vec<PublishWorker>>,
+    /// The rest of the pool, when only its first streams, in `workers`, were
+    /// opened at connect. `None` when `workers` is the whole pool.
+    pub(crate) pool_streams: Option<Arc<ShardStreams>>,
     pub(crate) sharding: PublishSharding,
     pub(crate) rr: AtomicUsize,
     admission: Arc<PublishAdmission>,
@@ -855,6 +857,7 @@ impl PublisherInner {
             .fold(u16::MAX, |acc, flags| acc & flags);
         Self {
             workers,
+            pool_streams: None,
             sharding,
             rr: AtomicUsize::new(0),
             admission,

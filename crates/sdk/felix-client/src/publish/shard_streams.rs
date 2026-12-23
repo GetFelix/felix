@@ -10,9 +10,10 @@
 //! stream shared by several shards, one shard stuck on a quorum wait holds
 //! back answers the others have already committed, then stops the stream. So
 //! a publish whose shard is known gets a stream for that shard alone, opened
-//! on its first publish on the least-loaded of the pool's connections. That
+//! on its first publish on the least-loaded of the client's connections. That
 //! also spreads one busy stream's shards over the connections, and so over
-//! the broker's listeners. Past the cap, shards fall back to the hashed pool.
+//! the broker's listeners. A `Client`, which starts with one connection, opens
+//! one per listener as these streams need them. Past the cap, shards fall back to the hashed pool.
 //!
 //! A shard keeps its stream while the writer lives, so its publishes stay in
 //! order. A writer that fails has failed everything it held, so the shard's
@@ -108,6 +109,23 @@ impl ShardStreams {
             .get_or_try_init(|| async { (self.open)().await.map(Arc::new) })
             .await?;
         Ok(Some(Arc::clone(worker)))
+    }
+
+    /// The writer in slot `index` of a publish pool whose streams open on
+    /// first use. Such a pool is a `ShardStreams` of its own, with one slot
+    /// per stream of the pool. `None` after [`Self::close`].
+    pub(crate) async fn pooled(&self, index: usize) -> Result<Option<Arc<PublishWorker>>> {
+        self.worker("", "", "", index as u32).await
+    }
+
+    /// The most streams this opens.
+    pub(crate) fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Whether [`Self::close`] has ended publishing on these streams.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Whether shards get streams of their own at all.
