@@ -1,17 +1,20 @@
+use std::path::Path;
+
 use axum::extract::State;
 use axum::{Json, Router, routing::get};
 use felix_keys::LocalCustody;
 use tokio::net::TcpListener;
 
+use super::answers::FILE_NAME;
 use super::*;
 use crate::test_support::{spawn_axum_with_shutdown, wait_for_listen};
 
 mod retire;
 
-const CLUSTER: &str = "group-a";
+pub(super) const CLUSTER: &str = "group-a";
 
 /// A key for `tenant`, sealed as the control plane seals it.
-fn sealed(root: &LocalCustody, cluster: &str, tenant: &str) -> (Sealed, KeyId) {
+pub(super) fn sealed(root: &LocalCustody, cluster: &str, tenant: &str) -> (Sealed, KeyId) {
     let private = HybridPrivateKey::generate().unwrap();
     let key =
         SealedTenantKey::seal(&private, root, &SealedTenantKey::context(cluster, tenant)).unwrap();
@@ -25,7 +28,7 @@ fn sealed(root: &LocalCustody, cluster: &str, tenant: &str) -> (Sealed, KeyId) {
     )
 }
 
-fn tenant(keys: &[&Sealed], current: &Sealed) -> Tenant {
+pub(super) fn tenant(keys: &[&Sealed], current: &Sealed) -> Tenant {
     Tenant {
         current: current.kid.clone(),
         keys: keys.iter().map(|key| (*key).clone()).collect(),
@@ -33,7 +36,7 @@ fn tenant(keys: &[&Sealed], current: &Sealed) -> Tenant {
     }
 }
 
-fn snapshot(tenants: Vec<(&str, Tenant)>) -> Snapshot {
+pub(super) fn snapshot(tenants: Vec<(&str, Tenant)>) -> Snapshot {
     Snapshot {
         tenants: tenants
             .into_iter()
@@ -42,7 +45,7 @@ fn snapshot(tenants: Vec<(&str, Tenant)>) -> Snapshot {
     }
 }
 
-fn store(root: LocalCustody) -> Arc<TenantKeyStore> {
+pub(super) fn store(root: LocalCustody) -> Arc<TenantKeyStore> {
     let store = TenantKeyStore::new(Arc::new(root), CLUSTER);
     store.seal_when(|| true);
     Arc::new(store)
@@ -583,7 +586,7 @@ fn the_copy_round_trips_and_a_missing_one_is_none() {
 }
 
 /// The control plane's answer, with the fields the broker ignores.
-fn answer(snapshot: &Snapshot) -> serde_json::Value {
+pub(super) fn answer(snapshot: &Snapshot) -> serde_json::Value {
     let mut value = serde_json::to_value(snapshot).unwrap();
     for tenant in value["tenants"].as_object_mut().unwrap().values_mut() {
         for key in tenant["keys"].as_array_mut().unwrap() {
@@ -591,6 +594,27 @@ fn answer(snapshot: &Snapshot) -> serde_json::Value {
         }
     }
     value
+}
+
+/// `body` as the refresher reads it off the wire.
+pub(super) fn parsed(body: &serde_json::Value) -> Answer {
+    serde_json::from_value(body.clone()).unwrap()
+}
+
+/// What takes the answers for `store` and the copy in `dir`, before any.
+pub(super) fn answers(store: &Arc<TenantKeyStore>, dir: &Path) -> Answers {
+    Answers::open(Arc::clone(store), dir.to_owned()).unwrap()
+}
+
+/// [`answers`] after a start that the control plane answered with `body`.
+pub(super) async fn started(
+    store: &Arc<TenantKeyStore>,
+    dir: &Path,
+    body: serde_json::Value,
+) -> Answers {
+    let mut answers = answers(store, dir);
+    answers.start(parsed(&body)).await.unwrap();
+    answers
 }
 
 /// The control plane's address, and what stops it when dropped.
@@ -672,7 +696,8 @@ async fn a_start_whose_keys_do_not_open_is_refused() {
     let store = store(LocalCustody::generate().unwrap());
     let err = load(&store, &source(base_url, dir.path()))
         .await
-        .unwrap_err();
+        .err()
+        .unwrap();
     assert!(format!("{err:#}").contains("do not open"), "{err:#}");
 }
 
@@ -688,7 +713,7 @@ async fn a_refresh_takes_a_rotation_and_stops_on_shutdown() {
     )]))));
     let (base_url, _stop) = serve(Arc::clone(&body)).await;
     let store = Arc::new(store(root));
-    load(&store, &source(base_url.clone(), dir.path()))
+    let answers = load(&store, &source(base_url.clone(), dir.path()))
         .await
         .unwrap();
 
@@ -697,6 +722,7 @@ async fn a_refresh_takes_a_rotation_and_stops_on_shutdown() {
     let shutdown = CancellationToken::new();
     let follower = tokio::spawn(follow(
         Arc::clone(&store),
+        answers,
         source(base_url, dir.path()),
         Duration::from_millis(10),
         shutdown.clone(),
@@ -732,7 +758,7 @@ async fn a_rewrap_that_failed_is_retried_after_an_unchanged_refresh() {
     let (base_url, _stop) = serve(Arc::clone(&body)).await;
     let store = store(root);
     let status = store.status_handle();
-    load(&store, &source(base_url.clone(), dir.path()))
+    let answers = load(&store, &source(base_url.clone(), dir.path()))
         .await
         .unwrap();
     let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
@@ -748,6 +774,7 @@ async fn a_rewrap_that_failed_is_retried_after_an_unchanged_refresh() {
     let shutdown = CancellationToken::new();
     let follower = tokio::spawn(follow(
         Arc::clone(&store),
+        answers,
         source(base_url, dir.path()),
         Duration::from_millis(10),
         shutdown.clone(),
@@ -865,7 +892,7 @@ async fn a_refresh_that_drops_a_tenant_leaves_it_sealed_and_the_copy_unchanged()
     let body = Arc::new(RwLock::new(answer(&full)));
     let (base_url, _stop) = serve(Arc::clone(&body)).await;
     let store = Arc::new(store(root));
-    load(&store, &source(base_url.clone(), dir.path()))
+    let answers = load(&store, &source(base_url.clone(), dir.path()))
         .await
         .unwrap();
 
@@ -874,6 +901,7 @@ async fn a_refresh_that_drops_a_tenant_leaves_it_sealed_and_the_copy_unchanged()
     let shutdown = CancellationToken::new();
     let follower = tokio::spawn(follow(
         Arc::clone(&store),
+        answers,
         source(base_url, dir.path()),
         Duration::from_millis(10),
         shutdown.clone(),
@@ -897,13 +925,14 @@ async fn a_tenant_made_after_the_start_gets_no_plaintext_shard_while_it_is_unkno
     let body = Arc::new(RwLock::new(answer(&snapshot(vec![]))));
     let (base_url, _stop) = serve(Arc::clone(&body)).await;
     let store = Arc::new(store(root));
-    load(&store, &source(base_url.clone(), dir.path()))
+    let answers = load(&store, &source(base_url.clone(), dir.path()))
         .await
         .unwrap();
     let shutdown = CancellationToken::new();
     // A long interval: only the wake can resolve the tenant in time.
     let follower = tokio::spawn(follow(
         Arc::clone(&store),
+        answers,
         source(base_url, dir.path()),
         Duration::from_secs(3600),
         shutdown.clone(),
@@ -1017,9 +1046,11 @@ async fn one_tenant_that_will_not_resolve_does_not_stop_another_tenants_rotation
         ("bad", tenant(&[&broken], &broken)),
     ]))));
     let (base_url, _stop) = serve(body).await;
+    let answers = answers(&store, dir.path());
     let shutdown = CancellationToken::new();
     let follower = tokio::spawn(follow(
         Arc::clone(&store),
+        answers,
         source(base_url, dir.path()),
         Duration::from_millis(20),
         shutdown.clone(),
@@ -1116,9 +1147,6 @@ async fn a_tenant_found_without_a_key_while_deleted_is_not_plaintext_once_made_a
     let dir = tempfile::tempdir().unwrap();
     let root = LocalCustody::generate().unwrap();
     let (key, _) = sealed(&root, CLUSTER, "t1");
-    let body = Arc::new(RwLock::new(answer(&snapshot(vec![]))));
-    let (base_url, _stop) = serve(Arc::clone(&body)).await;
-    let source = source(base_url, dir.path());
     let store = Arc::new(store(root));
     let status = store.status_handle();
     status.attach(&store);
@@ -1131,29 +1159,29 @@ async fn a_tenant_found_without_a_key_while_deleted_is_not_plaintext_once_made_a
         let status = Arc::clone(&status);
         move |tenant| status.tenant_added(tenant)
     });
-    let (mut last, mut retry_at) = (None, Backoff::default());
+    let mut answers = answers(&store, dir.path());
 
     // Deleted, then asked about while the control plane has no such tenant:
     // the answer is taken, since it is current.
     broker.register_tenant("t1").await.unwrap();
     broker.remove_tenant("t1").await.unwrap();
     assert!(matches!(store.status("t1"), TenantStatus::Unknown));
-    resolve_unresolved(&store, &source, &mut last, &mut retry_at)
-        .await
-        .1
-        .unwrap();
+    assert_eq!(answers.due(), ["t1"]);
+    let ask = answers.ask("t1");
+    answers.take_one(ask, Ok(None)).await.unwrap();
     assert!(matches!(store.status("t1"), TenantStatus::Plaintext));
 
     // Made again with a key: no longer plaintext, and then it resolves.
-    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&key], &key))]));
     broker.register_tenant("t1").await.unwrap();
     assert!(
         !matches!(store.status("t1"), TenantStatus::Plaintext),
         "a recreated tenant stayed plaintext"
     );
-    resolve_unresolved(&store, &source, &mut last, &mut retry_at)
+    assert_eq!(answers.due(), ["t1"]);
+    let ask = answers.ask("t1");
+    answers
+        .take_one(ask, Ok(Some(tenant(&[&key], &key))))
         .await
-        .1
         .unwrap();
     assert!(matches!(store.status("t1"), TenantStatus::Encrypts(_)));
 }
@@ -1169,14 +1197,19 @@ fn a_none_in_flight_while_a_tenant_appears_is_discarded() {
     assert!(matches!(store.status("t1"), TenantStatus::Unknown));
 }
 
-fn store_under(root: Arc<dyn KeyCustody>) -> Arc<TenantKeyStore> {
+pub(super) fn store_under(root: Arc<dyn KeyCustody>) -> Arc<TenantKeyStore> {
     let store = TenantKeyStore::new(root, CLUSTER);
     store.seal_when(|| true);
     Arc::new(store)
 }
 
 /// `key` rewrapped from `from` to `to`, as `encryption-root rotate` puts it.
-fn rewrapped(key: &Sealed, from: &LocalCustody, to: &LocalCustody, tenant: &str) -> Sealed {
+pub(super) fn rewrapped(
+    key: &Sealed,
+    from: &LocalCustody,
+    to: &LocalCustody,
+    tenant: &str,
+) -> Sealed {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&key.sealed)
         .unwrap();
@@ -1190,7 +1223,7 @@ fn rewrapped(key: &Sealed, from: &LocalCustody, to: &LocalCustody, tenant: &str)
     }
 }
 
-fn root_of(key: &Sealed) -> KeyId {
+pub(super) fn root_of(key: &Sealed) -> KeyId {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&key.sealed)
         .unwrap();
@@ -1292,7 +1325,8 @@ async fn a_dropped_tenants_key_under_a_removed_root_is_left_out_but_a_listed_one
     *body.write() = answer(&before);
     let err = load(&store_under(new), &source(base_url, dir.path()))
         .await
-        .unwrap_err();
+        .err()
+        .unwrap();
     assert!(format!("{err:#}").contains("do not open"), "{err:#}");
 }
 
@@ -1310,7 +1344,8 @@ async fn a_start_without_the_control_plane_refuses_a_copy_under_a_removed_root()
     let store = store(LocalCustody::generate().unwrap());
     let err = load(&store, &source(base_url, dir.path()))
         .await
-        .unwrap_err();
+        .err()
+        .unwrap();
     assert!(
         format!("{err:#}").contains("FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES"),
         "{err:#}"
@@ -1327,24 +1362,19 @@ async fn a_refresh_under_both_roots_moves_a_newly_dropped_tenants_copy() {
     let new = Arc::new(LocalCustody::generate().unwrap());
     let (k1, _) = sealed(&old, CLUSTER, "t1");
     let (k2, id2) = sealed(&old, CLUSTER, "t2");
-    let body = Arc::new(RwLock::new(answer(&snapshot(vec![
+    let first_answer = answer(&snapshot(vec![
         ("t1", tenant(&[&k1], &k1)),
         ("t2", tenant(&[&k2], &k2)),
-    ]))));
-    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    ]));
     let both: Arc<dyn KeyCustody> = Arc::new(felix_keys::RootSet::new(
         new.clone(),
         vec![old.clone() as Arc<dyn KeyCustody>],
     ));
     let store = store_under(both);
-    let source = source(base_url, dir.path());
-    load(&store, &source).await.unwrap();
+    let mut answers = started(&store, dir.path(), first_answer).await;
 
-    *body.write() = answer(&snapshot(vec![("t1", tenant(&[&k1], &k1))]));
-    let mut last = read(dir.path()).unwrap();
-    refresh(&store, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    let next = answer(&snapshot(vec![("t1", tenant(&[&k1], &k1))]));
+    answers.take(parsed(&next)).await.unwrap();
     let copy = read(dir.path()).unwrap().unwrap();
     assert_eq!(root_of(&copy.tenants["t2"].keys[0]), new.root_id());
     assert_eq!(root_of(&copy.tenants["t1"].keys[0]), old.root_id());
@@ -1382,8 +1412,6 @@ async fn a_restore_that_lacks_a_newer_version_does_not_drop_it_from_the_copy() {
     let rotated = snapshot(vec![("t1", tenant(&[&x, &y], &y))]);
     write(dir.path(), &rotated).unwrap();
     let restored = snapshot(vec![("t1", tenant(&[&x], &x))]);
-    let body = Arc::new(RwLock::new(answer(&restored)));
-    let (base_url, _stop) = serve(Arc::clone(&body)).await;
     let kids = |dir: &Path| {
         let mut kids: Vec<String> = read(dir).unwrap().unwrap().tenants["t1"]
             .keys
@@ -1400,9 +1428,7 @@ async fn a_restore_that_lacks_a_newer_version_does_not_drop_it_from_the_copy() {
     // restart with the control plane down opens it.
     let root: Arc<dyn KeyCustody> = Arc::new(root);
     let first = store_under(Arc::clone(&root));
-    load(&first, &source(base_url.clone(), dir.path()))
-        .await
-        .unwrap();
+    let mut answers = started(&first, dir.path(), answer(&restored)).await;
     assert_eq!(kids(dir.path()), both);
     assert!(first.by_id("t1", y_id).is_some());
     let down = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1413,16 +1439,7 @@ async fn a_restore_that_lacks_a_newer_version_does_not_drop_it_from_the_copy() {
     assert!(second.by_id("t1", y_id).is_some(), "Y opens after restart");
 
     // A refresh keeps it too, and the answer's current key wins.
-    let mut last = read(dir.path()).unwrap();
-    let mut last_dropped = Vec::new();
-    refresh(
-        &first,
-        &source(base_url, dir.path()),
-        &mut last,
-        &mut last_dropped,
-    )
-    .await
-    .unwrap();
+    answers.take(parsed(&answer(&restored))).await.unwrap();
     assert_eq!(kids(dir.path()), both);
     assert_eq!(
         read(dir.path()).unwrap().unwrap().tenants["t1"].current,
@@ -1495,76 +1512,8 @@ async fn a_kept_version_under_a_removed_root_is_left_out_and_the_start_goes_on()
     );
 }
 
-/// The answer for one tenant, fetched because a shard opened while it was
-/// unknown, does not drop a version the copy holds.
-#[tokio::test]
-async fn a_single_tenant_answer_keeps_the_copys_other_versions() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = LocalCustody::generate().unwrap();
-    let (x, _) = sealed(&root, CLUSTER, "t1");
-    let (y, _) = sealed(&root, CLUSTER, "t1");
-    let body = Arc::new(RwLock::new(answer(&snapshot(vec![(
-        "t1",
-        tenant(&[&x], &x),
-    )]))));
-    let (base_url, _stop) = serve(body).await;
-    let store = store(root);
-    let source = source(base_url, dir.path());
-    let mut last = Some(snapshot(vec![("t1", tenant(&[&x, &y], &y))]));
-    let _ = store.status("t1");
-    let (asked, result) =
-        resolve_unresolved(&store, &source, &mut last, &mut Backoff::default()).await;
-    result.unwrap();
-    assert_eq!(asked, 1);
-    let kept = read(dir.path()).unwrap().unwrap();
-    assert_eq!(kept.tenants["t1"].keys.len(), 2);
-    assert_eq!(
-        kept.tenants["t1"].current, x.kid,
-        "the answer's current wins"
-    );
-}
-
-/// A copy that cannot be written while one tenant's answer is taken loses
-/// nothing: the next whole answer still merges with what the copy held.
-#[tokio::test]
-async fn a_failed_write_of_one_tenants_answer_loses_no_version_from_the_copy() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = LocalCustody::generate().unwrap();
-    let (x, _) = sealed(&root, CLUSTER, "t1");
-    let (y, _) = sealed(&root, CLUSTER, "t1");
-    let (z, _) = sealed(&root, CLUSTER, "t2");
-    let held = snapshot(vec![("t1", tenant(&[&x, &y], &y))]);
-    write(dir.path(), &held).unwrap();
-    // A restored control plane lists t1 without Y.
-    let body = Arc::new(RwLock::new(answer(&snapshot(vec![
-        ("t1", tenant(&[&x], &x)),
-        ("t2", tenant(&[&z], &z)),
-    ]))));
-    let (base_url, _stop) = serve(body).await;
-    let store = store(root);
-    store.apply_copy(&held).unwrap();
-    let source = source(base_url, dir.path());
-    let mut last = read(dir.path()).unwrap();
-    // The write goes through a temporary file, which cannot be made here.
-    let blocked = dir.path().join(FILE_NAME).with_extension("tmp");
-    std::fs::create_dir(&blocked).unwrap();
-    let _ = store.status("t2");
-    let (_, result) = resolve_unresolved(&store, &source, &mut last, &mut Backoff::default()).await;
-    result.unwrap_err();
-    std::fs::remove_dir(&blocked).unwrap();
-
-    refresh(&store, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
-    assert_eq!(
-        read(dir.path()).unwrap().unwrap().tenants["t1"].keys.len(),
-        2,
-        "the copy lost a version its shards may be wrapped to"
-    );
-}
-
 /// `answer` with the control plane's key counter at `seq`.
-fn answer_at(snapshot: &Snapshot, seq: u64) -> serde_json::Value {
+pub(super) fn answer_at(snapshot: &Snapshot, seq: u64) -> serde_json::Value {
     let mut value = answer(snapshot);
     value["seq"] = serde_json::json!(seq);
     value
@@ -1583,17 +1532,15 @@ async fn a_tenant_whose_new_key_does_not_open_is_behind_and_the_others_move_on()
     let (t2_first, _) = sealed(&root, CLUSTER, "t2");
     let (t2_bad, _) = sealed(&other_root, CLUSTER, "t2");
     let (t3_bad, _) = sealed(&other_root, CLUSTER, "t3");
-    let body = Arc::new(RwLock::new(answer_at(
+    let first_answer = answer_at(
         &snapshot(vec![
             ("t1", tenant(&[&t1_first], &t1_first)),
             ("t2", tenant(&[&t2_first], &t2_first)),
         ]),
         1,
-    )));
-    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    );
     let store = store(root);
-    let source = source(base_url, dir.path());
-    load(&store, &source).await.unwrap();
+    let mut answers = started(&store, dir.path(), first_answer).await;
     assert_eq!(store.applied_view(), (Some(1), Vec::new()));
 
     // t1 rotates; t2's new key and the new tenant t3's do not open here.
@@ -1602,12 +1549,8 @@ async fn a_tenant_whose_new_key_does_not_open_is_behind_and_the_others_move_on()
         ("t2", tenant(&[&t2_first, &t2_bad], &t2_bad)),
         ("t3", tenant(&[&t3_bad], &t3_bad)),
     ]);
-    *body.write() = answer_at(&rotated, 2);
-    let mut last = read(dir.path()).unwrap();
-    let mut last_dropped = Vec::new();
-    refresh(&store, &source, &mut last, &mut last_dropped)
-        .await
-        .unwrap_err();
+    let next = answer_at(&rotated, 2);
+    answers.take(parsed(&next)).await.unwrap_err();
     let behind = |tenant: &str, seq| Behind {
         tenant: tenant.to_owned(),
         seq,
@@ -1618,10 +1561,8 @@ async fn a_tenant_whose_new_key_does_not_open_is_behind_and_the_others_move_on()
     );
 
     // The same keys again: nothing applies anew, and the rest moves on.
-    *body.write() = answer_at(&rotated, 3);
-    refresh(&store, &source, &mut last, &mut last_dropped)
-        .await
-        .unwrap();
+    let next = answer_at(&rotated, 3);
+    answers.take(parsed(&next)).await.unwrap();
     assert_eq!(
         store.applied_view(),
         (Some(3), vec![behind("t2", 1), behind("t3", 0)])
@@ -1653,15 +1594,10 @@ async fn a_census_is_shown_with_every_version_it_found() {
     let root = LocalCustody::generate().unwrap();
     let (first, first_id) = sealed(&root, CLUSTER, "t1");
     let (second, second_id) = sealed(&root, CLUSTER, "t1");
-    let body = Arc::new(RwLock::new(answer_at(
-        &snapshot(vec![("t1", tenant(&[&first], &first))]),
-        4,
-    )));
-    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let first_answer = answer_at(&snapshot(vec![("t1", tenant(&[&first], &first))]), 4);
     let store = store(root);
     let status = store.status_handle();
-    let source = source(base_url, dir.path());
-    load(&store, &source).await.unwrap();
+    let mut answers = started(&store, dir.path(), first_answer).await;
     let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
     store.rewrap(Arc::clone(&shards));
     // A closed shard on the first key, and an open one made after the
@@ -1672,14 +1608,11 @@ async fn a_census_is_shown_with_every_version_it_found() {
             .unwrap()
             .unwrap(),
     );
-    *body.write() = answer_at(
+    let next = answer_at(
         &snapshot(vec![("t1", tenant(&[&first, &second], &second))]),
         5,
     );
-    let mut last = read(dir.path()).unwrap();
-    refresh(&store, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    answers.take(parsed(&next)).await.unwrap();
     let open = shards
         .open(&dir.path().join("open"), "t1")
         .unwrap()
@@ -1722,37 +1655,31 @@ async fn a_tenant_behind_that_the_control_plane_drops_stays_behind() {
     let (t1, _) = sealed(&root, CLUSTER, "t1");
     let (t2_first, _) = sealed(&root, CLUSTER, "t2");
     let (t2_bad, _) = sealed(&other_root, CLUSTER, "t2");
-    let body = Arc::new(RwLock::new(answer_at(
+    let first_answer = answer_at(
         &snapshot(vec![
             ("t1", tenant(&[&t1], &t1)),
             ("t2", tenant(&[&t2_first], &t2_first)),
         ]),
         1,
-    )));
-    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    );
     let store = store(root);
-    let source = source(base_url, dir.path());
-    load(&store, &source).await.unwrap();
-    *body.write() = answer_at(
+    let mut answers = started(&store, dir.path(), first_answer).await;
+    let next = answer_at(
         &snapshot(vec![
             ("t1", tenant(&[&t1], &t1)),
             ("t2", tenant(&[&t2_first, &t2_bad], &t2_bad)),
         ]),
         2,
     );
-    let mut last = read(dir.path()).unwrap();
-    let mut last_dropped = Vec::new();
-    refresh(&store, &source, &mut last, &mut last_dropped)
-        .await
-        .unwrap_err();
+    answers.take(parsed(&next)).await.unwrap_err();
     let behind = vec![Behind {
         tenant: "t2".to_owned(),
         seq: 1,
     }];
     assert_eq!(store.applied_view(), (Some(2), behind.clone()));
 
-    *body.write() = answer_at(&snapshot(vec![("t1", tenant(&[&t1], &t1))]), 3);
-    let _ = refresh(&store, &source, &mut last, &mut last_dropped).await;
+    let next = answer_at(&snapshot(vec![("t1", tenant(&[&t1], &t1))]), 3);
+    let _ = answers.take(parsed(&next)).await;
     assert_eq!(store.applied_view(), (Some(3), behind));
 }
 
@@ -1856,7 +1783,7 @@ async fn start_from_the_copy_then_answer(rotate: bool) {
     let body = Arc::new(RwLock::new(answer(&snapshot(vec![("t1", now)]))));
     let (base_url, _stop) = serve_once_up(Arc::clone(&up), body).await;
     let store = store(root);
-    load(&store, &source(base_url.clone(), dir.path()))
+    let answers = load(&store, &source(base_url.clone(), dir.path()))
         .await
         .unwrap();
     assert_eq!(store.current("t1").unwrap().public_key().id(), k1_id);
@@ -1873,6 +1800,7 @@ async fn start_from_the_copy_then_answer(rotate: bool) {
     let shutdown = CancellationToken::new();
     let follower = tokio::spawn(follow(
         Arc::clone(&store),
+        answers,
         source(base_url, dir.path()),
         Duration::from_millis(10),
         shutdown.clone(),
@@ -1938,13 +1866,14 @@ async fn a_tenant_the_control_plane_does_not_list_gets_no_keyring_and_is_asked_a
     )]))));
     let (base_url, _stop, hits) = serve_counted(Arc::clone(&up), body).await;
     let store = store(root);
-    load(&store, &source(base_url.clone(), dir.path()))
+    let answers = load(&store, &source(base_url.clone(), dir.path()))
         .await
         .unwrap();
     up.store(true, Ordering::SeqCst);
     let shutdown = CancellationToken::new();
     let follower = tokio::spawn(follow(
         Arc::clone(&store),
+        answers,
         source(base_url, dir.path()),
         Duration::from_secs(60),
         shutdown.clone(),
@@ -1972,7 +1901,7 @@ async fn a_tenant_the_control_plane_does_not_list_gets_no_keyring_and_is_asked_a
 
 /// `snapshot` as the control plane answers it at `seq`, naming `retired`
 /// versions of `tenant` retired.
-fn answer_retiring(
+pub(super) fn answer_retiring(
     snapshot: &Snapshot,
     seq: u64,
     tenant: &str,
@@ -1988,7 +1917,7 @@ fn answer_retiring(
     value
 }
 
-fn copy_kids(dir: &Path, tenant: &str) -> Vec<String> {
+pub(super) fn copy_kids(dir: &Path, tenant: &str) -> Vec<String> {
     let mut kids: Vec<String> = read(dir).unwrap().unwrap().tenants[tenant]
         .keys
         .iter()
@@ -2012,14 +1941,9 @@ async fn a_retired_version_is_dropped_only_once_a_census_after_the_retire_finds_
     let root_bytes = root.file_bytes().unwrap();
     let (first, first_id) = sealed(&root, CLUSTER, "t1");
     let (second, second_id) = sealed(&root, CLUSTER, "t1");
-    let body = Arc::new(RwLock::new(answer_at(
-        &snapshot(vec![("t1", tenant(&[&first], &first))]),
-        1,
-    )));
-    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let first_answer = answer_at(&snapshot(vec![("t1", tenant(&[&first], &first))]), 1);
     let store = store(root);
-    let source = source(base_url, dir.path());
-    load(&store, &source).await.unwrap();
+    let mut answers = started(&store, dir.path(), first_answer).await;
     let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
     store.rewrap(Arc::clone(&shards));
     drop(
@@ -2028,21 +1952,16 @@ async fn a_retired_version_is_dropped_only_once_a_census_after_the_retire_finds_
             .unwrap()
             .unwrap(),
     );
-    let mut last = read(dir.path()).unwrap();
-    *body.write() = answer_at(
+    let next = answer_at(
         &snapshot(vec![("t1", tenant(&[&first, &second], &second))]),
         2,
     );
-    refresh(&store, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    answers.take(parsed(&next)).await.unwrap();
 
     // Retired while the closed shard is still wrapped to it.
     let retired = snapshot(vec![("t1", tenant(&[&second], &second))]);
-    *body.write() = answer_retiring(&retired, 3, "t1", &[&first]);
-    refresh(&store, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    let next = answer_retiring(&retired, 3, "t1", &[&first]);
+    answers.take(parsed(&next)).await.unwrap();
     assert!(store.by_id("t1", first_id).is_some(), "no census yet");
     take_census(&store, &[dir.path().to_path_buf()]).await;
     assert!(
@@ -2057,14 +1976,10 @@ async fn a_retired_version_is_dropped_only_once_a_census_after_the_retire_finds_
     take_census(&store, &[dir.path().to_path_buf()]).await;
     assert!(store.by_id("t1", first_id).is_none(), "dropped");
     assert!(store.by_id("t1", second_id).is_some());
-    refresh(&store, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    answers.take(parsed(&next)).await.unwrap();
     assert_eq!(copy_kids(dir.path(), "t1"), vec![second.kid.clone()]);
     // Another answer naming it retired does not bring it back.
-    refresh(&store, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    answers.take(parsed(&next)).await.unwrap();
     assert_eq!(copy_kids(dir.path(), "t1"), vec![second.kid.clone()]);
 
     // A restart with the control plane down opens the shard from the copy.
@@ -2074,9 +1989,7 @@ async fn a_retired_version_is_dropped_only_once_a_census_after_the_retire_finds_
     let restarted = store_under(Arc::new(
         LocalCustody::from_file_bytes(&root_bytes).unwrap(),
     ));
-    load(&restarted, &super::tests::source(down, dir.path()))
-        .await
-        .unwrap();
+    load(&restarted, &source(down, dir.path())).await.unwrap();
     let shards = KeyringSource::new(CLUSTER, Arc::clone(&restarted) as _);
     let reopened = shards
         .open(&dir.path().join("closed"), "t1")
@@ -2094,29 +2007,24 @@ async fn a_census_from_before_the_retire_drops_nothing() {
     let root = LocalCustody::generate().unwrap();
     let (first, first_id) = sealed(&root, CLUSTER, "t1");
     let (second, _) = sealed(&root, CLUSTER, "t1");
-    let body = Arc::new(RwLock::new(answer_at(
+    let first_answer = answer_at(
         &snapshot(vec![("t1", tenant(&[&first, &second], &second))]),
         2,
-    )));
-    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    );
     let store = store(root);
-    let source = source(base_url, dir.path());
-    load(&store, &source).await.unwrap();
+    let mut answers = started(&store, dir.path(), first_answer).await;
     let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
     store.rewrap(Arc::clone(&shards));
 
     let before = store.retired_seen();
     let census = Census::take(&[dir.path().to_path_buf()], &shards);
-    let mut last = read(dir.path()).unwrap();
-    *body.write() = answer_retiring(
+    let next = answer_retiring(
         &snapshot(vec![("t1", tenant(&[&second], &second))]),
         3,
         "t1",
         &[&first],
     );
-    refresh(&store, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    answers.take(parsed(&next)).await.unwrap();
     assert!(store.salvage(&before, &census).is_empty());
     assert!(store.by_id("t1", first_id).is_some());
     let after = store.retired_seen();
@@ -2136,18 +2044,19 @@ async fn a_version_listed_again_during_a_census_is_not_dropped() {
     let root = LocalCustody::generate().unwrap();
     let (first, first_id) = sealed(&root, CLUSTER, "t1");
     let (second, _) = sealed(&root, CLUSTER, "t1");
-    let body = Arc::new(RwLock::new(answer_retiring(
+    let first_answer = answer_retiring(
         &snapshot(vec![("t1", tenant(&[&second], &second))]),
         3,
         "t1",
         &[&first],
-    )));
-    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    );
     let store = store(root);
-    let source = source(base_url, dir.path());
-    let mut last = Some(snapshot(vec![("t1", tenant(&[&first, &second], &second))]));
-    write(dir.path(), last.as_ref().unwrap()).unwrap();
-    load(&store, &source).await.unwrap();
+    write(
+        dir.path(),
+        &snapshot(vec![("t1", tenant(&[&first, &second], &second))]),
+    )
+    .unwrap();
+    let mut answers = started(&store, dir.path(), first_answer).await;
     let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
     store.rewrap(Arc::clone(&shards));
     assert!(store.by_id("t1", first_id).is_some());
@@ -2156,13 +2065,11 @@ async fn a_version_listed_again_during_a_census_is_not_dropped() {
     assert!(seen.contains(&("t1".to_string(), first.kid.clone())));
     let census = Census::take(&[dir.path().to_path_buf()], &shards);
     // Mid-census, the control plane lists the version again.
-    *body.write() = answer_at(
+    let next = answer_at(
         &snapshot(vec![("t1", tenant(&[&first, &second], &second))]),
         3,
     );
-    refresh(&store, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    answers.take(parsed(&next)).await.unwrap();
     assert!(store.salvage(&seen, &census).is_empty());
     assert!(store.by_id("t1", first_id).is_some());
     assert_eq!(copy_kids(dir.path(), "t1").len(), 2);
@@ -2179,20 +2086,17 @@ async fn a_dropped_version_listed_again_is_held_again() {
     let (first, first_id) = sealed(&root, CLUSTER, "t1");
     let (second, _) = sealed(&root, CLUSTER, "t1");
     let both = snapshot(vec![("t1", tenant(&[&first, &second], &second))]);
-    let body = Arc::new(RwLock::new(answer_retiring(
+    let first_answer = answer_retiring(
         &snapshot(vec![("t1", tenant(&[&second], &second))]),
         3,
         "t1",
         &[&first],
-    )));
-    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    );
     let store = store(root);
-    let source = source(base_url, dir.path());
     write(dir.path(), &both).unwrap();
-    load(&store, &source).await.unwrap();
+    let mut answers = started(&store, dir.path(), first_answer).await;
     let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
     store.rewrap(Arc::clone(&shards));
-    let mut last = read(dir.path()).unwrap();
     assert_eq!(copy_kids(dir.path(), "t1").len(), 2);
 
     // The census drops it; the answer that lists it again lands after.
@@ -2201,10 +2105,8 @@ async fn a_dropped_version_listed_again_is_held_again() {
     assert_eq!(store.salvage(&seen, &census).len(), 1);
     assert!(store.by_id("t1", first_id).is_none());
     // Listed as the copy has it, so only the drop makes them differ.
-    *body.write() = answer_at(last.as_ref().unwrap(), 3);
-    refresh(&store, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    let next = answer_at(&read(dir.path()).unwrap().unwrap(), 3);
+    answers.take(parsed(&next)).await.unwrap();
     assert!(store.by_id("t1", first_id).is_some());
     assert!(store.retired_seen().is_empty());
 }
@@ -2218,12 +2120,9 @@ async fn a_listed_version_missing_from_memory_is_held_again() {
     let (first, first_id) = sealed(&root, CLUSTER, "t1");
     let (second, _) = sealed(&root, CLUSTER, "t1");
     let both = snapshot(vec![("t1", tenant(&[&first, &second], &second))]);
-    let body = Arc::new(RwLock::new(answer_at(&both, 2)));
-    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    let first_answer = answer_at(&both, 2);
     let store = store(root);
-    let source = source(base_url, dir.path());
-    load(&store, &source).await.unwrap();
-    let mut last = read(dir.path()).unwrap();
+    let mut answers = started(&store, dir.path(), first_answer).await;
     store
         .held
         .write()
@@ -2231,10 +2130,8 @@ async fn a_listed_version_missing_from_memory_is_held_again() {
         .unwrap()
         .keys
         .retain(|version, _| *version != first_id);
-    *body.write() = answer_at(last.as_ref().unwrap(), 2);
-    refresh(&store, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    let next = answer_at(&read(dir.path()).unwrap().unwrap(), 2);
+    answers.take(parsed(&next)).await.unwrap();
     assert!(store.by_id("t1", first_id).is_some());
 }
 
@@ -2282,17 +2179,15 @@ async fn a_retire_named_for_a_tenant_behind_is_not_noted() {
     let (t2_old, t2_old_id) = sealed(&root, CLUSTER, "t2");
     let (t2_mid, _) = sealed(&root, CLUSTER, "t2");
     let (t2_bad, _) = sealed(&other_root, CLUSTER, "t2");
-    let body = Arc::new(RwLock::new(answer_at(
+    let first_answer = answer_at(
         &snapshot(vec![
             ("t1", tenant(&[&t1_old, &t1_new], &t1_new)),
             ("t2", tenant(&[&t2_old, &t2_mid], &t2_mid)),
         ]),
         2,
-    )));
-    let (base_url, _stop) = serve(Arc::clone(&body)).await;
+    );
     let store = store(root);
-    let source = source(base_url, dir.path());
-    load(&store, &source).await.unwrap();
+    let mut answers = started(&store, dir.path(), first_answer).await;
     let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
     store.rewrap(Arc::clone(&shards));
 
@@ -2307,11 +2202,7 @@ async fn a_retire_named_for_a_tenant_behind_is_not_noted() {
     );
     answer["tenants"]["t2"]["retired"] =
         serde_json::json!([{ "kid": t2_old.kid, "created_at_secs": 1, "retired_at_secs": 2 }]);
-    *body.write() = answer;
-    let mut last = read(dir.path()).unwrap();
-    refresh(&store, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap_err();
+    answers.take(parsed(&answer)).await.unwrap_err();
     let seen = store.retired_seen();
     assert!(seen.contains(&("t1".to_string(), t1_old.kid.clone())));
     assert!(!seen.contains(&("t2".to_string(), t2_old.kid.clone())));
