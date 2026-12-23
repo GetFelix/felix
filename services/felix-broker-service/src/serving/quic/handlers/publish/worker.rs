@@ -24,6 +24,7 @@ use crate::serving::quic::preauth::PreAuthGate;
 use crate::shards::ShardKey;
 use crate::shards::lifecycle::fence;
 use crate::shards::routing::RaftShard;
+use crate::shards::write::{Proposed, ShardWrite, WriteAt, WriteFailure, Written};
 
 /// The publish context with untracked executors, for tests that do not drain.
 #[cfg(test)]
@@ -449,33 +450,20 @@ impl LaneWork {
             headers: job.headers.take(),
         };
         felix_storage::hops::mark(felix_storage::hops::Stage::Handed);
-        let timeout = self.quorum_timeout;
+        let at = WriteAt {
+            broker: &self.broker,
+            handle,
+            term,
+            timeout: self.quorum_timeout,
+        };
+        let write = ShardWrite::Plain {
+            payloads,
+            attribution,
+        };
         let proposed = match raft {
-            Some(raft) => self.engine.publish_to_raft(
-                raft,
-                &self.broker,
-                handle,
-                term,
-                payloads,
-                attribution,
-                timeout,
-            ),
-            None => self
-                .engine
-                .publish_on_raft(
-                    &self.broker,
-                    handle,
-                    shard,
-                    term,
-                    payloads,
-                    attribution,
-                    timeout,
-                )
-                .unwrap_or(Err(crate::shards::routing::RaftRefusal::NotLeading {
-                    term,
-                })),
-        }
-        .map_err(crate::shards::routing::RaftRefusal::into_anyhow);
+            Some(raft) => raft.write(at, write),
+            None => self.engine.write(shard, at, write),
+        };
         match proposed {
             Ok(proposed) => {
                 let proposed = if self.bound_in_acks(&members) {
@@ -491,13 +479,15 @@ impl LaneWork {
                 self.work.spawn(async move {
                     proposed
                         .complete_then(|result| {
-                            settle_group(members, job.target.shard(), result.map_err(Into::into));
+                            settle_group(members, job.target.shard(), publish_result(result));
                         })
                         .await;
                     drop((job, permits));
                 });
             }
-            Err(err) => settle_group(members, job.target.shard(), Err(err)),
+            Err(refused) => {
+                settle_group(members, job.target.shard(), Err(refused.into_anyhow()));
+            }
         }
         None
     }
@@ -518,8 +508,7 @@ impl LaneWork {
                 .is_some_and(super::PublishReply::can_answer_within)
         });
         if all {
-            let timed_out =
-                |timeout| crate::shards::routing::RaftPublish::timed_out(timeout).into();
+            let timed_out = |timeout| Proposed::timed_out(timeout).into_anyhow();
             for reply in members.iter().filter_map(|member| member.response.as_ref()) {
                 reply.answer_within(self.quorum_timeout, timed_out);
             }
@@ -590,28 +579,23 @@ impl LaneWork {
         else {
             unreachable!("only idempotent publishes with a shard wait for a turn")
         };
-        let term = *generation;
-        let proposed = self
-            .engine
-            .publish_idempotent_on_raft(
-                &self.broker,
-                handle,
-                shard,
-                term,
-                turn,
-                *sequence,
-                *reuse,
-                std::mem::take(&mut job.payloads),
-                felix_broker::Attribution {
-                    publisher: job.publisher.take(),
-                    headers: job.headers.take(),
-                },
-                self.quorum_timeout,
-            )
-            .unwrap_or(Err(crate::shards::routing::RaftRefusal::NotLeading {
-                term,
-            }))
-            .map_err(crate::shards::routing::RaftRefusal::into_anyhow);
+        let at = WriteAt {
+            broker: &self.broker,
+            handle,
+            term: *generation,
+            timeout: self.quorum_timeout,
+        };
+        let write = ShardWrite::Idempotent {
+            turn,
+            sequence: *sequence,
+            reuse: *reuse,
+            payloads: std::mem::take(&mut job.payloads),
+            attribution: felix_broker::Attribution {
+                publisher: job.publisher.take(),
+                headers: job.headers.take(),
+            },
+        };
+        let proposed = self.engine.write(shard, at, write);
         let shard = shard.clone();
         match proposed {
             Ok(proposed) => {
@@ -622,19 +606,23 @@ impl LaneWork {
                 self.work.spawn(async move {
                     proposed
                         .complete_then(|result| {
-                            let result = result.map(|offsets| offsets.map(|(first, _)| first));
                             settle(
                                 job.response,
                                 job.acked_on_enqueue,
                                 Some(&shard),
-                                result.map_err(Into::into),
+                                publish_result(result),
                             );
                         })
                         .await;
                     drop(permit);
                 });
             }
-            Err(err) => settle(job.response, job.acked_on_enqueue, Some(&shard), Err(err)),
+            Err(refused) => settle(
+                job.response,
+                job.acked_on_enqueue,
+                Some(&shard),
+                Err(refused.into_anyhow()),
+            ),
         }
     }
 
@@ -847,6 +835,14 @@ struct GroupMember {
     response: Option<super::PublishReply>,
     acked_on_enqueue: bool,
     records: usize,
+}
+
+/// A Raft write's answer as a publisher waits for it: its first record's
+/// offset.
+fn publish_result(result: Result<Written, WriteFailure>) -> super::PublishResult {
+    result
+        .map(|written| written.first())
+        .map_err(WriteFailure::into_anyhow)
 }
 
 /// Answer a group's members in order from the group's result. On success

@@ -239,6 +239,13 @@ do not mean more concurrent callers contending on shared stream state.
    > members of a batch whose quorum wait timed out get `QuorumTimeout` with
    > retry class `OutcomeUnknown`.
 
+   The proposal itself is `RaftShard::write` in `shards/write.rs`, which every
+   front end calls: this worker, forwards from other brokers, Kafka, MQTT, and
+   conditional publishes and atomic commits. It refuses a write at a term this
+   broker no longer serves and picks the point the write is answered at. Its
+   `WriteFailure` holds the error codes for a client and for a forwarding
+   broker.
+
    A durable publish, idempotent or not, whose shard has no Raft group on
    this broker, because the group closed after the publish was admitted, is
    refused as not served and writes nothing.
@@ -395,6 +402,7 @@ Publishing one message to a stream with 3 active subscribers, unacked,
 | Change broker ingest admission/shedding behavior | `EnqueuePolicy` in `handlers/publish/ack.rs` and `enqueue_publish()` in `handlers/publish/ingress.rs` |
 | Change routing or stream resolution/caching | `resolve_route` in `handlers/publish/route.rs`, `StreamHandleCache` in `handlers/publish/stream_cache.rs`; `StreamHandle` and `resolve_stream_handle` in `crates/server/felix-broker/src/broker/shards.rs` |
 | Change the durability step or commit order | `Broker::claim_publish` and `complete_publish` in `crates/server/felix-broker/src/broker/publish.rs` and `publish/completion.rs`; `CommitSequencer` in `crates/server/felix-storage/src/commit_order.rs` |
+| Change how a write is proposed to a shard's Raft group, when it is answered, or its error codes | `RaftShard::write` and `WriteFailure` in `services/felix-broker-service/src/shards/write.rs` |
 | Change fanout/queue policy for subscribers | `SubQueuePolicy` match in `Broker::complete_publish`, `crates/server/felix-broker/src/broker/publish.rs` |
 | Change the in-memory replay log | `StreamState::append_batch_at`, `crates/server/felix-broker/src/stream/state.rs` |
 | Add a new client publish worker sharding strategy | `PublishSharding` in `crates/sdk/felix-client/src/publish/routing.rs` |

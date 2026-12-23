@@ -135,9 +135,7 @@ impl std::fmt::Display for Reason {
 
 pub(crate) use super::engine::RaftShard;
 pub(crate) use super::engine::leave_stores_to_engines;
-pub use super::engine::{
-    CommittedReads, RaftIdempotentPublish, RaftPublish, RaftRefusal, StreamEngine,
-};
+pub use super::engine::{CommittedReads, StreamEngine};
 
 /// Resolves ingress requests against cluster ownership.
 ///

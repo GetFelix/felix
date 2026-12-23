@@ -8,13 +8,14 @@
 //! in-memory stream takes none of them. See `docs/atomic-commit.md`.
 
 use bytes::Bytes;
-use felix_broker::{Broker, BrokerError, StateOp, StateRead, TrimFailed, TrimOutcome};
+use felix_broker::{Broker, BrokerError, StateOp, StateRead, TrimOutcome};
 use felix_replication::engine::CommitError;
 use felix_wire::StateChange;
 
 use crate::serving::quic::client_error::ClientError;
 use crate::serving::quic::handlers::publish::PublishContext;
-use crate::shards::routing::{Dispatch, RaftRefusal, Reason, dispatch, dispatch_write};
+use crate::shards::routing::{Dispatch, Reason, dispatch, dispatch_write};
+use crate::shards::write::{HeadTrim, Proposed, ShardWrite, WriteAt, WriteFailure};
 use crate::shards::{ShardKey, ShardKind};
 
 /// Why a write was not made.
@@ -34,11 +35,14 @@ impl From<ClientError> for NotWritten {
     }
 }
 
-impl NotWritten {
-    fn from_broker(err: &BrokerError, context: &str) -> Self {
-        match err {
-            BrokerError::OffsetMismatch { tail, .. } => Self::OffsetMismatch { tail: *tail },
-            err => Self::Refused(ClientError::from_broker(err, context)),
+impl From<WriteFailure> for NotWritten {
+    fn from(failed: WriteFailure) -> Self {
+        match failed {
+            WriteFailure::Engine(CommitError::OffsetMismatch { tail })
+            | WriteFailure::Broker(BrokerError::OffsetMismatch { tail, .. }) => {
+                Self::OffsetMismatch { tail }
+            }
+            failed => Self::Refused(failed.client_error()),
         }
     }
 }
@@ -136,28 +140,26 @@ async fn commit_on_raft(
         .map_err(|err| ClientError::from_broker(&err, "commit not served"))?;
     let proposed = publish_ctx
         .engine
-        .commit_on_raft(
-            broker,
-            &handle,
+        .write(
             key,
-            term,
-            event,
-            ops,
-            publisher,
-            expected_offset,
-            publish_ctx.quorum_timeout,
+            WriteAt {
+                broker,
+                handle: &handle,
+                term,
+                timeout: publish_ctx.quorum_timeout,
+            },
+            ShardWrite::Commit {
+                event,
+                ops,
+                publisher,
+                expected: expected_offset,
+            },
         )
-        .unwrap_or(Err(RaftRefusal::NotLeading { term }))
         .map_err(|refused| match refused {
-            RaftRefusal::Broker(err) => NotWritten::from_broker(&err, "commit not served"),
-            refused => ClientError::from_anyhow(&refused.into_anyhow()).into(),
+            WriteFailure::Broker(err) => ClientError::from_broker(&err, "commit not served").into(),
+            refused => NotWritten::from(refused),
         })?;
-    match proposed.complete().await {
-        Ok(Some(offset)) => Ok(offset),
-        Ok(None) => Err(ClientError::internal("a write reported no offset").into()),
-        Err(CommitError::OffsetMismatch { tail }) => Err(NotWritten::OffsetMismatch { tail }),
-        Err(err) => Err(ClientError::from_anyhow(&err.into()).into()),
-    }
+    offset_of(proposed).await
 }
 
 /// Append `payloads` to the shard of `stream` that `key` routes to, or to
@@ -226,28 +228,31 @@ async fn publish_at_on_raft(
         )
         .await
         .map_err(|err| ClientError::from_broker(&err, "publish not served"))?;
-    let proposed = publish_ctx
-        .engine
-        .publish_at_on_raft(
+    let proposed = publish_ctx.engine.write(
+        shard,
+        WriteAt {
             broker,
-            &handle,
-            shard,
+            handle: &handle,
             term,
+            timeout: publish_ctx.quorum_timeout,
+        },
+        ShardWrite::Conditional {
             payloads,
-            felix_broker::Attribution {
+            attribution: felix_broker::Attribution {
                 publisher,
                 headers: None,
             },
-            expected_offset,
-            publish_ctx.quorum_timeout,
-        )
-        .unwrap_or(Err(RaftRefusal::NotLeading { term }))
-        .map_err(|refused| ClientError::from_anyhow(&refused.into_anyhow()))?;
-    match proposed.complete().await {
-        Ok(Some(offset)) => Ok(offset),
-        Ok(None) => Err(ClientError::internal("a write reported no offset").into()),
-        Err(CommitError::OffsetMismatch { tail }) => Err(NotWritten::OffsetMismatch { tail }),
-        Err(err) => Err(ClientError::from_anyhow(&err.into()).into()),
+            expected: expected_offset,
+        },
+    )?;
+    offset_of(proposed).await
+}
+
+/// The offset a proposed write landed at.
+async fn offset_of(proposed: Proposed) -> Result<u64, NotWritten> {
+    match proposed.complete().await?.first() {
+        Some(offset) => Ok(offset),
+        None => Err(ClientError::internal("a write reported no offset").into()),
     }
 }
 
@@ -296,50 +301,18 @@ async fn trim_at_on_raft(
         .resolve_stream_handle(&key.tenant_id, &key.namespace, &key.stream, key.shard)
         .await
         .map_err(|err| ClientError::from_broker(&err, err.to_string()))?;
-    let proposed = publish_ctx
-        .engine
-        .trim_at_on_raft(
-            broker,
-            &handle,
-            key,
-            term,
-            before,
-            expected_offset,
-            headers,
-            // The hybrid's wait, so a stalled trim is answered after it.
-            broker.trim_wait(),
-        )
-        .await
-        .unwrap_or(Err(RaftRefusal::NotLeading { term }));
-    let proposed = match proposed {
-        Ok(proposed) => proposed,
-        // The broker's own text, as on the hybrid.
-        Err(RaftRefusal::Broker(err)) => {
-            return Err(NotWritten::from_broker(&err, &err.to_string()));
-        }
-        Err(refused) => return Err(ClientError::from_anyhow(&refused.into_anyhow()).into()),
+    let at = WriteAt {
+        broker,
+        handle: &handle,
+        term,
+        timeout: broker.trim_wait(),
     };
-    proposed
-        .complete()
-        .await
-        .map_err(|failed| raft_trim_failed(failed, expected_offset))
-}
-
-/// A Raft trim's failure as the hybrid answers it. One that does not commit
-/// in time is the hybrid's `TrimTimedOut` at the offset it was proposed at,
-/// not a quorum timeout.
-fn raft_trim_failed(failed: TrimFailed<CommitError>, expected_offset: u64) -> NotWritten {
-    let err = match failed {
-        TrimFailed::Engine(CommitError::OffsetMismatch { tail }) => {
-            return NotWritten::OffsetMismatch { tail };
-        }
-        TrimFailed::Engine(CommitError::TimedOut { .. }) => BrokerError::TrimTimedOut {
-            offset: expected_offset,
-        },
-        TrimFailed::Engine(err) => return ClientError::from_anyhow(&err.into()).into(),
-        TrimFailed::Broker(err) => err,
+    let trim = HeadTrim {
+        before,
+        expected: expected_offset,
+        headers,
     };
-    NotWritten::from_broker(&err, &err.to_string())
+    Ok(publish_ctx.engine.trim(key, at, trim).await?)
 }
 
 /// Refuse an offset-bearing request to an in-memory stream with `refusal`,
