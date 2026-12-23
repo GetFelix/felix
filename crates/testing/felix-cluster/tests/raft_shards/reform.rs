@@ -87,7 +87,7 @@ async fn reform(cluster: &Cluster, request: ReformRequest) -> ReformReply {
         .control_plane
         .as_ref()
         .expect("control plane running")
-        .store
+        .live_store()
         .reform(request)
         .await
         .expect("the re-form request is answered")
@@ -626,12 +626,28 @@ async fn a_restored_data_directory_never_votes() {
 #[tokio::test]
 #[serial]
 async fn a_group_whose_only_other_copy_was_lost_re_forms_from_the_copy_left() {
+    the_copy_left_re_forms(false).await;
+}
+
+/// **The same re-form, planned and applied on a control plane that is a
+/// metadata Raft group.** There every survey answer is forwarded to the
+/// leader as JSON, and an answer holds maps keyed by index (#4100).
+#[tokio::test]
+#[serial]
+async fn the_copy_left_re_forms_on_a_metadata_group() {
+    the_copy_left_re_forms(true).await;
+}
+
+async fn the_copy_left_re_forms(metadata_group: bool) {
     if !opted_in() {
         return;
     }
-    let mut cluster = Cluster::start(raft_cluster_with(StreamSpec::quorum(STREAM, 1, 2)))
-        .await
-        .expect("start cluster");
+    let mut cluster = Cluster::start(ClusterConfig {
+        metadata_group,
+        ..raft_cluster_with(StreamSpec::quorum(STREAM, 1, 2))
+    })
+    .await
+    .expect("start cluster");
     let (placed, replicas, _) = stored_set(&cluster).await;
     let mut members = replicas.clone();
     members.push(placed);
@@ -727,7 +743,7 @@ async fn a_subscriber_is_told_the_records_a_re_form_lost() {
             .control_plane
             .as_ref()
             .expect("control plane running")
-            .store
+            .live_store()
             .list_shard_assignments()
             .await
             .expect("assignments")

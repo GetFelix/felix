@@ -4159,7 +4159,10 @@ entries can be in the log:
 
 - **The control plane's survey.** Once `raft_batch_entries` is finalized, a
   shard where a broker it asked did not answer that it plans in offsets (a
-  broker rolled back to an older build) is blocked instead of planned. Every
+  broker rolled back to an older build) is blocked instead of planned. The
+  reason names the brokers that did not answer within the round's 30 s and
+  those that answered without `raft_reform_offsets`. A broker whose answers
+  the control plane refuses logs a warning, at most once a minute. Every
   request reads the gate again, so a plan made just before the gate was
   finalized blocks the same way when it settles or applies after it.
 - **A group of one, in a cluster or standalone.** Its broker plans by
