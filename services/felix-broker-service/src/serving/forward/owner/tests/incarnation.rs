@@ -24,7 +24,7 @@ fn cache_shard() -> crate::shards::ShardKey {
     }
 }
 
-fn transport() -> PeerTransportConfig {
+pub(super) fn transport() -> PeerTransportConfig {
     PeerTransportConfig {
         bind: "127.0.0.1:0".parse().expect("addr"),
         ..Default::default()
@@ -51,13 +51,27 @@ fn routes_to(shards: &Arc<RaftShards>, owner: std::net::SocketAddr) -> Arc<Ingre
     Arc::new(ingress)
 }
 
-async fn broker_on(root: &TempDir) -> Arc<Broker> {
+/// Which of the two gates on storing record headers are open.
+#[derive(Clone, Copy)]
+pub(super) struct Headers {
+    /// This broker may store them at all.
+    pub(super) broker: bool,
+    /// Every member of a Raft group reads them.
+    pub(super) raft: bool,
+}
+
+async fn broker_on(root: &TempDir, headers: Headers) -> Arc<Broker> {
     let broker = fixture::cache_broker(root.path(), CACHE).await;
-    broker.record_headers_when(|| true);
+    broker.record_headers_when(move || headers.broker);
     broker.read_record_headers_when(|| true);
-    broker.allow_raft_record_headers_when(|| true);
+    broker.allow_raft_record_headers_when(move || headers.raft);
     broker
 }
+
+const TAKES_HEADERS: Headers = Headers {
+    broker: true,
+    raft: true,
+};
 
 /// Delete the stream and the cache on `broker` and create both again.
 pub(super) async fn recreate(broker: &Broker) {
@@ -92,6 +106,8 @@ pub(super) async fn recreate(broker: &Broker) {
 /// `broker-a`, which leads `orders` and `sessions` on Raft and listens for
 /// forwards.
 pub(super) struct Owner {
+    /// What the listener hands each forward to.
+    pub(super) handler: Arc<ForwardingHandler>,
     pub(super) broker: Arc<Broker>,
     pub(super) shards: Arc<RaftShards>,
     pub(super) addr: std::net::SocketAddr,
@@ -101,26 +117,31 @@ pub(super) struct Owner {
 
 impl Owner {
     pub(super) async fn new(auth: Arc<BrokerAuth>) -> Self {
+        Self::with_headers(auth, TAKES_HEADERS).await
+    }
+
+    pub(super) async fn with_headers(auth: Arc<BrokerAuth>, headers: Headers) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
-        let broker = broker_on(&root).await;
+        let broker = broker_on(&root, headers).await;
         let shards = fixture::batched_shards(&broker);
         let (router, ingress) = fixture::routes(&shards);
         let engine = Arc::new(StreamEngine::new(Some(ingress)));
         engine.set_raft(Arc::clone(&shards));
-        let handler = ForwardingHandler::new(
+        let handler = Arc::new(ForwardingHandler::new(
             Arc::clone(&broker),
             engine,
             router,
             "10.0.0.1:7001".to_string(),
             Duration::from_secs(10),
             auth,
-        );
-        let server =
-            PeerServer::bind(LOCAL.to_string(), &transport(), Arc::new(handler)).expect("bind");
+        ));
+        let served = Arc::clone(&handler) as Arc<dyn PeerRequestHandler>;
+        let server = PeerServer::bind(LOCAL.to_string(), &transport(), served).expect("bind");
         let addr = server.local_addr().expect("addr");
         let stop = CancellationToken::new();
         tokio::spawn(server.serve(stop.clone()));
         let owner = Self {
+            handler,
             broker,
             shards,
             addr,
@@ -198,7 +219,7 @@ pub(super) struct Sender {
 impl Sender {
     pub(super) async fn new(owner: std::net::SocketAddr, credentials: &Credentials) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
-        let broker = broker_on(&root).await;
+        let broker = broker_on(&root, TAKES_HEADERS).await;
         let runtime = felix_replication::raft::GroupRuntime::start(
             SENDER,
             Default::default(),
@@ -410,6 +431,67 @@ async fn a_publish_routed_to_the_deleted_stream_does_not_reach_the_new_one() {
     sender.publish(b"after").await.expect("the new stream");
     assert_eq!(owner.stored().await, ["after"]);
     sender.stop().await;
+    owner.stop().await;
+}
+
+/// **A handle resolved before the stream was deleted does not write to the
+/// one created again under its name**, though its shard is led here at the
+/// new stream's term. A connection caches handles, so one can outlive its
+/// stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handle_to_the_deleted_stream_does_not_write_to_the_new_one() {
+    use crate::serving::direct_publish::{DirectPublishError, LocalTarget, publish_direct};
+
+    let owner = Owner::new(Credentials::new().auth).await;
+    let engine = fixture::engine(&owner.shards);
+    let orders = fixture::key(STREAM, 0);
+    let resolve = || async {
+        let resolved = owner
+            .broker
+            .resolve_stream_handle(TENANT, NAMESPACE, STREAM, 0)
+            .await;
+        resolved.expect("handle")
+    };
+    let publish = async |handle: felix_broker::StreamHandle, payload: &'static [u8]| {
+        let target = LocalTarget {
+            handle,
+            shard: Some(orders.clone()),
+            generation: owner.shards.leading(&orders).expect("a term"),
+        };
+        let payloads = [Bytes::from_static(payload)];
+        let patience = Duration::from_secs(10);
+        publish_direct(
+            &owner.broker,
+            None,
+            &engine,
+            target,
+            &payloads,
+            None,
+            patience,
+        )
+        .await
+    };
+
+    let old = resolve().await;
+    publish(old.clone(), b"before")
+        .await
+        .expect("the old stream");
+    owner.recreate().await;
+
+    match publish(old.clone(), b"stale").await {
+        Err(DirectPublishError::NotWritten(err)) => assert!(
+            matches!(
+                err.downcast_ref(),
+                Some(felix_broker::BrokerError::StreamHandleInactive(id)) if *id == old.id()
+            ),
+            "{err:#}"
+        ),
+        other => panic!("not refused: {other:?}"),
+    }
+    publish(resolve().await, b"after")
+        .await
+        .expect("the new stream");
+    assert_eq!(owner.stored().await, ["after"]);
     owner.stop().await;
 }
 
