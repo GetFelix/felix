@@ -35,11 +35,22 @@ fn a_quorum_stream_is_a_majority_but_keeps_the_brokers_fsync_mode() {
 }
 
 #[test]
-fn a_raft_durable_stream_is_a_majority() {
-    let said = describe(&Facts {
+fn on_raft_only_a_quorum_stream_is_a_majority() {
+    let leader = Facts {
         raft: true,
         ack_durable_on_commit: false,
         ..facts()
+    };
+    let said = describe(&leader);
+    assert_eq!(said.ack_at, AckPoint::Write);
+    assert_eq!(
+        said.copies,
+        AckCopies::Leader,
+        "answered from the leader's log on its lease"
+    );
+    let said = describe(&Facts {
+        quorum_consistency: true,
+        ..leader
     });
     assert_eq!(said.ack_at, AckPoint::Write);
     assert_eq!(said.copies, AckCopies::Quorum);
