@@ -20,12 +20,28 @@ caches, RBAC policies, consumer checkpoints, signing keys and shard
 assignments. Every token issued by 0.7 stops working. Write down what you
 will recreate while 0.7 is still running:
 
+Apart from `tenant ls`, each of these commands covers one tenant or one
+namespace. Run `namespace ls` and the two `rbac` commands for every tenant, and
+`stream ls` and `cache ls` for every namespace of every tenant, with a
+control-plane token minted for that tenant (a token exchange with
+`"audience": "felix-controlplane"`), in `FELIX_CONTROLPLANE_TOKEN`, and the
+control plane's address in `FELIX_CONTROLPLANE_URL`:
+
 ```bash
 felixctl tenant ls --json > tenants.json
-felixctl namespace ls --json > namespaces.json
-felixctl stream ls --json > streams.json
-felixctl cache ls --json > caches.json
+
+# For each tenant:
+felixctl namespace ls --tenant acme --json > acme-namespaces.json
+felixctl rbac policy ls --tenant acme --json > acme-policies.json
+felixctl rbac grouping ls --tenant acme --json > acme-groupings.json
+
+# For each namespace of each tenant:
+felixctl stream ls --tenant acme -n payments --json > acme-payments-streams.json
+felixctl cache ls --tenant acme -n payments --json > acme-payments-caches.json
 ```
+
+There is no command that lists a tenant's identity provider issuers, so take
+those from your own configuration.
 
 Records do not carry over either. If you need some of them in 0.8, read them
 from the 0.7 cluster with a client before you stop it, and publish them to
@@ -35,6 +51,14 @@ you.
 Keep the old data directories if you may want to go back to 0.7.
 
 ## Moving to 0.8
+
+On Kubernetes, write a new values file before you start. The 0.8 chart refuses
+the values of a 0.7.3 release, so `helm upgrade --reuse-values` fails. The
+Postgres backend is gone, and the control plane now defaults to a Raft group of
+three, which needs a peer token Secret. If you ran 0.7 with the `raft` backend,
+delete the `<release>-felix-controlplane-raft-formed` ConfigMap along with the
+old volumes, or install into a new namespace. See
+[Kubernetes](/deployment/kubernetes/).
 
 1. Stop every client, broker and control-plane member.
 2. Move each old data directory aside, or give each process a new volume.
@@ -46,35 +70,81 @@ Keep the old data directories if you may want to go back to 0.7.
    mv /var/lib/felix/controlplane /var/lib/felix/controlplane-0.7
    ```
 
-3. Start every control-plane member on 0.8 with an empty
+3. Remove retired variables from your configuration (see
+   [Retired settings](#retired-settings)). Some have to go now, because 0.8
+   refuses to start with them set:
+   [`FELIX_DURABLE_OFFLOAD_DIR`](#felix_durable_offload_dir-is-refused),
+   `FELIX_SHARD_ENGINE=hybrid`, `FELIX_CONTROLPLANE_POSTGRES_URL` and
+   `FELIX_CONTROLPLANE_STORAGE_BACKEND=postgres`.
+4. Start every control-plane member on 0.8 with an empty
    `FELIX_RAFT_DATA_DIR` and `FELIX_RAFT_INITIAL_CLUSTER_STATE=new`, as for a
-   new cluster.
-4. Start every broker on 0.8 with an empty `FELIX_DURABLE_STORAGE_DIR`.
-5. Recreate tenants, namespaces, streams and caches, set up RBAC again, and
-   issue new tokens. For example:
+   new cluster, with
+   [bootstrap mode](/security/authentication/#bootstrap-mode-day-0) enabled.
+5. Initialize an operator tenant and mint a new credential for each broker
+   (the
+   [Kubernetes day 0](/deployment/kubernetes/#2-day-0-an-operator-tenant-and-the-broker-credential)
+   steps show the policies and the token exchange). A broker's token has to be
+   exchanged with `"audience": "felix-controlplane"`. Replace the brokers' old
+   token files.
+   Every 0.7 token is refused, and a broker holding one keeps asking the
+   control plane for its identity and never starts serving.
+6. Start every broker on 0.8 with an empty `FELIX_DURABLE_STORAGE_DIR` and its
+   new credential.
+7. While bootstrap mode is still on, initialize each of your other tenants with
+   its identity provider, its admins and the RBAC rules you saved. Do not use
+   `felixctl tenant create` here: a tenant made that way has no issuer or
+   policies, so no token for it can be had, and only a token minted for a
+   tenant can manage it.
+
+   First compute the principal id of each admin and user you name. It is the
+   SHA-256 of the `iss` and `sub` claims in their identity provider token:
 
    ```bash
-   felixctl tenant create acme
-   felixctl namespace create payments
-   felixctl stream create orders --shards 4 --replication 3 --consistency quorum
+   printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum | cut -d' ' -f1
    ```
 
-6. Upgrade every client to 0.8. A 0.8 broker refuses a 0.7 client with
-   `below_baseline`, and a 0.8 client refuses a 0.7 broker. See
-   [Client connections](#client-connections) if many clients share an address.
-7. Publish any records you kept from 0.7.
-8. Remove retired variables from your configuration (see
-   [Retired settings](#retired-settings)). `FELIX_DURABLE_OFFLOAD_DIR` has to
-   go before step 4, since a 0.8 broker
-   [refuses to start with it set](#felix_durable_offload_dir-is-refused).
+   `$FELIX_BOOTSTRAP_TOKEN` is the bootstrap token you started the control
+   plane with.
 
-On Kubernetes, write a new values file. The 0.8 chart refuses the values of a
-0.7.3 release, so `helm upgrade --reuse-values` fails. The Postgres backend is
-gone, and the control plane now defaults to a Raft group of three, which needs
-a peer token Secret. If you ran 0.7 with the `raft` backend, delete the
-`<release>-felix-controlplane-raft-formed` ConfigMap along with the old
-volumes, or install into a new namespace. See
-[Kubernetes](/deployment/kubernetes/).
+   ```bash
+   curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/acme/initialize \
+     -H "X-Felix-Bootstrap-Token: $FELIX_BOOTSTRAP_TOKEN" \
+     -H 'Content-Type: application/json' -d '{
+       "display_name": "Acme Corp",
+       "idp_issuers": [ { "issuer": "https://login.example.com/",
+                          "audiences": ["api://felix-controlplane"],
+                          "claim_mappings": { "subject_claim": "sub", "groups_claim": "groups" } } ],
+       "initial_admin_principals": ["<ADMIN_PRINCIPAL_ID>"],
+       "policies": [
+         { "subject": "role:reader", "object": "stream:acme/payments/*", "action": "stream.subscribe" }
+       ],
+       "groupings": [ { "user": "<READER_PRINCIPAL_ID>", "role": "role:reader" } ]
+     }'
+   ```
+
+8. For each tenant,
+   [exchange](/security/authentication/#token-exchange-oidc--felix) an admin's
+   identity provider token, here in `$OIDC_TOKEN`, for a Felix token, and create
+   the tenant's namespaces, streams and caches with it. Use your control plane's
+   own address. On Kubernetes, port-forward it and use `http://127.0.0.1:8443`:
+
+   ```bash
+   export FELIX_CONTROLPLANE_URL=http://felix-controlplane:8443
+   export FELIX_CONTROLPLANE_TOKEN=$(curl -sS -X POST \
+     "$FELIX_CONTROLPLANE_URL/v1/tenants/acme/token/exchange" \
+     -H "Authorization: Bearer $OIDC_TOKEN" \
+     -H 'Content-Type: application/json' \
+     -d '{"audience": "felix-controlplane"}' | jq -er .felix_token)
+   felixctl namespace create payments --tenant acme
+   felixctl stream create orders --tenant acme -n payments --shards 4 --replication 3 --consistency quorum
+   ```
+
+9. Turn bootstrap mode off.
+10. Upgrade every client to 0.8, and issue new client tokens. A 0.8 broker
+    refuses a 0.7 client with `below_baseline`, and a 0.8 client refuses a 0.7
+    broker. See [Client connections](#client-connections) if many clients share
+    an address.
+11. Publish any records you kept from 0.7.
 
 To go back, stop everything and start 0.7 on the directories you moved aside.
 Do not start 0.7 on a directory 0.8 wrote.

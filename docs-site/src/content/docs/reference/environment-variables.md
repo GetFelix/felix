@@ -1902,7 +1902,7 @@ no error to explain it:
 | `pub_conn_total_inflight_bytes` < `pub_conn_inflight_bytes`, or > `pub_inflight_bytes` | One identity could never use its own budget, or the connection's ceiling could never apply |
 | `max_subscriptions_per_conn_total` < `max_subscriptions_per_conn` | One identity could never reach its own cap |
 | `pub_stream_recv_window` > `pub_conn_recv_window` | A single stream can never reach its own window, because the connection's runs out first |
-| `pub_conn_recv_window` or `pub_stream_recv_window` < `max_frame_bytes` | One full-size frame would not fit in a receive window |
+| `pub_conn_recv_window` < `max_frame_bytes` | One full-size frame would not fit in a connection's receive window |
 | `FELIX_INTERNAL_BIND` shares a port with `FELIX_QUIC_BIND` | The internal and client-facing listeners must be separate |
 
 Equal is allowed everywhere: these bound each other and do not have to differ.
@@ -2433,7 +2433,7 @@ absent. They are listed in that script rather than here.
 | `FELIX_SHARD_RECONCILE_INTERVAL_MS` | `5000` | How often placement re-plans. Bounds how quickly a failover happens, and how quickly a shard move advances a step. A pass fails over at most 64 shards to nodes that hold no copy of them. The rest wait for the next pass. |
 | `FELIX_PLACEMENT_SETTLE_MS` | `10000` | How long after the cluster's first broker registered a new shard waits for as many live brokers as its replication factor, so a cluster started all at once is not placed on the first brokers to register. Placement runs as each broker registers, and places on whatever is live when the window ends. A cluster older than this places new shards straight away. `0` never waits. |
 | `FELIX_SHARD_RESTORE_AFTER_MS` | `300000` | How long a follower's broker may be down or gone, or its copy reported halted by its leader, before placement replaces the copy on another live broker, bringing the shard back to its replication factor. Keep it above the longest broker restart. `0` never replaces a lost or halted follower; a replica set left short of its factor by a failover is still topped up. |
-| `FELIX_CP_URL`, `FELIX_CP_SYNC_INTERVAL_MS` | unset | Short aliases used by the demos and cluster harness. |
+| `FELIX_CP_URL`, `FELIX_CP_SYNC_INTERVAL_MS` | unset | Recognised, but nothing reads them. Use `FELIX_CONTROLPLANE_URL` and `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`. |
 
 ### Peer protocol, between brokers
 
@@ -2489,12 +2489,12 @@ absent. They are listed in that script rather than here.
 | `FELIX_KEEPALIVE_MS` | `2000` | QUIC keep-alive interval. Keep it well under the idle timeout, on both client and broker, or quiet connections are dropped. |
 | `FELIX_MAX_IDLE_TIMEOUT_MS` | `6000` | QUIC idle timeout before a connection is dropped. Also how long a broker that died without closing (killed, unplugged) takes to be noticed, and so how long a publish in flight to it waits before a `Client` retries elsewhere. |
 | `FELIX_EVENT_ROUTER_MAX_PENDING` | `16384` | Events buffered by the client's router before it applies backpressure. |
-| `FELIX_SUB_DEDICATED_THREAD`, `FELIX_SUB_DEDICATED_QUEUE_CAPACITY` | unset | Give a subscription its own thread and queue. |
-| `FELIX_SUB_DELIVERY_SHAPING`, `FELIX_SUB_EGRESS_CONNS` | unset | Delivery shaping and egress fan-out on the broker. |
-| `FELIX_PUBLISH_SHARDING` / `FELIX_PUB_SHARDING` | unset | Route publishes to a worker by stream rather than round-robin. |
+| `FELIX_SUB_DEDICATED_THREAD`, `FELIX_SUB_DEDICATED_QUEUE_CAPACITY` | unset | Read only by the latency demo (`demos/broker/latency_demo.rs`): a thread and queue of its own for a subscription. |
+| `FELIX_SUB_DELIVERY_SHAPING`, `FELIX_SUB_EGRESS_CONNS` | unset | Read only by the latency demo: delivery shaping and egress fan-out. |
+| `FELIX_PUB_SHARDING` | unset | Route publishes to a worker by stream rather than round-robin. The spelling `FELIX_PUBLISH_SHARDING` is recognised and nothing reads it. |
 | `FELIX_PUMP_COLOCATE` | unset | Colocate the delivery pump with the publish worker for a stream. |
-| `FELIX_WORKER_THREADS` | unset | Tokio worker threads. Defaults to the core count. |
-| `FELIX_TIMING_SAMPLE_EVERY` | unset | Sample rate for timing histograms. |
+| `FELIX_WORKER_THREADS` | unset | Read only by the latency demo: Tokio worker threads. |
+| `FELIX_TIMING_SAMPLE_EVERY` | unset | Read only by the latency demo: sample rate for timing histograms. |
 | `FELIX_SERVICE_INSTANCE_ID` | unset | Instance identity reported in telemetry. |
 
 ### felixctl

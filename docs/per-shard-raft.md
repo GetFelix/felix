@@ -1019,9 +1019,8 @@ Across real brokers: two of three `periodic` brokers lose power while the
 leader's process is killed, and an RF 2 shard loses its only other copy to
 a wipe. Each group stays closed and acknowledges nothing until `plan` and
 `apply` re-form it, and the new epoch's voters then serve every
-acknowledged record at its offset and give out no offset twice. Only the
-voters are checked, since a stream learner cannot catch up across the
-re-form yet (#3005).
+acknowledged record at its offset and give out no offset twice. These two
+tests check only the voters, not that the new epoch's learners catch up.
 
 > `crates/testing/felix-cluster/tests/raft_shards/reform.rs`,
 > `a_group_whose_relaxed_followers_lose_power_re_forms_with_every_ack`,

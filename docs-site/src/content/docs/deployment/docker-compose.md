@@ -266,9 +266,13 @@ Both images carry a `HEALTHCHECK` against `/ready` on port 8080, so
 answers 503 until it has synced its catalog from the control plane, so a
 broker whose credential is missing or wrong stays unhealthy.
 
-Start it and watch the broker come up:
+The broker reads its credential from `./felix-node-token`, so start the control
+plane alone, make the [broker credential](#broker-credential), and then start
+the rest:
 
 ```bash
+docker compose up -d felix-controlplane
+# write ./felix-node-token as described below, then:
 docker compose up -d
 docker compose logs -f felix-broker
 curl http://localhost:8080/ready
@@ -281,29 +285,48 @@ cannot be granted by a tenant admin, so it comes out of bootstrap: initialize a
 tenant with a broker role, assign the broker's principal to it, then exchange
 an IdP token for that principal.
 
+The tenant has to trust an identity provider (`idp_issuers`), and names each
+principal by its id, the SHA-256 of the `iss` and `sub` claims in its token.
+Compute both ids first, because a tenant can be initialized only once:
+
+```bash
+printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum | cut -d' ' -f1
+```
+
 ```bash
 curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/ops/initialize \
   -H 'X-Felix-Bootstrap-Token: change-me' \
   -H 'Content-Type: application/json' -d '{
     "display_name": "Operations",
-    "idp_issuers": [ ... ],
-    "initial_admin_principals": ["p:admin"],
+    "idp_issuers": [ { "issuer": "https://login.example.com/", "audiences": ["api://felix-controlplane"],
+                       "claim_mappings": { "subject_claim": "sub", "groups_claim": "groups" } } ],
+    "initial_admin_principals": ["<ADMIN_PRINCIPAL_ID>"],
     "policies": [
       { "subject": "role:broker", "object": "cluster:*", "action": "node.view" }
     ],
     "groupings": [
-      { "user": "p:broker", "role": "role:broker" }
+      { "user": "<BROKER_PRINCIPAL_ID>", "role": "role:broker" }
     ]
   }'
 ```
 
-The token exchange needs an identity provider that the tenant trusts
-(`idp_issuers`). For a development stack with no identity provider, set
-`FELIX_BOOTSTRAP_DEV_TOKENS=true` and ask the bootstrap listener for a
-[development token](/security/authentication/#development-tokens) for
-`p:broker` with `"audience": "felix-controlplane"` instead. Otherwise exchange with
-`"audience": "felix-controlplane"` and write the Felix token to
-`./felix-node-token`. The
+Then exchange the broker's IdP token, in `$BROKER_IDP_TOKEN`. Ask for the
+`felix-controlplane` audience. A token for the default audience is refused by
+the control plane with `401`:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8443/v1/tenants/ops/token/exchange \
+  -H "Authorization: Bearer $BROKER_IDP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"audience": "felix-controlplane"}' | jq -er .felix_token > felix-node-token
+```
+
+If `jq` prints an error or `null`, the exchange was refused. Run `curl` without
+`jq` to see why.
+
+Development tokens do not work with this file: the control plane refuses to
+start with `FELIX_BOOTSTRAP_DEV_TOKENS` unless bootstrap listens on loopback.
+The
 [bootstrap flow](/security/authentication/#bootstrap-mode-day-0) and
 [token exchange](/security/authentication/#token-exchange-oidc--felix) cover
 the request bodies.

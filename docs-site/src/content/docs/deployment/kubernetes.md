@@ -198,7 +198,16 @@ so it is reachable only through a port-forward.
 Cluster scope (`node.view:cluster:*`, `node.manage`) cannot be granted by a
 tenant admin, so it is seeded at bootstrap. Initialise a tenant with a policy
 granting the broker role what a broker needs, and an operator role for
-yourself:
+yourself.
+
+Policies and groupings name a principal by its id. For a token exchanged from
+your IdP, that is the SHA-256 of the token's `iss` and `sub` claims. Compute it
+for yourself and for the broker's identity before you run the command, because
+a tenant can be initialized only once:
+
+```bash
+printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum | cut -d' ' -f1
+```
 
 ```bash
 kubectl -n felix port-forward svc/felix-controlplane-bootstrap 9095 &
@@ -208,7 +217,7 @@ curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/ops/initialize
     "display_name": "Operations",
     "idp_issuers": [ { "issuer": "https://login.example.com/", "audiences": ["api://felix-controlplane"],
                        "claim_mappings": { "subject_claim": "sub", "groups_claim": "groups" } } ],
-    "initial_admin_principals": ["p:alice"],
+    "initial_admin_principals": ["<ALICE_PRINCIPAL_ID>"],
     "policies": [
       { "subject": "role:broker",   "object": "cluster:*", "action": "node.view" },
       { "subject": "role:broker",   "object": "cluster:*", "action": "node.manage" },
@@ -217,15 +226,29 @@ curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/ops/initialize
       { "subject": "role:operator", "object": "cluster:*", "action": "node.manage" }
     ],
     "groupings": [
-      { "user": "p:broker", "role": "role:broker" },
-      { "user": "p:alice",  "role": "role:operator" }
+      { "user": "<BROKER_PRINCIPAL_ID>", "role": "role:broker" },
+      { "user": "<ALICE_PRINCIPAL_ID>",  "role": "role:operator" }
     ]
   }'
 ```
 
-Then exchange an IdP token for the broker principal (the
-[token exchange](/security/authentication/#token-exchange-oidc--felix) flow)
-and put the Felix token in a Secret:
+Then [exchange](/security/authentication/#token-exchange-oidc--felix) the
+broker's IdP token, here in `$BROKER_IDP_TOKEN`, and put the Felix token in a
+Secret. The body has to ask for the `felix-controlplane` audience. Without it
+the exchange mints a token for brokers, which the control plane refuses with
+`401`:
+
+```bash
+kubectl -n felix port-forward svc/felix-controlplane 8443 &
+sleep 2
+curl -sS -X POST http://127.0.0.1:8443/v1/tenants/ops/token/exchange \
+  -H "Authorization: Bearer $BROKER_IDP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"audience": "felix-controlplane"}' | jq -er .felix_token > felix-node-token
+```
+
+If `jq` prints an error or `null`, the exchange was refused. Run `curl` without
+`jq` to see why.
 
 ```bash
 kubectl -n felix create secret generic felix-broker-credential \
@@ -274,8 +297,14 @@ streams it does not know yet. Verify:
 ```bash
 kubectl -n felix get pods -l app.kubernetes.io/component=broker
 kubectl -n felix exec felix-broker-0 -- wget -qO- http://127.0.0.1:8080/ready
-# and the fleet as the control plane sees it, with an operator token:
-curl -sS -H "Authorization: Bearer $OPERATOR_TOKEN" http://felix-controlplane.felix.svc:8443/v1/nodes
+# and the fleet as the control plane sees it, with an operator token exchanged
+# from your own IdP token:
+kubectl -n felix port-forward svc/felix-controlplane 8443 &
+OPERATOR_TOKEN=$(curl -sS -X POST http://127.0.0.1:8443/v1/tenants/ops/token/exchange \
+  -H "Authorization: Bearer $ALICE_IDP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"audience": "felix-controlplane"}' | jq -er .felix_token)
+curl -sS -H "Authorization: Bearer $OPERATOR_TOKEN" http://127.0.0.1:8443/v1/nodes
 ```
 
 ## Zones
@@ -424,6 +453,40 @@ volume and restarts in a loop while the others keep the group. Follow
 [Control plane metadata in 0.8](/deployment/upgrades/#control-plane-metadata-in-08)
 instead: scale everything to zero, start on new volumes.
 
+The 0.7 release leaves the `<release>-felix-controlplane-raft-formed` ConfigMap
+behind, and while it exists every control-plane member starts with `existing`,
+so empty members never form a group. Delete it before the upgrade.
+
+:::danger
+These commands destroy all of the cluster's data. Run them only when moving from
+0.7, never on a cluster already on 0.8. First take the
+[inventory](/release-notes/upgrading-to-0-8/#before-you-stop-07) and read out
+any records you want to keep, while 0.7 is still running. Deleting a claim
+deletes its volume under the default reclaim policy, so snapshot the volumes if
+you may go back to 0.7.
+:::
+
+For a release named `felix` with three members and three brokers:
+
+```bash
+kubectl -n felix scale statefulset felix-broker felix-controlplane --replicas=0
+kubectl -n felix delete pvc \
+  raft-felix-controlplane-0 raft-felix-controlplane-1 raft-felix-controlplane-2 \
+  data-felix-broker-0 data-felix-broker-1 data-felix-broker-2
+kubectl -n felix delete configmap felix-controlplane-raft-formed
+```
+
+Instead of deleting the ConfigMap you can set
+`controlplane.storage.raft.initialClusterState=new` for this one upgrade, and
+set it back to `""` afterwards.
+
+Then go through [Install](#install) again, running `helm upgrade` where it says
+`helm install`: the control plane with bootstrap on and brokers off, the day-0
+tenant and a new broker credential (the 0.7 one no longer works), then brokers
+on. Before step 3 turns bootstrap off, initialize each of your other tenants as
+in [steps 7 and 8 of Upgrading to 0.8](/release-notes/upgrading-to-0-8/#moving-to-08). Pass your usual chart values again. The peer and bootstrap Secrets can stay,
+and `felix-broker-credential` has to be replaced.
+
 ### Scaling out
 
 ```bash
@@ -498,8 +561,9 @@ Broker volumes hold the streams themselves. Volume snapshots are not a
 consistent backup: nothing coordinates them with each other or with the
 metadata, and a leader's copy can hold records no majority acknowledged. Take a
 backup point with `felixctl backup-point`, copy each leader's
-shard directories against it, and cut them back with `felix-broker
-restore-point` on restore. See [Backup and restore](/deployment/backup-and-restore/).
+shard directories and `controlplane_group` file against it, and cut the
+shards back with `felix-broker restore-point` on restore. See
+[Backup and restore](/deployment/backup-and-restore/).
 
 ## Open files
 

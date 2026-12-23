@@ -145,7 +145,8 @@ through the control plane.
 
 A Raft group built into the control-plane instances, so the control plane can
 store its metadata without an external database. Memory is the
-other storage backend. Records in streams are not replicated through Raft. See
+other storage backend. It is separate from the Raft group each durable shard
+runs for its records (see [Raft group](#raft-group)). See
 [Metadata Raft](/architecture/metadata-raft/).
 
 ### Fleet
