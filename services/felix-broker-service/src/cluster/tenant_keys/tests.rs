@@ -2294,3 +2294,44 @@ fn salvage_keeps_a_version_it_cannot_prove_unneeded() {
     assert!(store.by_id("t1", first_id).is_none());
     assert!(store.by_id("t1", second_id).is_some());
 }
+
+/// A copy that cannot be written is not a control plane that cannot be
+/// reached: the status and the logged reason say which, and a tenant already
+/// warned about is warned about again for the new reason.
+#[tokio::test]
+async fn a_refusal_names_an_unwritten_copy_and_not_the_control_plane() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (key, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    let status = store.status_handle();
+    let mut answers = started(&store, dir.path(), answer(&snapshot(vec![]))).await;
+    let keyed = answer(&snapshot(vec![("t1", tenant(&[&key], &key))]));
+    let (base_url, stop) = serve(Arc::new(RwLock::new(keyed))).await;
+    let source = source(base_url, dir.path());
+    assert_eq!(store.status("t1"), TenantStatus::Unknown);
+    assert_eq!(status.refusal_reason(), "tenant not yet resolved");
+    assert!(status.warned.lock().contains("t1"));
+
+    // The write goes through a temporary file of this name.
+    let in_the_way = dir.path().join(FILE_NAME).with_extension("tmp");
+    std::fs::create_dir(&in_the_way).unwrap();
+    refresh(&mut answers, &source).await.unwrap_err();
+    assert!(status.report().control_plane_reachable);
+    assert_eq!(
+        status.refusal_reason(),
+        "the copy of the tenant keys cannot be written"
+    );
+    assert!(!status.warned.lock().contains("t1"), "warned about anew");
+
+    std::fs::remove_dir(&in_the_way).unwrap();
+    refresh(&mut answers, &source).await.unwrap();
+    assert_eq!(status.refusal_reason(), "tenant not yet resolved");
+
+    drop(stop);
+    while refresh(&mut answers, &source).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!status.report().control_plane_reachable);
+    assert_eq!(status.refusal_reason(), "control plane unreachable");
+}

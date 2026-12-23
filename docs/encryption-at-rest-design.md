@@ -301,8 +301,9 @@ started after that, finds nothing under it (the salvage rule in
 copy cannot be written, the broker writes it again with the next answer, and
 includes every version the failed write would have added, even one that answer
 no longer lists. Until it is written, no new key is used for a keyring, so a
-restart from the copy opens every shard; a tenant whose first key is waiting
-has its new shards refused, never opened in the clear. A tenant whose keys do not open
+restart from the copy opens every shard. A tenant whose first key is waiting
+has its new shards refused, never opened in the clear, and so are its existing
+plaintext shards if they open again meanwhile. A tenant whose keys do not open
 keeps what it had and is logged. A shard opens only when its tenant's status is
 known: a tenant with a held key is sealed, one the control plane says has no key
 is plaintext, and one the broker has not heard of is refused as unavailable
@@ -327,7 +328,8 @@ encrypted shard until it is listed again. The broker asks about such a tenant
 at most every 30 seconds while its opens are refused. The offline
 `felix-broker reencrypt` takes the copy the same way, so it rotates data keys
 but never moves a keyring to another tenant key version. The broker warns once per tenant
-per outage (reason `control plane unreachable` or `tenant not yet resolved`),
+per outage (reason `control plane unreachable`, `the copy of the tenant keys
+cannot be written` or `tenant not yet resolved`),
 and the metrics listener's `GET /encryption/tenant-keys` reports
 `unresolved_tenants`, `control_plane_reachable`, `keyrings_on_older_keys`
 and, once one has been taken, the last keyring `census`,

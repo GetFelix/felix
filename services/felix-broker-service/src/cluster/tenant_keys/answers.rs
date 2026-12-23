@@ -53,9 +53,6 @@ pub(crate) const FILE_NAME: &str = "tenant_keys";
 /// Held tenants an answer from the control plane left out.
 const TENANTS_DROPPED_TOTAL: &str = "felix_tenant_keys_dropped_by_snapshot_total";
 
-/// 1 while the last write of the copy failed.
-const COPY_UNWRITTEN: &str = "felix_tenant_keys_copy_unwritten";
-
 /// How long a tenant whose keys would not resolve waits before it is asked
 /// about again.
 const TENANT_RETRY: Duration = Duration::from_secs(30);
@@ -118,6 +115,11 @@ impl Answers {
             left_out: Vec::new(),
             retry: Retry::default(),
         })
+    }
+
+    /// Whether the control plane answered.
+    pub(crate) fn reached(&self, reached: bool) {
+        self.store.status.reached(reached);
     }
 
     /// Whether a start can go on without the control plane.
@@ -359,7 +361,7 @@ impl Answers {
         if self.unsaved {
             let copy = self.copy.as_ref().expect("set above");
             let written = write(&self.dir, copy);
-            metrics::gauge!(COPY_UNWRITTEN).set(if written.is_ok() { 0.0 } else { 1.0 });
+            self.store.status.copy_written(written.is_ok());
             written.context(
                 "cannot write the copy of the tenant keys, so new keys stay unused and no \
                  tenant key version can be retired",

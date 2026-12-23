@@ -143,6 +143,9 @@ const RETIRED_STILL_HELD: &str = "felix_tenant_keys_retired_still_held";
 /// Retired versions dropped from memory and from the copy.
 const RETIRED_DROPPED_TOTAL: &str = "felix_tenant_keys_retired_dropped_total";
 
+/// 1 while the last write of the copy in the data directory failed.
+const COPY_UNWRITTEN: &str = "felix_tenant_keys_copy_unwritten";
+
 /// The gap between two rewraps at rest: each syncs a file, so a pass over
 /// thousands of closed shards runs at 64 a second.
 const REWRAP_AT_REST_PACE: Duration = Duration::from_micros(1_000_000 / 64);
@@ -246,6 +249,8 @@ pub(crate) struct Status {
     /// Those already logged since the control plane last became unreachable.
     warned: Mutex<HashSet<String>>,
     unreachable: AtomicBool,
+    /// The last write of the copy in the data directory failed.
+    copy_unwritten: AtomicBool,
     /// Open keyrings wrapped to an older tenant key, after the last rewrap
     /// pass.
     on_older_keys: std::sync::atomic::AtomicUsize,
@@ -260,9 +265,10 @@ pub(crate) struct StatusReport {
     pub(crate) unresolved_tenants: usize,
     pub(crate) control_plane_reachable: bool,
     /// Open shards whose keyrings are still wrapped to a tenant key older
-    /// than their tenant's current one. Zero once a tenant key rotation has
-    /// reached every open shard here; closed shards and copies are not
-    /// counted.
+    /// than their tenant's current one here. Zero once a tenant key rotation
+    /// has reached every open shard here; closed shards and copies are not
+    /// counted. Zero says nothing while the copy cannot be written: the new
+    /// key is not current here yet.
     pub(crate) keyrings_on_older_keys: usize,
     /// The last census of every keyring in the data directory, once one
     /// has been taken.
@@ -337,7 +343,29 @@ impl Status {
         metrics::gauge!(KEYRINGS_ON_OLDER_KEYS).set(count as f64);
     }
 
-    /// Whether the last ask of the control plane was answered.
+    /// Whether the copy in the data directory could be written.
+    fn copy_written(&self, written: bool) {
+        metrics::gauge!(COPY_UNWRITTEN).set(if written { 0.0 } else { 1.0 });
+        let was_unwritten = self.copy_unwritten.swap(!written, Ordering::Relaxed);
+        if !written && !was_unwritten {
+            // Another reason now: say again which tenants are refused.
+            self.warned.lock().clear();
+        }
+    }
+
+    /// Why a tenant is still unknown.
+    fn refusal_reason(&self) -> &'static str {
+        if self.unreachable.load(Ordering::Relaxed) {
+            "control plane unreachable"
+        } else if self.copy_unwritten.load(Ordering::Relaxed) {
+            "the copy of the tenant keys cannot be written"
+        } else {
+            "tenant not yet resolved"
+        }
+    }
+
+    /// Whether the control plane answered the last time all keys were asked
+    /// for.
     fn reached(&self, reached: bool) {
         let was_unreachable = self.unreachable.swap(!reached, Ordering::Relaxed);
         if !reached && !was_unreachable {
@@ -357,16 +385,11 @@ impl Status {
             metrics::gauge!(UNRESOLVED_TENANTS).set(count as f64);
         }
         if self.warned.lock().insert(tenant.to_owned()) {
-            let reason = if self.unreachable.load(Ordering::Relaxed) {
-                "control plane unreachable"
-            } else {
-                "tenant not yet resolved"
-            };
             tracing::warn!(
                 tenant,
-                reason,
+                reason = self.refusal_reason(),
                 "refusing to open shards of a tenant not known to encrypt or not; they open \
-                 once the control plane has answered for it"
+                 once an answer of the control plane for it is in use"
             );
         }
     }
@@ -1357,7 +1380,6 @@ pub(crate) async fn follow(
         // Every pass, changed or not: a rewrap that failed is tried again and
         // the count of keyrings on older keys follows shards that closed.
         store.rewrap_wanted.notify_one();
-        store.status.reached(failed.is_empty());
         if failed.is_empty() {
             if last_warned.take().is_some() {
                 tracing::info!("tenant encryption keys refresh again");
@@ -1569,8 +1591,9 @@ async fn fetch_tenant(source: &Source, tenant: &str) -> Result<Option<Tenant>> {
 
 /// Ask for every tenant's keys and hand the answer over.
 async fn refresh(answers: &mut Answers, source: &Source) -> Result<()> {
-    let answer = fetch(&source.client, &source.base_url, source.credential.as_ref()).await?;
-    answers.take(answer).await
+    let answer = fetch(&source.client, &source.base_url, source.credential.as_ref()).await;
+    answers.reached(answer.is_ok());
+    answers.take(answer?).await
 }
 
 #[cfg(test)]
