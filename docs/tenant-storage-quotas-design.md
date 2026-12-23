@@ -20,9 +20,9 @@ The design in short:
   from.
 - Today a full tenant could not free its last segments. The page changes how
   the log lets go of them.
-- Four choices are left to the maintainers, under [To decide](#to-decide). The
-  first is whether a much simpler limit, checked only when a stream is created,
-  is enough.
+- The limit counts what is stored, and refuses new writes. Old data stays.
+- One choice is still open, under [To decide](#to-decide): whether a consumer's
+  repeated claim extensions need a bound.
 
 Citations give the end of a path, as on main on 2026-12-22. `limits/`,
 `serving/`, `handlers/`, `publish/ingress.rs`, `publish/worker.rs`, `forward/`,
@@ -62,6 +62,19 @@ Four terms used below:
   ([#2948](https://github.com/GetFelix/felix/issues/2948)).
 
 ## What is counted
+
+**Decided:** the limit counts what a tenant stores, and at the limit new writes
+are refused. The issue asks for a refusal at publish against retained bytes,
+and no record is deleted to make room. The cost is the work and the exactness:
+brokers have to report sizes, the control plane has to add them up, every
+publish is checked, and the limit can be overshot
+([Staleness and overshoot](#staleness-and-overshoot)).
+
+Reserving each stream's retention when it is created was rejected. It is far
+less work and never stale, but at the limit old records are deleted while new
+writes go on, and a stream without size retention, or with atomic commits, could
+not be used. If a limit is needed before slice 5 ships, the reservation can be
+built first and kept as a check beside the quota.
 
 **Decided:** a tenant's usage is, over its durable stream and cache shards,
 
@@ -565,7 +578,8 @@ With it, no new claims are handed out once it is spent, and each claim already
 out can be settled once. What is left is a consumer that extends a durable
 claim over and over: one small entry a request, for as long as it holds the
 claim. Refusing that would redeliver a healthy consumer's work, so it stays,
-and the usage metric shows it.
+and the usage metric shows it. Whether to bound it later is still open ([To
+decide](#to-decide)).
 
 A tenant that trims the records its groups have finished gets those bytes back
 in the allowance and can go on polling, even while it is still full.
@@ -952,16 +966,24 @@ second. By default it only warns: below the smaller of 5% of the volume and 5
 GiB it sets `felix_storage_disk_low` and logs. It refuses only when the
 operator sets `FELIX_DISK_RESERVE_BYTES`. Below that reserve, the shards the
 broker leads there refuse new data, with the same checks, the same exemptions
-as at a quota. Instead of the allowance, polls, discards and group deletes are
-refused for every tenant once half of the reserve is gone.
+as at a quota. What happens to consumers is below.
 
-Refusing by default was rejected for the first release. A 20 GiB volume that
-retention holds at 96% has 0.8 GiB free. It works today, and under any useful
-default it would stop taking writes after an upgrade and never start again,
-since retention sees no reason to delete more. No reserve above zero is safe on
-every deployment that exists. So 0.9 warns, the hardening page tells operators
-to set the reserve, and the upgrade notes say that a later release will refuse
-by default and how to check for it: `felix_storage_disk_low` must be 0.
+**Decided:** with a reserve set, once half of it is gone the broker pauses
+polls, discards and group deletes for every tenant, instead of the group
+allowance. Each of them appends to a log. Without the pause the member would
+fill its disk and stop, which ends everyone's polls and publishes on it. The
+cost is that one tenant's writes can hold up other tenants' consumers on that
+broker. Pausing only the consumers of tenants over their limit was rejected,
+since a disk can fill with every tenant under its limit.
+
+**Decided:** 0.9 does not refuse by default. Refusing by default was rejected
+for the first release. A 20 GiB volume that retention holds at 96% has 0.8 GiB
+free. It works today, and under any useful default it would stop taking writes
+after an upgrade and never start again, since retention sees no reason to
+delete more. No reserve above zero is safe on every deployment that exists. So
+0.9 warns, the hardening page tells operators to set the reserve, and the
+upgrade notes say that a later release will refuse by default and how to check
+for it: `felix_storage_disk_low` must be 0.
 
 The risk is plain: by default, a disk can still fill up and stop the member.
 A warning does not prevent it. Until the reserve is set, a tenant with no
@@ -995,7 +1017,7 @@ The limits of this guard:
 
 ## Alternatives
 
-- **Reserve at create.** See [To decide](#to-decide), 1.
+- **Reserve at create.** See [What is counted](#what-is-counted).
 - **Grants.** The control plane hands each broker a slice of the remaining
   bytes, and the sum never passes the limit. It gives a strict bound. It also
   makes publishing depend on the control plane, and strands bytes on brokers
@@ -1095,49 +1117,13 @@ code.
 
 ## To decide
 
-These are for the maintainers. Everything marked **Decided** above assumes the
-recommendation.
+One choice is left to the maintainers.
 
-**1. Count what is stored, or reserve it when a stream is created?** The
-simpler limit needs no reports, no totals and no refusal on the publish path.
-For a tenant with a limit the control plane would add up
-
-```text
-(retention_bytes + 256 MiB) x shards x replicas
-```
-
-over its streams, and the fixed bound for its caches. It would refuse a create
-or an update that passes the limit, and any stream without size retention.
-Retention does the rest. The sum is checked in one place and is never stale.
-
-| | Count (this page) | Reserve at create |
-| --- | --- | --- |
-| At the limit | New writes are refused, old data stays | Old data is deleted, new writes go on |
-| Tenant without size retention | Works | Its streams have to change first |
-| Streams with atomic commits | Work, but only grow | Not possible: they refuse retention |
-| Exactness | Overshoot by the formula above | Passes the sum by what arrives in one retention tick, 60 s |
-| Unused capacity | Free for other streams | Reserved whether used or not |
-| Size of the work | Seven slices | About one |
-
-Recommendation: count. The issue asks for a refusal at publish against retained
-bytes, and a quota that deletes a tenant's records to make room is the choice
-this page rejects under "Getting space back". If NineLives needs a limit before
-slice 5 can ship, build the reservation first. It stays useful as a check beside
-the quota.
-
-**2. Should the disk guard refuse by default in 0.9?** Recommendation: no, warn
-only, for the reason given with the guard. The cost is that by default a disk
-can still fill up and stop the member.
-
-**3. Should polls stop for every tenant when half of a disk reserve is gone?**
-One tenant can then hold up the others' consumers on that broker.
-Recommendation: yes. The member would otherwise fill the disk and stop, which
-ends everyone's polls and publishes on it.
-
-**4. Should repeated extensions of a durable claim be bounded?** They are the
-one write a tenant can repeat without end at its limit. Recommendation: not in
-the first version. Each needs a live claim and writes one small entry, and the
-usage metric shows it. Revisit it if a real workload does this.
+**Should repeated extensions of a durable claim be bounded?** They are the one
+write a tenant can repeat without end at its limit. The working assumption is:
+not in the first version. Each needs a live claim and writes one small entry,
+and the usage metric shows it. Bounding them would redeliver a healthy
+consumer's work. Revisit it if a real workload does this.
 
 ## To measure while building
 
