@@ -5,8 +5,13 @@
   with the fewest, and the client opens one connection per listener as it needs
   them, within `cluster_conn_pool`. A client that does not publish still holds
   one connection per broker, and so does any client of a broker with one
-  listener. A listener port the client cannot reach delays one publish by at
-  most 250 ms and is then left alone for a minute.
+  listener. Publishes wait at most 250 ms for a listener port the client cannot
+  reach, and then use a connection that is up.
+  **Check your connection cap:** a client that publishes to many shards or
+  streams now holds up to four connections to a broker with four listeners,
+  where it held one. They count against the broker's
+  `FELIX_MAX_CONNECTIONS_PER_IP` (512 by default), so 128 such clients behind
+  one address reach it. Set `cluster_conn_pool` to `1` to keep one connection.
 - A publish stream that breaks while its connection stays up no longer keeps
   failing the publishes sent to it. Its queue stayed open after the failure, so
   the client went on using it.

@@ -90,6 +90,15 @@ impl StubBroker {
             max_streams,
             ..TransportConfig::default()
         };
+        Self::start_transport(server_config, transport, script)
+    }
+
+    /// A stub with transport settings of its own.
+    pub(super) fn start_transport(
+        server_config: quinn::ServerConfig,
+        transport: TransportConfig,
+        script: impl Fn(u64) -> Message + Send + Sync + 'static,
+    ) -> Result<Self> {
         let server = QuicServer::bind("127.0.0.1:0".parse()?, server_config, transport)?;
         let addr = server.local_addr()?;
         let seen = Seen::default();
@@ -475,10 +484,13 @@ async fn serve_stream(
             }
             let mut held = seen.acks_held.subscribe();
             held.wait_for(|held| !held).await?;
-            send.lock()
-                .await
-                .write_all(&binary_ack(id, script(id))?)
-                .await?;
+            let mut send = send.lock().await;
+            match script(id) {
+                refusal @ Message::PublishRefused { .. } => {
+                    write_message(&mut send, refusal).await?
+                }
+                answer => send.write_all(&binary_ack(id, answer)?).await?,
+            }
             continue;
         }
         if frame.header.flags & felix_wire::FLAG_BINARY_PUBLISH_BATCH != 0 {

@@ -97,18 +97,29 @@ broker names more than one:
   connections, still under `cluster_conn_pool`.
 - Subscriptions, cache requests, group requests and discovery stay on the first
   connection, so a client that does not publish holds one.
-- A shard stays on the stream its first publish opened, so its order holds.
-- A port that cannot be reached costs one wait of at most 250 ms. After that no
-  publish waits for a listener: the dial runs in the background and the publish
-  takes a connection that is up. A failed port is tried again after a minute.
+- A shard stays on the stream its first publish opened, so its order holds. It
+  does not move when another listener becomes available.
+- Publishes wait for the dial to a new listener for its first 250 ms. If it takes
+  longer, no publish of this client waits for a listener again: dials run in the
+  background and publishes take a connection that is up. So a client far from
+  the broker, or one that starts with a burst of shards, can have its first
+  shards all on the first connection, and they stay there.
+- A port that failed is left alone for a minute. After that it is tried when the
+  client next opens a publish stream. A client whose streams are all open does
+  not try it again.
+- The extra connections are not closed when idle. They last as long as the
+  client's connection to that broker.
 - A listener has to present the same certificate as the first connection. A
   remapped port can lead to another broker, and publishes must not go there.
   Brokers that share a certificate cannot be told apart this way, so a broker
   whose ports are remapped still needs `FELIX_QUIC_LISTENERS=1`.
 - If a listener's connection is lost, the publishes on it fail and the next one
-  opens another. If the first connection is lost, the client closes the others
-  before it replaces them, so a publish still in flight cannot land after a
-  newer one to the same shard.
+  opens another. The client first checks that the broker still answers on the
+  first connection, which takes one round trip. A broker that does not answer
+  within 500 ms (or three round trips, if longer) is treated as gone.
+- If the first connection is lost, the client closes the others before it
+  replaces them, so a publish still in flight cannot land after a newer one to
+  the same shard.
 
 A connection that dies fails only the streams on it. The next stream that needs
 the room opens a replacement. If the dead connection carried the broker's

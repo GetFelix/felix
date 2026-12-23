@@ -11,6 +11,7 @@
 //! otherwise takes a connection that is already up.
 
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -25,7 +26,7 @@ use super::{Link, NodeConnections, OpenedStream, Probe, State, StreamLease, try_
 use crate::connection::{Credentials, is_auth_refusal};
 use crate::error::is_token_failure;
 
-/// The longest a publish stream waits for a new listener's connection.
+/// How far into a dial a publish stream still waits for it.
 #[cfg(not(test))]
 const LISTENER_WAIT: Duration = Duration::from_millis(250);
 /// Longer, so a loaded test machine does not miss it for a live listener.
@@ -42,12 +43,21 @@ const LISTENER_RETRY: Duration = Duration::from_secs(60);
 /// down to it. Everything on the connection fails as soon as it closes.
 const LISTENER_LOSS_BLAME: Duration = Duration::from_secs(5);
 
+/// How long the first connection has to answer once a listener's is lost, or
+/// three round trips if that is longer.
+#[cfg(not(test))]
+const FIRST_ANSWER: Duration = Duration::from_millis(500);
+/// Longer, so a loaded test machine does not lose a live connection.
+#[cfg(test)]
+const FIRST_ANSWER: Duration = Duration::from_secs(1);
+
 /// One of the broker's listeners.
 pub(super) struct Listener {
     pub(super) addr: SocketAddr,
     /// Publish streams on a connection to it, or waiting for one.
     publishes: Arc<AtomicUsize>,
-    /// The dial in progress. Closes when it ends.
+    /// The dial in progress. Changes when it is no longer worth waiting for,
+    /// and closes when it ends.
     dialling: Option<watch::Receiver<()>>,
     avoid_until: Option<Instant>,
 }
@@ -147,15 +157,40 @@ impl NodeConnections {
     }
 
     /// Whether a connection opened for publishes was lost just now while the
-    /// first one is still up: a publish that failed on it says nothing about
+    /// first one still works: a publish that failed on it says nothing about
     /// the broker.
-    pub(crate) fn lost_only_a_listener(&self) -> bool {
-        let mut state = self.state.lock().expect("node state");
-        state.prune();
-        !state.first_is_lost()
-            && state
-                .listener_lost
-                .is_some_and(|at| at.elapsed() < LISTENER_LOSS_BLAME)
+    ///
+    /// The connections to a broker that died do not time out together, so an
+    /// open first one is asked to prove itself. If it does not, it is closed.
+    pub(crate) async fn lost_only_a_listener(&self) -> bool {
+        // The publishes lost with a connection all ask at once, and one
+        // answer does for them all.
+        let _asking = self.asking_first.lock().await;
+        let first = {
+            let mut state = self.state.lock().expect("node state");
+            state.prune();
+            let lost = state.listener_lost;
+            let Some(lost) = lost.filter(|at| at.elapsed() < LISTENER_LOSS_BLAME) else {
+                return false;
+            };
+            if state.first_is_lost() {
+                return false;
+            }
+            if state.first_answered.is_some_and(|at| at >= lost) {
+                return true;
+            }
+            state.first.as_ref().and_then(|first| first.upgrade())
+        };
+        let Some(first) = first else { return false };
+        if !answers(&first.connection).await {
+            debug!(role = self.role, "the broker stopped answering");
+            // The client is replaced next, and a publish still in flight here
+            // must not land after one the new client makes.
+            first.connection.close(0u32.into(), b"no answer");
+            return false;
+        }
+        self.state.lock().expect("node state").first_answered = Some(Instant::now());
+        true
     }
 
     /// Close the connections opened for publishes if the first one is lost.
@@ -192,14 +227,11 @@ impl NodeConnections {
             (addr, publishing, dialling)
         };
         // An error here is the dial's end.
-        let waited = tokio::time::timeout(LISTENER_WAIT, dialling.changed()).await;
+        let _ = dialling.changed().await;
         let mut state = self.state.lock().expect("node state");
         state.prune();
         if let Some(link) = self.link_with_room(&state, addr) {
             return Some(StreamLease::publishing(link, publishing));
-        }
-        if waited.is_err() {
-            state.missed_wait = true;
         }
         drop(publishing);
         self.place_on_connected(&state)
@@ -263,8 +295,21 @@ impl NodeConnections {
         let node = Arc::downgrade(self);
         let (endpoint, server_name) = (Arc::clone(&self.endpoint), self.server_name.clone());
         tokio::spawn(async move {
-            let dialled = tokio::time::timeout(LISTENER_DIAL, endpoint.connect(addr, &server_name))
-                .await
+            let dial = tokio::time::timeout(LISTENER_DIAL, endpoint.connect(addr, &server_name));
+            let mut dial = pin!(dial);
+            let dialled = match tokio::time::timeout(LISTENER_WAIT, &mut dial).await {
+                Ok(dialled) => dialled,
+                Err(_) => {
+                    // Noted here and not by the publish that waits, which its
+                    // caller may have given up on by now.
+                    if let Some(node) = node.upgrade() {
+                        node.state.lock().expect("node state").missed_wait = true;
+                    }
+                    done.send_replace(());
+                    dial.await
+                }
+            };
+            let dialled = dialled
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {LISTENER_DIAL:?}")));
             if let Some(node) = node.upgrade() {
                 node.finish_dial(addr, dialled);
@@ -334,6 +379,31 @@ impl StreamLease {
         lease.publishing = Some(publishing);
         lease
     }
+}
+
+/// Whether the peer answers on a connection now.
+///
+/// An empty stream, which the broker takes for one that was opened and closed
+/// again, is enough to make it acknowledge something.
+async fn answers(connection: &QuicConnection) -> bool {
+    let received = || connection.stats().udp_rx.datagrams;
+    let before = received();
+    if let Probe::Opened((mut send, _recv)) = try_open_bi(connection) {
+        let _ = send.finish();
+    }
+    let wait = FIRST_ANSWER.max(connection.stats().path.rtt * 3);
+    tokio::time::timeout(wait, async {
+        while received() == before {
+            if connection.close_reason().is_some() {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A restarted broker answers too, with a reset.
+        connection.close_reason().is_none()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Whether two connections were answered with the same certificate. A

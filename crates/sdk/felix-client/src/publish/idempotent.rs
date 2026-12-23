@@ -43,7 +43,7 @@ use tokio::task::JoinHandle;
 use super::routing::{StreamKey as RoutingStreamKey, StreamKeyRef as RoutingStreamKeyRef};
 use super::{StreamWidths, Width};
 use crate::client::Connection;
-use crate::cluster::{Attempt, Client, Next, Retrying};
+use crate::cluster::{Attempt, Client, Next, Retrying, lost_only_a_listener};
 use crate::{PublishRefusalReason, PublishRefused};
 
 /// Publishes that can wait for the driver before a caller waits to submit.
@@ -755,8 +755,13 @@ impl Driver {
                         // The leader this producer remembered may be the
                         // broker that just failed; forget it and let the
                         // next refusal name the new one.
-                        self.leaders.lock().await.remove(key);
-                        if let Err(err) = cluster.reconnect(&client).await {
+                        let leader = self.leaders.lock().await.remove(key);
+                        let used = leader.as_ref().unwrap_or(&client);
+                        let keep = match &last {
+                            Some(err) => lost_only_a_listener(used, err).await,
+                            None => false,
+                        };
+                        if !keep && let Err(err) = cluster.reconnect(&client).await {
                             last = Some(err.context("no broker answered"));
                             continue;
                         }

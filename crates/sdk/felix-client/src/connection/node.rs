@@ -62,6 +62,8 @@ pub(crate) struct NodeConnections {
     /// One connect at a time, so a burst of streams that all find the set
     /// saturated adds one connection rather than one each.
     growing: tokio::sync::Mutex<()>,
+    /// One caller at a time asks the first connection to answer.
+    asking_first: tokio::sync::Mutex<()>,
 }
 
 impl NodeConnections {
@@ -92,9 +94,11 @@ impl NodeConnections {
                 first: None,
                 missed_wait: false,
                 listener_lost: None,
+                first_answered: None,
                 grown: 0,
             }),
             growing: tokio::sync::Mutex::new(()),
+            asking_first: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -439,6 +443,8 @@ struct State {
     missed_wait: bool,
     /// When a connection opened for publishes was last found closed.
     listener_lost: Option<Instant>,
+    /// When the first connection last answered after such a loss.
+    first_answered: Option<Instant>,
     /// Connections added so far, so a grower can tell whether someone beat it.
     grown: u64,
 }

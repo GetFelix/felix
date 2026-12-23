@@ -212,6 +212,11 @@ has not yet. What a client holds per broker:
 | Publishes to one shard | 1 | 1 or 2 |
 | Publishes to many shards or streams | 1 | up to 4 |
 
+Many publishers behind one address (a NAT gateway, or many processes on a host)
+count together against the broker's `FELIX_MAX_CONNECTIONS_PER_IP`, 512 by
+default. At four connections each, 128 such clients reach it. Raise the cap, or
+set `cluster_conn_pool` to `1`.
+
 See `docs/multi-node-client.md` ("Connections").
 
 - `cluster_conn_pool` (env: `FELIX_CLUSTER_CONN_POOL`)
@@ -262,4 +267,5 @@ bench_embed_ts: false
 - The shared in-flight byte budget prevents additional publish streams from multiplying hidden backlog.
 - `publish_sharding=hash_stream` preserves per-stream ordering while spreading across workers; `rr` is best for uniform, high-concurrency loads.
 - When the broker binds several listeners (`FELIX_QUIC_LISTENERS`), one client's publishes spread over all of them once it publishes to that many shards or streams. A shard always uses one connection within a client. Which listener a client picks first is random, and so is a `Connection`'s `hash_stream` seed, so separate clients publishing the same stream land on different listeners.
-- A listener port the client cannot reach is skipped. The first publish that would use it waits up to 250 ms, then goes over a connection that is already up. The client tries the port again after a minute.
+- A listener port the client cannot reach is skipped. Publishes that would use it wait for at most the first 250 ms of the dial, then go over a connection that is already up. After a minute the client may try the port again, but only when it opens another publish stream. Shards that already have a stream do not move.
+- If connecting to a listener takes more than 250 ms, the first burst of shards stays on the first connection. Connections to further listeners are not closed when idle.

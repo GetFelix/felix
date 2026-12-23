@@ -13,7 +13,8 @@
 //! on its first publish on the least-loaded of the client's connections. That
 //! also spreads one busy stream's shards over the connections, and so over
 //! the broker's listeners. A `Client`, which starts with one connection, opens
-//! one per listener as these streams need them. Past the cap, shards fall back to the hashed pool.
+//! one per listener as these streams need them. Past the cap, shards fall back
+//! to the hashed pool.
 //!
 //! A shard keeps its stream while the writer lives, so its publishes stay in
 //! order. A writer that fails has failed everything it held, so the shard's

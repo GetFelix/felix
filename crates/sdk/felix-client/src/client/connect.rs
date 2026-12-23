@@ -578,8 +578,8 @@ impl Connection {
     /// Whether a publish that just failed was on a lost connection to another
     /// of the broker's listeners. This client then opens a new one for the
     /// next publish, and does not need replacing.
-    pub(crate) fn lost_only_a_listener(&self) -> bool {
-        self.is_usable() && self.publish_node.lost_only_a_listener()
+    pub(crate) async fn lost_only_a_listener(&self) -> bool {
+        self.is_usable() && self.publish_node.lost_only_a_listener().await
     }
 
     /// Close the publish connections to the broker's other listeners if this
