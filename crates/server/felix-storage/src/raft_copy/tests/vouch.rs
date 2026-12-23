@@ -70,6 +70,12 @@ fn reserved(mut read: CopyRead, index: u64) -> CopyRead {
     read
 }
 
+/// `read` reporting `next` as the offset after its last entry.
+fn ending_at(mut read: CopyRead, next: u64) -> CopyRead {
+    read.next_offset = Some(next);
+    read
+}
+
 fn report(current: CopyRead, kept: Vec<CopyRead>) -> BrokerReport<&'static str> {
     BrokerReport {
         leads: false,
@@ -1060,7 +1066,7 @@ fn restored_trio(
     let mut rec = record(&["a", "b", "c"], &[], &[], floor(3, 0, 1));
     rec.restore = Some(restore);
     let cut = kept(
-        reserved(copy("a", &[1; 6], Some(5), Some(1)), 7),
+        reserved(ending_at(copy("a", &[1; 6], Some(5), Some(1)), 6), 7),
         RotatedBy::Restore,
     );
     let reports = vec![
@@ -1312,7 +1318,10 @@ fn restore_after_line_epoch(
     }];
     let mut rec = record(&["a", "b", "c"], &[], &bases, None);
     rec.restore = Some(restore);
-    let cut = kept(copy("a", &[1; 6], Some(5), Some(1)), RotatedBy::Restore);
+    let cut = kept(
+        ending_at(copy("a", &[1; 6], Some(5), Some(1)), 6),
+        RotatedBy::Restore,
+    );
     let reports: BTreeMap<_, _> = [
         ("a", report(blank(), vec![cut])),
         ("b", report(blank(), vec![])),
@@ -1413,7 +1422,10 @@ fn a_restore_waits_for_the_line_to_clear_the_floor() {
         gap: DEFAULT_OFFSET_GAP,
         planned_at_millis: now,
     });
-    let cut = kept(copy("a", &[1; 6], Some(5), Some(1)), RotatedBy::Restore);
+    let cut = kept(
+        ending_at(copy("a", &[1; 6], Some(5), Some(1)), 6),
+        RotatedBy::Restore,
+    );
     let reports: BTreeMap<_, _> = [
         ("a", report(blank(), vec![cut])),
         ("b", report(blank(), vec![])),
@@ -1647,4 +1659,156 @@ fn the_lost_range_starts_at_the_base_s_next_offset() {
     assert_eq!(planned.base_end(), 50);
     assert_eq!(planned.first_offset, 60);
     assert_eq!(planned.lost_end, Some(40));
+}
+
+/// A restore of `cut`, the leader's copy as `restore-point` left it, at the
+/// offset `point`: the other two brokers come back empty.
+fn restored_at(
+    cut: CopyRead,
+    point: u64,
+) -> Result<ReformPlan<&'static str>, Refused<&'static str>> {
+    let mut rec = record(&["a", "b", "c"], &[], &[], None);
+    rec.restore = Some(restore_from(point, DEFAULT_OFFSET_GAP));
+    let reports: BTreeMap<_, _> = [
+        ("a", report(blank(), vec![kept(cut, RotatedBy::Restore)])),
+        ("b", report(blank(), vec![])),
+        ("c", report(blank(), vec![])),
+    ]
+    .into_iter()
+    .collect();
+    plan_reform(&rec, &reports)
+}
+
+/// Eight entries that hold five records: a leader's blank and the
+/// offset-rule marker below them, and a membership change at the tail. The
+/// point is the offset 5, three below the base's next index.
+#[test]
+fn a_restored_base_with_entries_that_hold_no_record_ends_at_the_point() {
+    let cut = ending_at(copy("a", &[1; 8], Some(7), Some(1)), 5);
+    let plan = restored_at(cut.clone(), 5).expect("a plan");
+    assert_eq!(plan.base_end(), 8);
+    assert_eq!(plan.source.0, "a");
+
+    // The next index is not the point, though it is where the log ends.
+    assert_eq!(
+        restored_at(cut.clone(), 8),
+        Err(Refused::NotAtPoint {
+            base_end: 5,
+            point: 8
+        })
+    );
+    // A copy cut one record short of the point, or one past it.
+    for point in [4, 6] {
+        assert_eq!(
+            restored_at(cut.clone(), point),
+            Err(Refused::NotAtPoint { base_end: 5, point })
+        );
+    }
+}
+
+/// Four entries that hold nine records, as batch entries do: the base's
+/// next index is 4 and the point 9. A copy whose index happens to equal a
+/// point is still held to its offset.
+#[test]
+fn a_restored_base_of_batch_entries_ends_at_the_point() {
+    let cut = ending_at(copy("a", &[1; 4], Some(3), Some(1)), 9);
+    assert_eq!(restored_at(cut.clone(), 9).expect("a plan").base_end(), 4);
+    assert_eq!(
+        restored_at(cut, 4),
+        Err(Refused::NotAtPoint {
+            base_end: 9,
+            point: 4
+        })
+    );
+}
+
+/// The base ends below the copy's last entry, at its saved commit, so its
+/// end comes from the probe there. Index 5 holds the last record below the
+/// point 4, and 6 and 7 hold none: a base that ends at any of the three
+/// holds every record below the point and none past it. One that ends at
+/// index 4 is a record short.
+#[test]
+fn a_restored_base_may_end_at_any_entry_that_ends_at_the_point() {
+    let read = |committed: u64| {
+        let mut read = ending_at(copy("a", &[1; 8], Some(committed), Some(1)), 4);
+        read.ends = [(4, 3), (5, 4), (6, 4)].into_iter().collect();
+        read
+    };
+    for committed in [5, 6, 7] {
+        let plan = restored_at(read(committed), 4).expect("a plan");
+        assert_eq!(plan.base_end(), committed + 1);
+    }
+    assert_eq!(
+        restored_at(read(4), 4),
+        Err(Refused::NotAtPoint {
+            base_end: 3,
+            point: 4
+        })
+    );
+}
+
+/// A report that leaves out where the base ends in offsets is refused: the
+/// index plus one is an upper bound, and equal to the point only by chance.
+#[test]
+fn a_restore_never_guesses_where_its_base_ends() {
+    // The last entry's end, and a probed entry's.
+    let unsaid = copy("a", &[1; 6], Some(5), Some(1));
+    let mut below = ending_at(copy("a", &[1; 6], Some(4), Some(1)), 6);
+    below.ends.insert(5, 6);
+    for (cut, index) in [(unsaid, 5), (below, 4)] {
+        assert_eq!(
+            restored_at(cut, index + 1),
+            Err(Refused::NoEndOffset { broker: "a", index })
+        );
+    }
+
+    // The survey blocks the shard with the reason; no further probe helps.
+    let rec = GroupRecord {
+        incarnation: INC,
+        bases: Vec::new(),
+        floor: None,
+        offset_floor: None,
+        next_offset: None,
+        placed: Some(["a".to_string()].into()),
+        dead: BTreeSet::new(),
+        seed: Some([("a".to_string(), 1)].into()),
+        ordered: Some(Vec::new()),
+        restore: Some(restore_from(6, DEFAULT_OFFSET_GAP)),
+        offsets: false,
+    };
+    let cut = kept(copy("a", &[1; 6], Some(5), Some(1)), RotatedBy::Restore);
+    let reports: BTreeMap<String, BrokerReport<String>> = [(
+        "a".to_string(),
+        BrokerReport {
+            leads: false,
+            names: BTreeSet::new(),
+            memberships: Some(Vec::new()),
+            copies: BrokerCopies {
+                current: blank(),
+                kept: vec![cut],
+            },
+        },
+    )]
+    .into_iter()
+    .collect();
+    let SurveyStep::Blocked(why) = survey_step(&rec, &reports, &BTreeSet::new()) else {
+        panic!("a plan from a guessed end");
+    };
+    assert!(
+        why.contains("at which offset the entry at index 5 ends"),
+        "{why}"
+    );
+}
+
+/// An empty base ends at offset 0, so only a point at 0 takes it.
+#[test]
+fn an_empty_restored_base_ends_at_offset_zero() {
+    assert_eq!(restored_at(blank(), 0).expect("a plan").base_last, None);
+    assert_eq!(
+        restored_at(blank(), 1),
+        Err(Refused::NotAtPoint {
+            base_end: 0,
+            point: 1
+        })
+    );
 }

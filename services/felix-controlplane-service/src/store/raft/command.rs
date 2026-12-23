@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 63;
+pub const METADATA_VERSION: u16 = 64;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -632,6 +632,10 @@ pub enum MetaCommand {
     StartReformedEpoch {
         key: ShardKey,
         start: crate::model::ReformEpochStart,
+        /// Level 64: the start also writes the epoch's first target from
+        /// the copy ids held now (`ShardAssignment::settle_epoch_target`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settle_target: bool,
     },
     /// Start the next epoch of a group of one on its broker's word, after
     /// the apply checks the group is alone on `node_id`
@@ -640,6 +644,9 @@ pub enum MetaCommand {
         key: ShardKey,
         node_id: String,
         start: crate::model::ReformEpochStart,
+        /// Level 64: as [`Self::StartReformedEpoch`]'s.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settle_target: bool,
     },
     /// A broker's word that it holds no member of `incarnation` of `key`, a
     /// stream or cache, and
