@@ -771,10 +771,12 @@ client refuses a broker without the 0.8 baseline, and a 0.8 broker refuses an ol
 client. The difference between arms therefore includes the client. `loadgen_ref` in
 each cell's `meta.env` names the one used.
 
-**Clients.** Both arms run `--cluster`, which publishes to each shard's leader. A v0.6.2 cluster
-client holds one connection to a broker, so it uses one of each broker's two listeners, and the
-smoke check stops the campaign on that. `LISTENER_REPORT_ONLY=v062` accepts it and says so in the
-summary.
+**Clients.** Both arms run `--cluster`, which publishes to each shard's leader. The v0.6.2 cluster
+client holds one connection to a broker, so it really uses one of each broker's two listeners,
+where the 0.8 client is meant to spread over both. Its cells stand (`LISTENER_REPORT_ONLY` is `v062`
+by default here), and the summary marks each of them. Say so wherever the v0.6.2 cluster figures are
+published: they are what that release's client gets, not all its broker could take. The 0.8 arm has
+no such exception.
 
 **Fleet features.** A new v0.6.2 cluster turns on nine fleet features at its first
 registration, but only if no stream or cache exists yet. This harness creates its

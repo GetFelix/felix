@@ -1133,6 +1133,8 @@ def main():
         r0 = use[0]
         na_max = fmax([r["ss_na_pct"] for r in use])
         na_note = f" !! {na_max:.0f}% failed scrapes" if na_max and na_max > NA_FLAG_PCT else ""
+        if any(r["listener_note"] for r in use):
+            na_note += " (one listener took most of it)"
         knobs = " ".join(
             f"{c}={r0[c]}" for c in ("listeners", "io_threads", "fsync", "ack_on_commit", "io_uring", "ingress_wait") if r0[c]
         )
@@ -1149,7 +1151,8 @@ def main():
     lines.append("")
     notes = [f"- {r['cell']}: {r['listener_note']}" for r in rows if r["listener_note"]]
     if notes:
-        lines += ["Cells that stand although one listener took most of the load:", "", *notes, ""]
+        lines += ["Cells marked `one listener took most of it` stand because that is how their version's client works, or because no rate "
+                  "is taken from them. One core reads a listener, so their rates are that client's, not all the broker could take:", "", *notes, ""]
     if pauses:
         lines += [
             "## Mid-run pauses",

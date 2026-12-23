@@ -38,8 +38,9 @@
 # rf3-baseline.sh does the switching and the checks; see README "Paired baseline". Unset, none of
 # this applies.
 #
-# A v0.6.2 generator uses the first of a broker's two listeners only, so its cells fail the
-# listener check; LISTENER_REPORT_ONLY=v062 measures them anyway and marks them (README, "Clients").
+# A v0.6.2 generator uses the first of a broker's two listeners only. That is how its client works,
+# so with a v0.6 baseline LISTENER_REPORT_ONLY names its arm: the cells stand, marked in the summary
+# (README, "Clients").
 #
 # PAGE_ONLY=1 keeps what the website shows, the batch-64 shapes, and durable latency at 256 B.
 #
@@ -227,6 +228,8 @@ stream_of() { [ "$1" = dur ] && echo perf-durable-quorum || echo perf-quorum; }
 source "${here}/campaign-lib.sh"
 # shellcheck source=rf3-baseline.sh
 source "${here}/rf3-baseline.sh"
+case "${BASE_ARM}" in v06*) : "${LISTENER_REPORT_ONLY:=${BASE_ARM}}" ;; esac
+export LISTENER_REPORT_ONLY="${LISTENER_REPORT_ONLY:-}"
 RF3=rf3
 [ -z "${BASELINE_SHA}" ] || RF3="${NEW_ARM}-rf3"   # every cell of a comparison names its version
 TRIM=0
@@ -430,8 +433,7 @@ if [ "${dry}" = 1 ]; then
     echo "arm order: smoke ${NEW_ARM} ${BASE_ARM}, then by block of every m and lat cell: ${BASE_ARM} ${NEW_ARM}, ${NEW_ARM} ${BASE_ARM}, ..."
     echo "baseline fleet features: ${BASELINE_FEATURES}"
     echo "clients: cluster (one per generator) in both arms; listeners reported but not judged for: ${LISTENER_REPORT_ONLY:-none}"
-    case " ${LISTENER_REPORT_ONLY:-} " in *" all "*|*" ${BASE_ARM} "*) ;; *)
-      echo "note: a v0.6.2 cluster client uses one of a broker's two listeners, so the smoke check will stop this run unless LISTENER_REPORT_ONLY=${BASE_ARM}" ;; esac
+    [ -z "${LISTENER_REPORT_ONLY}" ] || echo "note: a v0.6 cluster client uses one of a broker's two listeners; its cells are marked in the summary"
   fi
   echo "topology: ${NBROKERS} x Standard_L4as_v4 (local NVMe RAID0, zones 1/2/3), ${NGEN} x Standard_D4as_v5, 1 x Standard_D2as_v5; RF=3, ${SHARDS} shards"
   echo "broker env: ${BASE_B} (+ lib.sh base: STORAGE_IO_URING=1 IO_RUNTIME_THREADS=0 UDP buffers 24 MiB, MTU_UPPER_BOUND=3872)"

@@ -329,12 +329,14 @@ class Run(unittest.TestCase):
                     self.assertRegex(check, f"(?m)^FAIL {what}")
 
     def test_one_busy_listener_stops_before_the_paid_cells(self):
-        rc, log, out = self.run_it(ONE_PORT="v062")
+        rc, log, out = self.run_it(ONE_PORT="v080")
         self.assertNotEqual(rc, 0)
         self.assertEqual([c for c in self.cells(log) if "-smoke-" not in c], [])
-        self.assertIn("smoke cell v062-rf3-smoke-dur-p4096-b64 failed twice (felixperf-broker-0: port 5000 took 100% of the packets "
+        self.assertIn("smoke cell v080-rf3-smoke-dur-p4096-b64 failed twice (felixperf-broker-0: port 5000 took 100% of the packets "
                       "over 2 listeners (limit 65%)", out)
-        rc, log, out = self.run_it(ONE_PORT="v062", LISTENER_REPORT_ONLY="v062", SMOKE_ONLY="1")
+
+    def test_a_v06_cluster_client_may_use_one_listener(self):
+        rc, _, out = self.run_it(ONE_PORT="v062", SMOKE_ONLY="1")
         self.assertEqual(rc, 0, out)
 
     def test_smoke_check_guards_every_start(self):

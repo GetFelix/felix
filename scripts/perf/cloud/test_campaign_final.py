@@ -88,6 +88,9 @@ class Pairs(Final):
             self.assertEqual(secs, "secs=30" if "-smoke-" in name else "secs=90")
         self.assertEqual([line for line in log if line.startswith(("reseed", "wipe"))],
                          [x for sha in (NEW, BASE, NEW, BASE, NEW) for x in ("wipe", f"reseed {sha}")])
+        # Each arm runs its own release's client.
+        for name, client in (("v062-m-mem-p256-b64-ack-spread-t1", "plain"), ("v080-m-mem-p256-b64-ack-spread-t1", "cluster")):
+            self.assertIn(f"client_mode={client}\n", (self.out / "cells" / name / "meta.env").read_text())
         self.assertIn("nats recreate 1 Leader", log)
         ident = (self.out / "cells/v062-l1-oncommit-p256-t1/identity.txt").read_text()
         self.assertIn(f"loadgen={BASE} lg.sha256=b", ident)

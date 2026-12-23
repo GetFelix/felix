@@ -245,7 +245,9 @@ class Clients(unittest.TestCase):
         d = self.made((100, 0, 0, 0), meta="listener_check=report\n")
         self.assertEqual(script("--problems", d), "")
         script(d.parent.parent)
-        self.assertIn("- x-t1: felixperf-broker-0: port 5000 took 100%", (d.parent.parent / "summary.md").read_text())
+        text = (d.parent.parent / "summary.md").read_text()
+        self.assertIn("- x-t1: felixperf-broker-0: port 5000 took 100%", text)
+        self.assertIn("| x (one listener took most of it) |", text)
 
     def test_the_client_is_recorded_and_checked(self):
         for ran, mode in ((True, "cluster"), (False, "plain")):
