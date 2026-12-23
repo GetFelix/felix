@@ -95,7 +95,7 @@ pub(crate) async fn get_plan(
     request_body = ApplyReformPlanRequest,
     responses(
         (status = 200, description = "The stop rounds started", body = ApplyReformPlanResponse),
-        (status = 409, description = "No such plan on the control-plane leader, or it is still surveying", body = crate::api::types::ErrorResponse)
+        (status = 409, description = "No such plan on the control-plane leader, it is still surveying, or a control-plane member has not answered with its metadata version", body = crate::api::types::ErrorResponse)
     )
 )]
 /// Apply a re-form plan: stop each shard it marked `reform`, compare the

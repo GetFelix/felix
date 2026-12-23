@@ -472,7 +472,32 @@ fn a_stop_that_reads_offsets_past_indexes_does_not_write_an_index_plan() {
 struct AtLevel {
     store: std::sync::Arc<InMemoryStore>,
     level: u16,
+    /// How many more times the level is known. After that some member has
+    /// not answered.
+    known: std::sync::atomic::AtomicUsize,
     no_quorum: std::sync::atomic::AtomicBool,
+    /// Whether the last epoch start carried `settle_target`. The join floor
+    /// here settles either way, so the record does not tell.
+    settles: std::sync::atomic::AtomicBool,
+}
+
+impl AtLevel {
+    fn new(store: std::sync::Arc<InMemoryStore>, level: u16) -> Self {
+        Self {
+            store,
+            level,
+            known: usize::MAX.into(),
+            no_quorum: Default::default(),
+            settles: Default::default(),
+        }
+    }
+
+    fn known_for(self, reads: usize) -> Self {
+        Self {
+            known: reads.into(),
+            ..self
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -496,6 +521,13 @@ impl Propose for AtLevel {
                 crate::raft::NoQuorum::for_test(),
             )));
         }
+        if let crate::store::raft::command::MetaCommand::StartReformedEpoch {
+            settle_target, ..
+        } = &command
+        {
+            self.settles
+                .store(*settle_target, std::sync::atomic::Ordering::SeqCst);
+        }
         Propose::propose_at(&*self.store, level, command).await
     }
     async fn needs_identity(&self, level: u16) -> crate::store::StoreResult<bool> {
@@ -505,7 +537,11 @@ impl Propose for AtLevel {
         self.level
     }
     async fn cluster_version_if_known(&self) -> Option<u16> {
-        Some(self.level)
+        use std::sync::atomic::Ordering::SeqCst;
+        self.known
+            .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+            .then_some(self.level)
     }
     async fn joint_fence(&self) -> crate::store::StoreResult<bool> {
         Propose::joint_fence(&*self.store).await
@@ -634,12 +670,7 @@ async fn due_on_a_store(level: u16, now: Instant) -> (AtLevel, ReformPlans, Stri
     answer_all(&plans, now, SurveyKind::Survey, read);
     assert_eq!(plans.apply(&id, std::slice::from_ref(&key), now), Ok(1));
     answer_all(&plans, now, SurveyKind::Stop, read);
-    let port = AtLevel {
-        store: state,
-        level,
-        no_quorum: Default::default(),
-    };
-    (port, plans, id, key)
+    (AtLevel::new(state, level), plans, id, key)
 }
 
 /// Below the level that keeps a base's offsets the write leaves them out.
@@ -690,4 +721,210 @@ async fn a_write_with_an_unknown_outcome_is_due_again() {
         ("starting", Some(1)),
         "{view:?}"
     );
+}
+
+/// Apply `plan_id` the way a request does, before any epoch write.
+async fn ask_apply(
+    plans: &ReformPlans,
+    port: &AtLevel,
+    plan_id: &str,
+    key: &ShardKey,
+) -> crate::store::reform::ReformReply {
+    let request = crate::store::reform::ReformRequest::Apply {
+        plan_id: plan_id.to_string(),
+        accept_loss: vec![key.clone()],
+    };
+    crate::store::reform::answer(plans, &port.store, port, request)
+        .await
+        .expect("answered")
+}
+
+/// Set the copy id recorded for `c` beside a target that names copy 1 of
+/// each broker.
+async fn holds_copy_of_c(port: &AtLevel, key: &ShardKey, copy: u64) -> ShardAssignment {
+    let mut state = port.store.export_state().await;
+    let (_, shard) = state
+        .shards
+        .iter_mut()
+        .find(|(held, _)| held == key)
+        .expect("shard");
+    let mut members: BTreeMap<String, u64> = NODES.map(|node| (node.to_string(), 1)).into();
+    *shard.raft.target_mut() = Some(crate::model::RaftTarget {
+        counter: 1,
+        members: members.clone(),
+    });
+    members.insert("c".to_string(), copy);
+    *shard.raft.copy_ids_mut() = members;
+    let shard = shard.clone();
+    port.store.import_state(state).await.expect("import");
+    shard
+}
+
+/// A surveyed plan for a shard on {a, b, c} whose `c` reopened under copy
+/// id 9, which the target does not name yet.
+async fn planned_with_an_outdated_target(level: u16) -> (AtLevel, ReformPlans, String, ShardKey) {
+    let now = Instant::now();
+    let (port, _, _, key) = due_on_a_store(level, now).await;
+    let shard = holds_copy_of_c(&port, &key, 9).await;
+    let incarnation = shard.incarnation;
+    let plans = ReformPlans::default();
+    let id = plans.create(
+        ReformScope::Cluster,
+        None,
+        &[shard],
+        &BTreeSet::new(),
+        false,
+        false,
+        now,
+    );
+    answer_all(&plans, now, SurveyKind::Survey, reads_at(incarnation));
+    (port, plans, id, key)
+}
+
+fn reads_at(
+    incarnation: u64,
+) -> impl Fn(&str, &BTreeSet<u64>) -> felix_storage::raft_copy::WireCopy {
+    move |_, probes| {
+        let mut read = copy(&LOG, Some(4), Some(2), probes);
+        read.epoch = Some((incarnation, Vec::new()));
+        read
+    }
+}
+
+fn asked(plans: &ReformPlans) -> usize {
+    NODES
+        .iter()
+        .map(|node| plans.surveys_for(node, Instant::now()).len())
+        .sum()
+}
+
+/// An apply asks no copy to stop while some control-plane member's level is
+/// unknown, and says so. The same plan applies once it is known.
+#[tokio::test]
+async fn an_apply_at_an_unknown_level_stops_no_copy() {
+    use crate::store::reform::ReformReply;
+    let (port, plans, id, key) = planned_with_an_outdated_target(u16::MAX).await;
+    let port = port.known_for(0);
+    let reply = ask_apply(&plans, &port, &id, &key).await;
+    assert!(
+        matches!(&reply, ReformReply::NotApplied { reason } if reason.contains("has not answered")),
+        "{reply:?}"
+    );
+    assert_eq!(asked(&plans), 0, "no copy is asked to stop");
+
+    let port = port.known_for(usize::MAX);
+    let reply = ask_apply(&plans, &port, &id, &key).await;
+    assert!(
+        matches!(reply, ReformReply::Applied { applying: 1 }),
+        "{reply:?}"
+    );
+}
+
+/// A shard whose epoch needs a new target is refused before the stop while a
+/// registered broker has not acknowledged the placement incarnation. The
+/// refusal names the broker, and once it acknowledged the same plan applies
+/// and writes the target.
+#[tokio::test]
+async fn an_apply_waits_for_acknowledgements_before_the_stop() {
+    use crate::store::reform::ReformReply;
+    let (port, plans, id, key) = planned_with_an_outdated_target(u16::MAX).await;
+    let ack = |node: &'static str, incarnation| {
+        let store = std::sync::Arc::clone(&port.store);
+        async move {
+            let node_incarnation = store.get_node(node).await.expect("node").status.incarnation;
+            let heard = crate::model::PlacementAck {
+                incarnation,
+                node_incarnation,
+            };
+            assert!(store.record_placement_ack(node, heard).await.expect("ack"));
+        }
+    };
+    ack("a", 1).await;
+    let current = port.store.placement_incarnation().await.expect("current");
+    ack("a", current).await;
+    ack("b", current).await;
+    let reply = ask_apply(&plans, &port, &id, &key).await;
+    assert!(
+        matches!(reply, ReformReply::Applied { applying: 0 }),
+        "{reply:?}"
+    );
+    let line = apply_state(&plans, &id, Instant::now());
+    let why = line.reason.unwrap_or_default();
+    assert_eq!(line.state, "failed", "{why}");
+    assert!(
+        why.starts_with("no copy was asked to stop: c has not"),
+        "{why}"
+    );
+    assert_eq!(asked(&plans), 0, "no copy is asked to stop");
+
+    ack("c", current).await;
+    let reply = ask_apply(&plans, &port, &id, &key).await;
+    assert!(
+        matches!(reply, ReformReply::Applied { applying: 1 }),
+        "{reply:?}"
+    );
+    let shard = port.store.get_shard_assignment(&key).await.expect("shard");
+    let now = Instant::now();
+    answer_all(&plans, now, SurveyKind::Stop, reads_at(shard.incarnation));
+    write_due(&plans, &port.store, &port).await;
+    assert_eq!(apply_state(&plans, &id, now).state, "starting");
+    let written = port.store.get_shard_assignment(&key).await.expect("shard");
+    let target = written.raft.target().expect("target");
+    assert_eq!(target.members.get("c"), Some(&9));
+}
+
+/// Below the level that writes the epoch's target, a shard that needs a new
+/// one is refused before the stop, since its epoch could never get it. One
+/// whose target names the copies held applies as before.
+#[tokio::test]
+async fn an_apply_below_the_target_level_refuses_only_a_shard_that_needs_one() {
+    use crate::store::reform::ReformReply;
+    let level = REFORM_TARGET_LEVEL - 1;
+    let (port, plans, id, key) = planned_with_an_outdated_target(level).await;
+    let reply = ask_apply(&plans, &port, &id, &key).await;
+    assert!(
+        matches!(reply, ReformReply::Applied { applying: 0 }),
+        "{reply:?}"
+    );
+    let line = apply_state(&plans, &id, Instant::now());
+    let why = line.reason.unwrap_or_default();
+    assert!(why.contains(crate::store::UPGRADE_HINT), "{why}");
+    assert_eq!(asked(&plans), 0, "no copy is asked to stop");
+
+    holds_copy_of_c(&port, &key, 1).await;
+    let reply = ask_apply(&plans, &port, &id, &key).await;
+    assert!(
+        matches!(reply, ReformReply::Applied { applying: 1 }),
+        "{reply:?}"
+    );
+}
+
+/// The level is read once per start. Read again, it could turn unknown in
+/// between, and the epoch would start with the old group's target.
+#[tokio::test]
+async fn an_epoch_start_never_drops_its_target_on_a_level_it_lost() {
+    use crate::store::contract::{reform_epochs::reopened_under_new_copy_ids, shards};
+    let config = crate::store::StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    };
+    let state = std::sync::Arc::new(InMemoryStore::new(config).with_shard_engine("raft"));
+    let store = crate::store::MetadataStore::standalone(std::sync::Arc::clone(&state));
+    shards::seed(&store).await;
+    let (held, plan) = reopened_under_new_copy_ids(&store).await;
+
+    let port = AtLevel::new(std::sync::Arc::clone(&state), REFORM_TARGET_LEVEL).known_for(0);
+    let refused = writes::start_reformed_epoch(&port, &held.key, plan.clone()).await;
+    assert!(
+        matches!(&refused, Err(StoreError::Conflict(why)) if why.contains("has not answered")),
+        "{refused:?}"
+    );
+    assert_eq!(state.get_shard_assignment(&held.key).await.unwrap(), held);
+
+    let port = AtLevel::new(std::sync::Arc::clone(&state), REFORM_TARGET_LEVEL).known_for(1);
+    let written = writes::start_reformed_epoch(&port, &held.key, plan)
+        .await
+        .expect("epoch 1");
+    assert!(port.settles.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!written.target_outdated(), "{:?}", written.raft.target());
 }

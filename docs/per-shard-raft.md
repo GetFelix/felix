@@ -885,6 +885,14 @@ felixctl raft reform apply <plan-id> --accept-loss t1/ns/orders/2 # also a group
 `reform` goes through three more rounds on the same survey channel, so the
 control plane still never calls a broker:
 
+Before the first of them it checks what the epoch write needs besides the
+copies: every control-plane member's metadata level, and, for a shard whose
+epoch needs a new target, every registered broker's acknowledgement of the
+placement incarnation ("Where a target comes from"). An unknown level
+refuses the whole `apply`. A missing acknowledgement ends that shard as
+`failed` with the brokers named. No copy was asked to stop, and the same plan
+can be applied again.
+
 1. **Stop.** The control plane asks every listed broker to stop its copy.
    A broker first checks again that its member leads no term of the epoch,
    and refuses the stop if it does. Otherwise it stops the member, fsyncs
@@ -6525,16 +6533,37 @@ target counter (metadata level 36):
   (`StartReformedEpoch`, `StartAloneEpoch`) also writes the target from the
   recorded copy ids at the next counter value, and puts it first on the
   epoch's list (`ShardAssignment::settle_epoch_target`, metadata level 64,
-  #4113). It writes one only if every placed broker has a recorded copy id,
-  every registered broker has acknowledged the placement incarnation, and
-  the target would name at least one of the plan's voters under the copy
-  the plan read: those copies hold the base, and a target of blank copies
-  alone could form the epoch's group without it. Otherwise the old target
-  stays, and a copy id report settles it while no leader of the epoch has
-  reported. Below level 64 the old target always stays, and the new leader
-  is told to add copies that no longer exist. Each refuses
-  (`is not on this broker, which holds copy ...`), and the group stays on
-  the plan's voters.
+  #4113). With a stale target the new leader is told to add copies that no
+  longer exist. Each refuses (`is not on this broker, which holds copy
+  ...`), and the group stays on the plan's voters. When the start does not
+  write a target:
+
+  - **The stored target already names the copies held.** Nothing needs
+    writing, and none of the checks below apply.
+  - **A registered broker has not acknowledged the placement incarnation.**
+    The start is refused and names the brokers. For one that never will,
+    see "Nothing moves until all brokers have acknowledged the incarnation"
+    below.
+  - **A control-plane member's metadata level is unknown.** No epoch start
+    is proposed until every member has answered the leader once since it
+    started.
+  - **The control plane is below level 64.** `apply` refuses a shard that
+    needs a new target and lets the others through. The epoch's leader
+    can report too few voters for a later copy id to move the target
+    (`holds_formed_target`), and a shard with a leader takes no second
+    re-form, so a shard started this way could stay on one copy for good.
+  - **The leader or a replica in the shard's set has no recorded copy id, or
+    no voter of the plan is recorded under the copy the plan read.** The
+    epoch starts, the old target stays and the control plane logs it. This
+    is not refused, because a stopped copy cannot report until the epoch
+    starts. A target of blank copies alone could form the epoch's group
+    without the base, so none is written. Once the copy opens in the new
+    epoch its broker reports an id the record does not hold, and that report
+    writes the target. A report of an id the record already holds changes
+    nothing.
+
+  `apply` checks for the refusals before it stops a copy, and the write
+  checks the level and the acknowledgements again.
 - **It counts within one stream incarnation.** A stream deleted and
   created again gets a new shard record under the same key, and its counter
   starts at 1 again. The feed sends the stream incarnation beside the
@@ -6562,8 +6591,12 @@ target counter (metadata level 36):
 
   A broker that never acknowledges, one that died after the restore, stops
   all of it, the move that would take its seat included. That costs
-  liveness only. The way out is to deregister it, which takes it out of
-  all brokers, and targets resume.
+  liveness only. The way out is to delete its node (`DELETE
+  /v1/nodes/{node_id}`), which takes it out of all brokers, and targets
+  resume. `felixctl node deregister` is not enough: it marks the node `left`
+  and keeps the record. The delete is refused while a shard names the
+  broker. In that case start a broker under the same node id on an empty
+  data directory: it registers as a new process and acknowledges.
 
 How a broker reports its copy id:
 
