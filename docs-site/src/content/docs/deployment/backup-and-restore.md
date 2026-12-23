@@ -254,14 +254,22 @@ metadata can make placement replace a leader that is still serving.
 
 ## Restoring
 
-On the default engine, stop the broker, put its copied shard directories under
-`FELIX_DURABLE_STORAGE_DIR`, run `felixctl data restore-point --point FILE
---node <broker>` on it, and start it. Each log is cut back to the point and the
-directory gets a new storage id. A Raft cluster takes the steps under
-[Restoring a Raft cluster](#restoring-a-raft-cluster).
+A cluster, even one with a single broker, takes the steps under
+[Restoring a Raft cluster](#restoring-a-raft-cluster). `felixctl data
+restore-point` cuts the copied logs back to the point, but no shard serves
+until you re-form it with `felixctl raft reform`.
 
-:::note[Offsets past the point on Raft]
-The re-form a Raft restore runs, `felixctl raft reform plan --restore-point
+A standalone broker, one with no `FELIX_NODE_ID`, has no backup point. You put
+its whole data directory back, run one tool and start it, and it re-forms its
+own shards. See
+[Restoring a standalone broker](#restoring-a-standalone-broker).
+
+A backup taken on 0.7 cannot be restored on 0.8. `restore-point` refuses it
+before it changes anything, and names each directory that is not a Raft copy.
+Restore that backup on 0.7.
+
+:::note[Offsets past the point]
+The re-form a cluster restore runs, `felixctl raft reform plan --restore-point
 FILE`, starts each shard's next epoch at the larger of the point's end and 2^14
 offsets for every millisecond of the control plane's clock at plan time plus
 an offset gap (2^40 by default and at most, `--offset-gap N` to choose
@@ -323,6 +331,8 @@ offset gap above). Run these in order.
 
    The line marked `(raft)` is a Raft copy cut at the point, at the entry
    whose first record is at that offset. The command
+   first checks that every log it would cut is a Raft copy. If one is not,
+   or a log the point needs is missing, it changes nothing at all. It also
    refuses, and writes nothing to that copy, when the point falls inside an
    entry, when the copy holds a snapshot,
    a purge or a floor at or past the point: a copy taken after the point
@@ -432,7 +442,8 @@ different moments, and copying takes no lock, so nothing refuses it.
    one refuses to run while a broker still holds it, with an error naming
    the directory.
 
-4. Start the broker.
+4. Start the broker. It re-forms each shard by itself, so there is no
+   `felixctl raft reform` to run.
 
 Each stream and cache shard starts again from the records in the copy.
 Anything acknowledged after the copy was taken is gone, and so are its
@@ -497,7 +508,7 @@ way back from them.
 ## See also
 
 - [Durable storage](https://github.com/GetFelix/felix/blob/main/docs/durable-storage.md#restoring-to-a-backup-point)
-  for why a live copy is safe to take and what `restore_to` does to a log.
+  for why a live copy is safe to take and what the cut does to a log.
 - [Moving shards by hand](/deployment/moving-shards/) for
   `felixctl placement pause`, which keeps placement quiet while a point
   is taken.

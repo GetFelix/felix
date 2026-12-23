@@ -25,9 +25,8 @@ use crate::error::{BrokerError, Result};
 impl Broker {
     /// Point the cache and counter stores at `incarnation` of a cache, or
     /// with `None` at nothing, so its logs cannot be opened while it is being
-    /// deleted. Registration does this; a tool on a stopped broker calls it to
-    /// say which incarnation it means.
-    pub fn set_cache_incarnation(
+    /// deleted.
+    pub(crate) fn set_cache_incarnation(
         &self,
         tenant_id: &str,
         namespace: &str,
@@ -43,7 +42,7 @@ impl Broker {
     }
 
     /// The incarnation a cache's logs open at on this broker: the registered
-    /// one, or the one a tool set. `None` for a cache it does not know, is
+    /// one. `None` for a cache it does not know, is
     /// deleting, or keeps no log of.
     pub fn cache_incarnation(&self, tenant_id: &str, namespace: &str, cache: &str) -> Option<u64> {
         if let Some(store) = self.log_cache() {
