@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798049796565,
+  "lastUpdate": 1798067483492,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89700,6 +89700,58 @@ window.BENCHMARK_DATA = {
             "range": "15654.70",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1242533.56\nmean: 1238926.82\nstdev: 15654.70\ncv: 1.26%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "78176819e8bdd97198f1c11501dda33e2837f464",
+          "message": "controlplane: a re-form writes its epoch's target, at level 64 as on 0.8 (#4113) (#4115)\n\nStarting a re-formed epoch now also writes the shard record's target from the copy ids held at that moment. Without it a restored or rebuilt shard kept replicating to copies that no longer existed and stayed short of copies. A start whose member levels are unknown, or whose brokers have not all acknowledged the placement, is refused before any copy is stopped.\n\nPort of #4104's last two commits. On release/0.8 this takes metadata level 64, so the tenant key levels move from 64-67 to 65-68. No release has carried them. Metadata a main build already took to those levels is not supported and has to be created again.\n\nRefs #4113.\n\nSpec-Unaffected: FelixTenantKeyRetire only has its level numbers shifted by one; FelixRaftFirstForm already gives a new epoch its own target.",
+          "timestamp": "2026-12-23T22:35:30Z",
+          "tree_id": "ad690880bb5802945cc74219d5fa0caebef1c6b0",
+          "url": "https://github.com/GetFelix/felix/commit/78176819e8bdd97198f1c11501dda33e2837f464"
+        },
+        "date": 1798067482596,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 419058.45,
+            "range": "17116.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 419058.45\nmean: 412943.01\nstdev: 17116.73\ncv: 4.15%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 419058.45,
+            "range": "17116.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 419058.45\nmean: 412943.01\nstdev: 17116.73\ncv: 4.15%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 99340.38,
+            "range": "408.99",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 99340.38\nmean: 99439.92\nstdev: 408.99\ncv: 0.41%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 993403.75,
+            "range": "4089.89",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 993403.75\nmean: 994399.16\nstdev: 4089.89\ncv: 0.41%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
