@@ -58,6 +58,7 @@ NA_FLAG_PCT = 5.0
 ZERO_APPEND = ("append counter stayed at zero while the broker accepted publishes "
                "(a build without the counter is named in NO_APPEND_COUNTER_REFS)")
 TRIM = 0.10
+TRIM_MAX_SECS = 10   # a long run ramps no longer than a short one
 # How far above an even share a broker's busiest listener may be. The pooled
 # client's 64 publishers each send nearly everything through one listener, picked
 # at random, so of four listeners the busiest takes 31% in the median run and
@@ -157,7 +158,8 @@ def steady_state(series, gen_times):
     if w0 is None or w1 is None or w1 <= w0:
         out["ss_window"] = "no-overlap" if gen_times else None
         return out
-    a, b = w0 + TRIM * (w1 - w0), w1 - TRIM * (w1 - w0)
+    ramp = min(TRIM * (w1 - w0), TRIM_MAX_SECS)
+    a, b = w0 + ramp, w1 - ramp
     grid = [a + i for i in range(int(b - a) + 1)] if b - a >= 1 else [a, b]
     if len(grid) < 2:
         grid = [a, b]
@@ -465,6 +467,37 @@ def stall_report(path, pause):
     if log:
         out += ["Kernel messages during the cell:", "", *(f"    {x}" for x in log[-20:]), ""]
     return out
+
+
+def prewrite_report(pdir):
+    """The plain write before the first cell: a verdict line, then each drive's
+    rate every second. Its slow seconds are those under half the median."""
+    out = []
+    for path in sorted(pdir.glob("*.stall.jsonl.gz")):
+        kv = kv_lines(pdir / path.name.replace(".stall.jsonl.gz", ".run.txt"))
+        stalls = read_stalls(path)
+        disks, host = stalls["start"].get("disks") or [], stalls["host"]
+        lo, hi = float(kv.get("write.from", 0)), float(kv.get("write.to", 0))
+        rows = []
+        for p, q in zip(host, host[1:]):
+            secs = q["t"] - p["t"]
+            if lo + 1 <= p["t"] and q["t"] <= hi - 1 and secs > 0 and all(d in r["disk"] for d in disks for r in (p, q)):
+                rows.append((p["t"], [[(b - a) / (1 if i == IN_FLIGHT else secs) for i, (a, b) in enumerate(zip(p["disk"][d], q["disk"][d]))] for d in disks]))
+        if not rows:
+            out += [f"{path.name}: no seconds recorded", ""]
+            continue
+        rate = [[v[WRITE_SECTORS] * 512 / 1e6 for v in vs] for _, vs in rows]
+        median = statistics.median(sum(r) for r in rate)
+        slow = [i for i, r in enumerate(rate) if sum(r) < median / 2]
+        out += [f"{int(kv.get('write.bytes', 0)) / 1e9:.0f} GB in {hi - lo:.0f} s, median {median:.0f} MB/s, slowest second {min(sum(r) for r in rate):.0f} MB/s; "
+                + (f"{len(slow)} s under half the median, with no Felix running" if slow else "no second under half the median"), ""]
+        out += [f"| second | MB/s | {' | '.join(f'{d} MB/s | {d} ms per write' for d in disks)} |", "|---|---|" + "---|---|" * len(disks)]
+        for i, (t, vs) in enumerate(rows):
+            total = f"{sum(rate[i]):.0f}"
+            out.append(f"| {t - lo:.0f} | {f'**{total}**' if i in slow else total} | "
+                       + " | ".join(f"{r:.0f} | {v[WRITE_MS] / v[WRITES] if v[WRITES] else 0:.2f}" for r, v in zip(rate[i], vs)) + " |")
+        out.append("")
+    return out or ["not recorded", ""]
 
 
 def stall_check(cdir):
@@ -984,6 +1017,9 @@ def main():
         for b, got in listener_packets(Path(sys.argv[2])).items():
             print(f"{b} " + " ".join(f"{p}:{100 * n / sum(got.values()):.0f}%" for p, n in sorted(got.items())))
         return
+    if len(sys.argv) > 2 and sys.argv[1] == "--prewrite":
+        print("\n".join(prewrite_report(Path(sys.argv[2]))))
+        return
     if len(sys.argv) > 2 and sys.argv[1] == "--stall-check":
         print("\n".join(stall_check(Path(sys.argv[2]))))
         return
@@ -1037,7 +1073,7 @@ def main():
             "",
         ] if any(r.get("append_counter") == "missing" for r in rows) else []),
         "Append and ingress MB/s are steady state: the median one-second rate, summed over brokers, "
-        "over the window every generator was running less its first and last 10%. Append counts "
+        "over the window every generator was running less its first and last 10% (10 s at most). Append counts "
         "record bytes (header included); ingress counts UDP bytes (IP/UDP headers included) on the "
         "client listener ports. Accepted is the publish payload the brokers took in, once however many "
         "replicas there are. Drops/s is UDP RcvbufErrors averaged over that window; cores is "
@@ -1123,6 +1159,18 @@ def main():
             "second it ends, so a long one shows after the pause it caused. `-` is a figure this run or build does not have.",
             "",
             *pauses,
+        ]
+    if (root / "prewrite").is_dir():
+        prep = root / "system" / "final-prep.txt"
+        trimmed = re.search(r"\((\d+) bytes\) trimmed", prep.read_text()) if prep.exists() else None
+        lines += [
+            "## Pre-write",
+            "",
+            "Large sequential writes with Felix stopped, before the first cell, because the first pause seen came after 312 GB of "
+            "durable cells. This is not the history of the run that paused: that was many cells, each with its own trim and syncs. "
+            + (f"The trim after it freed {int(trimmed[1]) / 1e9:.0f} GB." if trimmed else "What the trim after it freed is not recorded."),
+            "",
+            *prewrite_report(root / "prewrite"),
         ]
     (root / "summary.md").write_text("\n".join(lines))
     print(f">> {root / 'cells.csv'} ({len(rows)} rows), {root / 'summary.md'} ({len(groups)} groups)")

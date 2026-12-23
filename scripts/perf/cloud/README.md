@@ -403,7 +403,7 @@ ticks); the instrument's output, with wall-clock `gen.start`/`gen.end` around
 it. `summarize.py` writes `cells.csv` and `summary.md`.
 **Steady-state broker append MB/s is the throughput number**: the median
 one-second rate, summed over brokers, over the window when every generator was
-running, less its first and last 10%. Generators do not start together, finish
+running, less its first and last 10% (10 s at most). Generators do not start together, finish
 together or get equal shares, so summing their averages or dividing a
 before/after delta by the cell's length both miss by a wide margin; those older
 figures stay in the table for comparison, and cells recorded before the series
@@ -445,7 +445,7 @@ release write-up needs (all default to `0`/empty, which is the full plan):
 | `RAB_ONLY_HEADLINE=1` | Keep only the three headline shapes and the latency cells in the paired arm. |
 | `SKIP_NATS_TUNE=1` | Drop the NATS stream-count tune; the pairings use `KEYS` (48) streams. |
 | `PAGE_ONLY=1` | Replace the plan with two trials of every figure on the website, the v0.6.2 pairs and the NATS pairings. It sets the `SKIP_*` knobs above and takes no trim. |
-| `PAUSE_ONLY=1` | Replace the plan with `PAUSE_TRIALS` (3) of the three durable shapes that have paused mid-run, on `BUILD_SHA` alone. See "Chasing a pause" below. |
+| `PAUSE_ONLY=1` | Replace the plan with `PAUSE_TRIALS` (2) of the three durable shapes that have paused mid-run, on `BUILD_SHA` alone. See "Chasing a pause" below. |
 | `SMOKE_ONLY=1` | With a baseline: stop after the smoke cells and their check. |
 
 **The baseline arm.** With a baseline, every Felix cell name starts with its version:
@@ -513,7 +513,7 @@ export SESSION=<name> BUILD_SHA=<40-char sha> PAUSE_ONLY=1 MAX_SPEND=<dollars, w
 LOCATION=centralus BROKER_COUNT=1 BROKER_VM_SIZE=Standard_L8as_v4 USE_LOCAL_NVME=true LOADGEN_COUNT=4 SHARDS=48 \
   BROKER_REFS=$BUILD_SHA LOADGEN_REF=$BUILD_SHA TEARDOWN_AFTER_H=3 ./session.sh
 ./campaign-final.sh --dry-run
-nohup ./campaign-final.sh &
+nohup caffeinate -is ./campaign-final.sh &   # macOS: caffeinate keeps this machine awake
 ./teardown.sh
 ```
 
@@ -533,6 +533,13 @@ sets each pause beside the rest of its cell under "Mid-run pauses":
 
 The broker's sync histogram has no buckets, only quantiles over about the last minute, so use the
 threads' waits to tell the last case from the first.
+
+Each cell publishes for `CELL_SECS` (300 here, 600 at most), since a cell costs about six minutes
+around its load however long that is. The first pause seen came after 312 GB of durable cells, so
+`PREWRITE_GB` (350, 0 for none) of plain sequential writes go to the new drives first, with Felix
+stopped, and are deleted; the usual trim follows. `summary.md` has each drive's rate for every
+second of them under "Pre-write": a pause there is the drives' own. It is not the history of the
+run that paused, which was many cells with a trim and syncs each.
 
 The first cell is also the smoke check: the others do not start unless it brought the record home
 with readable stacks. No rate is published from these cells, so one busy listener is noted and

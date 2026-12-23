@@ -357,12 +357,7 @@ cell() {
   local gens=("${LOADGEN_VMS[@]:0:${ngen}}")
   local start_at="" client_mode="" stall_start="" stall_stop=""
   if [ "${STALL_WATCH:-0}" = 1 ]; then
-    # shellcheck disable=SC2016 # expanded on the VM
-    stall_start="cat > /usr/local/sbin/felix-stall-watch <<'STALL_WATCH_EOF'
-$(cat "${here}/remote/stall-watch.py")
-STALL_WATCH_EOF
-"'url="http://$(sed -n "s/^FELIX_BROKER_METRICS_BIND=//p" /etc/felix/broker.env | tail -1)/metrics"'"
-python3 /usr/local/sbin/felix-stall-watch start '${name}' \"\$url\""
+    stall_start="$(stall_start_cmd "${name}")"
     stall_stop="python3 /usr/local/sbin/felix-stall-watch stop '${name}'"
   fi
   case " $* " in
@@ -520,6 +515,16 @@ fetch_series() {
     pids+=("$!")
   done
   for p in ${pids[@]+"${pids[@]}"}; do wait "${p}" || true; done
+}
+
+# stall_start_cmd <tag>: the commands that install stall-watch on a broker and start it.
+stall_start_cmd() {
+  # shellcheck disable=SC2016 # expanded on the VM
+  echo "cat > /usr/local/sbin/felix-stall-watch <<'STALL_WATCH_EOF'
+$(cat "${here}/remote/stall-watch.py")
+STALL_WATCH_EOF
+"'url="http://$(sed -n "s/^FELIX_BROKER_METRICS_BIND=//p" /etc/felix/broker.env | tail -1)/metrics"'"
+python3 /usr/local/sbin/felix-stall-watch start '$1' \"\$url\""
 }
 
 # fetch_stalls <dir> <tag>: each broker's stall record, left compressed.

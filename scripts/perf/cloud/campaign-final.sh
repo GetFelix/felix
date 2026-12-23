@@ -63,7 +63,7 @@
 #
 # PAGE_ONLY=1 replaces the plan with two trials of every figure on the website, and the pairs.
 #
-# PAUSE_ONLY=1 replaces it with PAUSE_TRIALS (3) of each durable shape that has paused mid-run, on
+# PAUSE_ONLY=1 replaces it with PAUSE_TRIALS (2) of each durable shape that has paused mid-run, on
 # BUILD_SHA alone, and records what the broker's blocked threads and the disks were doing
 # (remote/stall-watch.py). summary.md has it under "Mid-run pauses". The first cell is also the smoke
 # check: the rest are not paid for unless it brought that record home.
@@ -105,7 +105,7 @@ fi
 : "${OLD_LOADGEN:=13b6003e548cf5fd7f9c62813549e36577b5a261}" # the original loadgen (#900)
 : "${RELEASE_SHA:=}"     # set to run the pair step: this release against BUILD_SHA
 : "${PAGE_ONLY:=0}"      # 1: only what the website shows, two trials each
-: "${PAUSE_ONLY:=0}"     # 1: only the shapes that have paused mid-run, three trials each
+: "${PAUSE_ONLY:=0}"     # 1: only the shapes that have paused mid-run
 : "${SMOKE_ONLY:=0}"     # 1: stop after the smoke check
 : "${BASELINE_REF:=}"    # a tag or ref (say v0.6.2) resolved to RELEASE_SHA: a paired baseline arm on the same VMs
 : "${SKIP_GATE:=0}"      # 1 drops stage 0 (s0, s0b, profile) and the preview.9 and old-loadgen builds
@@ -118,10 +118,16 @@ if [ "${PAUSE_ONLY}" = 1 ]; then
   [ "${PAGE_ONLY}${BASELINE_REF}${RELEASE_SHA}" = 0 ] \
     || { echo "!! PAUSE_ONLY runs BUILD_SHA alone; unset PAGE_ONLY, BASELINE_REF and RELEASE_SHA" >&2; exit 2; }
   SKIP_GATE=1
-  : "${PAUSE_TRIALS:=3}"
-  # As measured in the run that paused: a durable cell with its new stream, setup with nothing to
-  # build, and provisioning.
-  : "${MIN_ING_X10:=78}" "${FRESH_X10:=0}" "${SETUP_MIN:=25}" "${PROVISION_MIN:=30}" "${MAX_HOURS:=3}"
+  : "${PAUSE_TRIALS:=2}" "${CELL_SECS:=300}"
+  # The first pause came after 312 GB of durable cells, so new drives are written to before the
+  # first cell. 0 leaves that out.
+  : "${PREWRITE_GB:=350}"
+  # One run-command call holds a whole cell, and RUNCMD_TIMEOUT ends it.
+  [ "${CELL_SECS}" -le 600 ] || { echo "!! CELL_SECS=${CELL_SECS}: 600 at most" >&2; exit 2; }
+  # As measured in the run that paused: 6.3 minutes around a durable cell's load with its new
+  # stream, setup with nothing to build, and provisioning. The drives take about 1.4 GB/s.
+  : "${MIN_ING_X10:=$(( 63 + CELL_SECS / 6 ))}" "${FRESH_X10:=0}" "${SETUP_MIN:=25}" "${PROVISION_MIN:=30}" "${MAX_HOURS:=3}"
+  PREWRITE_X10=$(( PREWRITE_GB == 0 ? 0 : 15 + PREWRITE_GB * 10 / 84 ))
   # The build that paused does not count appends (NO_APPEND_COUNTER_REFS in cells.sh).
   : "${NO_APPEND_COUNTER_REFS:=be0c1bad2}"
   export NO_APPEND_COUNTER_REFS STALL_WATCH=1 EXPECT_BUILD="${BUILD_SHA}"
@@ -521,7 +527,7 @@ compute_rem() {   # COST[i] = tenths of minutes for entry i; REM[i] = pending te
 }
 hours_of() { awk -v x="$1" 'BEGIN { printf "%.1f", x / 600 }'; }
 # Setup, gate reruns and the token refreshes (one per 6 h) on top of the cells.
-total_x10() { echo $(( REM[0] + SETUP_MIN * 10 + GATE_RETRY_ALLOW * MIN_ING_X10 + 50 )); }
+total_x10() { echo $(( REM[0] + ${PREWRITE_X10:-0} + SETUP_MIN * 10 + GATE_RETRY_ALLOW * MIN_ING_X10 + 50 )); }
 
 # Pick the lowest trim level whose full plan fits MAX_HOURS.
 choose_trim() {
@@ -631,6 +637,8 @@ if [ "${dry}" = 1 ]; then
     if [ "${kind}" = block ]; then cells=$((cells + $(block_cells "${name}"))); else cells=$((cells + 1)); fi
   done
   tot="$(total_x10)"
+  [ "${PAUSE_ONLY}" = 0 ] || printf 'before the first cell: %s GB of plain writes with Felix stopped, about %s min\nload on durable streams: %d min in %d cells\n' \
+    "${PREWRITE_GB}" "$(awk -v x="${PREWRITE_X10}" 'BEGIN { printf "%.1f", x / 10 }')" "$(( cells * CELL_SECS / 60 ))" "${cells}"
   printf 'the cells alone: %s h, $%s\n' "$(hours_of "${REM[0]}")" "$(awk -v x="${REM[0]}" -v p="${PRICE_PER_HOUR}" 'BEGIN { printf "%.2f", x / 600 * p }')"
   printf 'setup %d min (start, repair, preflight, missing builds); %d gate reruns and token refreshes %d min; restarts for ref/env changes %d min each, loadgen swaps %d min\n' \
     "${SETUP_MIN}" "${GATE_RETRY_ALLOW}" "$(( (GATE_RETRY_ALLOW * MIN_ING_X10 + 50) / 10 ))" "$((RESTART_X10 / 10))" "$((LGSWAP_X10 / 10))"
@@ -736,6 +744,7 @@ setup_session() {
     return 0
   fi
   rm -f "${OUT}/final/setup.ok"
+  rm -rf "${OUT}/prewrite"   # a started VM may have other local drives
   plog "setup: starting ${GROUP}"
   # shellcheck disable=SC2046
   az vm start --ids $(az vm list -g "${GROUP}" --query '[].id' -o tsv) -o none || die "start ${GROUP}"
@@ -950,9 +959,35 @@ metric() {   # metric <cell> <mem|dur|accepted>: the number the gate compares, e
 stop_nats_for_felix() {
   agent_on "${BROKER_VM}" "systemctl stop nats 2>/dev/null || true
 systemctl stop felix-broker
-fstrim -v /data >/dev/null 2>&1 || true" > "${OUT}/system/final-prep.txt" 2>&1 || return 1
+echo trim_at=\$(date +%s)
+fstrim -v /data 2>&1 || true" > "${OUT}/system/final-prep.txt" 2>&1 || return 1
   CURRENT_REF=""; CURRENT_OVERRIDES=""
   NATS_ACTIVE=0
+}
+
+# prewrite: PREWRITE_GB of large sequential writes with Felix stopped, then deleted, under the same
+# watch as a cell. A pause in here is the drives' own.
+prewrite() {
+  local dir="${OUT}/prewrite" rc=0
+  [ "${PREWRITE_GB}" != 0 ] && [ ! -e "${dir}/done" ] || return 0
+  stop_if_over $(( PREWRITE_X10 + COST[0] )) "the pre-write and the first cell"
+  plog "pre-write: ${PREWRITE_GB} GB to /data"
+  rm -rf "${dir}"; mkdir -p "${dir}"
+  # The next cell starts the broker again.
+  CURRENT_REF=""; CURRENT_OVERRIDES=""
+  par_on "${dir}" run "systemctl stop nats 2>/dev/null || true
+systemctl stop felix-broker
+$(stall_start_cmd prewrite)
+mkdir -p /data/prewrite
+echo write.from=\$(date +%s.%N)
+timeout 780 fio --name=prewrite --directory=/data/prewrite --rw=write --bs=1M --size=$(( PREWRITE_GB * 1000000000 / 4 / 1048576 ))M --numjobs=4 --direct=1 --iodepth=8 --ioengine=libaio --group_reporting --output-format=terse >/dev/null 2>&1 || echo write.failed=1
+echo write.to=\$(date +%s.%N)
+echo write.bytes=\$(du -sB1 /data/prewrite | cut -f1)
+rm -rf /data/prewrite
+python3 /usr/local/sbin/felix-stall-watch stop prewrite" "${BROKER_VM}" || rc=1
+  fetch_stalls "${dir}" prewrite
+  if [ "${rc}" = 0 ] && ! grep -q 'write.failed' "${dir}/${BROKER_VM}.run.txt"; then touch "${dir}/done"; else plog "WARN the pre-write did not finish (see ${dir}); going on"; fi
+  plog "pre-write: $(python3 -I "${here}/summarize.py" --prewrite "${dir}" | head -1)"
 }
 
 run_entry() {   # 0 ran, 2 already done, 1 could not start
@@ -1176,6 +1211,7 @@ record_session final-campaign
 collect_facts
 plog "setup done; builds and facts recorded in ${OUT}"
 
+[ "${PAUSE_ONLY}" = 0 ] || prewrite
 cur=""; consec=0; skipstep=0; failed=""
 close_step() { [ -z "${cur}" ] || [ -z "${failed}" ] || plog "FAIL step ${cur}: incomplete${failed}"; }
 for ((i = 0; i < M; i++)); do

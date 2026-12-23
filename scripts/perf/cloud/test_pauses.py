@@ -343,6 +343,35 @@ class StallReport(unittest.TestCase):
                      f"Longest unbroken waits: 3.0 s felix-sync-8 fdatasync {FILE}", "    nvme1: I/O timeout"):
             self.assertIn(want, text)
 
+    def test_the_pre_write_is_shown_drive_by_drive(self):
+        paused_cell(self.root, "p-t1", ())
+        for d in ("prewrite", "system"):
+            (self.root / d).mkdir()
+        (self.root / "system/final-prep.txt").write_text("trim_at=95\n/data: 326 GiB (350000000000 bytes) trimmed\n")
+        disk = {n: [0] * 17 for n in ("nvme1n1", "nvme2n1")}
+        rows = [{"start": {"disks": list(disk)}}]
+        for t in range(101):
+            rows.append({"t": t, "disk": {n: list(v) for n, v in disk.items()}, "psi": [], "dirty": [0, 0], "threads": {}, "jbd2": ""})
+            for n, v in disk.items():
+                stall = t == 40 and n == "nvme2n1"   # half of the total is not under half of it
+                stall |= t == 60
+                v[summarize.WRITES] += 10 if stall else 1000
+                v[summarize.WRITE_SECTORS] += 1000 if stall else 1_000_000
+                v[summarize.WRITE_MS] += 900 if stall else 1000
+        with gzip.open(self.root / "prewrite/felixperf-broker-0.stall.jsonl.gz", "wt") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        (self.root / "prewrite/felixperf-broker-0.run.txt").write_text("write.from=10.5\nwrite.to=90.5\nwrite.bytes=350000000000\n")
+        script(self.root)
+        text = (self.root / "summary.md").read_text().split("## Pre-write")[1]
+        for want in ("The trim after it freed 350 GB.", "350 GB in 80 s, median 1024 MB/s, slowest second 1 MB/s; 1 s under half the median, with no Felix running",
+                     "| 30 | 513 | 512 | 1.00 | 1 | 90.00 |", "| 50 | **1** | 1 | 90.00 | 1 | 90.00 |"):
+            self.assertIn(want, text)
+
+    def test_a_long_run_ramps_no_longer(self):
+        times = [(0, 300)]
+        series = {"b": (100, [{"t": t, "append_bytes": t * 1e6, "publish_bytes": 0, "udp_in": 0, "udp_rcvbuf_errors": 0, "proc_ticks": 0} for t in range(301)])}
+        self.assertEqual((summarize.steady_state(series, times)["starts"][0], summarize.steady_state(series, times)["ss_secs"]), (10, 280))
+
     def test_a_build_without_buckets_says_so(self):
         stall_record(paused_cell(self.root, "p-t1", (30,)), (30,), buckets=False)
         script(self.root)

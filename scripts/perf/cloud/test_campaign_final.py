@@ -141,6 +141,9 @@ class PauseOnly(Final):
   pretend_result "$1" "$*\"""") + r"""
 single_ready() { :; }
 use_lg() { :; }
+fetch_stalls() { :; }
+eval "real_$(declare -f par_on)"
+par_on() { case "$1" in */prewrite) echo prewrite >> "$STATE/log"; printf '%s' "$3" > "$STATE/prewrite.sh"; echo > "$1/felixperf-broker-0.run.txt" ;; *) real_par_on "$@" ;; esac; }
 stop_nats_for_felix() { NATS_ACTIVE=0; }
 python3() {
   case "$*" in *--stall-check*) if [ -e "$STATE/stall" ]; then echo "PASS record: here"; else echo "FAIL record: none"; fi ;; *) command python3 "$@" ;; esac
@@ -157,7 +160,14 @@ python3() {
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.cells(log), [f"{c}-t{t}" for t in (1, 2) for c in ("lc-dur-p4096-f1", "m-dur-p4096-b64-ack-spread", "m-dur-p256-b64-ack-spread")])
         self.assertEqual({line for line in log if line.startswith("settings")}, {"settings 1 cluster all be0c1bad2"})
-        self.assertEqual({line.split()[-1] for line in log if line.startswith("cell ")}, {"secs=90"})
+        self.assertEqual({line.split()[-1] for line in log if line.startswith("cell ")}, {"secs=300"})
+        # Plain writes with Felix stopped, deleted again, before the first cell and only once.
+        self.assertEqual([i for i, line in enumerate(log) if line == "prewrite"], [log.index("prewrite")])
+        self.assertLess(log.index("prewrite"), next(i for i, line in enumerate(log) if line.startswith("cell ")))
+        sent = (self.state / "prewrite.sh").read_text()
+        subprocess.run(["sh", "-n", self.state / "prewrite.sh"], check=True)
+        order = [sent.index(s) for s in ("systemctl stop felix-broker", "felix-stall-watch start 'prewrite'", "--size=83446M", "rm -rf /data/prewrite", "felix-stall-watch stop prewrite")]
+        self.assertEqual(order, sorted(order))
         for c in self.cells(log):   # every one on a new stream, as in the run that paused
             i = next(i for i, line in enumerate(log) if line.startswith(f"cell {c} "))
             self.assertEqual(log[i - 1], "recreate perf-durable", c)
@@ -351,7 +361,10 @@ class PausePlan(unittest.TestCase):
             self.assertEqual(subprocess.run([str(HERE / "campaign-final.sh"), "--dry-run"], capture_output=True, env={**base, **extra}).returncode, 2)
         r = subprocess.run([str(HERE / "campaign-final.sh"), "--dry-run"], capture_output=True, text=True, env=base)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
-        self.assertIn("cells 9 (9 plan lines)", r.stdout)
+        self.assertIn("cells 6 (6 plan lines)", r.stdout)
+        self.assertIn("load on durable streams: 30 min in 6 cells", r.stdout)
+        self.assertIn("est=11.3m", r.stdout)
+        self.assertEqual(subprocess.run([str(HERE / "campaign-final.sh"), "--dry-run"], capture_output=True, env={**base, "CELL_SECS": "700"}).returncode, 2)
         self.assertNotIn("nats", r.stdout)
 
 
