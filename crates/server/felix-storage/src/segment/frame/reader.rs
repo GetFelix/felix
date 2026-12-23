@@ -15,7 +15,7 @@ use crate::segment::cursor::SegmentCursor;
 use crate::segment::frame::index::{FrameIndex, FrameIndexEntry};
 use crate::segment::frame::{
     Frame, FrameHeader, FrameSegmentHeader, SEALED_FRAME_SEGMENT_HEADER_LEN, decode_frame_after,
-    decode_frame_header, decode_sealed_frame_after,
+    decode_frame_header, decode_sealed_frame_after, verify_sealed_frame,
 };
 use crate::{Corruption, CorruptionKind, Result, StorageError};
 
@@ -271,9 +271,7 @@ impl FrameReader {
                     return Ok(None);
                 }
             }
-            if position + header.total_len > end
-                || self.body_at(&mut cursor, header, position).is_err()
-            {
+            if position + header.total_len > end || !self.whole_at(&mut cursor, header, position) {
                 return Ok(None);
             }
             position += header.total_len;
@@ -346,6 +344,17 @@ impl FrameReader {
         let bytes = cursor.slice_at(position, len as usize)?;
         decode_frame_header(bytes)
             .map_err(|err| corrupt(err, &self.label, self.segment_id, position))
+    }
+
+    /// Whether the frame at `position` is whole. A sealed one read without
+    /// its key is, once the checksum over its stored bytes holds.
+    fn whole_at(&self, cursor: &mut SegmentCursor<'_>, header: FrameHeader, position: u64) -> bool {
+        if self.header.seal.is_none() || self.key.is_some() {
+            return self.body_at(cursor, header, position).is_ok();
+        }
+        cursor
+            .slice_at(position, header.total_len as usize)
+            .is_ok_and(|bytes| verify_sealed_frame(&header, bytes).is_ok())
     }
 
     fn body_at(

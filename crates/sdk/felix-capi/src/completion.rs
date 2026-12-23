@@ -10,7 +10,7 @@ use std::ptr;
 use tokio_util::sync::CancellationToken;
 
 use crate::boundary::Failure;
-use crate::error::{CursorDetail, set_last_cursor};
+use crate::error::{Details, c_string, set_last_details};
 use crate::status::{FELIX_STATUS_CANCELLED, FELIX_STATUS_OK, FELIX_STATUS_PANIC, FelixStatus};
 
 /// A result type a callback can carry, and how it is handed to C.
@@ -65,23 +65,34 @@ impl<V: Deliver> Completion<V> {
     }
 
     pub(crate) fn ok(self, value: V) {
-        self.finish(FELIX_STATUS_OK, None, Some(value), None);
+        self.finish(FELIX_STATUS_OK, None, Some(value), Details::default());
     }
 
     /// An outcome that is not a failure and carries no value, such as a
     /// timeout or the end of a stream.
     pub(crate) fn status(self, status: FelixStatus) {
-        self.finish(status, None, None, None);
+        self.finish(status, None, None, Details::default());
     }
 
     pub(crate) fn fail(self, failure: Failure) {
-        self.finish(failure.status, Some(failure.message), None, failure.cursor);
+        self.finish(failure.status, Some(failure.message), None, failure.details);
     }
 
     /// A value that carries its own outcome, such as a batch in which some
     /// records failed.
     pub(crate) fn with_status(self, status: FelixStatus, message: Option<String>, value: V) {
-        self.finish(status, message, Some(value), None);
+        self.finish(status, message, Some(value), Details::default());
+    }
+
+    /// [`Self::with_status`] for a value whose outcome is a failure, so the
+    /// callback can read what is behind it.
+    pub(crate) fn with_failure(self, failure: Failure, value: V) {
+        self.finish(
+            failure.status,
+            Some(failure.message),
+            Some(value),
+            failure.details,
+        );
     }
 
     pub(crate) fn result(self, result: Result<V, Failure>) {
@@ -96,7 +107,7 @@ impl<V: Deliver> Completion<V> {
         status: FelixStatus,
         message: Option<String>,
         value: Option<V>,
-        cursor: Option<CursorDetail>,
+        details: Details,
     ) {
         self.done = true;
         call(
@@ -105,7 +116,7 @@ impl<V: Deliver> Completion<V> {
             status,
             message,
             value,
-            cursor,
+            details,
         );
     }
 }
@@ -125,7 +136,14 @@ impl<V: Deliver> Drop for Completion<V> {
         } else {
             (FELIX_STATUS_CANCELLED, None)
         };
-        call::<V>(self.callback, &self.user_data, status, message, None, None);
+        call::<V>(
+            self.callback,
+            &self.user_data,
+            status,
+            message,
+            None,
+            Details::default(),
+        );
     }
 }
 
@@ -135,7 +153,7 @@ fn call<V: Deliver>(
     status: FelixStatus,
     message: Option<String>,
     value: Option<V>,
-    cursor: Option<CursorDetail>,
+    details: Details,
 ) {
     let message = message.map(c_message);
     let message_ptr = message.as_ref().map_or(ptr::null(), |m| m.as_ptr());
@@ -143,15 +161,14 @@ fn call<V: Deliver>(
     // callback returns.
     // The details are the callback thread's to read, as the message is the
     // callback's argument. Cleared after, so a later callback never sees them.
-    set_last_cursor(cursor);
+    set_last_details(details);
     unsafe { V::deliver(callback, user_data.0, status, message_ptr, value) };
-    set_last_cursor(None);
+    set_last_details(Details::default());
 }
 
-/// A message as a C string. An interior NUL would truncate it, so it is
-/// replaced instead.
+/// A message as a C string.
 pub(crate) fn c_message(message: String) -> CString {
-    CString::new(message.replace('\0', "\u{FFFD}")).unwrap_or_default()
+    c_string(&message)
 }
 
 /// Resolves once `handle` or the caller's own token is cancelled.

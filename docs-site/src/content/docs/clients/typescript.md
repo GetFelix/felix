@@ -517,6 +517,9 @@ await producer.publishBatches("t1", "default", "orders", [
   until the first one settles. After `publishBatches` fails, the batches already
   acknowledged stay acknowledged; call again with the same batches to send only
   the rest.
+- The producer retries inside a call. If one attempt may have landed and the
+  next is refused, the call rejects with `OutcomeUnknownError`, and the next
+  call rejects with the `PublishRefusedError`. The batch may still be in the log.
 - A refusal ends the producer on that stream. `PublishRefusedError` means the
   broker will not append and a re-send cannot fix it. `err.reason` is
   `"sequence_gap"` (`err.expected` is the sequence it wanted),
@@ -1105,7 +1108,8 @@ const current = await client.counterGet("t1", "default", "limits", "user:42:reqs
 
 `counterAdd` takes a signed delta and returns the sum including it.
 `counterGet` returns `null` for a counter that was never written, which is not
-the same as zero. A retry after a lost acknowledgement counts twice. Counters
+the same as zero. An add whose answer is lost fails with `OutcomeUnknownError`:
+read the counter before adding again, or it may count twice. Counters
 need a durable broker that advertises `FEATURE_COUNTERS`.
 
 Cache and counter calls go to the key's shard owner when the client knows it,
@@ -1466,7 +1470,7 @@ Every other refusal rejects with a `FelixError` carrying the broker's `code`:
 | Code | Meaning | Retry |
 | --- | --- | --- |
 | `feature_not_enabled` | the fleet has not finalized head trims | not until it has |
-| `stream_has_commits` | the stream holds atomic commits | never |
+| `stream_has_commits` | the stream holds an atomic commit, or one is in flight | never once a commit has landed; if none has, after the one in flight is answered |
 | `invalid_request` | `floor` is past `next` (`trim_past_tail`), or the stream is not durable (`not_durable`) | never |
 | `forbidden` | the token lacks `stream.trim` (an `AuthError`) | never |
 | `unacknowledged` | the broker stopped waiting for the trim to commit (`trim_timed_out`), an `OutcomeUnknownError` | outcome unknown |

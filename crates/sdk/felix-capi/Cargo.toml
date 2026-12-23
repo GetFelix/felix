@@ -33,6 +33,10 @@ base64 = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+felix-transport = { path = "../../protocol/felix-transport" }
+felix-wire = { path = "../../protocol/felix-wire" }
+quinn = { workspace = true }
+rustls = { workspace = true }
 cbindgen = { version = "0.29", default-features = false }
 
 [lints]

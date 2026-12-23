@@ -3,7 +3,8 @@
 //!
 //! It advertises every frame flag and only `FEATURE_ERROR_CODES`,
 //! `FEATURE_IDEMPOTENT_PRODUCER`, `FEATURE_STREAM_SHARDS` (every stream has
-//! [`STREAM_SHARDS`]), `FEATURE_ATOMIC_COMMIT`, `FEATURE_CONSUMER_GROUP` and `FEATURE_SHARD_OWNERS`
+//! [`STREAM_SHARDS`]), `FEATURE_ATOMIC_COMMIT`, `FEATURE_COUNTERS`,
+//! `FEATURE_CONSUMER_GROUP` and `FEATURE_SHARD_OWNERS`
 //! (answered from [`StubBroker::set_cache_owners`]), so a
 //! [`Client`](crate::Client) skips discovery and sends its
 //! publishes as acked binary batches, answered here with coded binary acks.
@@ -21,7 +22,7 @@ use felix_transport::{QuicConnection, QuicServer, TransportConfig};
 use felix_wire::{Message, StartPosition};
 use rustls::pki_types::CertificateDer;
 
-use crate::frame_io::{read_frame_into, write_message};
+use crate::frame_io::{read_frame_into_with_limit, write_message};
 use crate::test_support::build_server_config;
 
 /// The answer to one request, given its request id (0 for a subscribe).
@@ -209,6 +210,18 @@ impl StubBroker {
             .count()
     }
 
+    /// Take each cache request from now on and drop its stream without an
+    /// answer.
+    pub(super) fn leave_cache_unanswered(&self) {
+        self.seen.cache_unanswered.store(true, Ordering::SeqCst);
+    }
+
+    /// Refuse a larger frame from now on without reading it, and stop reading
+    /// its stream.
+    pub(super) fn limit_frames(&self, bytes: usize) {
+        self.seen.frame_limit.store(bytes, Ordering::SeqCst);
+    }
+
     /// Cache requests it was sent.
     pub(super) fn cache_requests(&self) -> usize {
         self.seen.cache_requests.load(Ordering::SeqCst)
@@ -354,6 +367,10 @@ struct Seen {
     ack_durability: Arc<Mutex<Option<felix_wire::AckDurability>>>,
     /// Answer `EXT_RECORD_HEADERS` to a client that offered it.
     record_headers: Arc<AtomicBool>,
+    /// Take each cache request, then drop its stream without an answer.
+    cache_unanswered: Arc<AtomicBool>,
+    /// The largest frame it reads.
+    frame_limit: Arc<AtomicUsize>,
     /// The record headers blocks of each acked batch, in arrival order.
     blocks: Arc<Mutex<Vec<Vec<Option<bytes::Bytes>>>>>,
     /// What each `Auth` offered.
@@ -389,11 +406,26 @@ impl Default for Seen {
             head_trim: Arc::default(),
             ack_durability: Arc::default(),
             record_headers: Arc::default(),
+            cache_unanswered: Arc::default(),
+            frame_limit: Arc::new(AtomicUsize::new(crate::config::DEFAULT_MAX_FRAME_BYTES)),
             blocks: Arc::default(),
             offers: Arc::default(),
             named: Arc::default(),
             lost_hellos: Arc::default(),
         }
+    }
+}
+
+fn frame_too_large(limit: usize) -> Message {
+    Message::Error {
+        message: "frame too large".to_string(),
+        code: Some(felix_wire::ErrorCode::LimitExceeded),
+        retry: Some(felix_wire::RetryClass::Fatal),
+        detail: Some(felix_wire::ErrorDetail {
+            reason: Some(felix_wire::limit_reason::FRAME_TOO_LARGE.to_string()),
+            limit_bytes: Some(limit as u64),
+            ..Default::default()
+        }),
     }
 }
 
@@ -412,7 +444,18 @@ async fn serve_stream(
     // bit when the stream authenticated.
     let mut declared: Option<u32> = None;
     let mut checks_width = false;
-    while let Some(frame) = read_frame_into(&mut recv, &mut scratch, false).await? {
+    loop {
+        let limit = seen.frame_limit.load(Ordering::SeqCst);
+        let frame = match read_frame_into_with_limit(&mut recv, &mut scratch, false, limit).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(err) => {
+                if err.to_string().starts_with("frame too large") {
+                    write_message(&mut *send.lock().await, frame_too_large(limit)).await?;
+                }
+                return Err(err);
+            }
+        };
         if frame.header.flags & felix_wire::FLAG_BINARY_PUBLISH_ACKED != 0 {
             let batch = felix_wire::binary::decode_acked_publish_batch(&frame)?;
             let id = batch.request_id;
@@ -533,6 +576,7 @@ async fn serve_stream(
                             | felix_wire::FEATURE_SHARD_OWNERS
                             | felix_wire::FEATURE_RECORD_TIMESTAMPS
                             | felix_wire::FEATURE_ATOMIC_COMMIT
+                            | felix_wire::FEATURE_COUNTERS
                             | felix_wire::FEATURE_CONSUMER_GROUP
                             | felix_wire::FEATURE_GROUP_ADMIN
                             | felix_wire::FEATURE_PUBLISH_CONDITIONAL
@@ -689,6 +733,16 @@ async fn serve_stream(
                     Message::ShardOwnersView { owners, request_id },
                 )
                 .await?;
+            }
+            Message::CachePut { .. }
+            | Message::CachePutIf { .. }
+            | Message::CacheDelete { .. }
+            | Message::CounterAdd { .. }
+            | Message::CacheGet { .. }
+                if seen.cache_unanswered.load(Ordering::SeqCst) =>
+            {
+                seen.cache_requests.fetch_add(1, Ordering::SeqCst);
+                return Err(anyhow::anyhow!("stub drops the stream"));
             }
             // The script's error is the answer; anything else is success.
             Message::CachePut { request_id, .. } => {
@@ -856,6 +910,16 @@ fn binary_ack(request_id: u64, answer: Message) -> Result<bytes::Bytes> {
         Message::PublishOk { offset, .. } => felix_wire::binary::encode_publish_ack_bytes_at(
             request_id, None, None, None, offset, None,
         )?,
+        // Only a JSON frame can say it, as from a real broker.
+        Message::PublishRefused {
+            reason, message, ..
+        } => Message::PublishRefused {
+            request_id,
+            reason,
+            message,
+        }
+        .encode()?
+        .encode(),
         _ => felix_wire::binary::encode_publish_ack_bytes(request_id, None)?,
     };
     Ok(bytes)

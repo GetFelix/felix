@@ -232,6 +232,32 @@ public class FixtureTests
             () => client.PublishAsync(f.Tenant, f.Namespace, f.Stream, "x"u8.ToArray()));
         Assert.Equal(FelixStatus.Auth, error.Status);
         Assert.False(error.IsRetryable);
+        Assert.Equal(RetryClass.Fatal, error.Broker?.Retry);
+        Assert.False(string.IsNullOrEmpty(error.Broker?.Code));
+    }
+
+    [FixtureFact]
+    public async Task FlushSendsUnacknowledgedPublishesAndEndsPublishing()
+    {
+        var f = Fixture.Load();
+        await using var reader = await f.ConnectAsync();
+        await using var sub = await reader.SubscribeAsync(f.Tenant, f.Namespace, f.Stream, 0, StartPosition.Latest);
+
+        var client = await f.ConnectAsync();
+        for (var i = 0; i < 50; i++)
+        {
+            await client.PublishAsync(f.Tenant, f.Namespace, f.Stream, new[] { (byte)i }, ack: AckMode.None);
+        }
+
+        await client.FlushAsync();
+        await Assert.ThrowsAsync<FelixException>(
+            () => client.PublishAsync(f.Tenant, f.Namespace, f.Stream, "x"u8.ToArray()));
+        await client.DisposeAsync();
+
+        for (var i = 0; i < 50; i++)
+        {
+            Assert.Equal((byte)i, (await sub.ReadAsync(Wait))!.Payload.Span[0]);
+        }
     }
 
     [FixtureFact]

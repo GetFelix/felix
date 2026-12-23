@@ -72,6 +72,17 @@ groups:
           summary: "Broker {{ $labels.instance }} has not polled principal revocations for {{ $value | humanizeDuration }}"
           description: "A revoked token is accepted for new sessions until it expires. Check the control plane."
           runbook_url: "https://docs.getfelix.dev/features/observability/#alert-rules"
+      - alert: FelixRaftShardOpenFailed
+        # The open is tried again at least once a minute unless it is slow,
+        # which outlasts a failure that clears by itself.
+        expr: felix_broker_raft_shards_open_failed > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Broker {{ $labels.instance }} cannot open {{ $value }} of its Raft shard copies"
+          description: "The copy is in no majority, and a shard with one copy is down. felixctl inspect shard shows the error; felixctl data inspect segments checks the files."
+          runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-broker-will-not-start-or-will-not-open-a-shard"
       - alert: FelixRaftShardStopped
         # The broker reopens the copy once the disk takes writes; this outlasts that.
         expr: felix_broker_raft_shards_stopped_on_storage_error > 0
@@ -82,6 +93,26 @@ groups:
           summary: "Broker {{ $labels.instance }} has {{ $value }} Raft shard copies stopped on a storage error"
           description: "A stopped copy is in no majority. shard_inspect on the broker shows the term and the error; check the disk."
           runbook_url: "https://docs.getfelix.dev/features/observability/#alert-rules"
+      - alert: FelixRaftMembershipStuck
+        expr: felix_broker_raft_membership_stuck > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Broker {{ $labels.instance }} leads {{ $value }} Raft groups whose membership change does not go through"
+          description: "The groups serve with the members they have, and a drain or a replacement of a lost copy does not finish. The broker log names them."
+          runbook_url: "https://docs.getfelix.dev/features/observability/#alert-rules"
+      - alert: FelixRaftShardsOffPlacement
+        # A move or a replacement keeps this up while a copy catches up. Raise
+        # `for` if copying your largest shard takes longer.
+        expr: felix_broker_raft_shards_off_placement > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Broker {{ $labels.instance }} holds {{ $value }} Raft shards whose voters are not the brokers placement names"
+          description: "A new copy has not caught up, or a member is down. Do not stop a drained broker while this holds."
+          runbook_url: "https://docs.getfelix.dev/deployment/scaling/#removing-a-broker"
       - alert: FelixSubscriberDrops
         expr: sum by (instance) (rate(felix_sub_queue_dropped_total[5m])) > 0
         for: 10m
@@ -122,24 +153,15 @@ groups:
         annotations:
           summary: "Broker {{ $labels.instance }} refused writes on a full disk"
           description: "Nothing was written by the refused writes. Free space, shorten retention or enlarge the volume."
-          runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#local-disk-is-filling-while-offload-is-on"
+          runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-brokers-disk-is-filling"
       - alert: FelixRetentionFailing
-        expr: increase(felix_storage_retention_failures_total[30m]) > 0 or (felix_storage_retention_failures_total unless felix_storage_retention_failures_total offset 30m)
+        expr: increase(felix_broker_raft_retention_trims_refused_total[30m]) > 0 or (felix_broker_raft_retention_trims_refused_total unless felix_broker_raft_retention_trims_refused_total offset 30m)
         labels:
           severity: warning
         annotations:
-          summary: "Broker {{ $labels.instance }} retention passes are failing"
-          description: "Logs grow past their bounds until a pass succeeds. The broker log names the cause."
-          runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#local-disk-is-filling-while-offload-is-on"
-      - alert: FelixOffloadFailing
-        expr: felix_storage_offload_failing_logs > 0
-        for: 15m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Broker {{ $labels.instance }} has {{ $value }} logs whose offload keeps failing"
-          description: "Retention keeps segments with no archived copy, so local disk grows past retention."
-          runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#local-disk-is-filling-while-offload-is-on"
+          summary: "Broker {{ $labels.instance }} retention passes cannot trim a shard it leads"
+          description: "The shard's log grows past its bounds until a pass succeeds. The broker log names the shard and the reason."
+          runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-brokers-disk-is-filling"
       - alert: FelixDrainForced
         expr: increase(felix_drain_forced_total[15m]) > 0 or (felix_drain_forced_total unless felix_drain_forced_total offset 15m)
         labels:
@@ -179,6 +201,17 @@ groups:
           summary: "{{ $value }} shards have fewer copies than their replication factor"
           description: "Run felixctl placement replication to see which shards and where copies are going."
           runbook_url: "https://docs.getfelix.dev/features/observability/#under-replicated-shards"
+      - alert: FelixShardsWithoutMajority
+        # Unlike FelixShardsUnplaceable: placement keeps these shards where
+        # they are, because only their own copies can lead them.
+        expr: felix_shards_without_majority > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} durable shards have lost the majority of their voters"
+          description: "They take no writes until enough of their brokers are back or an operator re-forms the group. The control-plane log names them."
+          runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-shard-has-lost-its-majority"
       - alert: FelixShardsUnplaceable
         expr: felix_shards_unplaceable > 0
         for: 10m

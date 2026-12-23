@@ -17,7 +17,7 @@ use felix_wire::{GroupClaims, Message, StartPosition};
 use super::Connection;
 use crate::NotLeaderError;
 use crate::connection::OpenedStream;
-use crate::frame_io::{read_message_with_limit, write_frame_parts};
+use crate::frame_io::{read_message_with_limit, refusal_after_failed_write, write_frame_parts};
 
 /// A member of a consumer group that names itself when it polls. See
 /// [`Connection::group_poll_as`].
@@ -705,10 +705,7 @@ impl Connection {
     ) -> Result<Message> {
         let lost = |err: anyhow::Error| -> anyhow::Error {
             if lost_means_unknown {
-                crate::AckLost {
-                    reason: format!("{err:#}"),
-                }
-                .into()
+                crate::answer::lost(format!("{err:#}"))
             } else {
                 err
             }
@@ -720,7 +717,8 @@ impl Connection {
             ..
         } = self.open_event_stream().await?;
         let what = operation.trim_end_matches(" refused");
-        // An encode failure sent nothing, so only the write can be lost.
+        // Neither an encode failure nor a failed write gave the broker a whole
+        // request, so only one that was written can be lost.
         let frame = message
             .encode()
             .with_context(|| format!("encode {what} request"))?;
@@ -746,7 +744,7 @@ impl Connection {
             .await
             {
                 Some(refusal) => Some(refusal),
-                None => return Err(lost(err)),
+                None => return Err(err),
             },
         };
         let _ = send.finish();
@@ -956,23 +954,6 @@ fn dead_letter_change_refusal(redrive: bool) -> &'static str {
         "group redrive refused"
     } else {
         "group discard refused"
-    }
-}
-
-/// How long a failed write waits for the refusal that explains it.
-const REFUSAL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// The coded `error` a broker sent before it stopped reading a request, if
-/// it sent one.
-async fn refusal_after_failed_write(
-    recv: &mut quinn::RecvStream,
-    scratch: &mut BytesMut,
-    max_frame_bytes: usize,
-) -> Option<Message> {
-    let read = read_message_with_limit(recv, scratch, max_frame_bytes);
-    match tokio::time::timeout(REFUSAL_WAIT, read).await {
-        Ok(Ok(Some(refusal @ Message::Error { code: Some(_), .. }))) => Some(refusal),
-        _ => None,
     }
 }
 

@@ -36,9 +36,8 @@ use crate::serving::forward::{
 };
 use crate::serving::limits::TenantRates;
 use crate::shards::lifecycle::fence;
-use crate::shards::routing::{
-    Dispatch, RaftIdempotentPublish, RaftRefusal, StreamEngine, dispatch_write,
-};
+use crate::shards::routing::{Dispatch, Reason, StreamEngine, dispatch_write};
+use crate::shards::write::{Proposed, ShardWrite, WriteAt, WriteFailure};
 use crate::shards::{ShardKey, ShardKind};
 
 /// Longest wait between two sends of a batch whose answer was lost. A
@@ -65,13 +64,23 @@ struct Forwarding<P> {
     budget: Duration,
 }
 
+/// The stream a write was accepted for, from the catalog: this broker may
+/// hold no copy of it. Every send of the write goes to this incarnation,
+/// never to a stream created again under its name since.
+#[derive(Clone, Copy)]
+struct Pinned {
+    incarnation: u64,
+}
+
 /// How one send of a batch ended.
+#[derive(Debug, PartialEq, Eq)]
 enum Sent {
     Written,
     /// Nothing was written by this send.
     Refused(Refusal),
     /// Nothing was written: the shard's Raft group here has no leader to
-    /// take it right now, as during an election.
+    /// take it right now, as during an election, or this broker's routes and
+    /// the owner's are not for the same stream yet.
     Leaderless,
     /// It may be in the log and sending it again cannot tell: the owner's
     /// write or its quorum wait failed after the batch took offsets.
@@ -178,26 +187,23 @@ impl<P: PeerRequester + Send + Sync + 'static> Writes for BrokerWrites<P> {
             shard: target.shard,
             kind: ShardKind::Stream,
         };
-        let handle = self
+        // Not the local handle: only a broker that holds a copy has one, and
+        // any broker forwards.
+        let registered = self
             .broker
-            .resolve_stream_handle(
-                &batch.tenant_id,
-                &target.namespace,
-                &target.stream,
-                target.shard,
-            )
+            .stream_metadata(&batch.tenant_id, &target.namespace, &target.stream)
             .await
-            .map_err(|_| WriteError::Refused(Refusal::StreamUnavailable))?;
-        if handle.log().is_none() {
-            return Err(WriteError::Refused(Refusal::StreamUnavailable));
-        }
+            .filter(|stream| stream.durable && target.shard < stream.shards.max(1))
+            .ok_or(WriteError::Refused(Refusal::StreamUnavailable))?;
+        let stream = Pinned {
+            incarnation: registered.incarnation,
+        };
 
         if self.engine.runs_raft() {
-            self.write_records(&batch, &key, &handle).await
+            self.write_records(&batch, &key, stream).await
         } else {
             let deadline = self.forwarding.as_ref().map(|f| Instant::now() + f.budget);
-            self.write_batch(&batch, &key, &handle, None, deadline)
-                .await
+            self.write_batch(&batch, &key, stream, None, deadline).await
         }
     }
 }
@@ -217,7 +223,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         &self,
         batch: &WriteBatch,
         key: &ShardKey,
-        handle: &StreamHandle,
+        stream: Pinned,
     ) -> Result<(), WriteError> {
         let deadline = self.forwarding.as_ref().map(|f| Instant::now() + f.budget);
         let mut handed = false;
@@ -225,12 +231,13 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         if self.engine.on_raft(key)
             && let Some(term) = self.engine.raft_term(key)
             // Nothing handed over: sent one by one below.
+            && let Ok(handle) = self.local_handle(key, stream).await
             && let Ok(proposed) = self
-                .propose_records_on_raft(batch, key, handle, term, deadline)
+                .propose(batch, key, &handle, term, false, deadline)
                 .await
         {
             handed = true;
-            match committed(proposed.complete().await) {
+            match committed(proposed).await {
                 Sent::Written => return Ok(()),
                 Sent::Unknown(reason) => return Err(WriteError::OutcomeUnknown(reason)),
                 Sent::Unanswered(reason) => lost = Some(reason),
@@ -242,7 +249,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         // Led elsewhere: the batch goes to the leader in one forward, which
         // costs one forward and one commit, as on the hybrid.
         if !handed && batch.records.len() > 1 {
-            match self.forward_whole(batch, key, deadline).await {
+            match self.forward_whole(batch, key, stream, deadline).await {
                 Some(Sent::Written) => return Ok(()),
                 Some(Sent::Unknown(reason)) => return Err(WriteError::OutcomeUnknown(reason)),
                 Some(Sent::Unanswered(reason)) => lost = Some(reason),
@@ -251,24 +258,56 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         }
         for at in 0..batch.records.len() {
             let record = record_batch(batch, at);
-            if let Err(err) = self.write_batch(&record, key, handle, lost, deadline).await {
+            if let Err(err) = self.write_batch(&record, key, stream, lost, deadline).await {
                 return Err(partly(at, err));
             }
         }
         Ok(())
     }
 
+    /// This broker's own copy of the shard, for a write made here.
+    async fn local_handle(&self, key: &ShardKey, stream: Pinned) -> Result<StreamHandle, Sent> {
+        let resolved = self
+            .broker
+            .resolve_stream_handle(&key.tenant_id, &key.namespace, &key.stream, key.shard)
+            .await;
+        match resolved {
+            Ok(handle) if handle.incarnation() == stream.incarnation => Ok(handle),
+            // The copy closed since the shard was routed here.
+            Err(BrokerError::ShardNotOpen { .. }) => Err(Sent::Leaderless),
+            Ok(_) | Err(_) => Err(Sent::Refused(Refusal::StreamUnavailable)),
+        }
+    }
+
+    /// Why a forward routed for `incarnation` is not sent, if it is for
+    /// another stream than the one the write was accepted for. With that one
+    /// no longer registered here, it is gone. Otherwise this broker's
+    /// registrations and its routes are not in step yet, which passes.
+    async fn misrouted(&self, key: &ShardKey, stream: Pinned, incarnation: u64) -> Option<Sent> {
+        if incarnation == 0 || incarnation == stream.incarnation {
+            return None;
+        }
+        let registered = self
+            .broker
+            .stream_metadata(&key.tenant_id, &key.namespace, &key.stream)
+            .await;
+        Some(match registered {
+            Some(now) if now.incarnation == stream.incarnation => Sent::Leaderless,
+            _ => Sent::Refused(Refusal::StreamUnavailable),
+        })
+    }
+
     /// Forward `batch` whole to the leader of the shard's Raft group, when
-    /// this broker is a member that does not lead it. `None` when nothing was
-    /// sent.
+    /// this broker does not lead it. `None` when nothing was sent.
     async fn forward_whole(
         &self,
         batch: &WriteBatch,
         key: &ShardKey,
+        stream: Pinned,
         deadline: Option<Instant>,
     ) -> Option<Sent> {
         self.forwarding.as_ref()?;
-        if !self.engine.on_raft(key) || self.engine.raft_term(key).is_some() {
+        if self.engine.raft_term(key).is_some() {
             return None;
         }
         let ingress = self.engine.serving().map(|ingress| &**ingress);
@@ -281,6 +320,9 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         else {
             return None;
         };
+        if let Some(misrouted) = self.misrouted(key, stream, incarnation).await {
+            return Some(misrouted);
+        }
         let target = ForwardTarget {
             node_id,
             advertise_addr,
@@ -294,7 +336,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             .map(|r| Some(r.headers.clone()))
             .collect();
         Some(
-            self.forward(batch, &target, &payloads, &headers, true, true, deadline)
+            self.forward(batch, &target, &payloads, &headers, true, deadline)
                 .await,
         )
     }
@@ -306,7 +348,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         &self,
         batch: &WriteBatch,
         key: &ShardKey,
-        handle: &StreamHandle,
+        stream: Pinned,
         mut unanswered: Option<&'static str>,
         deadline: Option<Instant>,
     ) -> Result<(), WriteError> {
@@ -323,7 +365,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         let mut resends = 0u32;
         loop {
             let sent = self
-                .send(batch, key, handle, &payloads, &headers, deadline)
+                .send(batch, key, stream, &payloads, &headers, deadline)
                 .await;
             let delay = Duration::from_millis(50u64 << resends.min(4)).min(MAX_RESEND_DELAY);
             let reason = match sent {
@@ -369,18 +411,29 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         &self,
         batch: &WriteBatch,
         key: &ShardKey,
-        handle: &StreamHandle,
+        stream: Pinned,
         payloads: &[Bytes],
         headers: &[Option<Bytes>],
         deadline: Option<Instant>,
     ) -> Sent {
-        let on_raft = self.engine.on_raft(key);
-        if on_raft && let Some(term) = self.engine.raft_term(key) {
-            return self.send_on_raft(batch, key, handle, term, deadline).await;
+        // Every durable shard is a Raft group's on such a broker, whether or
+        // not it holds a copy, so a shard with no leader is waited for.
+        let raft = self.engine.runs_raft();
+        if let Some(term) = self.engine.raft_term(key) {
+            return match self.local_handle(key, stream).await {
+                Ok(handle) => match self
+                    .propose(batch, key, &handle, term, true, deadline)
+                    .await
+                {
+                    Ok(proposed) => committed(proposed).await,
+                    Err(sent) => sent,
+                },
+                Err(sent) => sent,
+            };
         }
         let ingress = self.engine.serving().map(|ingress| &**ingress);
         let generation = match dispatch_write(ingress, &self.engine, key).await {
-            Dispatch::Local { .. } if on_raft => return Sent::Leaderless,
+            Dispatch::Local { .. } if raft => return Sent::Leaderless,
             Dispatch::Local { generation } => match fence::enter(ingress, Some(key)) {
                 Ok(()) => generation,
                 Err(_) => return Sent::Refused(Refusal::NotOwner),
@@ -391,6 +444,9 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 generation,
                 incarnation,
             } => {
+                if let Some(misrouted) = self.misrouted(key, stream, incarnation).await {
+                    return misrouted;
+                }
                 let target = ForwardTarget {
                     node_id,
                     advertise_addr,
@@ -398,11 +454,18 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     incarnation,
                 };
                 return self
-                    .forward(batch, &target, payloads, headers, false, on_raft, deadline)
+                    .forward(batch, &target, payloads, headers, false, deadline)
                     .await;
             }
-            Dispatch::Unavailable(_) if on_raft => return Sent::Leaderless,
+            Dispatch::Unavailable(Reason::RegionNotRoutable { .. }) => {
+                return Sent::Refused(Refusal::NotOwner);
+            }
+            Dispatch::Unavailable(_) if raft => return Sent::Leaderless,
             Dispatch::Unavailable(_) => return Sent::Refused(Refusal::NotOwner),
+        };
+        let handle = match self.local_handle(key, stream).await {
+            Ok(handle) => handle,
+            Err(sent) => return sent,
         };
         // Held through the fanout and asked before the answer, for an
         // in-memory stream.
@@ -424,7 +487,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         let claimed = match self
             .broker
             .claim_batch_idempotent(
-                handle,
+                &handle,
                 batch.producer_id,
                 batch.sequence,
                 payloads,
@@ -452,7 +515,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 offsets: written.outcome.offsets,
             };
             let shard = self.engine.serving().map(|_| key);
-            let quorum = self.engine.check_acknowledgeable(handle, shard, &outcome);
+            let quorum = self.engine.check_acknowledgeable(&handle, shard, &outcome);
             if let Err(err) = quorum {
                 return match err.downcast_ref::<CommitError>() {
                     Some(CommitError::TimedOut { .. }) => Sent::Unknown("quorum_timeout"),
@@ -478,108 +541,54 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         Sent::Written
     }
 
-    /// Propose the batch to the shard's Raft group, which this broker leads
-    /// at `term`, as the producer's idempotent batch. Answered at its
-    /// commit, whatever the stream's level.
-    async fn send_on_raft(
+    /// Hand `batch` to the shard's Raft group, which this broker leads at
+    /// `term`, once the producer's earlier batches are on this broker's log:
+    /// `whole`, as the producer's idempotent batch, or with each record at
+    /// its own sequence from `batch.sequence`. `Err` when nothing was handed
+    /// over.
+    #[allow(clippy::too_many_arguments)]
+    async fn propose(
         &self,
         batch: &WriteBatch,
         key: &ShardKey,
         handle: &StreamHandle,
         term: u64,
+        whole: bool,
         deadline: Option<Instant>,
-    ) -> Sent {
-        match self
-            .propose_on_raft(batch, key, handle, term, deadline)
-            .await
-        {
-            Ok(proposed) => committed(proposed.complete().await),
-            Err(sent) => sent,
-        }
-    }
-
-    /// Hand the batch to the shard's Raft group once the producer's
-    /// earlier batches are on this broker's log. `Err` when nothing was
-    /// handed over.
-    async fn propose_on_raft(
-        &self,
-        batch: &WriteBatch,
-        key: &ShardKey,
-        handle: &StreamHandle,
-        term: u64,
-        deadline: Option<Instant>,
-    ) -> Result<RaftIdempotentPublish, Sent> {
+    ) -> Result<Proposed, Sent> {
         let turn = self.broker.producer_turn(handle, batch.producer_id).await;
-        let wait = self.wait_within(deadline);
-        let proposed = self.engine.publish_idempotent_on_raft(
-            &self.broker,
+        let at = WriteAt {
+            broker: &self.broker,
             handle,
-            key,
             term,
-            turn,
-            batch.sequence,
-            SequenceReuse::Refuse,
-            batch.records.iter().map(|r| r.payload.clone()).collect(),
-            Attribution {
-                publisher: None,
-                headers: Some(
-                    batch
-                        .records
-                        .iter()
-                        .map(|r| Some(r.headers.clone()))
-                        .collect(),
-                ),
-            },
-            wait,
-        );
-        match proposed.unwrap_or(Err(RaftRefusal::NotLeading { term })) {
-            Ok(proposed) => Ok(proposed),
-            // Deposed since the check: nothing was written.
-            Err(RaftRefusal::NotLeading { .. }) => Err(Sent::Leaderless),
-            Err(RaftRefusal::Broker(err)) => Err(claim_failure(err)),
-        }
-    }
-
-    /// Hand every record of `batch` to the shard's Raft group in one
-    /// proposal, each at its own sequence from `batch.sequence`, once the
-    /// producer's earlier batches are on this broker's log. `Err` when
-    /// nothing was handed over.
-    async fn propose_records_on_raft(
-        &self,
-        batch: &WriteBatch,
-        key: &ShardKey,
-        handle: &StreamHandle,
-        term: u64,
-        deadline: Option<Instant>,
-    ) -> Result<RaftIdempotentPublish, Sent> {
-        let turn = self.broker.producer_turn(handle, batch.producer_id).await;
-        let wait = self.wait_within(deadline);
-        let proposed = self.engine.publish_records_idempotent_on_raft(
-            &self.broker,
-            handle,
-            key,
-            term,
-            turn,
-            batch.sequence,
-            batch.records.iter().map(|r| r.payload.clone()).collect(),
-            Attribution {
-                publisher: None,
-                headers: Some(
-                    batch
-                        .records
-                        .iter()
-                        .map(|r| Some(r.headers.clone()))
-                        .collect(),
-                ),
-            },
-            SequenceReuse::Refuse,
-            wait,
-        );
-        match proposed.unwrap_or(Err(RaftRefusal::NotLeading { term })) {
-            Ok(proposed) => Ok(proposed),
-            Err(RaftRefusal::NotLeading { .. }) => Err(Sent::Leaderless),
-            Err(RaftRefusal::Broker(err)) => Err(claim_failure(err)),
-        }
+            timeout: self.wait_within(deadline),
+        };
+        let sequence = batch.sequence;
+        let reuse = SequenceReuse::Refuse;
+        let payloads = batch.records.iter().map(|r| r.payload.clone()).collect();
+        let headers = batch.records.iter().map(|r| Some(r.headers.clone()));
+        let attribution = Attribution {
+            publisher: None,
+            headers: Some(headers.collect()),
+        };
+        let write = if whole {
+            ShardWrite::Idempotent {
+                turn,
+                sequence,
+                reuse,
+                payloads,
+                attribution,
+            }
+        } else {
+            ShardWrite::IdempotentRecords {
+                turn,
+                first_sequence: sequence,
+                reuse,
+                payloads,
+                attribution,
+            }
+        };
+        self.engine.write(key, at, write).map_err(raft_failure)
     }
 
     /// The quorum wait, cut short so a re-send late in the budget does not
@@ -592,9 +601,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
     }
 
     /// Hand the batch to the shard's owner under the connection's producer
-    /// id and sequence. `on_raft` when a Raft group runs the shard here.
-    // One parameter per part of the forward.
-    #[allow(clippy::too_many_arguments)]
+    /// id and sequence.
     async fn forward(
         &self,
         batch: &WriteBatch,
@@ -602,7 +609,6 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         payloads: &[Bytes],
         headers: &[Option<Bytes>],
         per_record: bool,
-        on_raft: bool,
         deadline: Option<Instant>,
     ) -> Sent {
         // The owner checks the client's own token again, so a connection
@@ -655,13 +661,16 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     // failed: it may be in the log.
                     Some(ErrorCode::StorageFailed) => Sent::Unknown("write_failed"),
                     Some(ErrorCode::Unauthorized) => Sent::Refused(Refusal::NotAuthorized),
-                    // The leader a Raft member follows died or has not opened
+                    // The leader the forward went to died or has not opened
                     // its term: nothing was written, and the group elects or
                     // opens a successor within about a lease, so it is waited
                     // out as a group here with no leader is.
-                    None | Some(ErrorCode::StaleRoute | ErrorCode::Unavailable) if on_raft => {
+                    None | Some(ErrorCode::Unavailable) if self.engine.runs_raft() => {
                         Sent::Leaderless
                     }
+                    // This broker's routes or the owner's are behind, which
+                    // passes; the next send resolves the route again.
+                    Some(ErrorCode::StaleRoute) => Sent::Leaderless,
                     // An owner from before sequenced forwards, one that has
                     // not opened record headers yet, or one that cannot be
                     // reached or keeps moving: nothing was written.
@@ -696,18 +705,27 @@ fn partly(at: usize, err: WriteError) -> WriteError {
     WriteError::Partly { written: at, rest }
 }
 
-/// How a batch proposed to a Raft group ended.
-fn committed(result: Result<Option<(u64, u64)>, CommitError>) -> Sent {
-    match result {
+/// How a batch proposed to a Raft group ended. Answered at its commit,
+/// whatever the stream's level.
+async fn committed(proposed: Proposed) -> Sent {
+    match proposed.complete().await {
         Ok(_) => Sent::Written,
-        Err(CommitError::TimedOut { .. }) => Sent::Unknown("quorum_timeout"),
+        Err(failed) => raft_failure(failed),
+    }
+}
+
+fn raft_failure(failed: WriteFailure) -> Sent {
+    match failed {
+        // Deposed since the check: nothing was written.
+        WriteFailure::NotLeading(_) => Sent::Leaderless,
+        WriteFailure::Broker(err) => claim_failure(err),
+        WriteFailure::Engine(CommitError::TimedOut { .. }) => Sent::Unknown("quorum_timeout"),
         // Refused before it was proposed.
-        Err(CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. }) => {
+        WriteFailure::Engine(CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. }) => {
             Sent::Refused(Refusal::TooLarge)
         }
-        // As on the hybrid: whoever leads now answers a re-send from the
-        // log.
-        Err(_) => Sent::Unanswered("leadership_lost"),
+        // Whoever leads now answers a re-send from the log.
+        WriteFailure::Engine(_) => Sent::Unanswered("leadership_lost"),
     }
 }
 

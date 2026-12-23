@@ -13,6 +13,7 @@ mod producers;
 mod purge;
 mod reads;
 mod seal;
+mod sealed_index;
 mod writeback;
 
 use crate::log::Index;
@@ -994,6 +995,115 @@ async fn a_small_append_is_written_inline_and_the_rest_on_the_pool() {
     assert_eq!(store.inner.log.read().next_index(), Index::new(7));
 }
 
+/// **An append's clock splits a slow write from a wait** (#4050), inline and
+/// on the pool: the warning about a slow append says which it was, and a
+/// slow disk must not read as a busy thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_reports_its_write_and_its_wait() {
+    const SLOW: Duration = Duration::from_millis(80);
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let append = |at: u64, bytes: usize| {
+        let store = store.clone();
+        async move {
+            let clock = Arc::new(WriteClock::default());
+            let record = AppendRecord {
+                payload: bytes::Bytes::from(vec![b'x'; bytes]),
+                timestamp_micros: 0,
+                mark: RecordMark::None,
+                publisher: None,
+                headers: None,
+            };
+            let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+                generation: 1,
+                start_offset: 0,
+            }]);
+            store
+                .append_pending_at_timed(Index::new(at), vec![record], writers, Some(&clock))
+                .await
+                .map_err(|_| "refused")
+                .expect("append")
+                .expect("followed the log");
+            clock.read()
+        }
+    };
+
+    let inline = store.inner.inline_appends.load(Ordering::Relaxed);
+    store.delay_next_write(SLOW);
+    let (waited, wrote) = append(0, 1).await;
+    assert_eq!(
+        store.inner.inline_appends.load(Ordering::Relaxed),
+        inline + 1
+    );
+    assert!(wrote >= SLOW, "inline: wrote {wrote:?}, waited {waited:?}");
+    assert!(waited < SLOW, "inline: wrote {wrote:?}, waited {waited:?}");
+
+    store.delay_next_write(SLOW);
+    let (_, wrote) = append(1, 200 << 10).await;
+    assert!(wrote >= SLOW, "on the pool: wrote {wrote:?}");
+
+    // The time is a wait, not a write, while a lock is held against it.
+    for (at, lock) in [(2, "log"), (3, "producers")] {
+        let log = (lock == "log").then(|| store.inner.log.read());
+        let producers = (lock == "producers").then(|| store.inner.producers.lock());
+        let waiting = tokio::spawn(append(at, 1));
+        // Blocks this worker, not the one the append runs on.
+        std::thread::sleep(SLOW);
+        drop((log, producers));
+        let (waited, wrote) = waiting.await.expect("task");
+        assert!(
+            waited >= SLOW / 2 && wrote < SLOW / 2,
+            "{lock}: wrote {wrote:?}, waited {waited:?}"
+        );
+    }
+}
+
+/// An inline append that finds a lock taken after its write waits for it on
+/// the caller's thread, and that is a wait too, not the disk's time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inline_append_reports_a_lock_after_its_write_as_a_wait() {
+    const HELD: Duration = Duration::from_millis(80);
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let clock = Arc::new(WriteClock::default());
+    let trim = AppendRecord {
+        payload: bytes::Bytes::new(),
+        timestamp_micros: 0,
+        mark: RecordMark::Trim { floor: 0 },
+        publisher: None,
+        headers: None,
+    };
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+
+    // A trim takes the head's lock once it is written.
+    let head = store.inner.head.lock();
+    let appending = tokio::spawn({
+        let (store, clock) = (store.clone(), Arc::clone(&clock));
+        async move {
+            store
+                .append_pending_at_timed(Index::new(0), vec![trim], writers, Some(&clock))
+                .await
+                .map_err(|_| "refused")
+                .expect("append")
+                .expect("followed the log");
+        }
+    });
+    // Blocks this worker, not the one the append runs on.
+    std::thread::sleep(HELD);
+    drop(head);
+    appending.await.expect("task");
+
+    assert_eq!(store.inner.inline_appends.load(Ordering::Relaxed), 1);
+    let (waited, wrote) = clock.read();
+    assert!(
+        waited >= HELD / 2 && wrote < HELD / 2,
+        "wrote {wrote:?}, waited {waited:?}"
+    );
+}
+
 /// **A close waits for a write already past its check.** Once the close
 /// returns, the store changes nothing in its directory: a purge's removal
 /// that outlived the close would unlink segments that a later open, or a
@@ -1186,6 +1296,190 @@ fn a_flush_records_the_storage_flush_metrics() {
     );
 }
 
+/// **A frame log counts its appends as a record log does**, per write and by
+/// record: a blank holds none, and a batch entry holds several.
+#[test]
+fn an_append_records_the_storage_append_metrics() {
+    use crate::metrics_names::{APPEND_BATCH_RECORDS, APPEND_BYTES_TOTAL, APPEND_RECORDS_TOTAL};
+    use crate::segment::frame::{Frame, FrameBody, FrameKind, FrameRecord};
+
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let mut log = store.inner.log.write();
+    let frame = |index: u64, offset: u64, records: usize| Frame {
+        switched: false,
+        kind: match records {
+            0 => FrameKind::Blank,
+            _ => FrameKind::Data { producer: None },
+        },
+        index: Index::new(index),
+        generation: 1,
+        base_offset: offset,
+        body: match records {
+            0 => FrameBody::Opaque(bytes::Bytes::from(1u64.to_be_bytes().to_vec())),
+            _ => FrameBody::Records(vec![
+                FrameRecord {
+                    timestamp_micros: 0,
+                    payload: bytes::Bytes::from_static(b"x"),
+                    headers: None,
+                    publisher: None,
+                };
+                records
+            ]),
+        },
+    };
+    let (index, offset) = (log.next_index().get(), log.next_offset());
+    let first = [frame(index, offset, 1), frame(index + 1, offset + 1, 0)];
+    // The blank takes an offset, and is still no record.
+    let after_blank = crate::segment::frame::offset_after(offset + 1, 0, false).expect("offset");
+    let second = [frame(index + 2, after_blank, 3)];
+    let last = crate::segment::frame::offset_after(after_blank, 3, false).expect("offset");
+    let only_blank = [frame(index + 3, last, 0)];
+    let bytes: Vec<f64> = [&first[..], &second[..], &only_blank[..]]
+        .iter()
+        .map(|frames| frames.iter().map(Frame::encoded_len).sum::<u64>() as f64)
+        .collect();
+
+    let appends = Flushes::default();
+    metrics::with_local_recorder(&appends, || {
+        log.append(&first).expect("append");
+        log.append(&second).expect("append");
+        log.append(&only_blank).expect("append");
+    });
+    let seen = appends.0.lock();
+    assert_eq!(seen.get(APPEND_RECORDS_TOTAL), Some(&vec![1.0, 3.0]));
+    assert_eq!(seen.get(APPEND_BATCH_RECORDS), Some(&vec![1.0, 3.0]));
+    assert_eq!(seen.get(APPEND_BYTES_TOTAL), Some(&bytes));
+}
+
+/// One record, as [`put`] writes it.
+fn one_record(mark: RecordMark) -> AppendRecord {
+    AppendRecord {
+        payload: bytes::Bytes::from_static(b"x"),
+        timestamp_micros: 0,
+        mark,
+        publisher: None,
+        headers: None,
+    }
+}
+
+/// Append the borrowed frames a broker's append builds from `records`, and
+/// return what was recorded and the bytes the segment grew by.
+fn count_append(store: &FrameStore, records: &[AppendRecord]) -> (Flushes, f64) {
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let mut log = store.inner.log.write();
+    let start = (log.next_offset(), log.next_switched());
+    let frames = super::writer::frames(records, log.next_index(), start, &writers).expect("frames");
+    let before = log.active().size_bytes();
+    let appends = Flushes::default();
+    metrics::with_local_recorder(&appends, || log.append(&frames).expect("append"));
+    let grew = (log.active().size_bytes() - before) as f64;
+    (appends, grew)
+}
+
+/// **The broker's borrowed frames are counted as owned ones are**: a blank
+/// holds no record, and a batch entry each of its own.
+#[test]
+fn an_append_of_borrowed_frames_counts_their_records() {
+    use crate::metrics_names::{APPEND_BATCH_RECORDS, APPEND_BYTES_TOTAL, APPEND_RECORDS_TOTAL};
+
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let mut packed = crate::segment::frame::PackedRecords::with_capacity(2, 2);
+    for payload in [b"a", b"b"] {
+        packed.push(0, payload, None, None);
+    }
+    let (count, payload) = packed.finish();
+    let batch = AppendRecord {
+        payload,
+        ..one_record(RecordMark::Batch(crate::log::EntryBatch {
+            count,
+            sequenced: false,
+            producer_id: 0,
+            sequence: 0,
+        }))
+    };
+    let blank = AppendRecord {
+        payload: bytes::Bytes::new(),
+        ..one_record(RecordMark::GenerationStart)
+    };
+    let (appends, grew) = count_append(&store, &[one_record(RecordMark::None), blank, batch]);
+    let seen = appends.0.lock();
+    assert_eq!(seen.get(APPEND_RECORDS_TOTAL), Some(&vec![3.0]));
+    assert_eq!(seen.get(APPEND_BATCH_RECORDS), Some(&vec![3.0]));
+    assert_eq!(seen.get(APPEND_BYTES_TOTAL), Some(&vec![grew]));
+}
+
+/// **A sealed segment's append counts the seal tag**, which is on disk.
+#[test]
+fn a_sealed_append_counts_the_bytes_written_tag_included() {
+    use crate::metrics_names::APPEND_BYTES_TOTAL;
+
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    let mut config = frame_config(FsyncMode::OnCommit);
+    config.frames.segment_bytes = 1 << 20;
+    config.frames.keys = Some(crate::raft_log::frame_log::SegmentKeys::new(
+        crate::encryption::Keyring::create(b"t", tenant.public_key(), 0)
+            .expect("keyring")
+            .1,
+    ));
+    let sealed_dir = tempdir().expect("dir");
+    let sealed = FrameStore::open(sealed_dir.path(), "t/ns/raft/0", config).expect("open");
+    let clear_dir = tempdir().expect("dir");
+    let clear = open_store_unrolled(clear_dir.path(), FsyncMode::OnCommit);
+
+    let record = [one_record(RecordMark::None)];
+    let (_, clear_grew) = count_append(&clear, &record);
+    let (appends, grew) = count_append(&sealed, &record);
+    assert_eq!(
+        grew,
+        clear_grew + crate::segment::frame::SEAL_TAG_LEN as f64
+    );
+    assert_eq!(appends.0.lock().get(APPEND_BYTES_TOTAL), Some(&vec![grew]));
+}
+
+/// **A write the disk refused counts nothing.** The fault is process-wide, so
+/// it is armed in a child process that runs only this test.
+#[test]
+fn a_failed_append_counts_nothing() {
+    const CHILD: &str = "FELIX_TEST_FAILED_APPEND_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().expect("name").to_owned();
+        let out = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([name.as_str(), "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let records = [one_record(RecordMark::None)];
+    let mut log = store.inner.log.write();
+    let start = (log.next_offset(), log.next_switched());
+    let frames =
+        super::writer::frames(&records, log.next_index(), start, &writers).expect("frames");
+    let appends = Flushes::default();
+    crate::fault::set_write_failure(crate::fault::WriteFailure::Io);
+    let failed = metrics::with_local_recorder(&appends, || log.append(&frames));
+    crate::fault::set_write_failure(crate::fault::WriteFailure::None);
+    failed.expect_err("the write was refused");
+    assert!(appends.0.lock().is_empty(), "{:?}", appends.0.lock());
+}
+
 /// **A new segment and its spare start with a small reservation**, not a
 /// whole segment's blocks, which hundreds of shards on one disk would run
 /// out of.
@@ -1261,7 +1555,7 @@ async fn an_append_leaves_its_reservation_to_the_blocking_pool() {
         };
         let step = store
             .inner
-            .append_inline(Index::new(index), vec![record], writers())
+            .append_inline(Index::new(index), vec![record], writers(), None)
             .map_err(|_| "not inline")
             .expect("inline");
         assert!(matches!(step, Ok(AppendStep::Done(..))));
@@ -1317,19 +1611,19 @@ async fn a_restore_point_is_bounded_by_the_logs_indexes() {
         .await
         .expect("entries 6, 7");
 
-    let past = store.restore_to(Index::new(9), Some(1), None).await;
+    let past = store.restore_to(Index::new(9), None).await;
     assert!(
         matches!(past, Err(StorageError::OutsideLog { .. })),
         "{past:?}"
     );
     store
-        .restore_to(Index::new(8), Some(1), None)
+        .restore_to(Index::new(8), None)
         .await
         .expect("the tail is in the log");
     assert_eq!(RaftStore::committed(&store).0, Index::new(8));
     assert_eq!(store.tail_index_now(), Index::new(8));
     store
-        .restore_to(Index::new(4), None, Some(1))
+        .restore_to(Index::new(4), Some(1))
         .await
         .expect("the first index is in the log");
     assert_eq!(store.tail_index_now(), Index::new(4));

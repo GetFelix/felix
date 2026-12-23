@@ -22,11 +22,13 @@ pub struct ShardInspection {
     /// replica set, as its routing has it.
     pub role: String,
     /// The shard's phase here: `active` for the leader of a group running
-    /// here, `unassigned` otherwise.
+    /// here, `failed` when this broker's copy could not be opened,
+    /// `unassigned` otherwise.
     pub phase: String,
     /// Whether this broker takes writes for the shard right now.
     pub serving: bool,
-    /// Why not, when `serving` is false: `opening` or `not_assigned_here`.
+    /// Why not, when `serving` is false: `opening`, `failed` or
+    /// `not_assigned_here`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The reason in a sentence.

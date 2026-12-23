@@ -34,6 +34,9 @@ pub struct FrameScan {
     /// recovery cuts the file when `torn_tail` is set.
     pub valid_bytes: u64,
     pub frame_count: u64,
+    /// Records in those frames. An entry with none, such as a new leader's
+    /// first, adds nothing.
+    pub record_count: u64,
     /// The index rebuilt from the frames present.
     pub index: FrameIndex,
     /// Set when the tail was damaged and is cut back to `valid_bytes`.
@@ -95,6 +98,7 @@ pub fn scan_frames(
         next_offset: header.base_offset,
         valid_bytes: header.encoded_len(),
         frame_count: 0,
+        record_count: 0,
         index: FrameIndex::new(&header),
         torn_tail: None,
         last_generation: None,
@@ -225,6 +229,7 @@ pub fn scan_frames(
         }
         scan.next_offset = end_offset;
         scan.frame_count += 1;
+        scan.record_count += u64::from(frame.count);
         scan.last_generation = Some(frame.generation);
         scan.last_header = Some(frame);
     }

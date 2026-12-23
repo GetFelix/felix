@@ -42,6 +42,12 @@ pub const FELIX_CLOSE_STREAM_DELETED: FelixCloseReason = 2;
 /// A subscription made with `felix_client_subscribe_range` delivered every
 /// record below its `end`.
 pub const FELIX_CLOSE_REACHED_END: FelixCloseReason = 3;
+/// A read failed and the subscription cannot go on: it was a range, or an
+/// in-memory stream, which has no offset to resume from. Records may have been
+/// missed, so this is not a normal end; subscribe again. Set as soon as the
+/// failing read reports, so after a failed read `FELIX_CLOSE_OPEN` means the
+/// next read tries again.
+pub const FELIX_CLOSE_FAILED: FelixCloseReason = 4;
 
 /// Called once when `felix_client_subscribe` or
 /// `felix_client_subscribe_range` finishes. On `FELIX_STATUS_OK`,
@@ -72,8 +78,12 @@ pub type FelixEventCallback = Option<
 ///
 /// It follows the shard to whichever broker owns it, as the Rust client
 /// does, and resubscribes after the last event if it falls behind, so a lag
-/// is not reported. One read may be pending at a time. It must not be freed while
-/// another thread is calling it.
+/// is not reported. On an in-memory stream there is nothing to resume from: a
+/// lag or a lost connection fails the read and ends the subscription, and
+/// records published while the shard moves can be missed.
+///
+/// One read may be pending at a time. It must not be freed while another
+/// thread is calling it.
 pub struct FelixSubscription {
     slot: Arc<Mutex<Slot>>,
     /// Where the subscription began, kept from when it was made.
@@ -318,10 +328,11 @@ pub unsafe extern "C" fn felix_client_subscribe(
 /// follows live delivery and stops at `end`.
 ///
 /// Unlike `felix_client_subscribe` it is not followed to a new owner and does
-/// not resubscribe after falling behind: a read then fails, or the
-/// subscription closes with `FELIX_CLOSE_ENDED`, and the caller subscribes
-/// again from the offset after its last event. Everything else is as
-/// `felix_client_subscribe`.
+/// not resubscribe after falling behind: a read then fails, with
+/// `FELIX_STATUS_LAGGED` when it fell behind and `FELIX_CLOSE_FAILED` as the
+/// close reason, or the subscription closes with `FELIX_CLOSE_ENDED`, and the
+/// caller subscribes again from the offset after its last event. Everything
+/// else is as `felix_client_subscribe`.
 ///
 /// # Safety
 ///
@@ -436,6 +447,11 @@ unsafe fn subscribe(
 /// is already waiting. Only one read may be pending: a second returns
 /// `FELIX_STATUS_INVALID_ARGUMENT`. The callback may start the next read.
 ///
+/// Any other status is a failed read. `felix_subscription_close_reason` then
+/// says whether reading again can help (`FELIX_CLOSE_OPEN`) or the
+/// subscription is over (`FELIX_CLOSE_FAILED`), as it is after
+/// `FELIX_STATUS_LAGGED` and `FELIX_STATUS_DROPPED`.
+///
 /// # Safety
 ///
 /// `subscription` is a live subscription, `cancel` is null or a live token,
@@ -515,7 +531,13 @@ pub unsafe extern "C" fn felix_subscription_next(
                     lease.subscription = None;
                     Err(Ok(FELIX_STATUS_CLOSED))
                 }
-                Ok(Err(err)) => Err(Err(Failure::from(err))),
+                Ok(Err(err)) => {
+                    if inner.ended_by(&err) {
+                        lease.closed = FELIX_CLOSE_FAILED;
+                        lease.subscription = None;
+                    }
+                    Err(Err(Failure::from(err)))
+                }
                 Err(status) => Err(Ok(status)),
             };
             // Give the subscription back before calling out, so the callback
@@ -532,9 +554,9 @@ pub unsafe extern "C" fn felix_subscription_next(
 }
 
 /// Why the subscription ended: `FELIX_CLOSE_OPEN` while it is live, else
-/// `FELIX_CLOSE_ENDED`, `FELIX_CLOSE_STREAM_DELETED` or
-/// `FELIX_CLOSE_REACHED_END`. A read that returned
-/// `FELIX_STATUS_CLOSED` has already set it.
+/// `FELIX_CLOSE_ENDED`, `FELIX_CLOSE_STREAM_DELETED`,
+/// `FELIX_CLOSE_REACHED_END` or `FELIX_CLOSE_FAILED`. A read that returned
+/// `FELIX_STATUS_CLOSED`, or failed for good, has already set it.
 ///
 /// # Safety
 ///

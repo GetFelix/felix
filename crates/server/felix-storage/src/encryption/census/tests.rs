@@ -1,88 +1,25 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use felix_keys::{HybridPrivateKey, KeyId};
-use parking_lot::Mutex;
+use felix_keys::KeyId;
 use tempfile::tempdir;
 
 use super::*;
-use crate::encryption::{TenantKeys, TenantStatus};
+use crate::encryption::TenantKeys;
+use crate::encryption::test_keys::TestKeys;
 
-/// Tenant keys held in memory: one tenant, `t`, whose current key can
-/// change, with every key it ever had.
-#[derive(Default)]
-struct Held {
-    current: Mutex<Option<Arc<HybridPrivateKey>>>,
-    all: Mutex<HashMap<KeyId, Arc<HybridPrivateKey>>>,
-    /// Calls to `status` that wait on the paired channels: the first sends,
-    /// the second waits for a go.
-    pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
-    statuses: std::sync::atomic::AtomicUsize,
-    pause_at: std::sync::atomic::AtomicUsize,
-}
-
-impl Held {
-    fn rotate(&self) -> KeyId {
-        let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
-        let id = key.public_key().id();
-        self.all.lock().insert(id, Arc::clone(&key));
-        *self.current.lock() = Some(key);
-        id
-    }
-
-    fn key(&self, id: KeyId) -> Arc<HybridPrivateKey> {
-        Arc::clone(&self.all.lock()[&id])
-    }
-}
-
-impl TenantKeys for Held {
-    fn current(&self, _: &str) -> Option<Arc<HybridPrivateKey>> {
-        self.current.lock().clone()
-    }
-
-    fn status(&self, tenant: &str) -> TenantStatus {
-        let call = 1 + self
-            .statuses
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if call == self.pause_at.load(std::sync::atomic::Ordering::SeqCst) {
-            let status = match self.current(tenant) {
-                Some(key) => TenantStatus::Encrypts(key),
-                None => TenantStatus::Plaintext,
-            };
-            let pause = self.pause.lock().take();
-            if let Some((read, go)) = pause {
-                read.send(()).expect("read");
-                go.recv().expect("go");
-            }
-            return status;
-        }
-        match self.current(tenant) {
-            Some(key) => TenantStatus::Encrypts(key),
-            None => TenantStatus::Plaintext,
-        }
-    }
-
-    fn by_id(&self, _: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
-        self.all.lock().get(&id).cloned()
-    }
-
-    fn tenant_of(&self, id: KeyId) -> Option<String> {
-        self.all.lock().contains_key(&id).then(|| "t".to_owned())
-    }
-}
-
-fn source(held: &Arc<Held>) -> KeyringSource {
+fn source(held: &Arc<TestKeys>) -> KeyringSource {
     KeyringSource::new("cluster", Arc::clone(held) as Arc<dyn TenantKeys>)
 }
 
 /// A keyring wrapped to `version`, stored in `dir`, as a closed shard or a
 /// copy leaves it.
-fn keyring_in(dir: &Path, held: &Held, version: KeyId) {
+fn keyring_in(dir: &Path, held: &TestKeys, version: KeyId) {
     let scope = crate::encryption::scope("cluster", "t");
-    let (keyring, _) = Keyring::create(&scope, held.key(version).public_key(), 1).expect("keyring");
+    let (keyring, _) =
+        Keyring::create(&scope, held.key("t", version).public_key(), 1).expect("keyring");
     std::fs::create_dir_all(dir).expect("dir");
     keyring.store(dir).expect("store");
 }
@@ -93,8 +30,8 @@ fn count(census: &Census, version: KeyId) -> usize {
 
 #[test]
 fn closed_shards_kept_copies_and_building_copies_are_counted() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     keyring_in(&root.join("t/ns/orders/0"), &held, old);
@@ -111,9 +48,9 @@ fn closed_shards_kept_copies_and_building_copies_are_counted() {
 /// one can say which directories still hold it.
 #[test]
 fn a_census_names_the_directories_behind_each_count() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
-    let new = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
+    let new = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     keyring_in(&root.join("t/ns/orders/0"), &held, old);
@@ -139,8 +76,8 @@ fn a_census_names_the_directories_behind_each_count() {
 
 #[test]
 fn deleted_and_discarded_directories_are_not_counted() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     keyring_in(&root.join(".deleted/orders-0-1-0"), &held, old);
@@ -154,8 +91,8 @@ fn deleted_and_discarded_directories_are_not_counted() {
 /// A leftover temporary is never loaded, so it is not a keyring.
 #[test]
 fn a_keyring_temporary_is_not_counted() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let shard = root.path().join("orders");
     keyring_in(&shard, &held, old);
@@ -167,8 +104,8 @@ fn a_keyring_temporary_is_not_counted() {
 
 #[test]
 fn a_keyring_that_does_not_decode_makes_the_census_incomplete() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     keyring_in(&root.path().join("a"), &held, old);
     std::fs::create_dir_all(root.path().join("b")).unwrap();
@@ -186,9 +123,9 @@ fn a_keyring_that_does_not_decode_makes_the_census_incomplete() {
 /// view of which is current can be behind the control plane's.
 #[test]
 fn every_version_is_counted_current_included() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
-    let current = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
+    let current = held.rotate("t");
     let root = tempdir().unwrap();
     keyring_in(&root.path().join("a"), &held, old);
     keyring_in(&root.path().join("b"), &held, current);
@@ -204,8 +141,8 @@ fn every_version_is_counted_current_included() {
 /// to the new place.
 #[test]
 fn a_rename_during_the_walk_is_read_again() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     std::fs::create_dir_all(root.join(".kept")).unwrap();
@@ -225,8 +162,8 @@ fn a_rename_during_the_walk_is_read_again() {
 /// A keyring stored in a directory the walk already passed is read again.
 #[test]
 fn a_keyring_stored_during_the_walk_is_read_again() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     std::fs::create_dir_all(root.join("a")).unwrap();
@@ -245,8 +182,8 @@ fn a_keyring_stored_during_the_walk_is_read_again() {
 /// A data key rotation keeps the wrap, so it sends the walk back nowhere.
 #[test]
 fn a_data_key_rotation_during_the_walk_is_not_read_again() {
-    let held = Arc::new(Held::default());
-    let current = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let current = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     std::fs::create_dir_all(root.join("m")).unwrap();
@@ -268,14 +205,14 @@ fn a_data_key_rotation_during_the_walk_is_not_read_again() {
 /// wrapped to the key current at its store, and counted.
 #[test]
 fn a_keyring_made_by_a_source_pinned_before_a_rotation_is_counted() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     std::fs::create_dir_all(root.join("m")).unwrap();
     let source = source(&held);
     let pinned = source.pinned("t");
-    let new = held.rotate();
+    let new = held.rotate("t");
     assert_ne!(old, new);
 
     let mut made = None;
@@ -298,8 +235,8 @@ fn a_keyring_made_by_a_source_pinned_before_a_rotation_is_counted() {
 /// still names it.
 #[test]
 fn a_keyring_made_with_a_stale_key_and_dropped_is_counted() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     std::fs::create_dir_all(root.join("m")).unwrap();
@@ -308,7 +245,7 @@ fn a_keyring_made_with_a_stale_key_and_dropped_is_counted() {
     let census = Census::take_with(&[root.to_path_buf()], &source, &mut |dir| {
         if dir.ends_with("m") {
             drop(source.open(&root.join("a"), "t").unwrap().expect("keys"));
-            held.rotate();
+            held.rotate("t");
         }
     });
     assert!(census.complete(), "{:?}", census.incomplete);
@@ -320,17 +257,17 @@ fn a_keyring_made_with_a_stale_key_and_dropped_is_counted() {
 /// creation lock, and counts it.
 #[test]
 fn a_census_waits_for_a_keyring_being_made() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path().to_path_buf();
     let source = Arc::new(source(&held));
     let (read_tx, read_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel();
-    *held.pause.lock() = Some((read_tx, go_rx));
-    // The open's second status read is the live read of the current key.
-    held.statuses.store(0, std::sync::atomic::Ordering::SeqCst);
-    held.pause_at.store(2, std::sync::atomic::Ordering::SeqCst);
+    *held.after_read.lock() = Some(Box::new(move || {
+        read_tx.send(()).expect("read");
+        go_rx.recv().expect("go");
+    }));
 
     let opening = {
         let (source, dir) = (Arc::clone(&source), root.join("a"));
@@ -339,7 +276,7 @@ fn a_census_waits_for_a_keyring_being_made() {
     read_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("key read");
-    held.rotate();
+    held.rotate("t");
     let (done_tx, done_rx) = mpsc::channel();
     {
         let (source, root) = (Arc::clone(&source), root.clone());
@@ -362,8 +299,8 @@ fn a_census_waits_for_a_keyring_being_made() {
 /// The census takes no slot lock, so an open holding one cannot stall it.
 #[test]
 fn a_census_does_not_wait_on_a_held_slot() {
-    let held = Arc::new(Held::default());
-    let current = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let current = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path().to_path_buf();
     let source = Arc::new(source(&held));
@@ -392,15 +329,15 @@ fn a_frame_copy_whose_source_is_rewrapped_mid_copy_is_counted() {
     use crate::raft_log::frame_copy::{ClosedFrameLog, copy_frame_log};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     std::fs::create_dir_all(root.join("m")).unwrap();
     let source = source(&held);
     let src = root.join("z-orders");
     let keys = source.open(&src, "t").unwrap().expect("keys");
-    let new = held.rotate();
+    let new = held.rotate("t");
 
     let census = Census::take_with(&[root.to_path_buf()], &source, &mut |dir| {
         if !dir.ends_with("m") {
@@ -410,7 +347,7 @@ fn a_frame_copy_whose_source_is_rewrapped_mid_copy_is_counted() {
         let building = root.join(".a-orders.frame-copy");
         let step = || {
             if building.join(KEYRING_FILE).exists() && !rewrapped.swap(true, Ordering::SeqCst) {
-                keys.rewrap(held.key(new)).map_err(io::Error::other)?;
+                keys.rewrap(held.key("t", new)).map_err(io::Error::other)?;
             }
             Ok(())
         };
@@ -435,8 +372,8 @@ fn a_frame_copy_whose_source_is_rewrapped_mid_copy_is_counted() {
 /// Changes outside the census's roots do not send it back.
 #[test]
 fn changes_under_other_roots_are_ignored() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let other = tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("m")).unwrap();
@@ -455,8 +392,8 @@ fn changes_under_other_roots_are_ignored() {
 /// walking for ever.
 #[test]
 fn a_census_that_keeps_seeing_changes_is_incomplete() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     std::fs::create_dir_all(root.join("m")).unwrap();
@@ -475,8 +412,8 @@ fn a_census_that_keeps_seeing_changes_is_incomplete() {
 /// ends: the census sees it under way and waits for its record.
 #[test]
 fn a_census_waits_for_a_change_under_way() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     std::fs::create_dir_all(root.join(".kept")).unwrap();
@@ -504,8 +441,8 @@ fn a_census_waits_for_a_change_under_way() {
 #[cfg(unix)]
 #[test]
 fn a_reread_follows_a_link_below_the_changed_directory_again() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let elsewhere = tempdir().unwrap();
     let root = root.path();
@@ -556,9 +493,9 @@ fn offloaded(census: &Census, version: KeyId) -> usize {
 /// the manifest is read from disk either way.
 #[test]
 fn offloaded_segments_are_counted_by_the_version_they_were_uploaded_under() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
-    let new = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
+    let new = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     keyring_in(&root.join("orders-0"), &held, new);
@@ -581,8 +518,8 @@ fn offloaded_segments_are_counted_by_the_version_they_were_uploaded_under() {
 /// keyring, makes its tenant unsure. Without a keyring it names no key.
 #[test]
 fn an_old_manifest_makes_a_keyed_shards_tenant_unsure() {
-    let held = Arc::new(Held::default());
-    let current = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let current = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     keyring_in(&root.join("orders-0"), &held, current);
@@ -602,10 +539,10 @@ fn an_old_manifest_makes_a_keyed_shards_tenant_unsure() {
 /// An unsure shard whose tenant cannot be named blocks everything.
 #[test]
 fn an_unsure_shard_of_an_unknown_tenant_makes_the_census_incomplete() {
-    let held = Arc::new(Held::default());
-    held.rotate();
-    let stranger = Arc::new(Held::default());
-    let theirs = stranger.rotate();
+    let held = Arc::new(TestKeys::default());
+    held.rotate("t");
+    let stranger = Arc::new(TestKeys::default());
+    let theirs = stranger.rotate("t");
     let root = tempdir().unwrap();
     let shard = root.path().join("orders-0");
     keyring_in(&shard, &stranger, theirs);
@@ -621,7 +558,7 @@ fn an_unsure_shard_of_an_unknown_tenant_makes_the_census_incomplete() {
 
 #[test]
 fn a_manifest_that_does_not_decode_makes_the_census_incomplete() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     let root = tempdir().unwrap();
     let shard = root.path().join("orders-0");
     std::fs::create_dir_all(&shard).unwrap();
@@ -639,14 +576,14 @@ fn a_manifest_that_does_not_decode_makes_the_census_incomplete() {
 /// after: the census counts it while it runs, without waiting for it.
 #[test]
 fn an_upload_under_way_is_counted_by_the_version_it_read() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let shard = root.path().join("orders-0");
     keyring_in(&shard, &held, old);
     let upload = Upload::begin(&shard);
     upload.under(UploadedUnder::Tenant(old));
-    let new = held.rotate();
+    let new = held.rotate("t");
     keyring_in(&shard, &held, new);
 
     let census = Census::take(&[root.path().to_path_buf()], &source(&held));
@@ -660,8 +597,8 @@ fn an_upload_under_way_is_counted_by_the_version_it_read() {
 /// record sends the walk back to read the manifest.
 #[test]
 fn an_entry_recorded_after_the_walk_passed_its_shard_is_read_again() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     keyring_in(&root.join("a"), &held, old);
@@ -688,8 +625,8 @@ fn an_entry_recorded_after_the_walk_passed_its_shard_is_read_again() {
 /// walk back nowhere.
 #[test]
 fn an_upload_that_changed_no_keyed_manifest_is_not_read_again() {
-    let held = Arc::new(Held::default());
-    let old = held.rotate();
+    let held = Arc::new(TestKeys::default());
+    let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
     keyring_in(&root.join("a"), &held, old);

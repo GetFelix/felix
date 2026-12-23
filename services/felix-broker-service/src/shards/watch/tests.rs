@@ -361,10 +361,10 @@ fn a_target_at_a_higher_placement_incarnation_is_newer() {
 fn a_withheld_view_marks_the_held_target_until_an_open_one() {
     let mut owned = ShardOwnership::default();
     assert!(owned.apply(&key(0), Some(assignment(0, "broker-a", 3))));
-    assert!(!owned.withholds_untargeted_groups());
+    assert!(owned.awaiting_reread().next().is_none());
     assert!(owned.apply(&key(0), Some(targeted(1, 0, true))), "withheld");
     assert_eq!(target_of(&owned), (None, true));
-    assert!(owned.withholds_untargeted_groups());
+    assert!(owned.awaiting_reread().next().is_some());
     assert!(
         !owned.apply(&key(0), Some(targeted(1, 0, true))),
         "still withheld"
@@ -374,7 +374,7 @@ fn a_withheld_view_marks_the_held_target_until_an_open_one() {
         "the target"
     );
     assert_eq!(target_of(&owned), (Some((1, 1)), false));
-    assert!(!owned.withholds_untargeted_groups());
+    assert!(owned.awaiting_reread().next().is_none());
 
     // Withheld again, then the same target in the open: only the mark goes.
     assert!(owned.apply(&key(0), Some(targeted(1, 0, true))));
@@ -397,7 +397,144 @@ fn a_withheld_cache_shard_without_a_target_is_read_again() {
     cache.key.kind = ShardKind::Cache;
     let mut owned = ShardOwnership::default();
     assert!(owned.apply(&cache.key.clone(), Some(cache)));
-    assert!(owned.withholds_untargeted_groups());
+    assert!(owned.awaiting_reread().next().is_some());
+}
+
+/// Shard 0 placed on `leader`, with the voters its group last reported.
+fn voting(leader: &str, voters: &[&str]) -> ShardAssignment {
+    ShardAssignment {
+        raft_voters: Some(RaftVoters {
+            incarnation: 0,
+            epoch: 0,
+            members: voters.iter().map(|b| (b.to_string(), 7)).collect(),
+            starts: Default::default(),
+        }),
+        ..assignment(0, leader, 3)
+    }
+}
+
+/// A view waits on the voters only while the ones held leave out the placed
+/// leader. A shard with none reported routes to that leader, and voters of
+/// another epoch are not this group's.
+#[test]
+fn a_view_waits_on_voters_that_leave_out_the_placed_leader() {
+    let waits = |held: ShardAssignment| {
+        let mut owned = ShardOwnership::default();
+        assert!(owned.apply(&key(0), Some(held)));
+        owned.awaiting_reread().next().is_some()
+    };
+    assert!(waits(voting("broker-a", &["broker-b", "broker-c"])));
+    assert!(!waits(voting("broker-b", &["broker-b", "broker-c"])));
+    assert!(!waits(assignment(0, "broker-a", 3)));
+    let mut reformed = voting("broker-a", &["broker-b"]);
+    reformed.placed = Some(PlacedEpoch {
+        epoch: 1,
+        ..Default::default()
+    });
+    assert!(!waits(reformed));
+}
+
+/// **The voters a move ends on reach a broker outside the group (#3992).**
+/// The control plane stores a leader's report without writing a change, so
+/// the feed stays silent and only a snapshot shows it. A broker that kept the
+/// old set would send clients to one of its members for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_moves_voters_are_read_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{Json, Router, routing::get};
+
+    let snapshots = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/v1/shard-assignments/snapshot",
+            get({
+                let snapshots = Arc::clone(&snapshots);
+                move || async move {
+                    // The move to b0 finishes after the first re-read.
+                    let voters = if snapshots.fetch_add(1, Ordering::SeqCst) < 2 {
+                        serde_json::json!({ "b1": 1, "b2": 2, "b3": 3 })
+                    } else {
+                        serde_json::json!({ "b0": 4, "b1": 1, "b3": 3 })
+                    };
+                    Json(serde_json::json!({
+                        "items": [{
+                            "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0,
+                            "leader": "b0", "replicas": ["b1", "b3"], "generation": 1,
+                            "state": "active",
+                            "raft_voters": { "incarnation": 0, "epoch": 0, "members": voters }
+                        }],
+                        "next_seq": 10
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/shard-assignments/changes",
+            get(
+                |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    let wait = query
+                        .get("wait_ms")
+                        .and_then(|ms| ms.parse::<u64>().ok())
+                        .unwrap_or(0)
+                        .min(3_000);
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    Json(serde_json::json!({ "items": [], "next_seq": 10 }))
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let ownership = Arc::new(RwLock::new(ShardOwnership::default()));
+    let shutdown = CancellationToken::new();
+    let watch = tokio::spawn(run(
+        felix_replication::controlplane_link::HttpControlPlaneLink::new(
+            reqwest::Client::new(),
+            &format!("http://{addr}"),
+        ),
+        None,
+        Arc::clone(&ownership),
+        Arc::new(Notify::new()),
+        Duration::from_millis(50),
+        None,
+        true,
+        None,
+        shutdown.clone(),
+    ));
+    let told = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if ownership
+                .read()
+                .await
+                .get(&key(0))
+                .and_then(ShardAssignment::reported_voters)
+                .is_some_and(|voters| voters.members.contains_key("b0"))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // Long enough for more re-reads, had they not stopped.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    shutdown.cancel();
+    watch.await.expect("watch");
+    server.abort();
+    told.expect("the voters the move ended on never reached the broker");
+    assert_eq!(
+        snapshots.load(Ordering::SeqCst),
+        3,
+        "re-read after the placed leader was reported voting"
+    );
 }
 
 /// The property that makes reordering safe: a change that would move ownership
@@ -1536,7 +1673,7 @@ async fn withheld_rereads_back_off_and_stop_once_every_untargeted_shard_has_one(
     );
     let held = ownership.read().await;
     assert!(
-        !held.withholds_untargeted_groups(),
+        held.awaiting_reread().next().is_none(),
         "a shard with a held target keeps the re-reads going"
     );
     assert!(held.get(&key(0)).expect("shard 0").targets_withheld);
@@ -1544,6 +1681,277 @@ async fn withheld_rereads_back_off_and_stop_once_every_untargeted_shard_has_one(
         held.get(&key(0)).expect("shard 0").target.is_some(),
         "held target kept"
     );
+}
+
+/// How long until the next re-read, `None` when none is scheduled.
+fn next_reread(reread: &Reread) -> Option<Duration> {
+    reread
+        .next_at()
+        .map(|at| at.duration_since(tokio::time::Instant::now()))
+}
+
+/// Takes re-reads as they fall due until `for_` has passed, with `waiting`
+/// still waiting after each, and answers how many it took.
+async fn reread_for(reread: &mut Reread, for_: Duration, waiting: &[ShardKey]) -> usize {
+    let until = tokio::time::Instant::now() + for_;
+    let mut taken = 0;
+    while let Some(at) = reread.next_at().filter(|at| *at <= until) {
+        tokio::time::sleep_until(at).await;
+        assert!(reread.due());
+        reread.taken();
+        reread.observe(waiting.iter());
+        taken += 1;
+    }
+    tokio::time::sleep_until(until).await;
+    taken
+}
+
+/// **A shard that starts waiting is read for at the first interval, however
+/// long another has been stuck.** Otherwise one move that never finishes
+/// costs every later one [`MAX_REREAD`].
+#[tokio::test(start_paused = true)]
+async fn a_newly_waiting_shard_restarts_the_reread_backoff() {
+    let first = Duration::from_secs(1);
+    let mut reread = Reread::new(first);
+    reread.observe([key(0)].iter());
+    reread_for(&mut reread, Duration::from_secs(300), &[key(0)]).await;
+    reread.taken();
+    reread.observe([key(0)].iter());
+    assert_eq!(next_reread(&reread), Some(MAX_REREAD));
+
+    let both = [key(0), key(1)];
+    reread.observe(both.iter());
+    assert_eq!(next_reread(&reread), Some(first));
+    tokio::time::sleep(first).await;
+    reread.taken();
+    reread.observe(both.iter());
+    assert_eq!(next_reread(&reread), Some(first * 2));
+
+    // Shard 1 is done: shard 0 goes on at its own pace.
+    reread.observe([key(0)].iter());
+    assert_eq!(next_reread(&reread), Some(MAX_REREAD));
+    reread.observe(std::iter::empty());
+    assert_eq!(next_reread(&reread), None);
+}
+
+/// A shard that waits, stops and waits again carries its backoff on, beside a
+/// stuck shard or alone. One that has been quiet for [`MAX_REREAD`] starts over.
+#[tokio::test(start_paused = true)]
+async fn a_flapping_shard_does_not_hold_rereads_at_the_first_interval() {
+    let first = Duration::from_secs(1);
+    for stuck in [&[][..], &[key(0)][..]] {
+        let mut reread = Reread::new(first);
+        let flapping: Vec<ShardKey> = stuck.iter().cloned().chain([key(1)]).collect();
+        let mut taken = 0;
+        for _ in 0..100 {
+            reread.observe(flapping.iter());
+            taken += reread_for(&mut reread, first, &flapping).await;
+            reread.observe(stuck.iter());
+            taken += reread_for(&mut reread, first * 2, stuck).await;
+        }
+        // 300 seconds at one read each MAX_REREAD, and the steps up to it.
+        assert!(taken <= 16, "{taken} re-reads beside {} stuck", stuck.len());
+
+        reread.observe(stuck.iter());
+        tokio::time::sleep(MAX_REREAD).await;
+        reread.observe(stuck.iter());
+        reread.observe(flapping.iter());
+        assert!(next_reread(&reread) <= Some(first));
+    }
+}
+
+/// **A re-read that fails is tried again on the backoff.** Nothing else asks:
+/// the feed is silent, so the next request is a whole long poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_reread_is_retried_without_waiting_out_a_long_poll() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::response::IntoResponse;
+    use axum::{Json, Router, http::StatusCode, routing::get};
+
+    let snapshots = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/v1/shard-assignments/snapshot",
+            get({
+                let snapshots = Arc::clone(&snapshots);
+                move || async move {
+                    let voters = match snapshots.fetch_add(1, Ordering::SeqCst) {
+                        0 => serde_json::json!({ "b1": 1, "b2": 2 }),
+                        1 | 2 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        _ => serde_json::json!({ "b0": 4, "b1": 1 }),
+                    };
+                    Json(serde_json::json!({
+                        "items": [{
+                            "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0,
+                            "leader": "b0", "replicas": ["b1"], "generation": 1,
+                            "state": "active",
+                            "raft_voters": { "incarnation": 0, "epoch": 0, "members": voters }
+                        }],
+                        "next_seq": 10
+                    }))
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/v1/shard-assignments/changes",
+            get(
+                |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    let wait = query
+                        .get("wait_ms")
+                        .and_then(|ms| ms.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    Json(serde_json::json!({ "items": [], "next_seq": 10 }))
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let ownership = Arc::new(RwLock::new(ShardOwnership::default()));
+    let shutdown = CancellationToken::new();
+    let watch = tokio::spawn(run(
+        felix_replication::controlplane_link::HttpControlPlaneLink::new(
+            reqwest::Client::new(),
+            &format!("http://{addr}"),
+        ),
+        None,
+        Arc::clone(&ownership),
+        Arc::new(Notify::new()),
+        Duration::from_millis(100),
+        None,
+        true,
+        None,
+        shutdown.clone(),
+    ));
+    let settled = tokio::time::timeout(LONG_POLL_WAIT / 2, async {
+        loop {
+            let held = ownership.read().await;
+            if held.get(&key(0)).is_some() && held.awaiting_reread().next().is_none() {
+                return;
+            }
+            drop(held);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    shutdown.cancel();
+    watch.await.expect("watch");
+    server.abort();
+    settled.expect("the failed re-read was not tried again");
+}
+
+/// **A renewal that cancels a re-read gets a plain poll, and the re-read goes
+/// out right after.** An urgent request is not cancelled, so sending it as a
+/// snapshot would hold the renewal for as long as a full read takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_urgent_request_after_a_cancelled_reread_is_a_plain_poll() {
+    use std::sync::Mutex;
+
+    use axum::{Json, Router, routing::get};
+
+    let requests: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let rereading = Arc::new(Notify::new());
+    let router = Router::new()
+        .route(
+            "/v1/shard-assignments/snapshot",
+            get({
+                let (requests, rereading) = (Arc::clone(&requests), Arc::clone(&rereading));
+                move || async move {
+                    let nth = {
+                        let mut requests = requests.lock().expect("requests");
+                        requests.push("snapshot");
+                        requests.iter().filter(|r| **r == "snapshot").count()
+                    };
+                    // The first re-read is held until the watch drops it.
+                    if nth == 2 {
+                        rereading.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    Json(serde_json::json!({
+                        "items": [{
+                            "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": 0,
+                            "leader": "b0", "replicas": ["b1"], "generation": 1,
+                            "state": "active",
+                            "raft_voters": {
+                                "incarnation": 0, "epoch": 0, "members": { "b1": 1, "b2": 2 }
+                            }
+                        }],
+                        "next_seq": 10
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/shard-assignments/changes",
+            get({
+                let requests = Arc::clone(&requests);
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    requests.lock().expect("requests").push("poll");
+                    let wait = query
+                        .get("wait_ms")
+                        .and_then(|ms| ms.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    Json(serde_json::json!({ "items": [], "next_seq": 10 }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let lease = Arc::new(crate::cluster::lease::LeaseState::new(Duration::from_secs(
+        30,
+    )));
+    let shutdown = CancellationToken::new();
+    let watch = tokio::spawn(run(
+        felix_replication::controlplane_link::HttpControlPlaneLink::new(
+            reqwest::Client::new(),
+            &format!("http://{addr}"),
+        ),
+        None,
+        Arc::new(RwLock::new(ShardOwnership::default())),
+        Arc::new(Notify::new()),
+        Duration::from_millis(100),
+        Some(Arc::clone(&lease)),
+        true,
+        None,
+        shutdown.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), rereading.notified())
+        .await
+        .expect("no re-read went out");
+    let before = requests.lock().expect("requests").len();
+    lease.want_view();
+    let followed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let after = requests.lock().expect("requests")[before..].to_vec();
+            if after.len() >= 2 {
+                return after;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    shutdown.cancel();
+    watch.await.expect("watch");
+    server.abort();
+    let followed = followed.expect("the watch stopped asking");
+    assert_eq!(followed[..2], ["poll", "snapshot"]);
 }
 
 /// Both assignment answers name encrypting tenants before the assignments

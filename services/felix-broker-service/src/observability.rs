@@ -73,7 +73,8 @@ pub(crate) fn init_observability(service_name: &str) -> PrometheusHandle {
 /// - `/live`: liveness probe returning "ok".
 /// - `/ready`: readiness probe, gated on `readiness`.
 /// - `/replication/halted`: replicas replication has stopped for.
-/// - `/backup/offsets`: the committed offsets a backup point records.
+/// - `/backup/offsets`: the committed offsets a backup point records. Reading
+///   it holds cache snapshots back for a while.
 /// - `/encryption/tenant-keys`: with tenant encryption on, how many tenants'
 ///   shards are refused for want of an answer, and whether the control plane
 ///   answered the last key refresh.
@@ -92,7 +93,7 @@ pub(crate) async fn serve_metrics<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    // Read-only for the same reason `/replication/halted` is.
+    // Unauthenticated, so what `/backup/offsets` holds back is bounded.
     let mut router = health_router(handle, readiness, halted).merge(backup::router(backup));
     if let Some(status) = tenant_keys {
         router = router.merge(tenant_keys_router(status));
@@ -199,7 +200,7 @@ fn health_router(
         )
         // Read-only, and deliberately so: this listener has no authentication
         // (#125, #126), so it may carry things worth knowing and nothing worth
-        // doing. Discarding a replica's log is the obvious next step from here
+        // doing. `/backup/offsets` is the one exception. Discarding a replica's log is the obvious next step from here
         // and does not belong on an unauthenticated port.
         .route(
             "/replication/halted",

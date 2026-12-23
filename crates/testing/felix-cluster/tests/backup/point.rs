@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use felix_cluster::{Cluster, ClusterConfig, Endpoint, Fault, StreamSpec};
+use felix_cluster::{CacheSpec, Cluster, ClusterConfig, Endpoint, Fault, StreamSpec};
 use serial_test::serial;
 
 use super::{LOAD_WARMUP, Load, committed_on, point_shard, take_point};
@@ -16,6 +16,10 @@ const LEADER: &str = "events";
 const LEADER_SHARDS: u32 = 2;
 /// A one-shard `Quorum` stream the second half stalls on purpose.
 const HELD: &str = "ledger";
+/// An in-memory stream, which the point names and leaves out.
+const IN_MEMORY: &str = "ticks";
+const IN_MEMORY_SHARDS: u32 = 2;
+const CACHE: &str = "sessions";
 
 /// **Every shard is at a committed prefix and nothing acknowledged before
 /// the barrier is missing.** Publishers run through every broker, on a
@@ -31,7 +35,9 @@ async fn a_point_under_load_is_committed_and_misses_nothing_acknowledged_before_
             StreamSpec::quorum(QUORUM, QUORUM_SHARDS, 3),
             StreamSpec::replicated(LEADER, LEADER_SHARDS, 3),
             StreamSpec::quorum(HELD, 1, 3),
+            StreamSpec::new(IN_MEMORY, IN_MEMORY_SHARDS).in_memory(),
         ],
+        caches: vec![CacheSpec::replicated(CACHE, 1, 3)],
         proxy_links: true,
         broker_env: vec![
             // A `Leader` acknowledgement means committed only with this on;
@@ -56,10 +62,22 @@ async fn a_point_under_load_is_committed_and_misses_nothing_acknowledged_before_
 
     let assignments = cluster.shard_assignments().await.expect("assignments");
     assert_eq!(
-        point.shards.len(),
+        point.shards.len() + point.in_memory.len(),
         assignments.len(),
         "the point has an entry for every assigned shard"
     );
+    let mut left_out: Vec<_> = point
+        .in_memory
+        .iter()
+        .map(|s| (s.name.as_str(), s.shard))
+        .collect();
+    left_out.sort_unstable();
+    assert_eq!(
+        left_out,
+        [(IN_MEMORY, 0), (IN_MEMORY, 1)],
+        "only the in-memory stream's shards are left out"
+    );
+    assert_eq!(point_shard(&point, CACHE, 0).kind, "cache");
 
     // Read after the load stopped, so everything acknowledged is below these.
     let mut later = HashMap::new();

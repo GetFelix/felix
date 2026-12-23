@@ -37,13 +37,14 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
 use super::routing::{StreamKey as RoutingStreamKey, StreamKeyRef as RoutingStreamKeyRef};
 use super::{StreamWidths, Width};
+use crate::answer::{self, Answer, Reply};
 use crate::client::Connection;
-use crate::cluster::{Attempt, Client, Next, Retrying};
+use crate::cluster::{Attempt, Client, Doubt, Doubts, Next, Retrying, Unsettled, last_attempt};
 use crate::{PublishRefusalReason, PublishRefused};
 
 /// Publishes that can wait for the driver before a caller waits to submit.
@@ -122,24 +123,10 @@ impl IdempotentProducer {
         namespace: &str,
         stream: &str,
     ) -> Result<()> {
-        let (answer, answered) = oneshot::channel();
-        let request = Request {
-            tenant_id: tenant_id.to_string(),
-            namespace: namespace.to_string(),
-            stream: stream.to_string(),
-            routing_key: None,
-            batches: Vec::new(),
-            abandon: true,
-            answer,
-        };
-        self.requests
-            .send(request)
+        self.hand_off_abandon(tenant_id, namespace, stream)
+            .await?
+            .done()
             .await
-            .map_err(|_| anyhow::anyhow!("this producer's task has stopped"))?;
-        answered
-            .await
-            .map_err(|_| anyhow::anyhow!("this producer's task stopped"))?
-            .map(|_| ())
     }
 
     /// The id this producer's batches to `stream` go out under. The first
@@ -178,7 +165,9 @@ impl IdempotentProducer {
     /// acknowledge the second without appending it. Re-send until it succeeds,
     /// or replace the producer. A [`PublishRefused`] ends this producer on the
     /// stream: every later call fails with the same reason, because the
-    /// broker no longer knows where this producer is.
+    /// broker no longer knows where this producer is. When an earlier attempt
+    /// may have appended the batch, [`crate::outcome_unknown`] is true of the
+    /// refusal too.
     ///
     /// Returns the log offset of the batch's first record, from the ack that
     /// settled it; a re-send the leader already held reports where the batch
@@ -315,7 +304,7 @@ impl IdempotentProducer {
     ) -> Result<Vec<Option<u64>>> {
         self.hand_off(tenant_id, namespace, stream, routing_key, batches, false)
             .await?
-            .answer()
+            .answered
             .await
     }
 
@@ -373,7 +362,10 @@ impl IdempotentProducer {
         batches: Vec<Vec<Vec<u8>>>,
         abandon: bool,
     ) -> Result<Handed> {
-        let (answer, answered) = oneshot::channel();
+        let (answer, answered) = answer::for_write(
+            "this producer's task stopped before the batch was answered; \
+             call producer_init for a fresh producer",
+        );
         let request = Request {
             tenant_id: tenant_id.to_string(),
             namespace: namespace.to_string(),
@@ -394,29 +386,19 @@ impl IdempotentProducer {
 /// A call the producer's task has been handed, not yet answered. Dropping it
 /// does not stop the call.
 pub struct Handed {
-    answered: oneshot::Receiver<Result<Vec<Option<u64>>>>,
+    answered: Answer<Vec<Option<u64>>>,
 }
 
 impl Handed {
-    /// The offsets of the batches the call sent, in order.
-    async fn answer(self) -> Result<Vec<Option<u64>>> {
-        self.answered.await.map_err(|_| {
-            anyhow::anyhow!(
-                "this producer's task stopped before the batch was answered, so it may or may \
-                 not have been appended; call producer_init for a fresh producer"
-            )
-        })?
-    }
-
     /// The log offset of a single batch's first record, as
     /// [`IdempotentProducer::publish_batch`] returns it.
     pub async fn offset(self) -> Result<Option<u64>> {
-        Ok(self.answer().await?.first().copied().flatten())
+        Ok(self.answered.await?.first().copied().flatten())
     }
 
     /// Whether the call succeeded.
     pub async fn done(self) -> Result<()> {
-        self.answer().await.map(|_| ())
+        self.answered.await.map(|_| ())
     }
 }
 
@@ -429,7 +411,7 @@ struct Request {
     batches: Vec<Vec<Vec<u8>>>,
     /// Give up on the stream's batches in doubt instead of sending any.
     abandon: bool,
-    answer: oneshot::Sender<Result<Vec<Option<u64>>>>,
+    answer: Reply<Vec<Option<u64>>>,
 }
 
 /// The task that sends a producer's batches and owns its sequences.
@@ -525,7 +507,9 @@ impl Driver {
                 .publish_on_shard(&mut cursors, &key, routing_key, batches)
                 .await;
             let result = result.map_err(|err| {
-                if super::routing::width_went_stale(&err) && in_doubt_on(&cursors, &key) {
+                if super::routing::width_went_stale(last_attempt(&err))
+                    && in_doubt_on(&cursors, &key)
+                {
                     err.context(
                         "the stream's width changed while a batch on it was in doubt, so it \
                          was not re-sent: under the new width it could not be told apart from \
@@ -599,10 +583,13 @@ impl Driver {
         let mut batches = batches;
         // A re-send of batches in doubt stays in doubt whatever its answer:
         // the first send may have landed.
-        let resending = matches!(cursors.get(key), Some(Cursor::InDoubt { .. }));
-        let (first, doubted) = match cursors.get(key) {
-            None => (0, Vec::new()),
-            Some(Cursor::Next(sequence)) => (*sequence, Vec::new()),
+        let (resending, earlier) = match cursors.get(key) {
+            Some(Cursor::InDoubt { doubt, .. }) => (true, doubt.clone()),
+            _ => (false, None),
+        };
+        let (first, in_doubt, doubted) = match cursors.get(key) {
+            None => (0, 0, Vec::new()),
+            Some(Cursor::Next(sequence)) => (*sequence, 0, Vec::new()),
             Some(Cursor::InDoubt {
                 sequence,
                 routing_key: pending_key,
@@ -639,7 +626,7 @@ impl Driver {
                     );
                 }
                 let overlap = pending.len().min(batches.len());
-                (*sequence, pending[overlap..].to_vec())
+                (*sequence, overlap, pending[overlap..].to_vec())
             }
             Some(Cursor::Ended(refused)) => {
                 return Err(refused.clone()).context("this producer was ended on the stream");
@@ -665,11 +652,18 @@ impl Driver {
                         batches: doubted,
                         settled: Vec::new(),
                         abandoned: false,
+                        doubt: earlier,
                     },
                 );
                 Ok(acked)
             }
             Err(err) => {
+                // A re-send that is refused cleanly says nothing of the send
+                // before it, unless that one's batches are all answered.
+                let err = match &earlier {
+                    Some(doubt) if acked.len() < in_doubt => doubt.clone().settle(err),
+                    _ => err,
+                };
                 // Anything short of a terminal refusal may have landed: a
                 // timeout, a dropped connection, or a not-leader refusal that
                 // ended a run of retries whose earlier attempts went unanswered.
@@ -697,6 +691,7 @@ impl Driver {
                             batches: unsettled,
                             settled: batches,
                             abandoned: false,
+                            doubt: Doubt::of(&err),
                         }
                     }
                 };
@@ -729,7 +724,7 @@ impl Driver {
             Source::Cluster(cluster) => {
                 let started = std::time::Instant::now();
                 let policy = cluster.policy();
-                let mut last: Option<anyhow::Error> = None;
+                let mut last: Option<Unsettled> = None;
                 let mut retrying = Retrying::default();
                 let mut acked = Vec::new();
                 // What the last failure asked for: `None` goes again at once
@@ -738,6 +733,7 @@ impl Driver {
                 // Whether an earlier attempt may have landed. A refusal that
                 // applied nothing says so only of its own attempt.
                 let mut ambiguous = false;
+                let mut doubts = Doubts::default();
                 let mut client = cluster.client().await;
                 for attempt in 0..policy.attempts.max(1) {
                     if attempt > 0
@@ -757,7 +753,7 @@ impl Driver {
                         // next refusal name the new one.
                         self.leaders.lock().await.remove(key);
                         if let Err(err) = cluster.reconnect(&client).await {
-                            last = Some(err.context("no broker answered"));
+                            last = Some(doubts.failed(err.context("no broker answered")));
                             continue;
                         }
                         client = cluster.client().await;
@@ -774,12 +770,15 @@ impl Driver {
                     acked.extend(settled);
                     let err = match result {
                         Ok(()) => return (acked, Ok(())),
-                        Err(err) => err,
+                        Err(err) => doubts.failed(err),
                     };
                     // Retrying under the width the batch is numbered by
                     // cannot help: the next call learns the stream's width.
                     if is_stale_width(&err) {
-                        return (acked, Err(refused_unapplied(err, !ambiguous)));
+                        return (
+                            acked,
+                            Err(refused_unapplied(doubts.settle(err), !ambiguous)),
+                        );
                     }
                     ambiguous |= !applied_nothing(&err);
                     // A leader remembered now was either used for this attempt
@@ -795,7 +794,7 @@ impl Driver {
                     match retrying.next(&err, attempt) {
                         // A typed refusal or a fatal code is the broker's
                         // answer, and no other broker answers it differently.
-                        Next::Fail => return (acked, Err(err)),
+                        Next::Fail => return (acked, Err(doubts.settle(err))),
                         Next::Reroute => {
                             self.leaders.lock().await.remove(key);
                             wait = None;
@@ -805,16 +804,15 @@ impl Driver {
                     last = Some(err);
                 }
                 let sequence = first + acked.len() as u64;
+                let last = last.unwrap_or_else(|| doubts.failed(anyhow::anyhow!("publish failed")));
                 (
                     acked,
-                    Err(last
-                        .unwrap_or_else(|| anyhow::anyhow!("publish failed"))
-                        .context(format!(
-                            "gave up after {:?} and at most {} attempts; sequence {sequence} \
+                    Err(doubts.settle(last).context(format!(
+                        "gave up after {:?} and at most {} attempts; sequence {sequence} \
                              was not advanced; re-send the same batch under it",
-                            started.elapsed(),
-                            policy.attempts.max(1),
-                        ))),
+                        started.elapsed(),
+                        policy.attempts.max(1),
+                    ))),
                 )
             }
         }
@@ -1134,6 +1132,8 @@ enum Cursor {
         settled: Vec<Vec<Vec<u8>>>,
         /// Their caller stopped waiting before it heard they were in doubt.
         abandoned: bool,
+        /// Why the first of them may have landed, when an attempt said so.
+        doubt: Option<Doubt>,
     },
     Ended(PublishRefused),
 }

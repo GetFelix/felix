@@ -77,6 +77,13 @@ impl CarriedFloor {
     }
 }
 
+/// Whether the floor kept in `dir` is sealed.
+#[cfg(feature = "raft")]
+pub(crate) fn sealed_in(dir: &Path) -> io::Result<bool> {
+    Ok(state_file::load(dir, FILE_NAME)?
+        .is_some_and(|bytes| crate::encryption::FileSeal::is_sealed(&bytes)))
+}
+
 /// The floor kept in `dir`, opened under `keys` when it was sealed. A file
 /// written in the clear, before the log had a keyring, is read as it is.
 pub(crate) fn load(dir: &Path, keys: Option<&OpenKeyring>) -> io::Result<Option<CarriedFloor>> {

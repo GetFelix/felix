@@ -98,28 +98,36 @@ broker disk        ~  sum over shards on the broker of (shard log on disk)
 shards on a broker ~  stream shards x replication factor / brokers
 ```
 
-Take the ingest figure from `rate(felix_storage_append_bytes_total[5m])`. It
-counts encoded bytes with record headers, so it is the right input and
-payload byte rates understate it. The active segment is never deleted, so a
+Take the ingest figure from `rate(felix_publish_bytes_total[5m])`. It counts
+payload bytes, and the log adds a header to every record, so allow more than
+it reads when records are small. The active segment is never deleted, so a
 log never settles below `FELIX_DURABLE_SEGMENT_BYTES` (256 MiB by default),
 which matters when you have many small shards. Retention runs every
 `FELIX_DURABLE_RETENTION_INTERVAL_SECONDS` (60), so usage overshoots between
 passes.
 
-Leave room for three things the formula leaves out:
+Leave room for four things the formula leaves out:
 
-- **A Quorum follower that is down.** Retention keeps records a majority has
-  not acknowledged, so a shard grows past its bound until the follower returns.
+- **A copy that is behind.** A shard's leader keeps the records a copy still
+  needs for as long as that copy answers, so the shard grows past its bound on
+  the leader until the copy has caught up. It does not wait for a copy that has
+  stopped answering.
 - **Copies in flight.** A move, a restore or a drain copies a whole shard log
   to another broker. Placement starts a bounded number per pass; keep free
   space for a few shard logs on every broker.
-- **Failing offload.** With `FELIX_DURABLE_OFFLOAD_DIR`, retention cannot delete
-  a segment until its archived copy is read back. `felix_storage_offload_held_bytes`
-  is the space this is costing. See
-  [Local disk is filling while offload is on](/deployment/diagnosing/#local-disk-is-filling-while-offload-is-on).
+- **A backup under way.** Reading a broker's backup offsets holds its cache
+  snapshots back for ten minutes, and the caches' logs grow by what is written
+  meanwhile: up to 1 GiB for a shard and 5 GiB for the broker, a tenth of the
+  chart's default 50 GiB volume. Past either, snapshots resume and
+  `felix_broker_raft_backup_holds_ended_total` counts it. Anyone who can reach
+  the metrics port can start a hold, so keep that space free on every broker.
+- **Retention that cannot trim.** A shard's leader that cannot hide what
+  retention drops counts `felix_broker_raft_retention_trims_refused_total`, and
+  the shard grows until a pass succeeds. See
+  [A broker's disk is filling](/deployment/diagnosing/#a-brokers-disk-is-filling).
 
-Log-backed caches compact rather than evict, at up to
-`FELIX_STORAGE_COMPACTION_BYTES_PER_SEC`. The other storage knobs are under
+A cache shard snapshots its state and drops the log below the snapshot. The
+storage knobs are under
 [Durable storage](/reference/environment-variables/#durable-storage-configuration).
 
 ### CPU and network
@@ -152,13 +160,18 @@ labelled illustrative there and are starting points, not ceilings.
 A broker keeps up to six files open for every shard it holds, as leader or
 follower: the active segment (open three times), its index, the durable
 mark, and the shard's directory when the log locks it against a second
-open. Sealed segments that were read stay open too, but in one cache for the
-whole broker that holds at most 1,024 of them, however many shards it has.
+open. What a read of an older, sealed segment loads is kept in one cache for
+the whole broker, for at most 1,024 segments however many shards it has.
 `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS` sets that number: a larger cache
-saves the open and index load a catch-up reader pays on each miss. A slot
-costs one descriptor and up to about 1 MiB of index memory at the default
-segment size. The broker holds the cache to a quarter of the open-file limit
-and logs when it does. So 2,000 shards on a broker are 12,000 open files, plus
+saves the index load a catch-up reader pays on each miss. A slot costs up to
+1 MiB of index memory, so the default cache can reach 1 GiB. It gets there once
+readers have walked about 170 GiB of small records. If you grow the Helm chart's
+volume past that, lower the setting or raise the broker's memory limit. The
+indexes of the segments being written, and those that running reads hold, are not
+counted in the cache. A slot can also cost one descriptor:
+the logs of shards that do not run on Raft keep the segment's file open as
+well. The broker holds the cache to a quarter of the open-file limit and logs
+when it does. So 2,000 shards on a broker are 12,000 open files, plus
 up to 1,024 sealed segments and about 1,000 for sockets. Cache and counter
 shards open a log each and count as shards.
 

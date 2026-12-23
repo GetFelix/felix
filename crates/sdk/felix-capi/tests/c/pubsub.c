@@ -867,6 +867,9 @@ static void offline(void) {
   CHECK(message && strstr(message, "client.pem"),
         "message does not name the certificate file");
 
+  status = felix_client_flush(NULL, NULL, NULL, NULL);
+  CHECK(status == FELIX_STATUS_INVALID_ARGUMENT, "flush of a null client gave %d",
+        (int)status);
   status = felix_client_endpoints(NULL, NULL, on_endpoints, &w);
   CHECK(status == FELIX_STATUS_INVALID_ARGUMENT, "endpoints of a null client gave %d",
         (int)status);
@@ -1012,15 +1015,23 @@ static void offline(void) {
   felix_cancel_token_cancel(NULL);
   felix_cancel_token_free(NULL);
 
-  /* A name that does not resolve is accepted, then reported as the caller's
-     mistake, with its own message. */
+  /* Nothing a broker said, and nothing dropped, on this thread. */
+  FelixBrokerError refusal;
+  uint64_t resume_from = 0;
+  CHECK(!felix_last_broker_error(&refusal), "a broker error out of nowhere");
+  CHECK(!felix_last_lag_error(&resume_from), "a lag out of nowhere");
+  CHECK(!felix_last_broker_error(NULL) && !felix_last_lag_error(NULL),
+        "a null out-pointer was filled");
+
+  /* A name that does not resolve is accepted, then reported as a connection
+     failure that names it: the lookup may work a moment later. */
   waiter_init(&w);
   status = felix_client_connect("felix.invalid:5000", "t1", "token", NULL,
                                 NULL, NULL, on_connect, &w);
   CHECK(status == FELIX_STATUS_OK, "an unresolvable name was refused: %d",
         (int)status);
   status = wait_for(&w, WAIT_MS);
-  CHECK(status == FELIX_STATUS_INVALID_ARGUMENT, "an unresolvable name gave %d",
+  CHECK(status == FELIX_STATUS_CONNECTION, "an unresolvable name gave %d",
         (int)status);
   CHECK(strstr(w.message, "resolve") != NULL, "message was %s", w.message);
   CHECK(w.handle == NULL, "a failed connect handed out a client");
@@ -1154,7 +1165,7 @@ struct reader {
   FelixSubscription *sub;
   const char *const *expected;
   int count, next;
-  uint64_t offsets[16];
+  uint64_t offsets[128];
   bool offsets_present;
 };
 
@@ -1176,6 +1187,35 @@ static void on_subscribe_cursor(void *user_data, FelixStatus status,
     memcpy(c->headers, c->cursor.trim_headers, c->cursor.trim_headers_len);
   }
   finish(&c->w, status, message, sub);
+}
+
+/* A publish refused by the broker, with what felix_last_broker_error said
+   inside the callback. The strings are copied: they go when it returns. */
+struct refusal {
+  struct waiter w;
+  bool found;
+  uint32_t retry;
+  char code[64];
+};
+
+static void on_refused_publish(void *user_data, FelixStatus status,
+                               const char *message, bool has_offset,
+                               uint64_t offset) {
+  (void)has_offset;
+  (void)offset;
+  struct refusal *r = user_data;
+  FelixBrokerError err;
+  r->found = felix_last_broker_error(&err);
+  if (r->found) {
+    r->retry = err.retry;
+    snprintf(r->code, sizeof r->code, "%s", err.code);
+  }
+  finish(&r->w, status, message, NULL);
+}
+
+static void on_flushed(void *user_data, FelixStatus status,
+                       const char *message) {
+  finish(user_data, status, message, NULL);
 }
 
 static void on_read(void *user_data, FelixStatus status, const char *message,
@@ -1215,6 +1255,10 @@ static int read_expected(FelixSubscription *sub, const char *const *expected,
                      .expected = expected,
                      .count = count,
                      .offsets_present = true};
+  if ((size_t)count > sizeof r.offsets / sizeof *r.offsets) {
+    CHECK(false, "reading %d events is more than a reader holds", count);
+    return false;
+  }
   waiter_init(&r.done);
   FelixStatus status = felix_subscription_next(sub, WAIT_MS, NULL, on_read, &r);
   if (status == FELIX_STATUS_OK) {
@@ -1423,7 +1467,92 @@ static void pubsub(const struct fixture *f, const char *run) {
         refused_in);
   SCENARIO_END("retry.terminal_failures_are_not_retried");
   SCENARIO_END("error.unauthorized_is_typed");
+
+  /* The same refusal with the broker's own code and retry class. */
+  struct refusal r;
+  memset(&r, 0, sizeof r);
+  waiter_init(&r.w);
+  status = felix_client_publish(restricted, f->tenant, f->ns, f->stream,
+                                (const uint8_t *)"x", 1, NULL, 0,
+                                FELIX_ACK_PER_MESSAGE,
+                                FELIX_DELIVERY_AT_MOST_ONCE, NULL,
+                                on_refused_publish, &r);
+  if (status == FELIX_STATUS_OK) {
+    status = wait_for(&r.w, WAIT_MS);
+  }
+  CHECK(status == FELIX_STATUS_AUTH, "the refused publish gave %d",
+        (int)status);
+  CHECK(r.found && strcmp(r.code, "forbidden") == 0 &&
+            r.retry == FELIX_RETRY_FATAL,
+        "the refusal carried found %d, code %s, retry %u", (int)r.found, r.code,
+        (unsigned)r.retry);
+  waiter_destroy(&r.w);
   felix_client_free(restricted);
+}
+
+/* Records published without an ack are only queued when the publish
+   completes. A flush writes them, so freeing the client right after loses
+   none, and ends publishing on that client. */
+static void flushing(const struct fixture *f, const char *run) {
+  FelixClient *reader = NULL;
+  FelixClient *writer = NULL;
+  REQUIRE_OK(connect_sync(f->addrs, f->tenant, f->token, f->ca_file, &reader));
+  FelixSubscription *sub = NULL;
+  FelixStatus status = subscribe(reader, f, FELIX_START_LATEST, 0, &sub);
+  CHECK(status == FELIX_STATUS_OK, "subscribe gave %d", (int)status);
+  status = connect_sync(f->addrs, f->tenant, f->token, f->ca_file, &writer);
+  CHECK(status == FELIX_STATUS_OK, "the writer's connect gave %d",
+        (int)status);
+  if (!sub || !writer) {
+    felix_subscription_free(sub);
+    felix_client_free(writer);
+    felix_client_free(reader);
+    return;
+  }
+
+  enum { COUNT = 100 };
+  char payloads[COUNT][64];
+  const char *expected[COUNT];
+  uint64_t offsets[COUNT] = {0};
+  struct waiter w;
+  for (int i = 0; i <= COUNT; i++) {
+    if (i == COUNT) {
+      waiter_init(&w);
+      status = felix_client_flush(writer, NULL, on_flushed, &w);
+      if (status == FELIX_STATUS_OK) {
+        status = wait_for(&w, WAIT_MS);
+      }
+      CHECK(status == FELIX_STATUS_OK, "flush gave %d: %s", (int)status,
+            w.message);
+      waiter_destroy(&w);
+    }
+    char late[64];
+    snprintf(late, sizeof late, "c-%s-late", run);
+    if (i < COUNT) {
+      snprintf(payloads[i], sizeof payloads[i], "c-%s-flush-%d", run, i);
+      expected[i] = payloads[i];
+    }
+    const char *payload = i < COUNT ? payloads[i] : late;
+    waiter_init(&w);
+    status = felix_client_publish(
+        writer, f->tenant, f->ns, f->stream, (const uint8_t *)payload,
+        strlen(payload), NULL, 0, FELIX_ACK_NONE, FELIX_DELIVERY_AT_MOST_ONCE,
+        NULL, on_publish, &w);
+    if (status == FELIX_STATUS_OK) {
+      status = wait_for(&w, WAIT_MS);
+    }
+    if (i < COUNT) {
+      CHECK(status == FELIX_STATUS_OK, "unacked publish %d gave %d", i,
+            (int)status);
+    } else {
+      CHECK(status != FELIX_STATUS_OK, "a publish after the flush succeeded");
+    }
+    waiter_destroy(&w);
+  }
+  felix_client_free(writer);
+  read_expected(sub, expected, COUNT, offsets);
+  felix_subscription_free(sub);
+  felix_client_free(reader);
 }
 
 /* publish.batch, publish.on_shard, publish.keyed: every record of a batch has
@@ -7000,6 +7129,7 @@ int main(int argc, char **argv) {
     char run[32];
     snprintf(run, sizeof run, "%ld-%09ld", (long)ts.tv_sec, (long)ts.tv_nsec);
     pubsub(&f, run);
+    flushing(&f, run);
     batches(&f, run);
     parity(&f, run);
     parity_more(&f, run);

@@ -43,6 +43,39 @@ public class LinkFaultTests
     [Scenario("fault.cache_through_a_reset_link")]
     public Task CacheThroughAResetLink() => Through("fault.cache_through_a_reset_link");
 
+    /// <summary>A range does not resubscribe, so losing its connection ends it for good.</summary>
+    [LinkFixtureFact]
+    public async Task EnumeratingAFailedSubscriptionAgainThrows()
+    {
+        var f = FaultFixture.Load();
+        await using var linked = await f.ConnectAsync(f.LinkAddr!);
+        await using var direct = await f.ConnectAsync();
+        var last = await direct.PublishAsync(f.Tenant, f.Namespace, f.LinkStream!, "x"u8.ToArray());
+        var next = (ulong)last!.Value + 1;
+        await using var sub = await linked.SubscribeRangeAsync(
+            f.Tenant, f.Namespace, f.LinkStream!, 0, StartPosition.FromOffset(next), next + 1000);
+
+        try
+        {
+            await FaultControl.InjectAsync(f, new FaultStep("subscribe", "reset", 0, 1, 0));
+            await Assert.ThrowsAsync<FelixException>(() => Drain(sub));
+            Assert.Equal(CloseReason.Failed, sub.CloseReason);
+            await Assert.ThrowsAsync<FelixException>(() => Drain(sub));
+        }
+        finally
+        {
+            await FaultControl.HealAsync(f);
+        }
+    }
+
+    private static async Task Drain(FelixSubscription sub)
+    {
+        using var hung = new CancellationTokenSource(FaultControl.Settle);
+        await foreach (var _ in sub.WithCancellation(hung.Token))
+        {
+        }
+    }
+
     private static async Task Through(string id)
     {
         var f = FaultFixture.Load();

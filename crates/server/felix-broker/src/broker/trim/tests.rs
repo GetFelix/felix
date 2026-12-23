@@ -878,3 +878,221 @@ async fn a_scan_keeps_no_more_than_was_committed_when_it_began() {
         "{refused:?}"
     );
 }
+
+type Settle = tokio::sync::oneshot::Sender<
+    std::result::Result<crate::ProposalCommitted, crate::ProposalFailed<&'static str>>,
+>;
+
+/// Hand the engine a commit, settled by what is sent.
+fn commit_in_flight(
+    broker: &Broker,
+    handle: &StreamHandle,
+) -> (Settle, crate::ProposedPublish<&'static str>) {
+    let (settle, settled) = tokio::sync::oneshot::channel();
+    let proposed = broker
+        .propose_commit(
+            handle,
+            Bytes::from_static(b"event"),
+            Arc::from(Vec::new()),
+            crate::Attribution::default(),
+            None,
+            Duration::MAX,
+            |_| "mismatch",
+            |_| async { settled.await.expect("settled") },
+        )
+        .expect("handed over");
+    (settle, proposed)
+}
+
+fn refused(checked: Result<(), BrokerError>) -> bool {
+    match checked {
+        Ok(()) => false,
+        Err(BrokerError::TrimOnCommitStream) => true,
+        Err(err) => panic!("{err:?}"),
+    }
+}
+
+/// Wait until a check stalls after its scan.
+async fn scan_stalled(handle: &StreamHandle) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !handle.state.stall_trim_scan.holds() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the scan never stalled"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// **A refused commit does not lift another's hold on trims.** The one still
+/// in flight refuses them, and once it lands they are refused for good.
+#[tokio::test]
+async fn a_refused_commit_leaves_another_in_flight_blocking_trims() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bound = Arc::new(Bound(Mutex::new(ReadBound::Committed(10))));
+    let (broker, handle, log) = engine_log_stream(dir.path(), &bound).await;
+    let (refuse, first) = commit_in_flight(&broker, &handle);
+    let (land, second) = commit_in_flight(&broker, &handle);
+
+    refuse
+        .send(Err(crate::ProposalFailed::refused("refused")))
+        .expect("waiting");
+    assert_eq!(first.complete().await.expect_err("refused"), "refused");
+    assert!(refused(
+        super::refuse_commit_stream(&handle, &log, 10).await
+    ));
+
+    let landed = crate::ProposalCommitted {
+        first: 10,
+        end: 11,
+        skipped_before: 0,
+    };
+    // The answer waits for the event to reach the ring, so for the bound.
+    *bound.0.lock() = ReadBound::Committed(11);
+    land.send(Ok(landed)).expect("waiting");
+    tokio::time::timeout(Duration::from_secs(5), second.complete())
+        .await
+        .expect("answered")
+        .expect("committed");
+    assert!(refused(
+        super::refuse_commit_stream(&handle, &log, 10).await
+    ));
+}
+
+/// **A commit whose outcome is never known is looked up in the log.** While
+/// its entry may still be cut it refuses trims; cut, it leaves none refused,
+/// and committed, it refuses them for good. Neither check reads again what
+/// was already committed.
+#[tokio::test]
+async fn a_commit_of_unknown_outcome_blocks_trims_only_while_the_log_holds_it() {
+    use felix_storage::log::RecordMark;
+
+    for committed in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bound = Arc::new(Bound(Mutex::new(ReadBound::Committed(10))));
+        let (broker, handle, log) = engine_log_stream(dir.path(), &bound).await;
+        let (settle, proposed) = commit_in_flight(&broker, &handle);
+        append_marked(&log, &[RecordMark::Commit]).await;
+        settle
+            .send(Err(crate::ProposalFailed::written("unknown", 11)))
+            .expect("waiting");
+        assert_eq!(proposed.complete().await.expect_err("unknown"), "unknown");
+
+        assert!(refused(
+            super::refuse_commit_stream(&handle, &log, 11).await
+        ));
+        assert_eq!(handle.state.commits.start().below, 10, "read again");
+        assert!(!handle.state.commits.blocked(), "it may still be cut");
+
+        if !committed {
+            log.truncate(10).await.expect("truncate");
+            append_marked(&log, &[RecordMark::None]).await;
+        }
+        *bound.0.lock() = ReadBound::Committed(11);
+        let checked = super::refuse_commit_stream(&handle, &log, 11).await;
+        assert_eq!(refused(checked), committed);
+        assert_eq!(handle.state.commits.blocked(), committed);
+    }
+}
+
+/// **A commit that settles while a trim is checked still refuses it.** The
+/// commit in flight stopped the scan short of the record it wrote, so the
+/// check has not read the log it would answer for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_cut_short_by_a_commit_in_flight_refuses_the_trim() {
+    use felix_storage::log::RecordMark;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bound = Arc::new(Bound(Mutex::new(ReadBound::Committed(11))));
+    let (_broker, handle, log) = engine_log_stream(dir.path(), &bound).await;
+    let in_flight = handle.state.commits.begin();
+    append_marked(&log, &[RecordMark::Commit]).await;
+
+    handle.state.stall_trim_scan.set(true);
+    let scan = tokio::spawn({
+        let (handle, log) = (handle.clone(), log.clone());
+        async move { super::refuse_commit_stream(&handle, &log, 11).await }
+    });
+    scan_stalled(&handle).await;
+    drop(in_flight);
+    handle.state.stall_trim_scan.set(false);
+    assert!(refused(scan.await.expect("scan")));
+}
+
+/// **A log cut back under a trim's check is checked again.** The scan read
+/// plain records; the cut put a commit among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_reset_under_a_scan_is_scanned_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bound = Arc::new(Bound(Mutex::new(ReadBound::Committed(10))));
+    let (_broker, handle, log) = engine_log_stream(dir.path(), &bound).await;
+
+    handle.state.stall_trim_scan.set(true);
+    let scan = tokio::spawn({
+        let (handle, log) = (handle.clone(), log.clone());
+        async move { super::refuse_commit_stream(&handle, &log, 10).await }
+    });
+    scan_stalled(&handle).await;
+    cut_and_commit_at_8(&log).await;
+    handle.state.commits.reset();
+    handle.state.stall_trim_scan.set(false);
+    assert!(refused(scan.await.expect("scan")));
+}
+
+/// **A reset forgets the commits that landed, not the ones in flight.** One
+/// that lands across it may have been cut, so the log answers for it.
+#[tokio::test]
+async fn a_reset_keeps_a_commit_in_flight_blocking_trims() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bound = Arc::new(Bound(Mutex::new(ReadBound::Committed(10))));
+    let (_broker, handle, log) = engine_log_stream(dir.path(), &bound).await;
+    let commits = &handle.state.commits;
+    commits.begin().landed();
+    let in_flight = commits.begin();
+
+    commits.reset();
+    assert!(refused(
+        super::refuse_commit_stream(&handle, &log, 10).await
+    ));
+    in_flight.landed();
+    assert!(!refused(
+        super::refuse_commit_stream(&handle, &log, 10).await
+    ));
+}
+
+/// **A commit refused for its `expected_offset` does not stop trims** on a
+/// log this broker appends to either, and one that lands does.
+#[tokio::test]
+async fn a_commit_off_its_offset_does_not_stop_a_trim() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (broker, _) = broker(dir.path(), ConsistencyLevel::Leader).await;
+    publish(&broker, 10).await;
+    let handle = handle(&broker).await;
+    let commit = |expected| {
+        broker.commit_to_handle_at(
+            &handle,
+            Bytes::from_static(b"event"),
+            Vec::new(),
+            Some(expected),
+            None,
+        )
+    };
+
+    let missed = commit(9).await;
+    assert!(
+        matches!(
+            missed,
+            Err(BrokerError::OffsetMismatch {
+                expected: 9,
+                tail: 10
+            })
+        ),
+        "{missed:?}"
+    );
+    trim(&broker, 5, 10).await.expect("nothing was committed");
+    commit(11).await.expect("committed");
+    assert!(matches!(
+        trim(&broker, 6, 12).await,
+        Err(BrokerError::TrimOnCommitStream)
+    ));
+}

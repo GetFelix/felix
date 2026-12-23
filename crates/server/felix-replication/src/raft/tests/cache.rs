@@ -1221,6 +1221,160 @@ async fn a_cache_shards_log_is_cut_to_its_snapshot() {
     cluster.stop().await;
 }
 
+/// **A backup holds every member's cache snapshots back**, so the log a copy
+/// is made of still reaches below the point, and lets them go afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_holds_cache_snapshots_and_then_lets_them_go() {
+    let hold = Duration::from_secs(3);
+    let config = RuntimeConfig {
+        cache_snapshot_every: 8,
+        cache_log_keep: 2,
+        backup_hold: hold,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(config, true);
+    for broker in BROKERS {
+        cluster.runtime(broker).hold_for_backup().await;
+    }
+    let held = std::time::Instant::now();
+    cluster.form(N).await;
+    let mut last = 0;
+    for sequence in 1..=40 {
+        last = write(&cluster, 10 * sequence, add("n", 1, sequence)).await;
+    }
+    cluster.committed_everywhere(N, last).await;
+    let purged: Vec<_> = BROKERS.map(|broker| cluster.purged(broker, N)).to_vec();
+    if held.elapsed() < hold {
+        assert_eq!(purged, [None; 3], "a member snapshotted under the hold");
+    }
+    tokio::time::sleep(hold).await;
+    for sequence in 41..=80 {
+        last = write(&cluster, 10 * sequence, add("n", 1, sequence)).await;
+    }
+    for broker in BROKERS {
+        eventually(|| {
+            cluster
+                .purged(broker, N)
+                .filter(|purged| *purged + 12 >= last)
+        })
+        .await;
+    }
+    cluster.stop().await;
+}
+
+/// **A cache that goes quiet under a hold snapshots once it lapses.** openraft
+/// asks for a snapshot only as the log grows, so without being told to the
+/// members would keep the whole log until the next writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cache_gone_quiet_under_a_hold_snapshots_after_it() {
+    let hold = Duration::from_secs(3);
+    let config = RuntimeConfig {
+        cache_snapshot_every: 8,
+        cache_log_keep: 2,
+        backup_hold: hold,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(config, true);
+    cluster.form(N).await;
+    for broker in BROKERS {
+        cluster.runtime(broker).hold_for_backup().await;
+    }
+    let mut last = 0;
+    for sequence in 1..=9 {
+        last = write(&cluster, 10 * sequence, add("n", 1, sequence)).await;
+    }
+    for broker in BROKERS {
+        eventually(|| {
+            cluster
+                .purged(broker, N)
+                .filter(|purged| *purged + 3 >= last)
+        })
+        .await;
+    }
+    cluster.stop().await;
+}
+
+/// **A backup point is read after any snapshot already being built**, which
+/// the hold cannot put off and the purge follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_waits_for_a_snapshot_under_way() {
+    let mut cluster = Cluster::with(timers(), true);
+    cluster.form(N).await;
+    let runtime = cluster.runtime(BROKERS[0]);
+    let building = {
+        let group = runtime.group(&shard(N)).expect("a member");
+        group.backup_hold().building()
+    };
+    let wait = Duration::from_millis(300);
+    tokio::time::timeout(wait, runtime.hold_for_backup())
+        .await
+        .expect_err("still building");
+    drop(building);
+    tokio::time::timeout(wait, runtime.hold_for_backup())
+        .await
+        .expect("built");
+    cluster.stop().await;
+}
+
+/// **A held log is let go once it has gained its bound**, however long the
+/// hold has left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_log_past_its_bytes_snapshots() {
+    let config = RuntimeConfig {
+        cache_snapshot_every: 8,
+        cache_log_keep: 2,
+        backup_hold: Duration::from_secs(3600),
+        backup_hold_shard_bytes: 64 << 10,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(config, true);
+    cluster.form(N).await;
+    for broker in BROKERS {
+        cluster.runtime(broker).hold_for_backup().await;
+    }
+    const VALUE: &[u8] = &[7; 8 << 10];
+    let mut last = 0;
+    // The first writes may land before a check has read the log's size.
+    for sequence in 1..=16 {
+        last = write(&cluster, 10 * sequence, put("k", VALUE, sequence)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    for broker in BROKERS {
+        eventually(|| cluster.purged(broker, N).filter(|purged| *purged > 0)).await;
+    }
+    assert!(last > 0);
+    cluster.stop().await;
+}
+
+/// **A log that reached its bound and then went quiet snapshots at once.**
+/// openraft asks again only as the log grows, so the check has to ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_log_past_its_bytes_and_quiet_snapshots() {
+    let config = RuntimeConfig {
+        cache_snapshot_every: 8,
+        cache_log_keep: 2,
+        backup_hold: Duration::from_secs(3600),
+        backup_hold_shard_bytes: 64 << 10,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(config, true);
+    cluster.form(N).await;
+    for broker in BROKERS {
+        cluster.runtime(broker).hold_for_backup().await;
+    }
+    // Every member's size is read before the writes.
+    tokio::time::sleep(backup_hold::CHECK_EVERY + Duration::from_millis(500)).await;
+    const VALUE: &[u8] = &[7; 8 << 10];
+    // One request for a snapshot and not a second.
+    for sequence in 1..=12 {
+        write(&cluster, 10 * sequence, put("k", VALUE, sequence)).await;
+    }
+    for broker in BROKERS {
+        eventually(|| cluster.purged(broker, N).filter(|purged| *purged > 0)).await;
+    }
+    cluster.stop().await;
+}
+
 /// A member cut off until its leader has purged the entries it lacks gets
 /// the leader's snapshot from the leader, over the transport, and then
 /// holds what the others hold.

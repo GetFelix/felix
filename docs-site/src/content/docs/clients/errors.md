@@ -13,17 +13,19 @@ Branch on the class, not the code. A client that does not know a newer code stil
 
 | Retry class | What it means | Rust | Python | TypeScript | C# | C |
 | --- | --- | --- | --- | --- | --- | --- |
-| `retry` | Nothing was applied. Send it again. | `BrokerError.retry == RetryClass::Retry` | `err.retry == "retry"` | `err.retry === "retry"`, `err.retryable` | `IsRetryable` | n/a |
-| `retry_after` | Nothing was applied. Wait, then send it again. | `RetryClass::RetryAfter`, and `detail.retry_after_ms` | `err.retry == "retry_after"`, `err.detail` | `err.retry === "retry_after"`, `err.detail` | `IsRetryable` | n/a |
-| `redirect` | Nothing was applied. Another broker owns the shard. | `NotLeaderError`, or `RetryClass::Redirect` | `ShardUnavailableError` | `ShardUnavailableError` | `FelixStatus.ShardUnavailable` | `FELIX_STATUS_SHARD_UNAVAILABLE` |
+| `retry` | Nothing was applied. Send it again. | `BrokerError.retry == RetryClass::Retry` | `err.retry == "retry"` | `err.retry === "retry"`, `err.retryable` | `Broker.Retry == RetryClass.Retry` | `FELIX_RETRY_NOW` |
+| `retry_after` | Nothing was applied. Wait, then send it again. | `RetryClass::RetryAfter`, and `detail.retry_after_ms` | `err.retry == "retry_after"`, `err.detail` | `err.retry === "retry_after"`, `err.detail` | `RetryClass.RetryAfter`, and `Broker.RetryAfter` | `FELIX_RETRY_AFTER`, and `retry_after_ms` |
+| `redirect` | Nothing was applied. Another broker owns the shard. | `NotLeaderError`, or `RetryClass::Redirect` | `ShardUnavailableError` | `ShardUnavailableError` | `FelixStatus.ShardUnavailable`, `RetryClass.Redirect` | `FELIX_STATUS_SHARD_UNAVAILABLE`, `FELIX_RETRY_REDIRECT` |
 | `outcome_unknown` | It may have been applied. Resend only an idempotent request. | `outcome_unknown(&err)`, `AckLost` | `OutcomeUnknownError` | `OutcomeUnknownError` | `OutcomeUnknown` property | `FELIX_STATUS_OUTCOME_UNKNOWN` |
-| `fatal` | Sending it again fails the same way. | `RetryClass::Fatal` | `err.retry == "fatal"` | `err.retry === "fatal"` | other statuses | other statuses |
+| `fatal` | Sending it again fails the same way. | `RetryClass::Fatal` | `err.retry == "fatal"` | `err.retry === "fatal"` | `RetryClass.Fatal` | `FELIX_RETRY_FATAL` |
 
 The clients retry `retry`, `retry_after` and `redirect` themselves before an error reaches you, so you only see what is left after that. See [Building Resilient Clients](/clients/resilient-clients/).
 
 In C#, `IsRetryable` is true for `Connection`, `ShardUnavailable` and `Overloaded`. `NotFound` is not retryable there, even though the broker sends `not_found` with the `retry_after` class.
 
-The C ABI reports one status per call and has no field for the broker's class, so it folds the class into the status, as the table shows.
+The C ABI reports one status per call, which folds the class in where it matters most. `felix_last_broker_error` gives the class and the code the broker sent, and C# has them as `FelixException.Broker`.
+
+A publish that a client sends more than once reports `outcome_unknown` when any attempt may have been applied, even if the last one failed cleanly.
 
 ## Error codes
 
@@ -55,7 +57,7 @@ The class column is the usual one. When the broker sends the class `outcome_unkn
 | `below_baseline` | `fatal` | `BrokerError` | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
 | a code from a newer broker | the class sent | `BrokerError` with the unknown code | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
 
-In Rust every row is a `BrokerError` with `code`, `retry` and `detail`. Recover it with `err.downcast_ref::<BrokerError>()`. In Python and TypeScript every exception carries `code`, `retry` and `detail`, so you can read the broker's code even when the class is generic. C# and C do not carry the code.
+In Rust every row is a `BrokerError` with `code`, `retry` and `detail`. Recover it with `err.downcast_ref::<BrokerError>()`. In Python and TypeScript every exception carries `code`, `retry` and `detail`, so you can read the broker's code even when the class is generic. C# has them on `FelixException.Broker`, and C from `felix_last_broker_error`.
 
 ## Errors that do not come from a code
 
@@ -64,11 +66,11 @@ These come from the client, before or after the broker is involved.
 | Situation | Rust | Python and TypeScript | C# | C |
 | --- | --- | --- | --- | --- |
 | The broker is unreachable or the connection dropped | `SubscriptionLost` on a subscription; a `Client` reconnects | `ConnectionError` | `Connection` | `FELIX_STATUS_CONNECTION` |
-| The publish was sent and the acknowledgement was lost | `AckLost` | `OutcomeUnknownError` | `OutcomeUnknown` | `FELIX_STATUS_OUTCOME_UNKNOWN` |
+| A publish, commit, cache write or counter add was sent and its answer was lost | `AckLost` | `OutcomeUnknownError` | `OutcomeUnknown` | `FELIX_STATUS_OUTCOME_UNKNOWN` |
 | A start offset was trimmed or is past the tail | `SubscribeCursorError` | `CursorError` | `Cursor`, with `Cursor` details | `FELIX_STATUS_CURSOR` |
 | An idempotent producer was refused | `PublishRefused` | `PublishRefusedError` with `reason` | n/a | n/a |
-| A subscription fell behind and records were dropped | `SubscriptionLagged` | n/a, the client resubscribes | n/a | n/a |
-| An in-memory stream subscription fell behind and records were dropped | `SubscriptionDropped` | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
+| A subscription fell behind and records were dropped | `SubscriptionLagged` | n/a, the client resubscribes | `Lagged` on a range; otherwise n/a | `FELIX_STATUS_LAGGED` on a range; otherwise n/a |
+| An in-memory stream subscription fell behind and records were dropped | `SubscriptionDropped` | `FelixError` | `Dropped` | `FELIX_STATUS_DROPPED` |
 | A commit was refused before it was sent | `CommitError` | `CommitError`, `NotOnOwningShardError`, `EventCountError` | `InvalidArgument` | same |
 | A bad argument | an `anyhow` error | `ValueError` in Python, `InvalidArgumentError` in TypeScript | `InvalidArgument` | `FELIX_STATUS_INVALID_ARGUMENT` |
 | The call was cancelled | the future is dropped | n/a | `OperationCanceledException` | `FELIX_STATUS_CANCELLED` |

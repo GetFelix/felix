@@ -37,7 +37,7 @@ use bytes::Bytes;
 use felix_wire::AckMode;
 
 use super::publish::Routing;
-use super::{Attempt, Client, Next, Retrying, ShardKey};
+use super::{Attempt, Client, Doubt, Next, Retrying, ShardKey};
 
 /// How one shard's piece of a batch fared.
 #[derive(Debug)]
@@ -51,6 +51,45 @@ pub struct ShardPublish {
     /// one (see [`Client::publish`]), or why the piece was not
     /// acknowledged. A piece is all or nothing.
     pub outcome: Result<Option<u64>>,
+}
+
+/// A piece that failed and may be sent again.
+struct FailedPiece {
+    shard: u32,
+    records: Vec<usize>,
+    error: anyhow::Error,
+}
+
+/// What the attempts of a batch left in doubt, by record, because a retry can
+/// split the records differently. A failed piece gets into the report only
+/// through [`Self::settle`].
+struct RecordDoubts(Vec<Option<Doubt>>);
+
+impl RecordDoubts {
+    fn failed(&mut self, shard: u32, records: Vec<usize>, error: anyhow::Error) -> FailedPiece {
+        if let Some(doubt) = Doubt::of(&error) {
+            for &record in &records {
+                self.0[record] = Some(doubt.clone());
+            }
+        }
+        FailedPiece {
+            shard,
+            records,
+            error,
+        }
+    }
+
+    fn settle(&self, piece: FailedPiece) -> ShardPublish {
+        let earlier = piece.records.iter().find_map(|&i| self.0[i].clone());
+        ShardPublish {
+            shard: piece.shard,
+            records: piece.records,
+            outcome: Err(match earlier {
+                Some(doubt) => doubt.settle(piece.error),
+                None => piece.error,
+            }),
+        }
+    }
 }
 
 /// What a batch publish did, shard by shard. Nothing is dropped silently:
@@ -216,7 +255,9 @@ impl Client {
     /// caller sent later. Order within a piece is kept. A retry re-splits the
     /// pending records under the stream's current width, so a stream recreated
     /// at another width is followed rather than failed. Errors the broker marks
-    /// fatal are not retried. The report holds each shard's last outcome.
+    /// fatal are not retried. The report holds each shard's last outcome,
+    /// except that a failed piece holding a record an earlier attempt may have
+    /// written reports an error [`crate::outcome_unknown`] accepts.
     pub async fn publish_records_at_least_once(
         &self,
         tenant_id: &str,
@@ -231,8 +272,9 @@ impl Client {
         let mut pending: Vec<usize> = (0..records.len()).collect();
         // Failed pieces waiting for the next attempt, kept so the last
         // attempt's errors can be reported if the policy gives up.
-        let mut held: Vec<ShardPublish> = Vec::new();
+        let mut held: Vec<FailedPiece> = Vec::new();
         let mut retrying = Retrying::default();
+        let mut doubts = RecordDoubts(vec![None; records.len()]);
         // What the broker asked to wait at least, from the last attempt.
         let mut at_least = Duration::ZERO;
         for attempt in 0..attempts {
@@ -254,29 +296,27 @@ impl Client {
             pending = Vec::new();
             at_least = Duration::ZERO;
             for piece in sent {
-                let again = match &piece.outcome {
-                    Ok(_) => false,
-                    Err(err) => {
-                        let attempt = Attempt {
-                            resend_ambiguous: true,
-                            ..Attempt::default()
-                        };
-                        match retrying.next(err, attempt) {
-                            Next::Fail => false,
-                            Next::Reroute => true,
-                            Next::Backoff { at_least: asked } => {
-                                at_least = at_least.max(asked);
-                                true
-                            }
-                        }
+                let piece = match piece.outcome {
+                    Ok(_) => {
+                        report.shards.push(piece);
+                        continue;
                     }
+                    Err(err) => doubts.failed(piece.shard, piece.records, err),
                 };
-                if again {
-                    pending.extend(piece.records.iter().copied());
-                    held.push(piece);
-                } else {
-                    report.shards.push(piece);
+                let attempt = Attempt {
+                    resend_ambiguous: true,
+                    ..Attempt::default()
+                };
+                match retrying.next(&piece.error, attempt) {
+                    Next::Fail => {
+                        report.shards.push(doubts.settle(piece));
+                        continue;
+                    }
+                    Next::Reroute => {}
+                    Next::Backoff { at_least: asked } => at_least = at_least.max(asked),
                 }
+                pending.extend(piece.records.iter().copied());
+                held.push(piece);
             }
             if pending.is_empty() {
                 break;
@@ -285,7 +325,9 @@ impl Client {
             pending.sort_unstable();
         }
         // Out of attempts or time: what was still pending failed.
-        report.shards.append(&mut held);
+        report
+            .shards
+            .extend(held.into_iter().map(|piece| doubts.settle(piece)));
         report.shards.sort_by_key(|piece| piece.shard);
         report
     }

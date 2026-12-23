@@ -18,6 +18,7 @@ use crate::serving::forward::ForwardTarget;
 use crate::shards::ShardKey;
 use crate::shards::lifecycle::fence;
 use crate::shards::routing::{IngressRouter, StreamEngine};
+use crate::shards::write::{ShardWrite, WriteAt};
 
 /// A stream this broker serves, at the generation it was admitted under.
 pub struct LocalTarget {
@@ -131,28 +132,32 @@ pub async fn publish_direct(
         generation,
     } = target;
     if let Some(shard) = &shard
-        && let Some(proposed) = engine.publish_on_raft(
+        && let Some(raft) = engine.raft_shard(shard)
+    {
+        let at = WriteAt {
             broker,
-            &handle,
-            shard,
-            generation,
-            payloads.to_vec(),
-            felix_broker::Attribution {
+            handle: &handle,
+            term: generation,
+            timeout: quorum_timeout,
+        };
+        let write = ShardWrite::Plain {
+            payloads: payloads.to_vec(),
+            attribution: felix_broker::Attribution {
                 publisher: publisher.cloned(),
                 headers: None,
             },
-            quorum_timeout,
-        )
-    {
-        let proposed =
-            proposed.map_err(|refused| DirectPublishError::NotWritten(refused.into_anyhow()))?;
+        };
+        let proposed = raft
+            .write(at, write)
+            .map_err(|refused| DirectPublishError::NotWritten(refused.into_anyhow()))?;
         // The delivery is finished here too, rather than on a task spawned
         // for it, before the caller hears.
         let mut answer = None;
         proposed.complete_then(|result| answer = Some(result)).await;
         return answer
             .expect("answered")
-            .map_err(|err| DirectPublishError::OutcomeUnknown(err.into()));
+            .map(|written| written.first())
+            .map_err(|failed| DirectPublishError::OutcomeUnknown(failed.into_anyhow()));
     }
     // A durable stream's shard has its Raft group here, so one without has
     // closed since this was admitted.

@@ -71,7 +71,7 @@ pub(super) fn binary_request(
     ack: felix_wire::AckMode,
     request_id: Option<u64>,
     permit: OwnedSemaphorePermit,
-    response: tokio::sync::oneshot::Sender<crate::publish::AckOutcome>,
+    response: crate::answer::Reply<crate::publish::Acked>,
 ) -> PublishRequest {
     binary_request_to("s", ack, request_id, permit, response)
 }
@@ -82,7 +82,7 @@ pub(super) fn binary_request_to(
     ack: felix_wire::AckMode,
     request_id: Option<u64>,
     permit: OwnedSemaphorePermit,
-    response: tokio::sync::oneshot::Sender<crate::publish::AckOutcome>,
+    response: crate::answer::Reply<crate::publish::Acked>,
 ) -> PublishRequest {
     let bytes = felix_wire::binary::encode_publish_batch_bytes_with_headers(
         request_id.map(|id| (id, ack)),

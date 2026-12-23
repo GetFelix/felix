@@ -32,23 +32,25 @@ use tokio::sync::watch;
 
 use super::entry_frame::{frame_ref, record_from_frame, records_from_frame};
 use super::frame_log::{
-    EpochGap, FrameLog, FrameLogConfig, LogStart, ReformSkip, offset_after, remove_segments,
+    ColdSegment, EpochGap, FrameLog, FrameLogConfig, LogStart, ReadError, ReformSkip, Repair, Warm,
+    offset_after, remove_segments,
 };
 use super::purged;
 use super::store::{Appended, RaftStore};
 use crate::disk_log::dir_lock::DirLock;
 use crate::disk_log::{
     CarriedFloor, ForgottenProducers, FrameHead, FrameProducers, HeadTrim, InlineWrites,
-    ProducerSequence, VoteFile, WriteClock, WriterAt,
+    ProducerSequence, SealedFiles, VoteFile, WriteClock, WriterAt,
 };
 use crate::log::Index;
 use crate::log::{
     AppendRecord, AppendResult, BoxFuture, FsyncMode, LogConfig, LogRecord, Offset, ReadPage,
-    ReadRange, Retention, SealedSegment, UNKNOWN_WRITER, WrittenBy,
+    ReadRange, Retention, SealedFileCache, SealedSegment, UNKNOWN_WRITER, WrittenBy,
 };
 use crate::segment::TrimRecords;
+use crate::segment::frame::index::FrameIndex;
 use crate::segment::frame::writer::BlankSegment;
-use crate::segment::frame::{FrameKind, WriteFrame};
+use crate::segment::frame::{Frame, FrameKind, WriteFrame};
 use crate::{Result, StorageError, metrics_names};
 
 #[cfg(test)]
@@ -64,9 +66,6 @@ pub(crate) use watermarks::{COMMITTED_FILE, saved_committed, store_committed};
 use watermarks::{CommitMark, DurableMark, load_committed};
 use writer::{Ceiling, Pacing};
 
-/// The most records one client read returns: a record log's default.
-const MAX_RECORDS_PER_READ: usize = 10_000;
-
 /// How many entries a read takes from the log at a time, so a read of a long
 /// log stops near its budget. Sized by the last step's entries: 64 entries of
 /// one small record are a few KiB, but 64 batch entries can be megabytes,
@@ -80,7 +79,8 @@ struct ReadStep {
 
 #[cfg(test)]
 thread_local! {
-    /// The steps taken on this thread, one `read_held` each.
+    /// The steps finished on this thread, one `read_page` each. The step
+    /// that fills a page may not count.
     static STEPS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -91,8 +91,6 @@ impl ReadStep {
 
     /// The entries to read next, with `left` bytes of the budget to fill.
     fn next(&self, left: usize) -> u64 {
-        #[cfg(test)]
-        STEPS_TAKEN.with(|taken| taken.set(taken.get() + 1));
         if self.entries == 0 {
             return Self::FIRST;
         }
@@ -103,6 +101,8 @@ impl ReadStep {
     /// `entries` were just read and took `bytes` of the budget, counted as
     /// the read counts them; the next step is sized by that.
     fn saw(&mut self, entries: usize, bytes: usize) {
+        #[cfg(test)]
+        STEPS_TAKEN.with(|taken| taken.set(taken.get() + 1));
         self.entries = entries;
         self.bytes = bytes;
     }
@@ -113,21 +113,59 @@ impl ReadStep {
 pub struct FrameStoreConfig {
     pub frames: FrameLogConfig,
     pub fsync_mode: FsyncMode,
+    /// The most records one client read returns.
+    pub max_records_per_read: usize,
+    /// Holds the sealed segments' indexes that reads load. Every log opened
+    /// with a clone of it shares its bound.
+    pub sealed_cache: SealedFileCache,
 }
 
 impl From<&LogConfig> for FrameStoreConfig {
     /// The settings a frame log takes from a record log's. The one place a
-    /// group's [`LogConfig`] becomes a frame store's.
+    /// group's [`LogConfig`] becomes a frame store's. Every field is named,
+    /// so a new setting cannot be left off without deciding so here. One a
+    /// broker variable sets and that is unused here must be warned about at
+    /// start (`config/ignored.rs` in the broker service).
     fn from(config: &LogConfig) -> Self {
+        let LogConfig {
+            segment_size_bytes,
+            index_spacing_bytes,
+            fsync_mode,
+            max_records_per_read,
+            preallocate_segments,
+            repair_checksum_tail,
+            verify_all_on_open,
+            keys,
+            // Both read by `SealedFiles::for_config` below.
+            max_open_sealed_segments: _,
+            sealed_cache: _,
+            // The store prepares the next segment ahead and bounds the
+            // active one's growth itself.
+            rollover_threshold_percent: _,
+            max_overshoot_percent: _,
+            // The group's leader trims.
+            retention_bytes: _,
+            retention_age: _,
+            retention_check_interval: _,
+            retention_hold: _,
+            offload: _,
+            raft_log: _,
+            // What `keys` was opened from.
+            keyrings: _,
+            tenant: _,
+        } = config;
         Self {
             frames: FrameLogConfig {
-                segment_bytes: config.segment_size_bytes,
-                index_spacing_bytes: config.index_spacing_bytes,
-                preallocate: config.preallocate_segments,
-                repair_checksum_tail: config.repair_checksum_tail,
-                keys: config.keys.clone(),
+                segment_bytes: *segment_size_bytes,
+                index_spacing_bytes: *index_spacing_bytes,
+                preallocate: *preallocate_segments,
+                repair_checksum_tail: *repair_checksum_tail,
+                verify_all: *verify_all_on_open,
+                keys: keys.clone(),
             },
-            fsync_mode: config.fsync_mode,
+            fsync_mode: *fsync_mode,
+            max_records_per_read: *max_records_per_read,
+            sealed_cache: SealedFileCache(SealedFiles::for_config(config)),
         }
     }
 }
@@ -231,6 +269,9 @@ struct Inner {
     closed: AtomicBool,
     /// Fails the next sync, for a test.
     fail_next_sync: AtomicBool,
+    /// See [`FrameStore::delay_next_write`], in milliseconds.
+    #[cfg(any(test, feature = "fault-injection"))]
+    write_delay: AtomicU64,
     /// Fails the first sync that reaches past this index, for a test.
     fail_sync_past: AtomicU64,
     /// Leaves out the poison marker, as a failed write of it would.
@@ -334,6 +375,7 @@ impl FrameStore {
             dir,
             label,
             config.frames.clone(),
+            Arc::clone(&config.sealed_cache.0),
             start,
             switched,
             None,
@@ -378,6 +420,8 @@ impl FrameStore {
             failed: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
             fail_next_sync: AtomicBool::new(false),
+            #[cfg(any(test, feature = "fault-injection"))]
+            write_delay: AtomicU64::new(0),
             fail_sync_past: AtomicU64::new(u64::MAX),
             fail_poison_marker: AtomicBool::new(false),
             dir_lock: parking_lot::Mutex::new(Some(lock)),
@@ -399,8 +443,9 @@ impl FrameStore {
             #[cfg(test)]
             fail_seal_sync: AtomicBool::new(false),
         });
+        repair_indexes(&inner);
         build_spare(&inner);
-        if let FsyncMode::Periodic { interval } = inner.config.fsync_mode
+        if let FsyncMode::Periodic { interval } = fsync_mode
             && !sync_every(Arc::downgrade(&inner), interval)
         {
             return Err(StorageError::Unsupported(
@@ -504,61 +549,14 @@ impl FrameStore {
         Ok(index)
     }
 
-    /// Whether an entry of `generation` ends where the entry at index
-    /// `point` starts. That entry took the offset below the cut, or is a
-    /// blank after it that took none: a backup point names the term of the
-    /// last entry its leader acknowledged, which may be either. Several
-    /// entries end there only after the offset-rule marker; before it this
-    /// reads the entry at `point - 1` alone. `purged` stands in when the
-    /// walk passes the log's start.
-    async fn ends_with_generation(
-        &self,
-        point: Index,
-        generation: u64,
-        purged: Option<u64>,
-    ) -> Result<bool> {
-        self.blocking(move |inner| {
-            inner.check_usable()?;
-            let log = inner.log.read();
-            let mut at = point;
-            while let Some(index) = at.prev()
-                && index >= log.oldest_index()
-            {
-                let Some(frame) = log
-                    .read_held(index, index.next())?
-                    .into_iter()
-                    .find(|frame| frame.index == index)
-                else {
-                    return Ok(false);
-                };
-                if frame.generation == generation {
-                    return Ok(true);
-                }
-                if frame.end_offset() != Some(frame.base_offset) {
-                    return Ok(false);
-                }
-                at = index;
-            }
-            Ok(at > Index::ZERO && purged == Some(generation))
-        })
-        .await
-    }
-
     /// Cut the log back to `point`, an index (see [`Self::index_at_point`]),
-    /// and save `point` as one past the committed index, raised or lowered: a restore goes back in time
-    /// on purpose. Refused with [`StorageError::OutsideLog`] when the log
-    /// ends before `point` or begins after it, and with nothing written
-    /// unless an entry ending at `point` was written by `generation` (see
-    /// [`Self::ends_with_generation`]). `purged`
-    /// is the generation of the purged or snapshotted id at `point - 1`,
-    /// which stands in when the log starts at `point`. Running it again is
-    /// a no-op.
-    pub(crate) async fn restore_to(
-        &self,
-        point: Index,
-        generation: Option<u64>,
-        purged: Option<u64>,
-    ) -> Result<()> {
+    /// and save `point` as one past the committed index, raised or lowered:
+    /// a restore goes back in time on purpose. Refused with
+    /// [`StorageError::OutsideLog`] when the log ends before `point` or
+    /// begins after it. `purged` is the generation of the purged or
+    /// snapshotted id at `point - 1`, which stands in when the log starts at
+    /// `point`. Running it again is a no-op.
+    pub(crate) async fn restore_to(&self, point: Index, purged: Option<u64>) -> Result<()> {
         let (base, tail) = self.inner.positions.bounds();
         if point > tail || point < base {
             return Err(StorageError::OutsideLog {
@@ -577,21 +575,6 @@ impl FrameStore {
             Some(_) => purged.unwrap_or(0),
             None => 0,
         };
-        if let Some(expect) = generation
-            && !self.ends_with_generation(point, expect, purged).await?
-        {
-            let why = if below == 0 {
-                "no record of its term, so this copy cannot show it holds the point".to_string()
-            } else {
-                format!(
-                    "the entry below {point} is of generation {below}, but the point's is {expect}; this copy holds another leader's entries there"
-                )
-            };
-            return Err(StorageError::Io(io::Error::other(format!(
-                "{}: {why}",
-                self.inner.label
-            ))));
-        }
         // On disk before anything is cut, so a restore interrupted between
         // the two can be run again.
         self.blocking(move |inner| {
@@ -646,6 +629,7 @@ impl FrameStore {
     /// time, so appends go on in between; a purge meanwhile starts it over.
     pub async fn forgotten_producers_from(&self, base: Offset) -> Result<ForgottenProducers> {
         self.blocking(move |inner| {
+            let mut warm = Warm::default();
             'scan: loop {
                 let (oldest, mut from, mut at, mut carried) = {
                     let log = inner.log.read();
@@ -657,13 +641,15 @@ impl FrameStore {
                 // By offset: indexes and offsets part past the marker and
                 // at every batch entry.
                 while at < base {
-                    let frames = {
-                        let log = inner.log.read();
+                    let frames = inner.read_warm(&mut warm, false, |log, warm| {
                         inner.check_usable()?;
                         if log.oldest_index() != oldest {
-                            continue 'scan;
+                            return Ok(None);
                         }
-                        held_frames(&log, from)?
+                        held_page(log, from, warm).map(Some)
+                    })?;
+                    let Some(frames) = frames else {
+                        continue 'scan;
                     };
                     let Some(last) = frames.last() else { break };
                     from = last.index.next();
@@ -733,6 +719,13 @@ impl FrameStore {
 
     pub fn carried_floor(&self) -> Option<CarriedFloor> {
         self.inner.head.lock().carried()
+    }
+
+    /// The bytes the log's segments take on disk, without what the active
+    /// one has reserved.
+    pub fn segment_bytes(&self) -> u64 {
+        let (sealed, active) = self.inner.log.read().sealed_sizes();
+        sealed.iter().map(|(_, bytes)| bytes).sum::<u64>() + active
     }
 
     /// See [`DiskLog::retention_cut`](crate::DiskLog::retention_cut): where
@@ -1083,6 +1076,15 @@ impl FrameStore {
 /// Writes a test needs to put records in a frame log without a Raft log.
 #[cfg(any(test, feature = "fault-injection"))]
 impl FrameStore {
+    /// Make the next write take `delay` longer, as a stalled disk does. Not
+    /// an API.
+    #[doc(hidden)]
+    pub fn delay_next_write(&self, delay: Duration) {
+        self.inner
+            .write_delay
+            .store(delay.as_millis() as u64, Ordering::Release);
+    }
+
     /// Append `records` at `first`, written by `generation`. Not an API.
     #[doc(hidden)]
     pub async fn append_for_tests(
@@ -1308,6 +1310,7 @@ impl Inner {
         // Under `log`, so a write that checked under its read lock before
         // `closed` was set is done before the directory is handed on.
         let mut log = self.log.write();
+        log.forget_indexes();
         if let Some(spare) = log.take_spare()
             && usable
         {
@@ -1596,6 +1599,74 @@ impl Inner {
         Ok(true)
     }
 
+    /// Run `read` under the log's shared lock, loading each index it finds
+    /// missing with the lock let go, and running it again. For reads of many
+    /// entries, on the blocking pool: a load reads the disk, and one that
+    /// finds the index file unusable scans the segment. With `share` what it
+    /// loads goes into the cache.
+    fn read_warm<T>(
+        &self,
+        warm: &mut Warm,
+        share: bool,
+        mut read: impl FnMut(&FrameLog, &Warm) -> std::result::Result<T, ReadError>,
+    ) -> Result<T> {
+        loop {
+            let page = {
+                let log = self.log.read();
+                // Looked at again each time round, under the lock that a
+                // close takes: once it is done the directory may be another
+                // log's, and the segments it left listed never load.
+                self.check_open()?;
+                read(&log, warm)
+            };
+            let cold = match page {
+                Ok(page) => {
+                    warm.page_done();
+                    return Ok(page);
+                }
+                Err(ReadError::Failed(err)) => return Err(err),
+                Err(ReadError::Cold(cold)) => cold,
+            };
+            #[cfg(test)]
+            self.gates.park(SealStep::IndexCold);
+            match self.load_index(&cold, share) {
+                Ok(index) => warm.hold(&cold, index),
+                Err(err) => {
+                    // Under the lock, so a cut that has begun is done. A
+                    // segment cut or removed under the load has nothing to
+                    // report: the read looks at the log again without it, or
+                    // finds the log closed.
+                    let log = self.log.read();
+                    log.check_usable()?;
+                    if !cold.forgotten() {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Load the index of `cold`, and put it on disk if it had to be rebuilt.
+    fn load_index(&self, cold: &ColdSegment, share: bool) -> Result<Arc<FrameIndex>> {
+        let loaded = cold.load(share)?;
+        if loaded.rebuilt {
+            self.rewrite_index(cold, &loaded.index);
+        }
+        Ok(loaded.index)
+    }
+
+    /// Put a rebuilt index on disk, unless the log stopped or let go of the
+    /// segment: another file may have its name by now. A cut or a purge
+    /// waits for the write on `seal`, before it takes `log`, so an append
+    /// does not wait for it.
+    fn rewrite_index(&self, cold: &ColdSegment, index: &FrameIndex) {
+        let Ok(_fence) = self.fenced() else { return };
+        let _seal = self.seal.lock();
+        if !cold.forgotten() {
+            cold.rewrite(index);
+        }
+    }
+
     /// Records from `range.start`, about `range.max_bytes` of them, and the
     /// end the read ran to. Skipping trims, a start below the readable base
     /// is refused as a record log refuses it; with them nothing is.
@@ -1608,11 +1679,21 @@ impl Inner {
         // A client read is capped as a record log's is; the Raft log reads
         // by its own budget.
         let cap = if skip {
-            MAX_RECORDS_PER_READ
+            self.config.max_records_per_read
         } else {
             usize::MAX
         };
-        let log = self.log.read();
+        let mut page = Resumed::default();
+        self.read_warm(&mut Warm::default(), true, |log, warm| {
+            let page = page.at(self.log_at(log), || self.page_start(log, &range, skip))?;
+            read_records_into(page, log, warm, &range, skip, cap)
+        })?;
+        let page = page.page;
+        Ok((page.read, page.seen))
+    }
+
+    /// The page of records that starts at `range.start`.
+    fn page_start(&self, log: &FrameLog, range: &ReadRange, skip: bool) -> Result<Page<LogRecord>> {
         if skip {
             // The oldest entry's own offset: past the offset-rule marker
             // indexes run ahead of offsets, so the index is no offset.
@@ -1628,104 +1709,34 @@ impl Inner {
                 });
             }
         }
-        let end = log.next_index();
-        let mut records = Vec::new();
-        let mut bytes = 0;
-        let mut from = first_index_at(&log, range.start)?;
-        let mut seen = range.start;
-        let mut steps = ReadStep::default();
-        while from < end && records.len() < cap && (records.is_empty() || bytes < range.max_bytes) {
-            let step = steps.next(range.max_bytes.saturating_sub(bytes));
-            let until = from.forward(step).min(end);
-            let mut frames = log.read_held(from, until)?;
-            if frames.is_empty() {
-                // A re-form's gap has no indexes: go on at the first entry
-                // past it, if the log has one. Held, not read by offset:
-                // a later re-form's purged id hides an earlier epoch's
-                // entries from offset reads, and they are still the
-                // stream's records.
-                match log.next_held_index(until) {
-                    Some(next) => frames = log.read_held(next, next.forward(step).min(end))?,
-                    None => break,
-                }
-                if frames.is_empty() {
-                    break;
-                }
-            }
-            let (read, spent) = (frames.len(), bytes);
-            'frames: for frame in frames {
-                from = frame.index.next();
-                // Below the offset-rule marker an entry that holds no record
-                // (a trim, a blank) still takes an offset and moves the read
-                // past it. Past the marker it takes none and is not read: it
-                // shares its base offset with the record after it.
-                let frame_end = offset_after(frame.base_offset, frame.count(), frame.switched)
-                    .unwrap_or(Offset::MAX);
-                if frame_end == frame.base_offset {
-                    seen = seen.max(frame_end);
-                    continue;
-                }
-                for record in records_from_frame(frame).map_err(StorageError::Io)? {
-                    // A batch entry holding the start has records before it.
-                    if record.offset < range.start {
-                        continue;
-                    }
-                    seen = seen.max(record.offset.saturating_add(1));
-                    if skip && record.mark.is_trim() {
-                        continue;
-                    }
-                    bytes += record.payload.len();
-                    records.push(record);
-                    if bytes >= range.max_bytes || records.len() >= cap {
-                        break 'frames;
-                    }
-                }
-                seen = seen.max(frame_end);
-            }
-            steps.saw(read, bytes - spent);
-        }
-        Ok((records, seen))
+        Ok(Page {
+            from: first_index_at(log, range.start)?,
+            seen: range.start,
+            ..Page::default()
+        })
+    }
+
+    /// What a page read over several goes must find unchanged.
+    fn log_at(&self, log: &FrameLog) -> (u64, Index) {
+        (self.cuts.load(Ordering::Acquire), log.oldest_index())
     }
 
     /// See [`RaftStore::read_entries`]. Each entry is one frame: its index is
     /// the frame's, never one derived from the record's offset.
     fn read_entries(&self, start: Index, max_bytes: usize) -> Result<Vec<(Index, LogRecord)>> {
-        let log = self.log.read();
-        let end = log.next_index();
-        let mut entries = Vec::new();
-        let mut bytes = 0;
-        // Below the oldest segment there is nothing to read; the caller sees
-        // the first index it gets back and decides.
-        let mut from = start.max(log.oldest_index());
-        let mut steps = ReadStep::default();
-        while from < end && (entries.is_empty() || bytes < max_bytes) {
-            let step = steps.next(max_bytes.saturating_sub(bytes));
-            let until = from.forward(step).min(end);
-            let mut frames = log.read_held(from, until)?;
-            if frames.is_empty() {
-                // A re-form's gap has no indexes, as in `read_records`.
-                match log.next_held_index(until) {
-                    Some(next) => frames = log.read_held(next, next.forward(step).min(end))?,
-                    None => break,
-                }
-                if frames.is_empty() {
-                    break;
-                }
-            }
-            let (read, spent) = (frames.len(), bytes);
-            for frame in frames {
-                from = frame.index.next();
-                let index = frame.index;
-                let record = record_from_frame(frame).map_err(StorageError::Io)?;
-                bytes += record.payload.len();
-                entries.push((index, record));
-                if bytes >= max_bytes {
-                    return Ok(entries);
-                }
-            }
-            steps.saw(read, bytes - spent);
-        }
-        Ok(entries)
+        let mut page = Resumed::default();
+        self.read_warm(&mut Warm::default(), true, |log, warm| {
+            let page = page.at(self.log_at(log), || {
+                Ok(Page {
+                    // Below the oldest segment there is nothing to read; the
+                    // caller sees the first index it gets back and decides.
+                    from: start.max(log.oldest_index()),
+                    ..Page::default()
+                })
+            })?;
+            read_entries_into(page, log, warm, max_bytes)
+        })?;
+        Ok(page.page.read)
     }
 
     /// The time of the entry just below index `next`.
@@ -2043,9 +2054,9 @@ impl RaftStore for FrameStore {
         first: Index,
         records: Vec<AppendRecord>,
         writers: WrittenBy,
-        _clock: Option<&Arc<WriteClock>>,
+        clock: Option<&Arc<WriteClock>>,
     ) -> Appended<FramePending> {
-        self.append_at(first, records, writers).await
+        self.append_at(first, records, writers, clock).await
     }
 
     fn sync_target(&self, pending: &FramePending) -> Option<Index> {
@@ -2338,6 +2349,28 @@ fn written_through_raft() -> StorageError {
     StorageError::Unsupported("a frame log is written and cut only through its Raft log")
 }
 
+/// Load the indexes that lookups find unusable on the blocking pool, as a
+/// page read would: the lookup itself holds the log's lock.
+fn repair_indexes(inner: &Arc<Inner>) {
+    let weak = Arc::downgrade(inner);
+    let repair = Repair(Box::new(move |cold| {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Weak::clone(&weak);
+        let _runtime = runtime.enter();
+        drop(felix_common::blocking::spawn(move || {
+            if let Some(inner) = weak.upgrade()
+                && let Err(err) = inner.load_index(&cold, true)
+                && !cold.forgotten()
+            {
+                tracing::warn!(log = inner.label, %err, "could not repair a sealed segment's index");
+            }
+        }));
+    }));
+    inner.log.write().repair_with(repair);
+}
+
 /// Build a spare segment for the next roll on the blocking pool, unless the
 /// log has one or no runtime is here to run it.
 fn build_spare(inner: &Arc<Inner>) {
@@ -2395,7 +2428,7 @@ fn build_spare(inner: &Arc<Inner>) {
 
 /// The re-form epochs in `dir`'s `raft-epoch`, by index: the frame log
 /// finds their offsets where their bases end.
-fn epochs(dir: &Path) -> Result<Vec<EpochGap>> {
+pub(crate) fn epochs(dir: &Path) -> Result<Vec<EpochGap>> {
     let Some(file) = crate::raft_copy::epoch_file::load(dir)? else {
         return Ok(Vec::new());
     };
@@ -2444,18 +2477,178 @@ fn now_micros() -> u64 {
         .map_or(0, |d| d.as_micros() as u64)
 }
 
+/// A page read, as far as it has come.
+struct Page<T> {
+    read: Vec<T>,
+    bytes: usize,
+    /// The index to go on at.
+    from: Index,
+    /// The offset the read ran to.
+    seen: Offset,
+    steps: ReadStep,
+}
+
+impl<T> Default for Page<T> {
+    fn default() -> Self {
+        Self {
+            read: Vec::new(),
+            bytes: 0,
+            from: Index::ZERO,
+            seen: 0,
+            steps: ReadStep::default(),
+        }
+    }
+}
+
+/// A page read that lets the log's lock go to load an index and then goes
+/// on where it stopped. It starts over if entries were cut or removed
+/// meanwhile, so a page never joins entries from both sides of a cut.
+struct Resumed<T> {
+    page: Page<T>,
+    at: Option<(u64, Index)>,
+}
+
+impl<T> Default for Resumed<T> {
+    fn default() -> Self {
+        Self {
+            page: Page::default(),
+            at: None,
+        }
+    }
+}
+
+impl<T> Resumed<T> {
+    /// The page so far, or the one `start` gives when the log is not where
+    /// it was `at`.
+    fn at(
+        &mut self,
+        at: (u64, Index),
+        start: impl FnOnce() -> Result<Page<T>>,
+    ) -> Result<&mut Page<T>> {
+        if self.at != Some(at) {
+            self.page = start()?;
+            self.at = Some(at);
+        }
+        Ok(&mut self.page)
+    }
+}
+
+/// The next frames of a page, or none at the log's end. A cold index leaves
+/// the page as it was.
+fn next_frames<T>(
+    page: &mut Page<T>,
+    log: &FrameLog,
+    warm: &Warm,
+    max_bytes: usize,
+) -> std::result::Result<Vec<Frame>, ReadError> {
+    let end = log.next_index();
+    let step = page.steps.next(max_bytes.saturating_sub(page.bytes));
+    let until = page.from.forward(step).min(end);
+    let frames = log.read_page(page.from, until, warm)?;
+    if !frames.is_empty() {
+        return Ok(frames);
+    }
+    // A re-form's gap has no indexes: go on at the first entry past it, if
+    // the log has one. Held, not read by offset: a later re-form's purged id
+    // hides an earlier epoch's entries from offset reads, and they are still
+    // the stream's records.
+    match log.next_held_index(until) {
+        Some(next) => log.read_page(next, next.forward(step).min(end), warm),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// [`Inner::read_records`] under the log's lock, up to `cap` records.
+fn read_records_into(
+    page: &mut Page<LogRecord>,
+    log: &FrameLog,
+    warm: &Warm,
+    range: &ReadRange,
+    skip: bool,
+    cap: usize,
+) -> std::result::Result<(), ReadError> {
+    let full = |page: &Page<LogRecord>| page.bytes >= range.max_bytes || page.read.len() >= cap;
+    while page.from < log.next_index() && (page.read.is_empty() || !full(page)) {
+        let frames = next_frames(page, log, warm, range.max_bytes)?;
+        if frames.is_empty() {
+            break;
+        }
+        let (read, spent) = (frames.len(), page.bytes);
+        'frames: for frame in frames {
+            page.from = frame.index.next();
+            // Below the offset-rule marker an entry that holds no record
+            // (a trim, a blank) still takes an offset and moves the read
+            // past it. Past the marker it takes none and is not read: it
+            // shares its base offset with the record after it.
+            let frame_end = offset_after(frame.base_offset, frame.count(), frame.switched)
+                .unwrap_or(Offset::MAX);
+            if frame_end == frame.base_offset {
+                page.seen = page.seen.max(frame_end);
+                continue;
+            }
+            for record in records_from_frame(frame).map_err(StorageError::Io)? {
+                // A batch entry holding the start has records before it.
+                if record.offset < range.start {
+                    continue;
+                }
+                page.seen = page.seen.max(record.offset.saturating_add(1));
+                if skip && record.mark.is_trim() {
+                    continue;
+                }
+                page.bytes += record.payload.len();
+                page.read.push(record);
+                if full(page) {
+                    break 'frames;
+                }
+            }
+            page.seen = page.seen.max(frame_end);
+        }
+        page.steps.saw(read, page.bytes - spent);
+    }
+    Ok(())
+}
+
+/// [`Inner::read_entries`] under the log's lock.
+fn read_entries_into(
+    page: &mut Page<(Index, LogRecord)>,
+    log: &FrameLog,
+    warm: &Warm,
+    max_bytes: usize,
+) -> std::result::Result<(), ReadError> {
+    while page.from < log.next_index() && (page.read.is_empty() || page.bytes < max_bytes) {
+        let frames = next_frames(page, log, warm, max_bytes)?;
+        if frames.is_empty() {
+            break;
+        }
+        let (read, spent) = (frames.len(), page.bytes);
+        for frame in frames {
+            page.from = frame.index.next();
+            let index = frame.index;
+            let record = record_from_frame(frame).map_err(StorageError::Io)?;
+            page.bytes += record.payload.len();
+            page.read.push((index, record));
+            if page.bytes >= max_bytes {
+                return Ok(());
+            }
+        }
+        page.steps.saw(read, page.bytes - spent);
+    }
+    Ok(())
+}
+
 /// The producer table and the head of `log`, read from every record it
 /// holds in one pass.
 fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> {
     let mut trims = Vec::new();
     let mut from = log.oldest_index();
+    let mut warm = Warm::default();
     let producers = FrameProducers::rebuild(
         dir,
         log.keys().cloned(),
         log.oldest_offset(),
         log.next_offset(),
         || {
-            let frames = held_frames(log, from)?;
+            let frames = warm.read(|warm| held_page(log, from, warm))?;
             if let Some(last) = frames.last() {
                 from = last.index.next();
             }
@@ -2488,13 +2681,14 @@ fn first_index_at(log: &FrameLog, offset: Offset) -> Result<Index> {
 /// The producer table of `log`, read from every record it holds.
 fn producers_of(dir: &Path, log: &FrameLog) -> Result<FrameProducers> {
     let mut from = log.oldest_index();
+    let mut warm = Warm::default();
     FrameProducers::rebuild(
         dir,
         log.keys().cloned(),
         log.oldest_offset(),
         log.next_offset(),
         || {
-            let frames = held_frames(log, from)?;
+            let frames = warm.read(|warm| held_page(log, from, warm))?;
             if let Some(last) = frames.last() {
                 from = last.index.next();
             }
@@ -2514,9 +2708,13 @@ fn records_of(frames: Vec<crate::segment::frame::Frame>) -> Result<Vec<LogRecord
 
 /// A few entries from index `from` on, below the purged id too; none past
 /// the end.
-fn held_frames(log: &FrameLog, from: Index) -> Result<Vec<crate::segment::frame::Frame>> {
+fn held_page(
+    log: &FrameLog,
+    from: Index,
+    warm: &Warm,
+) -> std::result::Result<Vec<Frame>, ReadError> {
     const STEP: u64 = 64;
-    log.read_held(from, from.forward(STEP))
+    log.read_page(from, from.forward(STEP), warm)
 }
 
 #[cfg(test)]

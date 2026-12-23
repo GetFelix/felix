@@ -299,7 +299,8 @@ FELIX_TENANT_PUBLISH_QUOTAS=acme:209715200:20000,batch:0:0
   shards. Oversubscribing executors relative to shards can degrade performance.
 - `pub_inflight_bytes` bounds actual queued-or-processing publish *bytes*, independent of
   `pub_queue_depth`'s item count, so a handful of large batches can't blow past the ingress
-  memory budget even with a small queue depth.
+  memory budget even with a small queue depth. A publish counts until it is
+  answered, including while it waits for its shard's group to commit it.
 - `pub_conn_inflight_bytes` is what one identity (tenant and token subject) may have in flight
   on one connection. A plain client authenticates every stream as one identity, so for it this
   is the connection's share of `pub_inflight_bytes`, and one connection publishing large

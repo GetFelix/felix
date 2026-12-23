@@ -422,3 +422,11 @@ fn a_cache_copys_snapshot_end_is_read_from_its_data() {
     // Version 2, as before batches of writes, carries none.
     assert_eq!(snapshot_end_reader(PointKind::Cache)(&[2u8; 24]), None);
 }
+
+/// Copying again never helps an encrypted copy, so the advice does not say to.
+#[test]
+fn an_encrypted_copy_is_not_said_to_need_another() {
+    assert!(advice(2, 0).contains("copy them again"));
+    assert!(!advice(2, 2).contains("again"));
+    assert!(advice(2, 1).contains("copy the others again"));
+}

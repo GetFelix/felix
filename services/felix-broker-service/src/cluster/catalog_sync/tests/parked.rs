@@ -2,7 +2,7 @@
 
 use super::*;
 use felix_keys::{HybridPrivateKey, KeyId};
-use felix_storage::encryption::{KeyringSource, Keyrings, TenantKeys, TenantStatus};
+use felix_storage::encryption::{KeyringSource, Keyrings, TenantKeys, TenantStatus, Wait, WrapKey};
 use std::sync::atomic::AtomicBool;
 
 /// Tenant `a` is unknown until `resolved`, then encrypts; the rest are
@@ -22,19 +22,33 @@ impl TenantKeys for Resolves {
         if tenant != "a" {
             TenantStatus::Plaintext
         } else if self.resolved.load(Ordering::SeqCst) {
-            TenantStatus::Encrypts(StdArc::clone(&self.key))
+            TenantStatus::Encrypts
         } else {
             TenantStatus::Unknown
         }
     }
 
-    fn current(&self, tenant: &str) -> Option<StdArc<HybridPrivateKey>> {
-        (tenant == "a").then(|| StdArc::clone(&self.key))
+    fn wrap_key(&self, tenant: &str, from: Option<KeyId>) -> WrapKey {
+        if tenant != "a" {
+            WrapKey::Never
+        } else if !self.resolved.load(Ordering::SeqCst) {
+            WrapKey::NotYet(Wait::Status)
+        } else if from == Some(self.key.public_key().id()) {
+            WrapKey::Already
+        } else {
+            WrapKey::This(StdArc::clone(&self.key))
+        }
     }
 
     fn by_id(&self, tenant: &str, _: KeyId) -> Option<StdArc<HybridPrivateKey>> {
         (tenant == "a").then(|| StdArc::clone(&self.key))
     }
+
+    fn tenant_of(&self, id: KeyId) -> Option<String> {
+        (id == self.key.public_key().id()).then(|| "a".to_owned())
+    }
+
+    fn rewrap_failed(&self, _: &str) {}
 }
 
 fn durable(tenant: &str) -> Stream {

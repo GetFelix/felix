@@ -249,7 +249,7 @@ plane keeps a counter that every key add and every retire raises, and
 `GET /v1/encryption-keys` answers it as `seq`. The broker reports the `seq`
 of the last answer it applied before the census started, and only an
 answer it applied whole counts. Today a tenant whose new key does not open
-on a broker keeps what it had (`TenantKeyStore::apply_dropped` takes each
+on a broker keeps what it had (`TenantKeyStore::apply_answer` takes each
 tenant whole or not at all), so that broker goes on making keyrings under
 the older version. So the report also lists, in `behind`, each tenant whose
 last answer did not apply, with the `seq` of the last answer that did:
@@ -317,13 +317,40 @@ the keyrings the last whole walk found it could not reach, so a keyring no
 walk can move costs no walk every 10 minutes; `felix_tenant_keys_rewrap_at_rest_skipped`
 shows those.
 
-No rewrap, by a pass over open shards, at rest or as a shard opens, runs
-between taking a new current key and writing the broker's `tenant_keys`
-copy that holds it among its versions. While rewraps wait,
-`felix_tenant_keys_rewraps_held` is 1, and the broker warns after a
-minute. A crash in
-that gap followed by a start with the control plane down would otherwise
-find keyrings wrapped to a key the copy lacks.
+No keyring is made under a new current key, or moved to it, before the
+broker's `tenant_keys` copy holds that key. An answer is taken in this order
+(`cluster/tenant_keys/answers.rs`):
+
+1. The keys are opened and held. A keyring already on one of them opens from
+   here on, and a tenant that gets its first key stops being plaintext. The
+   current key does not change yet.
+2. The copy is written.
+3. The new current keys are used, the answer counts for its tenants, and
+   `keys_seq` moves to the answer's `seq`.
+4. The versions the answer names retired are noted.
+
+A keyring on a key the copy lacks would not open after a crash and a start
+with the control plane down. With a control plane restored from a backup older
+than the key, this broker would have the key from nowhere: its copy of the
+shard would stay unreadable unless another broker's `tenant_keys` still holds
+the key and it is recovered from there.
+
+A broker that cannot write its copy, because its disk is full or read-only,
+stops after step 1. A rotated tenant's new shards still get the older key. A
+tenant whose first key this is gets no new shard, and its existing plaintext
+shards are refused if they open again meanwhile, since an open cannot tell an
+old plaintext shard from one that should be sealed. After a start from the
+copy no tenant gets a new shard. `keys_seq` stays where it was for every tenant, not only
+the ones that changed, because the copy is one file. Its censuses then count as
+`report_predates_rotation` for every version superseded since, so one such
+broker holds up those retires across the cluster until it can write again.
+`felix_tenant_keys_copy_unwritten` is 1 meanwhile, and the broker warns once a
+minute at most with the error. Meanwhile the counts of keyrings on older keys
+can be 0 after a rotation though none has moved, because the new key is not
+current here yet. The copy is written again with the control plane's next
+answer, so a broker that cannot reach the control plane does not recover by
+itself. A broker that starts and gets an answer that changes its copy does not
+start if it cannot write it.
 
 - **A shard directory** is rewrapped under the directory's slot lock in
   `KeyringSource`, the lock every open of that directory takes. If the shard
@@ -503,9 +530,10 @@ rotation does exactly that, and keyrings under the newer version stop
 opening; that is a bug on main today (#3978). A version missing from an
 answer is not proof that it was retired, so the copy and the held keys
 merge per version: a version the broker ever held stays, in memory and in
-the copy, until an answer names it under `retired`. `load` and `refresh`
-both merge this way, so the first write at start never drops a version a
-restored copy holds.
+the copy, until an answer names it under `retired`. Every answer is merged
+this way, so the first write at start never drops a version a
+restored copy holds. If the write of the copy fails, what it should hold
+stays in memory and is written with the next answer.
 
 On seeing a version retired, the broker keeps it until a complete census
 taken by this process, started after it saw the retire, finds nothing
@@ -633,6 +661,7 @@ The broker exports:
 | `felix_tenant_keys_keyrings_on_older_keys` | open keyrings on an older version, as today |
 | `felix_tenant_keys_census_keyrings_on_older_keys` | every keyring the last census counted on an older version |
 | `felix_tenant_keys_census_offloaded_on_older_keys` | shards with offloaded segments on an older version |
+| `felix_tenant_keys_copy_unwritten` | 1 while the broker cannot write its key copy, so uses no new key and holds up retires; the two counts above say nothing then |
 | `felix_tenant_keys_census_age_seconds` | time since the last complete census |
 | `felix_tenant_keys_census_refused_total` | census reports the control plane refused |
 | `felix_tenant_keys_rewrap_at_rest_failed_total` | closed or kept keyrings a pass could not rewrap |

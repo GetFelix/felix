@@ -297,7 +297,13 @@ and shards may still be wrapped to the missing one. The answer wins for
 versions both have and for which is current. A version leaves memory and the
 copy only once an answer names it retired and a census of this process,
 started after that, finds nothing under it (the salvage rule in
-[`tenant-key-retirement-design.md`](tenant-key-retirement-design.md)). A tenant whose keys do not open
+[`tenant-key-retirement-design.md`](tenant-key-retirement-design.md)). If the
+copy cannot be written, the broker writes it again with the next answer, and
+includes every version the failed write would have added, even one that answer
+no longer lists. Until it is written, no new key is used for a keyring, so a
+restart from the copy opens every shard. A tenant whose first key is waiting
+has its new shards refused, never opened in the clear, and so are its existing
+plaintext shards if they open again meanwhile. A tenant whose keys do not open
 keeps what it had and is logged. A shard opens only when its tenant's status is
 known: a tenant with a held key is sealed, one the control plane says has no key
 is plaintext, and one the broker has not heard of is refused as unavailable
@@ -311,7 +317,7 @@ tenants that have keys, so a tenant not known to encrypt reads as unknown and
 its shards are refused until the control plane has answered once: the broker
 fails closed and never opens one in the clear. No new keyring is made either,
 and none is rewrapped, for any tenant until an answer from the control plane
-has applied for it in this process (`TenantKeys::answered`): the copy may come
+has applied for it in this process (`Wait::Answer`): the copy may come
 from a restored backup and name as current a version retired since. So with the
 control plane unreachable at start, shards that already have a keyring open
 and serve, but no new encrypted shard can be made; such an open is refused as
@@ -322,7 +328,8 @@ encrypted shard until it is listed again. The broker asks about such a tenant
 at most every 30 seconds while its opens are refused. The offline
 `felix-broker reencrypt` takes the copy the same way, so it rotates data keys
 but never moves a keyring to another tenant key version. The broker warns once per tenant
-per outage (reason `control plane unreachable` or `tenant not yet resolved`),
+per outage (reason `control plane unreachable`, `the copy of the tenant keys
+cannot be written` or `tenant not yet resolved`),
 and the metrics listener's `GET /encryption/tenant-keys` reports
 `unresolved_tenants`, `control_plane_reachable`, `keyrings_on_older_keys`
 and, once one has been taken, the last keyring `census`,
@@ -347,9 +354,9 @@ snapshot and change page of streams, caches and shard assignments lists, in
 `encrypting_tenants`, the tenants of its items that have a key. The broker
 takes the names before the items: the "no key" answer is dropped, a later one
 from a lagging control-plane member is not taken, and the tenant is unknown,
-so its shards are refused until the key arrives. The control plane reads the
-keys after the items, and both come from one log, so an item made after a key
-is never listed without the name.
+so its shards are refused until the key has arrived and been written to the
+broker's copy. The control plane reads the keys after the items, and both come
+from one log, so an item made after a key is never listed without the name.
 
 On a broker that seals, this means that once
 `POST /v1/tenants/{t}/encryption-keys` has answered, any stream or cache
@@ -383,8 +390,10 @@ a stream created after the key is covered without it.
 Each Raft copy names its tenant, and each open of its log takes the
 keyring in the directory it settles on (`docs/storage-format.md`,
 "`keyring`: a shard's wrapped data keys"). The code is in
-`services/felix-broker-service/src/cluster/tenant_keys.rs` and
-`services/felix-broker-service/src/node/encryption.rs`.
+`services/felix-broker-service/src/node/encryption.rs` and
+`services/felix-broker-service/src/cluster/tenant_keys.rs`. Its module
+`tenant_keys/answers.rs` takes each answer and lists the steps in order, with
+the reason for each.
 
 ## Rotation and re-encryption
 

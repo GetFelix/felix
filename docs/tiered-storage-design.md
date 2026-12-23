@@ -408,8 +408,9 @@ never sees the old objects.
 older build ever writes or applies a tier record. A
 broker that does not know the record kind never receives one.
 
-A 0.7 cluster that used `FELIX_DURABLE_OFFLOAD_DIR` arrives with per-broker
-copies and local `offload.manifest` files. Those are left as they are.
+A 0.7 cluster that used `FELIX_DURABLE_OFFLOAD_DIR` leaves per-broker copies
+and local `offload.manifest` files behind. They are left as they are. A broker refuses to start with the
+variable set until this design's uploads exist.
 Recovery keeps honouring the local manifest for a head gap, nothing reads
 the old copies, and the shard's tier state starts empty. Uploads start at
 the shard's Raft base. Records from before it are Questions, 6.

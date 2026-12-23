@@ -25,7 +25,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use felix_replication::controlplane_link::ControlPlaneLink;
 use felix_replication::engine::CommitError;
-use felix_router::{Resolution, ShardRouter, Unavailable};
+use felix_router::{NodeAt, Resolution, ShardRouter, Unavailable};
 
 use crate::cluster::lease::LeaseState;
 use crate::cluster::lease::metrics as lease_metrics;
@@ -135,9 +135,7 @@ impl std::fmt::Display for Reason {
 
 pub(crate) use super::engine::RaftShard;
 pub(crate) use super::engine::leave_stores_to_engines;
-pub use super::engine::{
-    CommittedReads, RaftIdempotentPublish, RaftPublish, RaftRefusal, StreamEngine,
-};
+pub use super::engine::{CommittedReads, StreamEngine};
 
 /// Resolves ingress requests against cluster ownership.
 ///
@@ -260,7 +258,7 @@ impl IngressRouter {
     /// the hybrid's routes refuse it: region policy does not depend on which
     /// engine runs the shard.
     pub(crate) fn engine_dispatch(&self, key: &ShardKey) -> Option<Dispatch> {
-        let nodes = |broker: &str| self.router.node_addr(broker);
+        let nodes = |broker: &str| self.router.node_at(broker);
         let dispatch = self.engine_shards.get()?.dispatch(key, &nodes)?;
         if let Dispatch::Forward { node_id, .. } = &dispatch
             && let Some(node) = self.router.node(node_id)
@@ -313,11 +311,11 @@ impl IngressRouter {
     }
 
     /// [`EngineShards::backup_members`] of the engine that runs shards here.
-    pub(crate) fn engine_backup_members(&self) -> Vec<BackupMember> {
-        self.engine_shards
-            .get()
-            .map(|engine| engine.backup_members())
-            .unwrap_or_default()
+    pub(crate) async fn engine_backup_members(&self) -> Vec<BackupMember> {
+        match self.engine_shards.get() {
+            Some(engine) => engine.backup_members().await,
+            None => Vec::new(),
+        }
     }
 
     /// Publish new routes.
@@ -699,11 +697,7 @@ pub trait EngineShards: Send + Sync {
     /// it follows (addressed through `nodes`) otherwise. With no member
     /// here, to the broker the shard's placement names as leader. `None`
     /// for a shard this engine does not run.
-    fn dispatch(
-        &self,
-        key: &ShardKey,
-        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
-    ) -> Option<Dispatch> {
+    fn dispatch(&self, key: &ShardKey, nodes: &dyn Fn(&str) -> Option<NodeAt>) -> Option<Dispatch> {
         let _ = (key, nodes);
         None
     }
@@ -751,8 +745,10 @@ pub trait EngineShards: Send + Sync {
 
     /// Every member this engine runs here, for a backup point: its term, and
     /// its committed end while it leads and serves that term.
-    fn backup_members(&self) -> Vec<BackupMember> {
-        Vec::new()
+    fn backup_members<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Vec<BackupMember>> + Send + 'a>> {
+        Box::pin(std::future::ready(Vec::new()))
     }
 
     /// Hands over the feed's wake, for an engine that learns something

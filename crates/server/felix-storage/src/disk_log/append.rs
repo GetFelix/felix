@@ -504,8 +504,8 @@ impl InlineWrites {
 
 /// Where one caller's appends spent their time, summed over its batches:
 /// waiting for the append thread to start each (behind earlier jobs, or
-/// for a blocking-pool thread; next to nothing for one written inline), and
-/// writing. Set inside the job, before
+/// for a blocking-pool thread, a lock or a seal; next to nothing for one
+/// written inline), and writing. Set inside the job, before
 /// its reply, so it is the caller's own and never another job's.
 #[derive(Debug, Default)]
 // Public through the Raft log's store trait, which only `raft` builds.
@@ -516,7 +516,7 @@ pub struct WriteClock {
 }
 
 impl WriteClock {
-    fn add(&self, started_after: std::time::Duration, wrote: std::time::Duration) {
+    pub(crate) fn add(&self, started_after: std::time::Duration, wrote: std::time::Duration) {
         let micros =
             |took: std::time::Duration| u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
         self.started_after_us

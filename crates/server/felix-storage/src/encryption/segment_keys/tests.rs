@@ -6,32 +6,14 @@ use felix_keys::{HybridPrivateKey, KeyId};
 use tempfile::tempdir;
 
 use super::*;
-use crate::encryption::{
-    Keyring, KeyringSource, SegmentKey, SegmentSalt, TenantKeys, TenantStatus,
-};
+use crate::encryption::test_keys::TestKeys;
+use crate::encryption::{Keyring, KeyringSource, SegmentKey, SegmentSalt};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// One tenant key, always current.
-struct OneKey(Arc<HybridPrivateKey>);
-
-impl TenantKeys for OneKey {
-    fn current(&self, _tenant: &str) -> Option<Arc<HybridPrivateKey>> {
-        Some(Arc::clone(&self.0))
-    }
-
-    fn status(&self, _tenant: &str) -> TenantStatus {
-        TenantStatus::Encrypts(Arc::clone(&self.0))
-    }
-
-    fn by_id(&self, _tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
-        (self.0.public_key().id() == id).then(|| Arc::clone(&self.0))
-    }
-}
-
 fn source(now_ms: fn() -> u64, policy: RotationPolicy) -> KeyringSource {
     let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
-    KeyringSource::new("cluster-a", Arc::new(OneKey(key)) as Arc<dyn TenantKeys>)
+    KeyringSource::new("cluster-a", TestKeys::one("acme", key))
         .with_rotation(policy)
         .with_clock(now_ms)
 }
@@ -471,7 +453,7 @@ fn opened_for_rewrap(
 ) -> (SegmentKeys, Arc<HybridPrivateKey>, Arc<HybridPrivateKey>) {
     let old = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
     let new = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
-    let source = KeyringSource::new("cluster-a", Arc::new(OneKey(Arc::clone(&old))) as _);
+    let source = KeyringSource::new("cluster-a", TestKeys::one("acme", Arc::clone(&old)));
     let keys = source.open(dir, "acme").unwrap().expect("sealed");
     (keys, old, new)
 }

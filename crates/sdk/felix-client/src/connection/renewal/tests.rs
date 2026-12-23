@@ -9,7 +9,7 @@ use anyhow::Result;
 use bytes::{Bytes, BytesMut};
 use felix_transport::{QuicClient, QuicServer, TransportConfig};
 use felix_wire::{AckMode, Message};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::TokenFuture;
 use crate::auth::TokenProvider;
@@ -152,7 +152,7 @@ async fn open(
 }
 
 async fn send_publish(tx: &mpsc::Sender<PublishRequest>) -> Result<()> {
-    let (response, answer) = oneshot::channel();
+    let (response, answer) = crate::answer::for_write("the writer stopped");
     let bytes = felix_wire::binary::encode_publish_batch_bytes_with_headers(
         None,
         None,
@@ -177,7 +177,7 @@ async fn send_publish(tx: &mpsc::Sender<PublishRequest>) -> Result<()> {
         response,
     })
     .await?;
-    answer.await??;
+    answer.await?;
     Ok(())
 }
 
@@ -217,17 +217,17 @@ async fn a_cache_stream_writes_with_the_renewed_token() -> Result<()> {
     let tokens = Arc::new(Swappable(Mutex::new("old".to_string())));
     let (_node, opened) = open(&broker, endpoint, &tokens).await?;
     let renewal = opened.renewal(MAX_FRAME).checking_every(Duration::ZERO);
-    let (tx, rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::channel(8);
     let (send, recv) = (opened.send, opened.recv);
-    let counts = Arc::new(vec![std::sync::atomic::AtomicUsize::new(1)]);
+    let counts = [std::sync::atomic::AtomicUsize::new(1)];
     let worker = tokio::spawn(async move {
         let _lease = opened.lease;
-        run_cache_worker_with_limit(0, send, recv, rx, counts, MAX_FRAME, Some(renewal)).await
+        run_cache_worker_with_limit(0, send, recv, &mut rx, &counts, MAX_FRAME, Some(renewal)).await
     });
 
     for (request_id, token) in [(1, "old"), (2, "new")] {
         tokens.set(token);
-        let (response, answer) = oneshot::channel();
+        let (response, answer) = crate::answer::for_write("the writer stopped");
         tx.send(CacheRequest::Put {
             request_id,
             message: Message::CachePut {
@@ -242,7 +242,7 @@ async fn a_cache_stream_writes_with_the_renewed_token() -> Result<()> {
             response,
         })
         .await?;
-        answer.await??;
+        answer.await?;
     }
     let seen = broker.seen_len(2).await;
     let tokens_seen: Vec<&str> = seen.iter().map(|(token, _)| token.as_str()).collect();

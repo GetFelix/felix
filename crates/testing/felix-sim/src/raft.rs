@@ -1097,6 +1097,9 @@ fn timers(rate_ppm: u64) -> RuntimeConfig {
         group_threads: 0,
         cache_threads: 0,
         commit_hold: at(shipped.commit_hold),
+        backup_hold: at(shipped.backup_hold),
+        backup_hold_shard_bytes: shipped.backup_hold_shard_bytes,
+        backup_hold_broker_bytes: shipped.backup_hold_broker_bytes,
     }
 }
 

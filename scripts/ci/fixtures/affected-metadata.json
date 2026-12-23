@@ -553,6 +553,14 @@
     {
      "name": "felix-client",
      "path": "crates/sdk/felix-client"
+    },
+    {
+     "name": "felix-transport",
+     "path": "crates/protocol/felix-transport"
+    },
+    {
+     "name": "felix-wire",
+     "path": "crates/protocol/felix-wire"
     }
    ],
    "id": "felix-capi",

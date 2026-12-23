@@ -17,7 +17,7 @@ public enum FelixStatus
     Panic = 11,
     /// <summary>A failure with no more specific class.</summary>
     Error = 20,
-    /// <summary>The broker was unreachable or the connection was lost.</summary>
+    /// <summary>The broker was unreachable, its name did not resolve, or the connection was lost.</summary>
     Connection = 21,
     /// <summary>The token was rejected or lacks the permission.</summary>
     Auth = 22,
@@ -33,4 +33,14 @@ public enum FelixStatus
     OutcomeUnknown = 27,
     /// <summary>The broker does not support the operation.</summary>
     Unsupported = 28,
+    /// <summary>
+    /// A range fell behind and records were dropped; <see cref="FelixException.ResumeFrom"/> is the first of
+    /// them. The subscription is over.
+    /// </summary>
+    Lagged = 29,
+    /// <summary>
+    /// A subscription to an in-memory stream fell behind and records were dropped for good. The
+    /// subscription is over.
+    /// </summary>
+    Dropped = 30,
 }

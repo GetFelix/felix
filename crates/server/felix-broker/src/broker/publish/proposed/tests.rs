@@ -1576,7 +1576,10 @@ async fn a_publisher_dropped_waiting_on_the_view_still_releases_its_batch() {
             crate::Attribution::default(),
             None::<crate::broker::publish::Expected<&'static str>>,
             None,
-            Some(ops),
+            Some(crate::broker::publish::HeldCommit {
+                ops,
+                in_flight: handle.state.commits.begin(),
+            }),
             Duration::MAX,
             move |_| proposer.propose(1),
         )

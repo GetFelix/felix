@@ -17,17 +17,17 @@
 //! keyring of a tenant whose current key this node does not hold. The census
 //! still counts all of them.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use std::collections::HashMap;
-
-use felix_keys::KeyId;
+use felix_keys::{HybridPrivateKey, KeyId};
 
 use super::super::census::{FRAME_COPY_SUFFIX, SKIPPED_DIRS};
 use super::super::keyring::{KEYRING_FILE, Keyring, KeyringError};
-use super::{KeyringSource, scope};
+use super::{KeyringSource, WrapKey, scope};
 use crate::disk_log::layout::{KEPT_DIR, kept_of};
 
 /// What [`KeyringSource::rewrap_at_rest`] did.
@@ -66,10 +66,15 @@ impl RewrappedAtRest {
 
 /// Where a keyring stands against its tenant's current key.
 enum Standing {
-    /// Already on the current key, or gone.
+    /// Already on the current key.
     Current,
-    /// On an older version of `tenant`'s key, both held here.
-    Older(String),
+    /// On an older version of `tenant`'s key, both held here, and free to
+    /// move to `current`.
+    Older {
+        older: Arc<HybridPrivateKey>,
+        tenant: String,
+        current: Arc<HybridPrivateKey>,
+    },
     /// On a version this node cannot rewrap from or to.
     Stuck,
 }
@@ -80,30 +85,27 @@ impl KeyringSource {
     /// both held. A count of keyrings on such versions is what a pass at
     /// rest can bring down.
     pub fn rewrappable(&self, version: KeyId) -> bool {
-        matches!(self.standing(version), Standing::Older(_))
+        matches!(self.standing(version), Standing::Older { .. })
     }
 
     fn standing(&self, version: KeyId) -> Standing {
         let Some(tenant) = self.tenants.tenant_of(version) else {
             return Standing::Stuck;
         };
-        // No answer yet in this process: the current key may come from a
-        // restored copy and be retired since.
-        if !self.tenants.answered(&tenant) {
-            return Standing::Stuck;
+        match self.tenants.wrap_key(&tenant, Some(version)) {
+            WrapKey::Already => Standing::Current,
+            WrapKey::This(current) => match self.tenants.by_id(&tenant, version) {
+                Some(older) => Standing::Older {
+                    older,
+                    tenant,
+                    current,
+                },
+                None => Standing::Stuck,
+            },
+            // Unknown, plaintext or unanswered: never rewritten, least of
+            // all in the clear.
+            WrapKey::NotYet(_) | WrapKey::Never => Standing::Stuck,
         }
-        // Unknown or plaintext now: never rewritten, least of all in the
-        // clear.
-        let Some(current) = self.tenants.current(&tenant) else {
-            return Standing::Stuck;
-        };
-        if current.public_key().id() == version {
-            return Standing::Current;
-        }
-        if self.tenants.by_id(&tenant, version).is_none() {
-            return Standing::Stuck;
-        }
-        Standing::Older(tenant)
     }
 
     /// Wrap every keyring under `roots` that no log has open, and that is
@@ -131,9 +133,6 @@ impl KeyringSource {
         stop: &dyn Fn() -> bool,
         storing: &mut dyn FnMut(&Path),
     ) -> RewrappedAtRest {
-        if !self.tenants.may_rewrap() {
-            return RewrappedAtRest::default();
-        }
         let mut found = Found::default();
         for root in roots {
             keyring_dirs(root, &mut found);
@@ -146,7 +145,7 @@ impl KeyringSource {
             if let Some(version) = version_in(&dir) {
                 match self.standing(version) {
                     Standing::Current => {}
-                    Standing::Older(_) => done.skip(Some(version)),
+                    Standing::Older { .. } => done.skip(Some(version)),
                     Standing::Stuck => done.skip(None),
                 }
             }
@@ -185,11 +184,11 @@ impl KeyringSource {
             return Ok(Rewrap::Current);
         };
         let version = keyring.tenant_key();
-        let tenant = match self.standing(version) {
+        match self.standing(version) {
             Standing::Current => return Ok(Rewrap::Current),
             Standing::Stuck => return Ok(Rewrap::Skipped { unreachable: None }),
-            Standing::Older(tenant) => tenant,
-        };
+            Standing::Older { .. } => {}
+        }
         let Some(owner) = owner(dir) else {
             tracing::debug!(dir = %dir.display(), "a kept copy whose shard cannot be named is not rewrapped");
             return Ok(Rewrap::Skipped {
@@ -198,26 +197,25 @@ impl KeyringSource {
         };
         let slot = self.slot(&owner);
         let held = slot.lock();
-        // Read again under the lock: an open or a rotation may have moved it.
-        let Some(current) = self.tenants.current(&tenant) else {
-            return Ok(Rewrap::Skipped { unreachable: None });
-        };
         // Open: its handle owns the file, and the pass over open shards
         // rewraps it, so it is left to that.
         if owner == dir && held.upgrade().is_some() {
             return Ok(Rewrap::Open);
         }
+        // Read again under the lock: an open or a rotation may have moved it,
+        // and the current key may have changed while this waited.
         let Some(keyring) = Keyring::load(dir)? else {
             return Ok(Rewrap::Current);
         };
-        let version = keyring.tenant_key();
-        if version == current.public_key().id() {
-            return Ok(Rewrap::Current);
-        }
-        let older = self
-            .tenants
-            .by_id(&tenant, version)
-            .ok_or(KeyringError::MissingTenantKey(version))?;
+        let (older, tenant, current) = match self.standing(keyring.tenant_key()) {
+            Standing::Current => return Ok(Rewrap::Current),
+            Standing::Stuck => return Ok(Rewrap::Skipped { unreachable: None }),
+            Standing::Older {
+                older,
+                tenant,
+                current,
+            } => (older, tenant, current),
+        };
         let scope = scope(&self.cluster, &tenant);
         let open = keyring.open(&scope, &older)?;
         let rewrapped = keyring.rewrap(&open, &scope, current.public_key())?;

@@ -5,48 +5,40 @@ use std::any::Any;
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use felix_client::SubscribeCursorError;
+use crate::error::{Details, clear_last_error, set_last_details, set_last_error};
+use crate::status::{FELIX_STATUS_INVALID_ARGUMENT, FELIX_STATUS_PANIC, FelixStatus, classify};
 
-use crate::error::{CursorDetail, clear_last_error, set_last_cursor, set_last_error};
-use crate::status::{
-    FELIX_STATUS_CURSOR, FELIX_STATUS_INVALID_ARGUMENT, FELIX_STATUS_PANIC, FelixStatus, classify,
-};
-
-/// Why a call failed: the status to return and the message to record, and
-/// for a refused cursor where the reader can resume.
-#[derive(Debug)]
+/// Why a call failed: the status to return, the message to record, and what
+/// the `felix_last_*_error` calls answer.
+#[derive(Debug, Clone)]
 pub(crate) struct Failure {
     pub(crate) status: FelixStatus,
     pub(crate) message: String,
-    pub(crate) cursor: Option<CursorDetail>,
+    pub(crate) details: Details,
 }
 
 impl Failure {
-    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+    /// A failure found here, with nothing behind it but the message.
+    pub(crate) fn new(status: FelixStatus, message: impl Into<String>) -> Self {
         Self {
-            status: FELIX_STATUS_INVALID_ARGUMENT,
+            status,
             message: message.into(),
-            cursor: None,
+            details: Details::default(),
         }
+    }
+
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        Self::new(FELIX_STATUS_INVALID_ARGUMENT, message)
     }
 }
 
 impl From<anyhow::Error> for Failure {
     fn from(err: anyhow::Error) -> Self {
         let status = classify(&err);
-        // Only when the status says so: a coded broker error wins over a
-        // cursor error elsewhere in the chain.
-        let cursor = (status == FELIX_STATUS_CURSOR)
-            .then(|| {
-                err.chain()
-                    .find_map(|e| e.downcast_ref::<SubscribeCursorError>())
-                    .map(CursorDetail::from)
-            })
-            .flatten();
         Self {
             status,
             message: format!("{err:#}"),
-            cursor,
+            details: Details::of(&err, status),
         }
     }
 }
@@ -64,12 +56,12 @@ pub(crate) fn guard(body: impl FnOnce() -> Result<FelixStatus, Failure>) -> Feli
         }
         Ok(Err(failure)) => {
             set_last_error(failure.message);
-            set_last_cursor(failure.cursor);
+            set_last_details(failure.details);
             failure.status
         }
         Err(payload) => {
             set_last_error(format!("felix panicked: {}", panic_text(&*payload)));
-            set_last_cursor(None);
+            set_last_details(Details::default());
             FELIX_STATUS_PANIC
         }
     }

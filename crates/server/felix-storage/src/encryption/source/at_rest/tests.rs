@@ -1,61 +1,18 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use felix_keys::{HybridPrivateKey, KeyId};
+use felix_keys::KeyId;
 use parking_lot::Mutex;
 use tempfile::tempdir;
 
 use super::*;
 use crate::disk_log::crash_point;
 use crate::encryption::census::Census;
+use crate::encryption::test_keys::TestKeys;
 use crate::encryption::{SegmentKeys, TenantKeys};
 
-/// Tenant keys held in memory, every version by tenant.
-#[derive(Default)]
-struct Held {
-    current: Mutex<HashMap<String, Arc<HybridPrivateKey>>>,
-    all: Mutex<HashMap<KeyId, (String, Arc<HybridPrivateKey>)>>,
-}
-
-impl Held {
-    fn rotate(&self, tenant: &str) -> KeyId {
-        let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
-        let id = key.public_key().id();
-        self.all
-            .lock()
-            .insert(id, (tenant.into(), Arc::clone(&key)));
-        self.current.lock().insert(tenant.into(), key);
-        id
-    }
-
-    fn forget(&self, id: KeyId) {
-        self.all.lock().remove(&id);
-    }
-
-    fn stop_encrypting(&self, tenant: &str) {
-        self.current.lock().remove(tenant);
-    }
-}
-
-impl TenantKeys for Held {
-    fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>> {
-        self.current.lock().get(tenant).cloned()
-    }
-
-    fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
-        let all = self.all.lock();
-        let (owner, key) = all.get(&id)?;
-        (owner == tenant).then(|| Arc::clone(key))
-    }
-
-    fn tenant_of(&self, id: KeyId) -> Option<String> {
-        self.all.lock().get(&id).map(|(tenant, _)| tenant.clone())
-    }
-}
-
-fn source(held: &Arc<Held>) -> KeyringSource {
+fn source(held: &Arc<TestKeys>) -> KeyringSource {
     KeyringSource::new("cluster", Arc::clone(held) as Arc<dyn TenantKeys>)
 }
 
@@ -97,7 +54,7 @@ fn pass(source: &KeyringSource, root: &Path) -> RewrappedAtRest {
 #[cfg(unix)]
 #[test]
 fn a_closed_shard_and_a_kept_copy_open_under_the_new_version_alone() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     let old = held.rotate("t");
     held.rotate("u");
     let root = tempdir().unwrap();
@@ -149,7 +106,7 @@ fn a_closed_shard_and_a_kept_copy_open_under_the_new_version_alone() {
             whole: true,
         }
     );
-    held.forget(old);
+    held.forget("t", old);
 
     assert_eq!(open.wrapped_to(), Some(new));
     drop(open);
@@ -160,7 +117,7 @@ fn a_closed_shard_and_a_kept_copy_open_under_the_new_version_alone() {
     assert_eq!(wrapped_to(&kept), new);
     let kept_ring = Keyring::load(&kept).unwrap().unwrap();
     let kept_open = kept_ring
-        .open(&scope("cluster", "t"), &held.by_id("t", new).unwrap())
+        .open(&scope("cluster", "t"), &held.key("t", new))
         .expect("the kept copy opens under the new version");
     assert_eq!(kept_open.id(), reopened.current().id());
     for dir in &left {
@@ -182,7 +139,7 @@ fn a_closed_shard_and_a_kept_copy_open_under_the_new_version_alone() {
 /// rewrap, then opens on the new version.
 #[test]
 fn an_open_during_a_rewrap_waits_then_opens() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
@@ -223,7 +180,7 @@ fn an_open_during_a_rewrap_waits_then_opens() {
 /// and the next pass rewraps it.
 #[test]
 fn a_failed_store_leaves_a_keyring_that_still_opens() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
@@ -240,12 +197,12 @@ fn a_failed_store_leaves_a_keyring_that_still_opens() {
     // Read directly: an open would rewrap it itself.
     let left = Keyring::load(&shard).unwrap().expect("a keyring");
     assert_eq!(left.tenant_key(), old);
-    left.open(&scope("cluster", "t"), &held.by_id("t", old).unwrap())
+    left.open(&scope("cluster", "t"), &held.key("t", old))
         .expect("the keyring still opens");
 
     let done = pass(&source, root);
     assert_eq!((done.rewrapped, done.failed), (1, 0));
-    held.forget(old);
+    held.forget("t", old);
     let keys = source.open(&shard, "t").expect("open").expect("keys");
     assert_eq!(keys.wrapped_to(), Some(new));
 }
@@ -254,7 +211,7 @@ fn a_failed_store_leaves_a_keyring_that_still_opens() {
 /// complete and counts each keyring once, on the version it ends on.
 #[test]
 fn a_census_during_a_pass_stays_exact() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
@@ -283,7 +240,7 @@ fn a_census_during_a_pass_stays_exact() {
 /// A pass stops between keyrings once asked to.
 #[test]
 fn a_pass_stops_when_asked() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();
@@ -302,7 +259,7 @@ fn a_pass_stops_when_asked() {
 fn a_pass_waits_for_a_same_node_copy_of_its_source() {
     use crate::raft_log::frame_copy::{ClosedFrameLog, copy_frame_log};
 
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     let old = held.rotate("t");
     let root = tempdir().unwrap();
     let root = root.path();

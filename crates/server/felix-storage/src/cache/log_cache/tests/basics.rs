@@ -366,23 +366,6 @@ async fn a_forgotten_index_reads_the_log_as_it_now_is() {
     );
 }
 
-/// Tenant keys holding one key for [`T`] only.
-struct OnlyT(std::sync::Arc<felix_keys::HybridPrivateKey>);
-
-impl crate::encryption::TenantKeys for OnlyT {
-    fn current(&self, tenant: &str) -> Option<std::sync::Arc<felix_keys::HybridPrivateKey>> {
-        (tenant == T).then(|| std::sync::Arc::clone(&self.0))
-    }
-
-    fn by_id(
-        &self,
-        tenant: &str,
-        id: felix_keys::KeyId,
-    ) -> Option<std::sync::Arc<felix_keys::HybridPrivateKey>> {
-        (tenant == T && id == self.0.public_key().id()).then(|| std::sync::Arc::clone(&self.0))
-    }
-}
-
 #[tokio::test]
 async fn a_cache_of_an_encrypting_tenant_is_sealed_and_survives_a_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -391,7 +374,7 @@ async fn a_cache_of_an_encrypting_tenant_is_sealed_and_survives_a_restart() {
         keyrings: Some(crate::encryption::Keyrings::new(
             crate::encryption::KeyringSource::new(
                 "cluster",
-                std::sync::Arc::new(OnlyT(std::sync::Arc::clone(&key))),
+                crate::encryption::test_keys::TestKeys::one(T, std::sync::Arc::clone(&key)),
             ),
         )),
         ..config()

@@ -16,6 +16,7 @@ use felix_storage::inspect::{
     inspect_shard,
 };
 use felix_storage::log::{LogConfig, ShardKey};
+use felix_storage::segment::frame::SEALED_FORMAT_VERSION;
 use serde_json::{Value, json};
 
 /// Startup would repair a shard: cut a torn tail, or remove what an
@@ -58,11 +59,17 @@ A shard you name, shards with findings, and with --segments every shard, get
 their segments listed. --json prints one line per shard.
 
 Exits 0 when every shard opens as it is, 6 when startup would repair one, 7
-when it would refuse one or a record fails its checksum, 2 for bad arguments
-and 5 when the directory or shard is not there.
+when it would refuse one or a record fails its checksum, 1 when a shard's
+directory could not be read or its files are sealed, 2 for bad arguments and 5
+when the directory or shard is not there.
 
-`records` decodes the records around one offset of one shard, so you can look
-at what a position `segments` named actually holds. It seeks with the sparse
+This tool takes no key. For a sealed file it checks the checksums over the
+stored bytes, where the file has them, and says the contents were not checked.
+
+`records` does not read the log of a Raft shard, which is every durable shard
+this version writes, and exits 1 for one. For a log an older release wrote, it
+decodes the records around one offset of one shard, so you can look at what a
+position `segments` named actually holds. It seeks with the sparse
 index and decodes up to --around records (default 10, at most 1000, or 100
 with --payload) on each side of --offset. --damage reads the shard from its
 start instead and centres the window on the first record that fails. Each row
@@ -210,9 +217,11 @@ fn inspect(args: &Args) -> Result<(Vec<Value>, bool), (u8, String)> {
     let shards = select(args)?;
     let mut reports = Vec::with_capacity(shards.len());
     for shard in &shards {
-        let report = inspect_shard(&shard.path, &config)
-            .map_err(|err| (1, format!("read {}: {err}", shard.path.display())))?;
-        reports.push(shard_json(shard, &report));
+        // One directory that cannot be read does not hide the others.
+        reports.push(match inspect_shard(&shard.path, &config) {
+            Ok(report) => shard_json(shard, &report),
+            Err(err) => unreadable_json(shard, &err.to_string()),
+        });
     }
     Ok((reports, args.shard.is_some()))
 }
@@ -305,6 +314,8 @@ fn parse_shard(given: &str) -> Result<ShardKey, String> {
 /// One shard, as `--json` prints it.
 fn shard_json(shard: &ShardDir, report: &ShardReport) -> Value {
     let startup = match &report.startup {
+        // The tool holds no key, so it cannot say this copy is clean.
+        Startup::Clean if !report.unchecked.is_empty() => json!({ "verdict": "sealed" }),
         Startup::Clean => json!({ "verdict": "clean" }),
         Startup::Repair => json!({ "verdict": "repair" }),
         Startup::Refuse(detail) => json!({
@@ -325,6 +336,20 @@ fn shard_json(shard: &ShardDir, report: &ShardReport) -> Value {
             "synced_bytes": synced_bytes,
         })),
         "segments": report.segments.iter().map(segment_json).collect::<Vec<_>>(),
+        "unchecked": report.unchecked,
+    })
+}
+
+/// A shard whose directory could not be read, so nothing is known of it.
+fn unreadable_json(shard: &ShardDir, error: &str) -> Value {
+    json!({
+        "store": shard.store.name(),
+        "dir": shard.name,
+        "path": shard.path.display().to_string(),
+        "startup": { "verdict": "unreadable", "detail": error },
+        "actions": [],
+        "segments": [],
+        "unchecked": [],
     })
 }
 
@@ -359,6 +384,7 @@ fn action_json(action: &Action) -> Value {
             "cause": cause.to_string(),
         }),
         Action::CreateFirstSegment => json!({ "action": "create_first_segment" }),
+        Action::ReplaceCopy => json!({ "action": "replace_copy" }),
     }
 }
 
@@ -487,6 +513,7 @@ fn summary(report: &Value) -> String {
             startup["position"],
             text(&startup["detail"])
         ),
+        "unreadable" => format!("not checked: {}", text(&startup["detail"])),
         "repair" => {
             let repairs: Vec<String> = report["actions"]
                 .as_array()
@@ -497,13 +524,21 @@ fn summary(report: &Value) -> String {
                 .collect();
             format!("repair: {}", repairs.join("; "))
         }
+        "sealed" => "stored bytes ok".to_string(),
         _ => "clean".to_string(),
     };
     if unexplained_damage(report) {
         format!("{verdict} (records fail their checksum, see below)")
+    } else if sealed_files(report) > 0 {
+        format!("{verdict} (sealed: contents not checked without the key)")
     } else {
         verdict
     }
+}
+
+/// How many sealed files had only their stored bytes checked.
+fn sealed_files(report: &Value) -> usize {
+    report["unchecked"].as_array().map_or(0, Vec::len)
 }
 
 /// One planned write in words.
@@ -535,6 +570,9 @@ fn describe(action: &Value) -> String {
             text(&action["cause"])
         ),
         "create_first_segment" => "start an empty log".to_string(),
+        "replace_copy" => "move the copy aside, which a storage error poisoned, and open empty \
+                           under a new copy id"
+            .to_string(),
         other => other.to_string(),
     }
 }
@@ -563,6 +601,9 @@ fn details(report: &Value) -> String {
                     damage["position"],
                     text(&damage["cause"])
                 ),
+                _ if segment["version"] == SEALED_FORMAT_VERSION => {
+                    "stored bytes ok, sealed".to_string()
+                }
                 _ => "ok".to_string(),
             };
             vec![
@@ -576,7 +617,12 @@ fn details(report: &Value) -> String {
             ]
         })
         .collect();
-    if rows.is_empty() {
+    if report["startup"]["verdict"] == "unreadable" {
+        out.push(format!(
+            "  not checked: {}",
+            text(&report["startup"]["detail"])
+        ));
+    } else if rows.is_empty() {
         out.push("  no segments".to_string());
     } else {
         let table = table(
@@ -592,6 +638,18 @@ fn details(report: &Value) -> String {
             rows,
         );
         out.extend(table.lines().map(|line| format!("  {line}")));
+    }
+    if sealed_files(report) > 0 {
+        let names: Vec<String> = report["unchecked"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(text)
+            .collect();
+        out.push(format!(
+            "  sealed, and not opened without the key: {}",
+            names.join(", ")
+        ));
     }
     let startup = &report["startup"];
     if startup["verdict"] == "refuse" {
@@ -624,14 +682,16 @@ fn details(report: &Value) -> String {
     out.join("\n")
 }
 
-/// The exit status and why: 7 for anything damaged, else 6 for anything
-/// repaired, else 0.
+/// The exit status and why: 7 for anything damaged, else 1 for anything
+/// that could not be read or opened, else 6 for anything repaired, else 0.
 fn verdict(reports: &[Value]) -> (u8, Option<String>) {
     let count = |pick: &dyn Fn(&Value) -> bool| reports.iter().filter(|r| pick(r)).count();
     let refused = count(&|r| r["startup"]["verdict"] == "refuse");
     let rotted = count(&unexplained_damage);
     let repaired = count(&|r| r["startup"]["verdict"] == "repair");
-    if refused + rotted > 0 {
+    let unreadable = count(&|r| r["startup"]["verdict"] == "unreadable");
+    let sealed = count(&|r| sealed_files(r) > 0);
+    if refused + rotted + unreadable + sealed > 0 {
         let mut parts = Vec::new();
         if refused > 0 {
             parts.push(format!("startup would refuse {}", shards(refused)));
@@ -642,7 +702,21 @@ fn verdict(reports: &[Value]) -> (u8, Option<String>) {
                 shards(rotted)
             ));
         }
-        return (EXIT_DAMAGED, Some(parts.join("; ")));
+        if unreadable > 0 {
+            parts.push(format!("{} could not be checked", shards(unreadable)));
+        }
+        if sealed > 0 {
+            parts.push(format!(
+                "{} hold sealed files whose contents were not checked without the key",
+                shards(sealed)
+            ));
+        }
+        let code = if refused + rotted > 0 {
+            EXIT_DAMAGED
+        } else {
+            1
+        };
+        return (code, Some(parts.join("; ")));
     }
     if repaired > 0 {
         return (

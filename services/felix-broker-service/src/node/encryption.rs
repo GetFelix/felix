@@ -77,7 +77,7 @@ pub(super) async fn keyrings(
         })
     };
     status.attach(&store);
-    tenant_keys::load(&store, &source()?).await?;
+    let answers = tenant_keys::load(&store, &source()?).await?;
     tracing::info!(
         root_key = %custody.describe,
         "tenant encryption keys loaded; shards of a tenant with a key open encrypted"
@@ -89,6 +89,7 @@ pub(super) async fn keyrings(
     store.rewrap(Arc::clone(&keyrings.0));
     tokio::spawn(tenant_keys::follow(
         Arc::clone(&store),
+        answers,
         source()?,
         Duration::from_millis(config.controlplane_sync_interval_ms),
         shutdown.clone(),

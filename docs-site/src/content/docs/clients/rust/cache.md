@@ -257,7 +257,8 @@ let views = client
 
 Counters are scoped and routed like cache keys and stored beside the cache. They are durable and
 replicated with the shard. Delivery is at-least-once: a retry after a lost ack counts
-twice. Needs a broker advertising `FEATURE_COUNTERS` (durable brokers only).
+twice. `felix_client::outcome_unknown(&err)` is true for an add whose answer was lost, so read the
+counter before adding again. Needs a broker advertising `FEATURE_COUNTERS` (durable brokers only).
 
 ### Concurrent Cache Operations
 
