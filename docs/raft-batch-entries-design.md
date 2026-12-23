@@ -381,7 +381,10 @@ offset: a copy's report carries the offset after its last entry
 (`next_offset`) and after each probed entry (`ends`), read from the frames
 or, for the purged id, from `raft-purged`. A broker that predates them
 leaves them out, and the plan reads the index after the entry instead,
-an upper bound while an entry holds at most one record. A
+an upper bound while an entry holds at most one record. An upper bound
+is enough for a first offset and not for a restore, which holds the base
+to its backup point by the offset after its last entry: a restore plan
+whose source copy does not report that offset is blocked. A
 group of one re-formed by its broker, and a standalone broker, cannot tell
 from `raft_reform_offsets`, a baseline feature, whether the control plane
 finalized it. A clustered one plans in offsets once its fleet finalized

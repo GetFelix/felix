@@ -1089,7 +1089,14 @@ mechanism:
   the point. A shard the point does not name, names at another incarnation,
   or whose base does not end at the point's offset is blocked with the
   reason: below the point the base would drop acknowledged records, above
-  it keep ones the point left out.
+  it keep ones the point left out. The base is chosen by index and the
+  point is an offset, and the two part at the first entry that holds no
+  record or several. So the plan compares the offset after the base's last
+  entry, which the source copy reports with the survey (`next_offset` for
+  its last entry, `ends` for a probed one), with the point. Any entry that
+  ends at the point can end the base, since the entries between them hold
+  no record. A report that leaves that offset out blocks the shard
+  (`NoEndOffset`), because the index plus one is only an upper bound.
 - The new epoch's first index is
 
   ```text
