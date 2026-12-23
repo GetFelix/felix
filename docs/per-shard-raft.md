@@ -5385,8 +5385,8 @@ condition is `FelixRaftCond.tla`'s, decided at the entry's final index.
 > `a_trim_holds_after_a_restart`,
 > `a_trim_is_refused_until_raft_head_trim_is_finalized` and
 > `a_follower_holding_the_trim_is_not_read_below_it_after_the_answer`;
-> `services/felix-broker-service/src/serving/commit_ops/tests.rs`,
-> `a_raft_trim_that_does_not_commit_in_time_is_the_hybrids_trim_timeout`;
+> `services/felix-broker-service/src/shards/write/tests.rs`,
+> `a_trim_that_does_not_commit_in_time_is_a_trim_timeout`;
 > `services/felix-broker-service/src/serving/quic/streams/tests/raft_publish_if.rs`,
 > `a_trim_before_to_a_raft_shard_is_answered_as_on_the_hybrid`;
 > `crates/server/felix-replication/src/raft/tests/deliver.rs`,
