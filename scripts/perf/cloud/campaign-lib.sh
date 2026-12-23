@@ -247,7 +247,7 @@ run_child() {
 # whole_cost <tenths> <VM dollars an hour> <idle dollars an hour> <broker builds>: the dry run's
 # last line. Provisioning is an estimate: 30 min, and 20 for each broker build on generator 0.
 whole_cost() {
-  local prov=$(( 30 + 20 * $4 )) used
+  local prov="${PROVISION_MIN:-$(( 30 + 20 * $4 ))}" used
   used="$(spent 2>/dev/null)" && used="\$${used} is in the ledger" || used="there is no ledger yet"
   awk -v x="$1" -v p="${prov}" -v r="$2" -v i="$3" -v m="${MAX_SPEND}" -v u="${used}" 'BEGIN {
     h = x / 600 + p / 60

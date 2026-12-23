@@ -35,6 +35,12 @@
 #   SETTLE_SECS=8            pause after brokers report ready
 #   ALLOW_RESTART=1          keep a cell in which a broker restarts (failover)
 #   EXPECT_BUILD=<sha>       a cell is invalid unless the brokers and control plane run it
+#   CELL_CLIENT_MODE=<mode>  ingest cells: plain (each publisher its own pooled client) or cluster
+#                            (one client per generator). Unset: cluster when the loadgen has it.
+#   LISTENER_REPORT_ONLY="<arm> ..." | all  these arms' cells stand when one listener takes most of
+#                            the load; the summary says so
+#   STALL_WATCH=1            also record blocked threads and disks (remote/stall-watch.py), in
+#                            <broker>.stall.jsonl.gz; a cell without it is invalid
 #   START_DELAY_SECS=45      ingest cells: every generator starts publishing this
 #                            long after the cell launches, at the same instant
 
@@ -305,6 +311,10 @@ cell_problems() {
     grep -q '^LOADGEN_JSON' "${dir}/${g}.run.txt" 2>/dev/null || echo "${g}: no result"
     [ -z "${EXPECT_BUILD:-}" ] || grep -h 'but the broker says' "${dir}/${g}.run.txt" 2>/dev/null
   done
+  if grep -qsx stall_watch=1 "${dir}/meta.env"; then
+    for vm in "${BROKER_VMS[@]}"; do [ -s "${dir}/${vm}.stall.jsonl.gz" ] || echo "${vm}: no stall record"; done
+  fi
+  python3 -I "${here}/summarize.py" --problems "${dir}" || echo "summarize.py could not check the client and the listeners"
 }
 # loadgen_sum <dir> <field>: summed over the generators; a missing field counts as 0.
 loadgen_sum() {
@@ -345,7 +355,20 @@ cell() {
     ngen="${#LOADGEN_VMS[@]}"
   fi
   local gens=("${LOADGEN_VMS[@]:0:${ngen}}")
-  local start_at=""
+  local start_at="" client_mode="" stall_start="" stall_stop=""
+  if [ "${STALL_WATCH:-0}" = 1 ]; then
+    # shellcheck disable=SC2016 # expanded on the VM
+    stall_start="cat > /usr/local/sbin/felix-stall-watch <<'STALL_WATCH_EOF'
+$(cat "${here}/remote/stall-watch.py")
+STALL_WATCH_EOF
+"'url="http://$(sed -n "s/^FELIX_BROKER_METRICS_BIND=//p" /etc/felix/broker.env | tail -1)/metrics"'"
+python3 /usr/local/sbin/felix-stall-watch start '${name}' \"\$url\""
+    stall_stop="python3 /usr/local/sbin/felix-stall-watch stop '${name}'"
+  fi
+  case " $* " in
+    *" --scenario ingest "*) client_mode="${CELL_CLIENT_MODE:-}" ;;
+    *" --scenario pubsub "*) client_mode=plain ;;
+  esac
   fresh_cell_dir "${dir}"
   # shellcheck disable=SC2086 # both are lists of words
   for kv in ${CELL_LOADGEN_ENV:-} ${EXTRA_LOADGEN_ENV}; do lg_env="${lg_env}export ${kv}
@@ -355,6 +378,9 @@ cell() {
     echo "session=${SESSION}"
     echo "ref=${CURRENT_REF}"
     [ -z "${CELL_ARM:-}" ] || echo "arm=${CELL_ARM}"
+    [ -z "${client_mode}" ] || echo "client_mode=${client_mode}"
+    case " ${LISTENER_REPORT_ONLY:-} " in *" all "*|*" ${CELL_ARM:-none} "*) echo "listener_check=report" ;; esac
+    [ "${STALL_WATCH:-0}" != 1 ] || echo "stall_watch=1"
     # A build named here never counts an append; summarize.py reads accepted bytes for it.
     for kv in ${NO_APPEND_COUNTER_REFS:-}; do case "${CURRENT_REF}" in "${kv}"*) echo "append_counter=none"; break ;; esac; done
     echo "loadgen_ref=$(cat "${here}/sessions/${SESSION}.loadgen-ref" 2>/dev/null || echo "${LOADGEN_SPEC:-}")"
@@ -368,7 +394,8 @@ cell() {
 
   ( par_on "${dir}" before "felix-agent snapshot" "$(cp_vm)" ) & p=$!
   par_on "${dir}" before "felix-agent snapshot --env
-felix-agent sampler-start '${name}'" "${BROKER_VMS[@]}" || rc=1
+felix-agent sampler-start '${name}'
+${stall_start}" "${BROKER_VMS[@]}" || rc=1
   wait "${p}" || rc=1
   par_on "${dir}" armed "felix-agent sampler-start '${name}'" "${gens[@]}" || true
   # Launching generators through run-command staggers them by seconds, so an
@@ -391,9 +418,15 @@ ${lg_env}ulimit -n 1048576 || true
 mkdir -p /var/tmp/felix-cells
 o=/var/tmp/felix-cells/${name}.out; e=/var/tmp/felix-cells/${name}.err
 s=\$(date +%s.%N)
-# Ingest goes straight to each shard's leader when this build can; older builds run plain.
+# plain has to be asked for on a build whose default is the cluster client.
 cl=
-if [ -n '${start_at}' ]; then h=\$(felix-loadgen --help 2>&1 || true); case \"\$h\" in *--cluster*) cl=--cluster;; esac; fi
+if [ -n '${start_at}' ]; then
+  h=\$(felix-loadgen --help 2>&1 || true)
+  case '${client_mode}' in
+    plain) case \"\$h\" in *--no-cluster*) cl=--no-cluster;; esac ;;
+    *) case \"\$h\" in *--cluster*) cl=--cluster;; esac ;;
+  esac
+fi
 felix-loadgen --brokers '${BROKER_ADDRS}' --tenant perf --token-file '${TOKEN_FILE}' --environment '${CLOUD:-azure}-${SESSION}-${name}' $* \${cl} ${start_at:+--start-at ${start_at}} > \$o 2> \$e || { echo '!! case failed'; tail -15 \$e; exit 1; }
 t=\$(date +%s.%N)
 echo gen.launch=\$s
@@ -420,10 +453,12 @@ echo __RUNOK__" > "${dir}/${lg}.run.txt" 2>&1 ) &
 
   ( par_on "${dir}" after "felix-agent snapshot" "$(cp_vm)" ) & p=$!
   par_on "${dir}" after "felix-agent sampler-stop '${name}'
-felix-agent snapshot" "${BROKER_VMS[@]}" || rc=1
+felix-agent snapshot
+${stall_stop}" "${BROKER_VMS[@]}" || rc=1
   wait "${p}" || rc=1
   par_on "${dir}" after "felix-agent sampler-stop '${name}'" "${gens[@]}" || true
   fetch_series "${dir}" "${name}"
+  [ "${STALL_WATCH:-0}" != 1 ] || fetch_stalls "${dir}" "${name}"
   if want_profile "${name}"; then
     par_on "${dir}" profile "felix-agent profile-report '${name}'
 felix-agent profile-collapse '${name}'" "${BROKER_VMS[@]}" || true
@@ -485,6 +520,19 @@ fetch_series() {
     pids+=("$!")
   done
   for p in ${pids[@]+"${pids[@]}"}; do wait "${p}" || true; done
+}
+
+# fetch_stalls <dir> <tag>: each broker's stall record, left compressed.
+fetch_stalls() {
+  local dir="$1" tag="$2" vm out
+  for vm in "${BROKER_VMS[@]}"; do
+    out="${dir}/${vm}.stall.jsonl.gz"
+    if ! fetch_file "${vm}" "/var/tmp/felix-stall/${tag}.jsonl.gz.b64" "${out}.b64" \
+        || ! { base64 -d < "${out}.b64" 2>/dev/null || base64 -D < "${out}.b64"; } > "${out}" || ! gzip -t "${out}"; then
+      echo "!! no stall record from ${vm}" >&2; rm -f "${out}"
+    fi
+    rm -f "${out}.b64"
+  done
 }
 
 # One line per cell on the console: the steady-state rates from the broker

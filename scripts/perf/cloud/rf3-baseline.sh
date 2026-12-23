@@ -36,6 +36,8 @@ arm_of() { case "$1" in "${BASE_ARM}"-*) echo "${BASE_ARM}" ;; *) echo "${NEW_AR
 arm_build() { if [ "$1" = "${BASE_ARM}" ]; then echo "${BASELINE_SHA}"; else echo "${BUILD_SHA}"; fi; }
 arm_loadgen() { if [ "$1" = "${BASE_ARM}" ]; then echo "${BASELINE_LOADGEN_SHA}"; else echo "${LOADGEN_SHA}"; fi; }
 arm_features() { if [ "$1" = "${BASE_ARM}" ]; then echo "${BASELINE_FEATURES}"; else echo "${NEW_FEATURES}"; fi; }
+# arm_client_mode <arm>: the layout of its ingest clients, see CELL_CLIENT_MODE in cells.sh.
+arm_client_mode() { echo cluster; }
 # twin_of <base cell>: the BUILD_SHA cell it is paired with.
 twin_of() { echo "${NEW_ARM}-${1#"${BASE_ARM}"-}"; }
 
@@ -210,7 +212,8 @@ seed_arm() {
     plog "arm ${arm} (${build:0:8}): wipe and seed, attempt ${try}"
     if seed_arm_once "${arm}" "${build}"; then
       CURRENT_ARM="${arm}"
-      export CELL_ARM="${arm}" EXPECT_BUILD="${build}"   # for the cells, the NATS scripts' too
+      CELL_CLIENT_MODE="$(arm_client_mode "${arm}")"
+      export CELL_ARM="${arm}" EXPECT_BUILD="${build}" CELL_CLIENT_MODE   # for the cells, the NATS scripts' too
       plog "arm ${arm}: formed; $(cat "${ARM_DIR}/features-${arm}.txt")"
       return 0
     fi
@@ -332,10 +335,15 @@ shards = {int(s) for r in rows for s, n in (r.get("per_shard_acked") or {}).item
 print(len(rows), total("failed_sends"), total("acked_sends"), total("forwarded_sends"), len(shards), max(shards, default=-1))'
 }
 
+# smoke_died <cell>: stop, saying why its last try did not count.
+smoke_died() {
+  die "smoke cell $1 failed twice ($(tr '\n' ';' < "${OUT}/cells/$1/invalid.txt" 2>/dev/null || echo "see ${OUT}/cells/$1")); not starting the measured cells"
+}
+
 # smoke_check: PASS or FAIL per line, in smoke-check.txt and the progress log. Every measured cell
 # waits for it, on every start.
 smoke_check() {
-  local out="${ARM_DIR}/smoke-check.txt" arm dir vm n files why hashes=() gens failed acked fwd shards top line at
+  local out="${ARM_DIR}/smoke-check.txt" arm dir vm n files why hashes=() gens failed acked fwd shards top line at spread
   : > "${out}"
   verdict() {   # verdict <what> <detail> <test>...
     local what="$1" detail="$2"; shift 2
@@ -374,6 +382,12 @@ smoke_check() {
       awk -v f="${fwd}" -v a="${acked}" 'BEGIN { exit !(f != "x" && a != "x" && a + 0 > 0 && f <= a / 100) }'
     # The smoke cell passes no --shards, so the loadgen spread its keys over what the broker told it.
     verdict "${arm} shards" "acks from ${shards}, the highest ${top}; want ${SHARDS}" [ "${shards} ${top}" = "${SHARDS} $((SHARDS - 1))" ]
+    # Every broker that bound several listeners has to show how they were used.
+    n="$(cat "${dir}"/felixperf-broker-*.before.txt | grep -c '^listen\.ports=.*,500')"
+    spread="$(python3 -I "${here}/summarize.py" --listeners "${dir}")"
+    why="$(python3 -I "${here}/summarize.py" --problems "${dir}" 2>&1 | tr '\n' ';')"
+    verdict "${arm} listeners" "${why:-$(printf '%s' "${spread:-no packet counts}" | tr '\n' ';')} (${n} of ${NBROKERS} brokers bound several)" \
+      [ "${why}$(printf '%s' "${spread}" | grep -c .)" = "${n}" ]
     n=0
     for vm in "${BROKER_VMS[@]}"; do
       [ "$(snapval "${dir}/${vm}.after.txt" m.sync_total)" -le "$(snapval "${dir}/${vm}.before.txt" m.sync_total)" ] || n=$((n + 1))
@@ -388,6 +402,10 @@ smoke_check() {
 # after_smoke: called before each measured piece of work; the first call checks.
 SMOKE_OK=0
 after_smoke() {
+  if [ "${PAUSE_ONLY:-0}" = 1 ] && [ "${SMOKE_OK}" = 0 ]; then
+    pause_smoke_check || die "the smoke check failed (see ${ARM_DIR}/smoke-check.txt); not starting the other cells"
+    SMOKE_OK=1
+  fi
   if [ -n "${BASELINE_SHA}" ] && [ "${SMOKE_OK}" = 0 ]; then
     smoke_check || die "the smoke check failed (see ${ARM_DIR}/smoke-check.txt); not starting the measured cells"
     SMOKE_OK=1

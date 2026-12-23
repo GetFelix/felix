@@ -38,6 +38,9 @@
 # rf3-baseline.sh does the switching and the checks; see README "Paired baseline". Unset, none of
 # this applies.
 #
+# A v0.6.2 generator uses the first of a broker's two listeners only, so its cells fail the
+# listener check; LISTENER_REPORT_ONLY=v062 measures them anyway and marks them (README, "Clients").
+#
 # PAGE_ONLY=1 keeps what the website shows, the batch-64 shapes, and durable latency at 256 B.
 #
 # Forwarding (publish through an entry broker) is not measured: the cluster client is
@@ -426,6 +429,9 @@ if [ "${dry}" = 1 ]; then
     echo "baseline arm ${BASE_ARM}: ${BASELINE_REF} ${BASELINE_SHA} (brokers and control plane); loadgen ${BASELINE_LOADGEN_SHA}; ${NEW_ARM} is BUILD_SHA"
     echo "arm order: smoke ${NEW_ARM} ${BASE_ARM}, then by block of every m and lat cell: ${BASE_ARM} ${NEW_ARM}, ${NEW_ARM} ${BASE_ARM}, ..."
     echo "baseline fleet features: ${BASELINE_FEATURES}"
+    echo "clients: cluster (one per generator) in both arms; listeners reported but not judged for: ${LISTENER_REPORT_ONLY:-none}"
+    case " ${LISTENER_REPORT_ONLY:-} " in *" all "*|*" ${BASE_ARM} "*) ;; *)
+      echo "note: a v0.6.2 cluster client uses one of a broker's two listeners, so the smoke check will stop this run unless LISTENER_REPORT_ONLY=${BASE_ARM}" ;; esac
   fi
   echo "topology: ${NBROKERS} x Standard_L4as_v4 (local NVMe RAID0, zones 1/2/3), ${NGEN} x Standard_D4as_v5, 1 x Standard_D2as_v5; RF=3, ${SHARDS} shards"
   echo "broker env: ${BASE_B} (+ lib.sh base: STORAGE_IO_URING=1 IO_RUNTIME_THREADS=0 UDP buffers 24 MiB, MTU_UPPER_BOUND=3872)"
@@ -815,6 +821,7 @@ collect_facts() {
       echo "${BASE_ARM}: baseline ${BASELINE_REF} ${BASELINE_SHA}; ${NEW_ARM}: ${BUILD_SHA}"
       echo "baseline loadgen ${BASELINE_LOADGEN_SHA}; each arm runs its own brokers, control plane and loadgen on wiped data"
       echo "baseline features finalized: ${BASELINE_FEATURES}"
+      echo "listeners reported but not judged for: ${LISTENER_REPORT_ONLY:-none}"
       echo "latency cells: shard 0 led by ${BROKER_VMS[${LAT_LEADER}]} in both arms"
       echo "durable Quorum ack, on_commit: ${BASELINE_REF} answers after the leader and one follower fsynced; BUILD_SHA after any two of three did (Raft commit). In memory: one copy on the owner in both, no fsync"
     fi
@@ -1395,7 +1402,7 @@ for ((i = 0; i < M; i++)); do
     if [ "${step}" = smoke ]; then
       plog "retry ${name}"
       run_entry "${PSPEC[i]}"
-      is_done "${name}" || die "smoke cell ${name} failed twice (see ${OUT}/cells/${name}); not starting the measured cells"
+      is_done "${name}" || smoke_died "${name}"
       continue
     fi
     consec=$((consec + 1)); failed="${failed} ${name}"

@@ -445,6 +445,7 @@ release write-up needs (all default to `0`/empty, which is the full plan):
 | `RAB_ONLY_HEADLINE=1` | Keep only the three headline shapes and the latency cells in the paired arm. |
 | `SKIP_NATS_TUNE=1` | Drop the NATS stream-count tune; the pairings use `KEYS` (48) streams. |
 | `PAGE_ONLY=1` | Replace the plan with two trials of every figure on the website, the v0.6.2 pairs and the NATS pairings. It sets the `SKIP_*` knobs above and takes no trim. |
+| `PAUSE_ONLY=1` | Replace the plan with `PAUSE_TRIALS` (3) of the three durable shapes that have paused mid-run, on `BUILD_SHA` alone. See "Chasing a pause" below. |
 | `SMOKE_ONLY=1` | With a baseline: stop after the smoke cells and their check. |
 
 **The baseline arm.** With a baseline, every Felix cell name starts with its version:
@@ -502,6 +503,41 @@ nohup ./campaign-rf3.sh --trim=0 &
 To stay under $42 the plan leaves out the fire-and-forget cells (the page shows them only
 against NATS), the curve at 4 in flight, plain keys, the NATS tune and latency, and on the
 cluster the batch-1 shapes and all latency but durable 256 B.
+
+**Chasing a pause.** Some durable cells have run at under half speed for 3 to 10 seconds with
+nothing in the broker's log. `PAUSE_ONLY=1` repeats those shapes under the same settings and
+preparation and records why:
+
+```bash
+export SESSION=<name> BUILD_SHA=<40-char sha> PAUSE_ONLY=1 MAX_SPEND=<dollars, with what the ledger holds>
+LOCATION=centralus BROKER_COUNT=1 BROKER_VM_SIZE=Standard_L8as_v4 USE_LOCAL_NVME=true LOADGEN_COUNT=4 SHARDS=48 \
+  BROKER_REFS=$BUILD_SHA LOADGEN_REF=$BUILD_SHA TEARDOWN_AFTER_H=3 ./session.sh
+./campaign-final.sh --dry-run
+nohup ./campaign-final.sh &
+./teardown.sh
+```
+
+`remote/stall-watch.py` runs beside the broker during each cell. Twice a second it takes every
+broker thread in uninterruptible sleep, with its kernel stack, its system call and the file it is
+working on, and the same for the volume's journal thread. Once a second it takes each drive's
+reads, writes and flushes with their times, the journal's commit times, the I/O pressure, and the
+broker's metrics that changed. Before and after the cell it keeps the whole metrics page, the free
+space and the segment files. The record comes home as `<broker>.stall.jsonl.gz`, and `summary.md`
+sets each pause beside the rest of its cell under "Mid-run pauses":
+
+- the flush time of one or more drives goes up: the drives were slow
+- the journal's commit time goes up while the drives' times do not, and threads wait in
+  `jbd2_log_wait_commit` or `jbd2_log_wait_for_space`: the file system's journal
+- most syncs stay fast and a few are long, with the same thread on the same file throughout: one
+  shard held up every publisher
+
+The broker's sync histogram has no buckets, only quantiles over about the last minute, so use the
+threads' waits to tell the last case from the first.
+
+The first cell is also the smoke check: the others do not start unless it brought the record home
+with readable stacks. No rate is published from these cells, so one busy listener is noted and
+does not spoil them. When the money runs out the campaign stops, and the report covers the cells
+that ran. Each cell's `*.fresh.txt` has what the trim before it freed and how long that took.
 
 The campaign starts and repairs the deallocated session, runs the preflight, records
 the system facts, then runs a gate (the pinned build against preview.9 on the

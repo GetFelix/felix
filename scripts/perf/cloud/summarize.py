@@ -3,13 +3,17 @@
 
     summarize.py <results-dir>
     summarize.py --cell <cell-dir>     one console line for one cell
+    summarize.py --problems <cell-dir>   why the cell's client did not load the broker as planned
+    summarize.py --listeners <cell-dir>  each broker's packets by listener
+    summarize.py --stall-check <cell-dir>  PASS or FAIL: the cell has what a pause would need explained
 
 Reads <results-dir>/cells/*/ as written by cells.sh and writes:
 
   cells.csv   one row per trial: build, knobs, broker-side throughput and
               storage counters, client-side numbers, CPU, UDP errors,
               per-listener datagram share
-  summary.md  trials of a cell grouped (name minus -tN): mean and spread
+  summary.md  trials of a cell grouped (name minus -tN): mean and spread,
+              then the seconds around every mid-run pause
 
 The headline throughput is steady state, from each broker's 1 Hz counter
 series (<broker>.series.tsv): the window when every generator was running
@@ -32,6 +36,8 @@ Standard library only, so it runs anywhere the drivers do.
 """
 
 import csv
+import datetime
+import gzip
 import json
 import os
 import re
@@ -52,6 +58,18 @@ NA_FLAG_PCT = 5.0
 ZERO_APPEND = ("append counter stayed at zero while the broker accepted publishes "
                "(a build without the counter is named in NO_APPEND_COUNTER_REFS)")
 TRIM = 0.10
+# How far above an even share a broker's busiest listener may be. The pooled
+# client's 64 publishers each send nearly everything through one listener, picked
+# at random, so of four listeners the busiest takes 31% in the median run and
+# 40% or more in under 1%. Generators that each use one listener put 48% or more
+# on one of them nine times in ten.
+LISTENER_MARGIN = 0.15
+# Columns a series may lack, or hold as NA: older runs, and metrics the build
+# does not export.
+OPTIONAL_COLS = {"disk_count", "disk_writes", "disk_write_sectors", "disk_write_ms", "disk_flushes", "disk_in_flight",
+                 "disk_io_ms", "hold_sum", "hold_count", "sync_sum", "sync_count", "unsynced_bytes"}
+PAUSE_CONTEXT_SECS = 3
+STACK_FRAMES = 8
 
 
 def read_series(path):
@@ -75,11 +93,11 @@ def read_series(path):
             continue
         if len(parts) != len(cols):
             continue
-        if "NA" in parts:
+        if any(v == "NA" and c not in OPTIONAL_COLS for c, v in zip(cols, parts)):
             na += 1
             continue
         try:
-            row = {c: float(v) for c, v in zip(cols, parts)}
+            row = {c: None if v == "NA" else float(v) for c, v in zip(cols, parts)}
         except ValueError:
             continue
         if nats:
@@ -144,6 +162,7 @@ def steady_state(series, gen_times):
     if len(grid) < 2:
         grid = [a, b]
     steps = {k: [] for k in ("append", "publish", "ingress", "cores", "datagrams", "drops")}
+    starts = []
     for g0, g1 in zip(grid, grid[1:]):
         dt = g1 - g0
         acc = dict.fromkeys(steps, 0.0)
@@ -165,7 +184,9 @@ def steady_state(series, gen_times):
         if ok:
             for k in steps:
                 steps[k].append(acc[k] / dt)
+            starts.append(g0)
     n = len(steps["append"])
+    out["publishing_from"], out["starts"], out["steps"] = w0, starts, steps
     out["ss_secs"] = b - a
     out["ss_steps"] = n
     out["ss_all_gens_secs"] = w1 - w0
@@ -180,6 +201,306 @@ def steady_state(series, gen_times):
     # Drops come in bursts; a median would read zero. Mean over the window.
     out["ss_drops_s"] = statistics.mean(steps["drops"])
     return out
+
+
+def find_pause(ss, durable):
+    """The seconds of the steady window that ran under half its median rate, or
+    None without a window of ten seconds. The rate is what the headline uses:
+    appended bytes when durable and counted, else accepted, else received."""
+    steps = ss.get("steps") or {}
+    rates = next((steps[k] for k in (("append",) if durable else ()) + ("publish", "ingress")
+                  if steps.get(k) and statistics.median(steps[k]) > 0), None)
+    if not rates or len(rates) < 10:
+        return None
+    median = statistics.median(rates)
+    slow = [t for t, r in zip(ss["starts"], rates) if r < median / 2]
+    return {"slow": slow, "median": median, "rates": dict(zip(ss["starts"], rates)), "from": ss["publishing_from"]}
+
+
+def second_detail(series, t):
+    """What the disks and the broker did in the second from t, over all brokers.
+    A figure is None unless every broker has it."""
+    def moved(key):
+        ds = [(at(rows, key, t), at(rows, key, t + 1)) for _, rows in series.values()]
+        return None if any(None in d for d in ds) else sum(max(b - a, 0.0) for a, b in ds)
+
+    def level(key):
+        vs = [at(rows, key, t + 1) for _, rows in series.values()]
+        return None if None in vs else sum(vs)
+
+    def per(total, count, scale):
+        return total / count * scale if total is not None and count else None
+
+    writes, sectors, holds, syncs = moved("disk_writes"), moved("disk_write_sectors"), moved("hold_count"), moved("sync_count")
+    return {
+        "writes/s": (writes, 0), "disk MB/s": (per(sectors, 1, 512 / 1e6), 0),
+        "ms per write": (per(moved("disk_write_ms"), writes, 1), 2), "flushes/s": (moved("disk_flushes"), 0),
+        "in flight": (level("disk_in_flight"), 0), "disk busy %": (per(moved("disk_io_ms"), level("disk_count"), 0.1), 0),
+        "holds": (holds, 0), "ms per hold": (per(moved("hold_sum"), holds, 1e3), 1),
+        "syncs": (syncs, 0), "ms per sync": (per(moved("sync_sum"), syncs, 1e3), 2),
+        "unsynced MB": (per(level("unsynced_bytes"), 1, 1e-6), 1),
+    }
+
+
+def pause_report(cell, series, pause):
+    """The paused seconds of one cell and the few around them, as a table."""
+    near = [t for t in pause["rates"] if any(abs(t - s) <= PAUSE_CONTEXT_SECS for s in pause["slow"])]
+    lines, last = [], None
+    for t in near:
+        detail = second_detail(series, t)
+        if last is None:
+            lines += [f"### {cell}: {len(pause['slow'])} of {len(pause['rates'])} s paused, median {fmt(pause['median'] / 1e6)} MB/s", "",
+                      f"| second | MB/s | {' | '.join(detail)} |", "|---|---|" + "---|" * len(detail)]
+        elif t - last > 1.5:
+            lines.append("| ... | |" + " |" * len(detail))
+        rate = fmt(pause["rates"][t] / 1e6)
+        lines.append(f"| {t - pause['from']:.0f} | {f'**{rate}**' if t in pause['slow'] else rate} | "
+                     + " | ".join(fmt(v, d) if v is None else f"{v:.{d}f}" for v, d in detail.values()) + " |")
+        last = t
+    return lines + [""]
+
+
+def read_stalls(path):
+    """One broker's record of blocked threads and disks (remote/stall-watch.py):
+    start and stop facts, texts by number, blocked and once-a-second rows, and
+    each metric's changes as (time, value)."""
+    out = {"start": {}, "stop": {}, "texts": {}, "blocked": [], "host": [], "metrics": {}, "scrapes": []}
+    with gzip.open(path, "rt") as f:
+        for line in f:
+            row = json.loads(line)
+            if "text" in row:
+                out["texts"][row["text"]] = row["is"]
+            elif "d" in row:
+                out["blocked"].append(row)
+            elif "disk" in row:
+                out["host"].append(row)
+            elif "m" in row:
+                out["scrapes"].append((row["t"], row["ms"]))
+                for k, v in row["m"].items():
+                    out["metrics"].setdefault(k, []).append((row["t"], v))
+            else:
+                out.update({k: v for k, v in row.items() if k in ("start", "stop")})
+    return out
+
+
+def trim_facts(cdir):
+    """What the trim before this cell did, and how long the drives then had."""
+    paths = sorted(cdir.glob("*.fresh.txt"))
+    if not paths:
+        return ""
+    kv, text = kv_lines(paths[0]), paths[0].read_text()
+    start_at = kv_lines(cdir / "meta.env").get("start_at")
+    got = re.search(r"\((\d+) bytes\) trimmed", text)
+    parts = [f"{int(got[1]) / 1e9:.1f} GB trimmed" if got else "size of the trim not recorded"]
+    if "trim.secs" in kv:
+        parts.append(f"in {float(kv['trim.secs']):.1f} s")
+        if start_at:
+            parts.append(f"{float(start_at) - float(kv['trim.end']):.0f} s before publishing began")
+    if "free_bytes" in kv:
+        parts.append(f"{int(kv['free_bytes']) / 1e9:.0f} GB free after it")
+    return ", ".join(parts)
+
+
+# /proc/diskstats after the name, by position.
+READS, READ_SECTORS, READ_MS, WRITES, WRITE_SECTORS, WRITE_MS, IN_FLIGHT, BUSY_MS, FLUSHES, FLUSH_MS = 0, 2, 3, 4, 6, 7, 8, 9, 15, 16
+
+
+def stall_rates(stalls, spans):
+    """What each drive and the journal did over spans of seconds, as totals."""
+    secs, drives = 0.0, {}
+    extra = {"full_us": 0, "commits": 0, "dirty_mb": 0.0, "writeback_mb": 0.0, "commit_ms": []}
+    host = stalls["host"]
+    for p, q in zip(host, host[1:]):
+        if not any(a <= (p["t"] + q["t"]) / 2 < b for a, b in spans):
+            continue
+        secs += q["t"] - p["t"]
+        for d, now in q["disk"].items():
+            was = p["disk"].get(d, now)
+            got = drives.setdefault(d, [0] * len(now))
+            for i, (x, y) in enumerate(zip(was, now)):
+                got[i] += y if i == IN_FLIGHT else y - x   # in flight is a level, so summed over the samples
+        if len(q["psi"]) > 1 and len(p["psi"]) > 1:
+            extra["full_us"] += int(q["psi"][-1]) - int(p["psi"][-1])
+        was, now = (re.search(r"(\d+) transactions", r["jbd2"]) for r in (p, q))
+        extra["commits"] += int(now[1]) - int(was[1]) if was and now else 0
+        # The kernel's own moving average, in microseconds.
+        avg = re.search(r"(\d+)us average transaction commit time", q["jbd2"])
+        if avg:
+            extra["commit_ms"].append(int(avg[1]) / 1e3)
+        extra["dirty_mb"] = max(extra["dirty_mb"], q["dirty"][0] / 1e3)
+        extra["writeback_mb"] = max(extra["writeback_mb"], q["dirty"][1] / 1e3)
+    return secs, drives, extra
+
+
+def metric_at(stalls, name, t, default=0):
+    return next((v for x, v in reversed(stalls["metrics"].get(name, [])) if x <= t), default)
+
+
+def metric_moved(stalls, name, spans):
+    return sum(metric_at(stalls, name, b) - metric_at(stalls, name, a) for a, b in spans)
+
+
+def sync_spread(stalls, spans):
+    """How long the syncs that ended in the spans took: a share per bucket, or,
+    from a build whose histogram has none, its quantiles at the end."""
+    name = "felix_storage_sync_duration_seconds"
+    buckets = sorted((float(k[len(name) + 8:-1].replace("+Inf", "inf")), k) for k in stalls["metrics"] if k.startswith(name + "_bucket{"))
+    if buckets:
+        total, below, parts = metric_moved(stalls, buckets[-1][1], spans), 0, []
+        for le, k in buckets:
+            n = metric_moved(stalls, k, spans)
+            if total and n > below:
+                parts.append(f"<={le * 1e3:g} ms {100 * (n - below) / total:.1f}%")
+            below = max(below, n)
+        return ", ".join(parts) or "none ended"
+    quantiles = sorted(k for k in stalls["metrics"] if k.startswith(name + "{"))
+    end = spans[-1][1]
+    return "quantiles over the exporter's last minute or so, not only these seconds: " + ", ".join(
+        f"q{k[len(name) + 1:-1]} {metric_at(stalls, k, end) * 1e3:.2f} ms" for k in quantiles) if quantiles else "not exported"
+
+
+def longest_waits(stalls, span):
+    """Threads seen blocked on the same thing in consecutive samples through the
+    span, longest first: (seconds, thread name, call, file)."""
+    runs, last = {}, {}
+    for r in stalls["blocked"]:
+        if not span[0] - 1 <= r["t"] < span[1] + 1:
+            continue
+        for tid, name, _, stack, call, file in r["d"]:
+            key = (tid, call, file, stack if not stalls["texts"].get(file) else None)
+            began, seen = last.get(key, (r["t"], r["t"]))
+            if r["t"] - seen > 0.8:
+                began = r["t"]
+            last[key] = (began, r["t"])
+            held = r["t"] - began
+            if held >= runs.get(key, (0,))[0]:
+                runs[key] = (held, name, call, stalls["texts"].get(file) or "file not known")
+    return sorted((v for v in runs.values() if v[0] > 0), reverse=True)
+
+
+def stall_report(path, pause):
+    """For each pause of one cell: the drives, the journal, the syncs and holds,
+    and the blocked threads, with the unpaused rest of the window in brackets."""
+    stalls = read_stalls(path)
+    texts = stalls["texts"]
+    groups = []
+    for t in pause["slow"]:
+        if groups and t - groups[-1][-1] <= PAUSE_CONTEXT_SECS:
+            groups[-1].append(t)
+        else:
+            groups.append([t])
+    calm = [(t, t + 1) for t in pause["rates"] if all(abs(t - s) > 1.5 for s in pause["slow"])]
+
+    def share(spans, key):
+        """key(blocked thread) -> how many were blocked so, on average."""
+        seen = {}
+        for r in stalls["blocked"]:
+            if any(a <= r["t"] < b for a, b in spans):
+                for x in r["d"]:
+                    seen[key(x)] = seen.get(key(x), 0) + 1
+        n = sum(b - a for a, b in spans) * 2
+        return {k: v / n for k, v in seen.items()} if n else {}
+
+    def place(x):
+        return re.sub(r"\d+", "N", x[1]), x[4], texts.get(x[3]) or x[2]
+
+    def per(x, n, scale=1.0, digits=1):
+        return f"{x / n * scale:.{digits}f}" if n else "-"
+
+    def drive(v, secs):
+        return (per(v[WRITE_SECTORS], secs, 512 / 1e6), per(v[WRITES], secs, 1, 0), per(v[WRITE_MS], v[WRITES], 1, 2), per(v[FLUSHES], secs, 1, 0),
+                per(v[FLUSH_MS], v[FLUSHES], 1, 2), per(v[READS], secs, 1, 0), per(v[READ_MS], v[READS], 1, 2), per(v[IN_FLIGHT], secs),
+                per(v[BUSY_MS], secs, 0.1, 0))
+
+    calm_secs, calm_drives, calm_extra = stall_rates(stalls, calm)
+    calm_blocked = share(calm, place)
+    out = []
+    trim = trim_facts(path.parent)
+    if trim:
+        out += [f"Preparation: {trim}.", ""]
+    for i, g in enumerate(groups, 1):
+        span = (g[0], g[-1] + 1)
+        secs, drives, extra = stall_rates(stalls, [span])
+        when = datetime.datetime.fromtimestamp(g[0], datetime.timezone.utc).strftime("%H:%M:%S")
+        out += [f"**Pause {i}** on {path.name.split('.')[0]}: {when} UTC, second {g[0] - pause['from']:.0f} of publishing, {span[1] - span[0]:.0f} s long, "
+                f"{len(g)} of them under half rate. In brackets: the unpaused seconds of the same cell.", "",
+                "| drive | write MB/s | writes/s | ms per write | flushes/s | ms per flush | reads/s | ms per read | in flight | busy % |", "|---" * 10 + "|"]
+        for d, v in drives.items():
+            if len(v) > FLUSH_MS:
+                out.append(f"| {d} | " + " | ".join(f"{x} ({y})" for x, y in zip(drive(v, secs), drive(calm_drives.get(d, [0] * len(v)), calm_secs))) + " |")
+        ended = [(span[0], span[1] + 1)]   # a wait is counted when it ends
+        lines = []
+        for label, name in (("holds", "felix_storage_raft_log_admit_wait_seconds"), ("syncs", "felix_storage_sync_duration_seconds")):
+            n, total = metric_moved(stalls, name + "_count", ended), metric_moved(stalls, name + "_sum", ended)
+            cn, ct = metric_moved(stalls, name + "_count", calm), metric_moved(stalls, name + "_sum", calm)
+            lines.append(f"{label} that ended: {n:.0f}, {per(total, n, 1e3, 2)} ms each, {total:.1f} s in all "
+                         f"({per(cn, calm_secs)} a second, {per(ct, cn, 1e3, 2)} ms each)")
+        lines.append(f"how long those syncs took: {sync_spread(stalls, ended)}")
+        lines.append(f"the same, unpaused: {sync_spread(stalls, calm)}")
+        lines.append(f"journal: {per(extra['commits'], secs)} commits a second ({per(calm_extra['commits'], calm_secs)}), kernel's average commit time up to "
+                     f"{max(extra['commit_ms'], default=0):.1f} ms ({max(calm_extra['commit_ms'], default=0):.1f})")
+        moved = {k.removeprefix("felix_"): d for k in stalls["metrics"]
+                 if re.search(r"slow|ceiling|fallback|roll|fail|recover|elect|reform|retention", k) and "{" not in k and not k.endswith(("_sum", "_count"))
+                 and (d := metric_moved(stalls, k, ended)) > 0}
+        lines.append("slow-path counters that moved: " + (", ".join(f"{k} +{d:g}" for k, d in sorted(moved.items())) or "none"))
+        lines.append(f"every task on the host waiting for I/O {per(extra['full_us'], secs, 1e-4, 0)}% of the time ({per(calm_extra['full_us'], calm_secs, 1e-4, 0)}%), "
+                     f"dirty up to {extra['dirty_mb']:.0f} MB ({calm_extra['dirty_mb']:.0f}), writeback up to {extra['writeback_mb']:.0f} MB ({calm_extra['writeback_mb']:.0f})")
+        slowest = max((ms for t, ms in stalls["scrapes"] if span[0] <= t < span[1]), default=None)
+        lines.append(f"slowest /metrics answer {slowest} ms" if slowest is not None else "/metrics did not answer")
+        out += ["", *(f"- {x}" for x in lines), "", "| blocked, on average | thread | call | where, innermost first |", "|---" * 4 + "|"]
+        top = sorted(share([span], place).items(), key=lambda kv: -kv[1])[:8]
+        for (name, call, stack), n in top:
+            frames = stack.split(" < ")
+            where = " < ".join(frames[:STACK_FRAMES]) + (" < ..." if len(frames) > STACK_FRAMES else "")
+            out.append(f"| {n:.1f} ({calm_blocked.get((name, call, stack), 0):.1f}) | {name} | {call or '-'} | {where.replace('|', '/')} |")
+        if not top:
+            out.append("| 0 | none | - | no thread was in uninterruptible sleep, so the wait was not in the kernel's I/O path |")
+        files = share([span], lambda x: texts.get(x[5]) or "")
+        named = sorted(((n, f) for f, n in files.items() if f), reverse=True)
+        out += ["", f"Files with a blocked thread: {len(named)}; most often " + (", ".join(f"{f} ({n:.1f})" for n, f in named[:5]) or "none known") + "."]
+        waits = longest_waits(stalls, span)
+        out.append("Longest unbroken waits: " + ("; ".join(f"{s:.1f} s {name} {call} {file}" for s, name, call, file in waits[:5]) or "none over one sample") + ".")
+        out.append("")
+    log = stalls["stop"].get("kernel_log")
+    if log:
+        out += ["Kernel messages during the cell:", "", *(f"    {x}" for x in log[-20:]), ""]
+    return out
+
+
+def stall_check(cdir):
+    """PASS, NOTE or FAIL lines: does this cell hold what a pause would need explained?"""
+    lines = []
+
+    def verdict(ok, what, detail, otherwise="FAIL"):
+        lines.append(f"{'PASS' if ok else otherwise} {what}: {detail}")
+
+    brokers = [p.name.split(".")[0] for p in sorted(cdir.glob("felixperf-broker-*.before.txt"))]
+    for b in brokers or ["broker"]:
+        path = cdir / f"{b}.stall.jsonl.gz"
+        if not path.exists():
+            verdict(False, b, "no stall record")
+            continue
+        s = read_stalls(path)
+        start, stop, secs = s["start"], s["stop"], s["stop"].get("secs") or 0
+        verdict(len(s["host"]) > 30 and bool(stop), f"{b} record", f"{len(s['host'])} seconds, {path.stat().st_size // 1024} KiB")
+        verdict(start.get("can_read_stacks"), f"{b} kernel stacks", "readable" if start.get("can_read_stacks") else "not readable")
+        disks = start.get("disks") or []
+        verdict(disks and all(len(r["disk"].get(d, [])) > FLUSH_MS for r in s["host"] for d in disks), f"{b} drives",
+                f"{' '.join(disks) or 'none'} under {' '.join(start.get('mount', [])[:1])}")
+        verdict(start.get("jbd2") and all(r["jbd2"] for r in s["host"]), f"{b} journal", start.get("jbd2") or "not found")
+        verdict("felix_storage_sync_duration_seconds_count" in s["metrics"], f"{b} metrics", f"{len(s['metrics'])} over {len(s['scrapes'])} scrapes")
+        held = s["metrics"].get("felix_storage_raft_log_admit_wait_seconds_count", [(0, 0)])[-1][1]
+        verdict(held == 0, f"{b} holds", f"{held:g} so far", "NOTE")
+        total = sum(len(r["d"]) for r in s["blocked"])
+        named = sum(1 for r in s["blocked"] for x in r["d"] if s["texts"].get(x[5]))
+        verdict(bool(total), f"{b} blocked threads", f"in {len(s['blocked'])} of {stop.get('ticks')} samples, {named} of {total} with their file", "NOTE")
+        cost = 100 * stop.get("cpu_secs", 0) / secs if secs else 100
+        verdict(cost < 10, f"{b} sampler cost", f"{cost:.1f}% of one core")
+    trim = trim_facts(cdir)
+    verdict("not recorded" not in trim and "before publishing" in trim, "trim", trim or "not recorded")
+    for note in lopsided(cdir, kv_lines(cdir / "meta.env")):
+        verdict(False, "listeners", note, "NOTE")
+    return lines
 
 
 def ingress_at(rows, x):
@@ -243,6 +564,59 @@ def parse_args(args):
     return flags
 
 
+def bound_listeners(before):
+    """The client ports a broker had bound when the cell began."""
+    return [int(p) for p in before.get("listen.ports", "").split(",") if p.isdigit() and int(p) in CLIENT_PORTS]
+
+
+def listener_packets(cdir):
+    """broker -> {client port: packets during the cell}, for brokers that bound
+    several and whose counters moved."""
+    out = {}
+    for path in sorted(cdir.glob("felixperf-broker-*.before.txt")):
+        b = path.name.split(".")[0]
+        before, after = kv_lines(path), kv_lines(cdir / f"{b}.after.txt")
+        ports = bound_listeners(before)
+        got = {p: delta(before, after, f"port.{p}.pkts") or 0 for p in ports}
+        if len(ports) > 1 and sum(got.values()):
+            out[b] = got
+    return out
+
+
+def lopsided(cdir, meta):
+    """A line per broker whose busiest listener took too much of a throughput
+    cell. One core reads a listener, so such a cell measures that core.
+
+    Not judged: one publish in flight, where no listener is near its limit,
+    and a stream kept to one shard, which has nothing to spread."""
+    flags = parse_args(meta.get("args", ""))
+    if flags.get("scenario") != "ingest" or flags.get("in-flight") == "1" or flags.get("shards") == "1":
+        return []
+    out = []
+    for b, got in listener_packets(cdir).items():
+        port, n = max(got.items(), key=lambda kv: kv[1])
+        share, limit = n / sum(got.values()), 1 / len(got) + LISTENER_MARGIN
+        if share > limit:
+            out.append(f"{b}: port {port} took {100 * share:.0f}% of the packets over {len(got)} listeners (limit {100 * limit:.0f}%)")
+    return out
+
+
+def client_mode(meta, results):
+    """plain (each publisher its own pooled client) or cluster (one client per
+    generator), as the load generators reported it."""
+    ran = {"cluster" if j["cluster"] else "plain" for j in results if "cluster" in j}
+    return "/".join(sorted(ran)) or meta.get("client_mode", "")
+
+
+def client_problems(cdir):
+    meta = kv_lines(cdir / "meta.env")
+    results = [j for g in meta.get("generators", "").split() if (p := cdir / f"{g}.run.txt").exists() and (j := loadgen_json(p))]
+    want, ran = meta.get("client_mode"), client_mode({}, results)
+    wrong = [f"the generators ran the {ran} client, not {want}"] if want in ("plain", "cluster") and ran not in ("", want) else []
+    # An arm in LISTENER_REPORT_ONLY keeps its cell, with a note in the summary.
+    return wrong + (lopsided(cdir, meta) if meta.get("listener_check") != "report" else [])
+
+
 def fsum(values):
     vals = [v for v in values if v is not None]
     return sum(vals) if vals else None
@@ -253,7 +627,8 @@ def fmax(values):
     return max(vals) if vals else None
 
 
-def cell_row(cdir):
+def cell_row(cdir, report=None):
+    """The cell's row. A pause in it is written up at the end of `report`."""
     meta = kv_lines(cdir / "meta.env")
     if not meta:
         return None
@@ -337,6 +712,13 @@ def cell_row(cdir):
     row["port_share"] = " ".join(f"{p}:{100 * c / total:.0f}%" for p, c in sorted(ports.items())) if total else ""
     row["port_imbalance"] = (max(ports.values()) / min(ports.values())) if len(ports) > 1 else None
 
+    row["listener_note"] = "; ".join(lopsided(cdir, meta)) if meta.get("listener_check") == "report" else ""
+    problems = [p for p in client_problems(cdir) if p not in row["invalid"]]
+    if problems:
+        row["done"] = False
+        row["invalid"] = "; ".join(filter(None, (row["invalid"], *problems)))
+
+    results = []
     client_mb, client_msg, p50, p99, dp50, lcpu = [], [], None, None, None, []
     failed_sends, retries = [], []
     gp50 = gp99 = None
@@ -351,6 +733,7 @@ def cell_row(cdir):
             gen_times.append((gs, ge))
         if not j:
             continue
+        results.append(j)
         failed_sends.append(j.get("failed_sends"))
         retries.append(j.get("publish_retries"))
         # pubsub is sized by record count, not time: how long it actually
@@ -375,6 +758,7 @@ def cell_row(cdir):
             dl = j.get("delivery_latency_us")
             if dl:
                 dp50 = dl.get("p50")
+    row["client_mode"] = client_mode(meta, results)
     row["failed_sends"], row["publish_retries"] = fsum(failed_sends), fsum(retries)
     row["client_mb_s"] = fsum(client_mb)
     row["client_msg_s"] = fsum(client_msg)
@@ -407,6 +791,12 @@ def cell_row(cdir):
         ss = {"ss_window": f"publish {max(pub_secs):.0f}s of {run_secs:.0f}s run; use client rates"}
     for k in SS_COLS:
         row[k] = ss.get(k)
+    pause = find_pause(ss, "durable" in row["stream"] or row["stream"].startswith("nats"))
+    row["paused_s"] = len(pause["slow"]) if pause else None
+    if report is not None and pause and pause["slow"]:
+        report += pause_report(cdir.name, series, pause)
+        for path in sorted(cdir.glob("*.stall.jsonl.gz")):
+            report += stall_report(path, pause)
     row["ss_records_s"], row["ss_payload_mb_s"] = records_rate(cdir, brokers, row)
     row["append_counter"] = ""
     stuck = append_stayed_zero(cdir, brokers, row)
@@ -485,7 +875,7 @@ def records_rate(cdir, brokers, row):
 # What an unfinished or invalid cell may still say about itself.
 KEEP_UNDONE = {"cell", "done", "group", "trial", "ref", "arm", "invalid", "generators", "scenario", "stream", "payload_bytes",
                "batch", "in_flight", "concurrency", "keys", "fanout", "loadgen_env", *BASE_KNOBS.values(), "other_overrides",
-               "build_sha", "failed_sends", "publish_retries"}
+               "build_sha", "failed_sends", "publish_retries", "client_mode", "paused_s", "listener_note"}
 
 SS_COLS = ("ss_window", "ss_all_gens_secs", "ss_secs", "ss_steps", "ss_append_mb_s", "ss_ingress_mb_s",
            "ss_publish_mb_s", "ss_datagrams_s", "ss_drops_s", "ss_cores")
@@ -517,6 +907,10 @@ def cell_console_line(cdir):
         return f"not valid: {r['invalid']}"
     old = f"sampler append {fmt(r['broker_append_mb_s'])}, snapshots {fmt(r['snap_append_mb_s'])}, client sum {fmt(r['client_mb_s'])} MB/s"
     fair = f"; gens {r['gen_mb_s']} (max/min {fmt(r['gen_fairness'], 2)})" if r["gen_mb_s"] else ""
+    if r["paused_s"]:
+        fair += f"; !! paused {r['paused_s']} s"
+    if r["listener_note"]:
+        fair += f"; listeners, not judged: {r['listener_note']}"
     if r["ss_na_pct"] and r["ss_na_pct"] > NA_FLAG_PCT:
         fair += f"; !! {r['ss_na_pct']:.0f}% of samples were failed scrapes"
     if r["append_counter"] == "missing" and r["ss_publish_mb_s"] is not None:
@@ -582,8 +976,20 @@ def main():
         if line:
             print(line)
         return
+    if len(sys.argv) > 2 and sys.argv[1] == "--problems":
+        for line in client_problems(Path(sys.argv[2])):
+            print(line)
+        return
+    if len(sys.argv) > 2 and sys.argv[1] == "--listeners":
+        for b, got in listener_packets(Path(sys.argv[2])).items():
+            print(f"{b} " + " ".join(f"{p}:{100 * n / sum(got.values()):.0f}%" for p, n in sorted(got.items())))
+        return
+    if len(sys.argv) > 2 and sys.argv[1] == "--stall-check":
+        print("\n".join(stall_check(Path(sys.argv[2]))))
+        return
     root = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
-    rows = [r for r in (cell_row(d) for d in sorted((root / "cells").glob("*")) if d.is_dir()) if r]
+    pauses = []
+    rows = [r for r in (cell_row(d, pauses) for d in sorted((root / "cells").glob("*")) if d.is_dir()) if r]
     if not rows:
         print(f"no cells under {root}/cells")
         return
@@ -643,16 +1049,21 @@ def main():
         "`!! N% failed scrapes` marks a cell where over 5% of the broker samples were failed "
         "scrapes, so a stall could hide in the interpolation. "
         "`legacy` marks cells recorded without a series; `client only` marks pubsub cells that published for under "
-        "half the run, where the client rate is the number. Spread is (max-min)/mean over trials.",
+        "half the run, where the client rate is the number. Spread is (max-min)/mean over trials. "
+        "Client is the load generator's layout: `plain` gives each publisher a pooled client of its own, "
+        "`cluster` shares one client per generator. Paused s counts, trial by trial, the seconds of the steady window under "
+        "half its median rate.",
         "",
-        "| cell | n | ref | knobs | MB/s (spread) | of | append MB/s | records/s | payload MB/s | ingress MB/s | accepted MB/s | drops/s | cores | fair | old append / client MB/s | p50 / p99 us | sync ms | fan-in | broker CPU % | gen CPU % | rcvbuf err | ports |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| cell | n | ref | knobs | MB/s (spread) | of | append MB/s | records/s | payload MB/s | ingress MB/s | accepted MB/s | drops/s | cores | fair | old append / client MB/s | p50 / p99 us | sync ms | fan-in | broker CPU % | gen CPU % | rcvbuf err | ports | client | paused s |",
+        "|---" * 24 + "|",
     ]
     for g, rs in groups.items():
         ok = [r for r in rs if r["done"]]
+        mode = "/".join(sorted({r["client_mode"] for r in rs if r["client_mode"]})) or "-"
+        paused = " / ".join(fmt(r["paused_s"]) for r in rs)
         if not ok:
             why = "; ".join(sorted({r["invalid"] for r in rs if r["invalid"]})) or "did not finish"
-            lines.append(f"| {g} | 0/{len(rs)} | {rs[0]['ref']} {rs[0]['arm']} | no valid trial: {why.replace('|', '/')} |" + " - |" * 18)
+            lines.append(f"| {g} | 0/{len(rs)} | {rs[0]['ref']} {rs[0]['arm']} | no valid trial: {why.replace('|', '/')} |" + " - |" * 18 + f" {mode} | {paused} |")
             continue
         use = ok
         bm, _ = spread([r["broker_append_mb_s"] for r in use])
@@ -697,9 +1108,22 @@ def main():
             f"| {g}{na_note} | {len(ok)}/{len(rs)} | {' '.join(filter(None, (r0['arm'], r0['ref'], r0['build_sha'])))} | {knobs} | "
             f"{('client only' if client_only else 'legacy') if legacy else f'{fmt(sh)} ({fmt(shs, 0)}%)'} | {metric} | {fmt(sa)} | {fmt(rr, 0)} | {fmt(rp)} | {fmt(si)} | {fmt(ac)} | {fmt(sd, 0)} | {fmt(sc, 2)} | {fmt(sf, 2)} | "
             f"{fmt(bm)} / {fmt(cm)} | {fmt(p50, 0)} / {fmt(p99, 0)} | {fmt(sm, 2)} | {fmt(fi)} | "
-            f"{fmt(cpu, 0)} | {fmt(lcpu, 0)} | {fmt(rb, 0)} | {r0['port_share']} |"
+            f"{fmt(cpu, 0)} | {fmt(lcpu, 0)} | {fmt(rb, 0)} | {r0['port_share']} | {mode} | {paused} |"
         )
     lines.append("")
+    notes = [f"- {r['cell']}: {r['listener_note']}" for r in rows if r["listener_note"]]
+    if notes:
+        lines += ["Cells that stand although one listener took most of the load:", "", *notes, ""]
+    if pauses:
+        lines += [
+            "## Mid-run pauses",
+            "",
+            "Seconds under half the median rate are bold; `second` counts from when publishing began. Disk figures are summed over "
+            "the disks under `/data`, busy is their average. A hold (a Raft leader keeping writes back) or a sync is counted in the "
+            "second it ends, so a long one shows after the pause it caused. `-` is a figure this run or build does not have.",
+            "",
+            *pauses,
+        ]
     (root / "summary.md").write_text("\n".join(lines))
     print(f">> {root / 'cells.csv'} ({len(rows)} rows), {root / 'summary.md'} ({len(groups)} groups)")
 

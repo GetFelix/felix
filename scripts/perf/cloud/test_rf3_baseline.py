@@ -75,14 +75,18 @@ pretend_result() {
   fresh_cell_dir "$d"
   eval "${SPOIL:-}"
   case "$1" in ${BAD_CELL:-none}) crash="${CRASH:-}"; lose="${LOSE:-}"; failed="${FAILED:-0}"; silent="${SILENT:-}" ;; esac
-  printf 'cell=%s\nref=r\narm=%s\ngenerators=%s\nargs=%s\n' "$1" "${CELL_ARM:-}" "${GENS[*]}" "${2#* * }" > "$d/meta.env"
+  printf 'cell=%s\nref=r\narm=%s\ngenerators=%s\nargs=%s\nclient_mode=%s\n' "$1" "${CELL_ARM:-}" "${GENS[*]}" "${2#* * }" "${CELL_CLIENT_MODE:-}" > "$d/meta.env"
+  case " ${LISTENER_REPORT_ONLY:-} " in *" all "*|*" ${CELL_ARM:-none} "*) echo "listener_check=report" >> "$d/meta.env" ;; esac
   for vm in "${BROKER_VMS[@]}" "$(cp_vm)"; do
     snap 0 > "$d/$vm.before.txt"
     [ "$vm" = "$lose" ] || snap "$([ "$vm" = "${NO_FSYNC:-}" ] && echo 0 || echo "${SYNCS:-5}")" "$([ "$vm" != "$crash" ] || echo 2)" > "$d/$vm.after.txt"
+    # ONE_PORT: the arm whose generators all use the first listener.
+    case "$vm" in *broker*) printf 'listen.ports=5000,5001\nport.5000.pkts=0\nport.5001.pkts=0\n' >> "$d/$vm.before.txt"
+      [ -n "${NO_COUNTS:-}" ] || printf 'port.5000.pkts=100\nport.5001.pkts=%s\n' "$([ "${CELL_ARM:-all}" = "${ONE_PORT:-}" ] && echo 0 || echo 90)" >> "$d/$vm.after.txt" ;; esac
   done
   shards="$(seq 0 $(( ${BROKER_SHARDS:-${SHARDS}} - 1 )) | sed 's/.*/"&":9/' | tr '\n' ',')"
   for vm in "${GENS[@]}"; do
-    [ "$vm" = "$silent" ] || echo "LOADGEN_JSON {\"scenario\":\"ingest\",\"failed_sends\":${failed},\"publish_retries\":0,\"acked_sends\":1000,\"forwarded_sends\":${FORWARDED:-0},\"throughput_mb_s\":77.5,\"per_shard_acked\":{${shards%,}}}" > "$d/$vm.run.txt"
+    [ "$vm" = "$silent" ] || echo "LOADGEN_JSON {\"scenario\":\"ingest\",\"failed_sends\":${failed},\"publish_retries\":0,\"acked_sends\":1000,\"forwarded_sends\":${FORWARDED:-0},\"cluster\":$([ "${RAN_AS:-${CELL_CLIENT_MODE:-cluster}}" = plain ] && echo false || echo true),\"throughput_mb_s\":77.5,\"per_shard_acked\":{${shards%,}}}" > "$d/$vm.run.txt"
   done
   finish_cell "$d" 0
 }
@@ -309,6 +313,7 @@ class Run(unittest.TestCase):
                            "v080 loadgen on every generator"),
                           ({"FORWARDED": "50"}, "v062 forwarded_sends"),
                           ({"BROKER_SHARDS": "1"}, "v080 shards"),
+                          ({"NO_COUNTS": "1"}, "v080 listeners"),
                           ({"NO_FSYNC": self.vms[2]}, "v062 fsyncs")):
             with self.subTest(what):
                 shutil.rmtree(self.out / "cells", ignore_errors=True)
@@ -322,6 +327,15 @@ class Run(unittest.TestCase):
                 self.assertGreaterEqual(check.count("PASS"), 15 if what is None else 1)
                 if what:
                     self.assertRegex(check, f"(?m)^FAIL {what}")
+
+    def test_one_busy_listener_stops_before_the_paid_cells(self):
+        rc, log, out = self.run_it(ONE_PORT="v062")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual([c for c in self.cells(log) if "-smoke-" not in c], [])
+        self.assertIn("smoke cell v062-rf3-smoke-dur-p4096-b64 failed twice (felixperf-broker-0: port 5000 took 100% of the packets "
+                      "over 2 listeners (limit 65%)", out)
+        rc, log, out = self.run_it(ONE_PORT="v062", LISTENER_REPORT_ONLY="v062", SMOKE_ONLY="1")
+        self.assertEqual(rc, 0, out)
 
     def test_smoke_check_guards_every_start(self):
         rc, _, out = self.run_it(SMOKE_ONLY="1", NO_DEALLOC="1")
@@ -364,6 +378,68 @@ class Run(unittest.TestCase):
 
 class Cell(unittest.TestCase):
     """The real cell() of cells.sh, with only the transport replaced."""
+
+    def run_cell(self, *want, scenario="ingest", loadgen="{}", **env):
+        """One cell; what each VM was sent, and the cell's meta.env."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / "c").mkdir()
+            shutil.copytree(HERE, t / "c", ignore=shutil.ignore_patterns("sessions", "session.env", "__pycache__"), dirs_exist_ok=True)
+            (t / "c/sessions").mkdir()
+            (t / "c/sessions/t.env").write_text('GROUP=g\nBROKER_IPS=1.1.1.1\nCONTROLPLANE_IP=1.1.1.2\nLOADGENS="felixperf-loadgen"\n')
+            r = subprocess.run(["bash", "-c", f"""
+                set -uo pipefail; here={t}/c; source {t}/c/cells.sh
+                fetch_series() {{ :; }}
+                fetch_file() {{ [ -z "${{NO_FILE:-}}" ] || return 1; printf 'row' | gzip | base64 > "$3"; echo "$2" >> {t}/fetched; }}
+                run_on_str() {{
+                  printf '%s\n' "$2" > {t}/one.$$.$RANDOM$RANDOM
+                  sh -n -c "$2" || echo "does not parse" >> {t}/bad
+                  case "$2" in *"felix-loadgen --brokers"*) echo 'LOADGEN_JSON {loadgen}' ;; *) printf 'proc.pid=1\nproc.start=1\nboot=1\nrun.ref=x\n' ;; esac
+                }}
+                cell one 1 --scenario {scenario} --stream perf --shards 48 --keys 48"""],
+                env={**os.environ, "SESSION": "t", "CLOUD": "azure", "OUT": f"{t}/out", "AZURE_SUBSCRIPTION_ID": SUB, "FELIX_SCRATCH": f"{t}/s", **env},
+                capture_output=True, text=True)
+            self.assertFalse((t / "bad").exists(), r.stdout + r.stderr)
+            d = t / "out/cells/one"
+            return ([f.read_text() for f in t.glob("one.*")], (d / "meta.env").read_text(),
+                    (d / "invalid.txt").read_text() if (d / "invalid.txt").exists() else "", sorted(f.name for f in d.glob("*.gz")))
+
+    def flag(self, sent, help_text):
+        """The client flag the generator's own script picks on a loadgen with this help."""
+        script = next(s for s in sent if "felix-loadgen --brokers" in s)
+        part = script[script.index("cl=\n"):script.index("felix-loadgen --brokers")]
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "felix-loadgen").write_text(f"#!/bin/sh\necho '{help_text}'\n")
+            (Path(t) / "felix-loadgen").chmod(0o755)
+            return subprocess.run(["sh", "-c", f'{part}\necho "[$cl]"'], check=True, capture_output=True, text=True,
+                                  env={**os.environ, "PATH": f"{t}:{os.environ['PATH']}"}).stdout.strip()
+
+    def test_each_client_mode_asks_for_its_client(self):
+        old, new = "ingest: --cluster", "ingest: --no-cluster, --cluster (accepted)"
+        for mode, flags in (("plain", ("[]", "[--no-cluster]")), ("cluster", ("[--cluster]", "[--cluster]")), ("", ("[--cluster]", "[--cluster]"))):
+            ran = "false" if mode == "plain" else "true"
+            sent, meta, invalid, _ = self.run_cell(CELL_CLIENT_MODE=mode, loadgen=f'{{"cluster":{ran}}}')
+            self.assertEqual((self.flag(sent, old), self.flag(sent, new)), flags, mode)
+            self.assertEqual(("client_mode=" + mode in meta.split()), bool(mode))
+            self.assertEqual(invalid, "")
+        self.assertIn("the generators ran the cluster client, not plain", self.run_cell(CELL_CLIENT_MODE="plain", loadgen='{"cluster":true}')[2])
+        self.assertIn("client_mode=plain\n", self.run_cell(CELL_CLIENT_MODE="cluster", scenario="pubsub")[1])
+
+    def test_a_stall_record_is_started_stopped_and_fetched(self):
+        sent, meta, _, files = self.run_cell(STALL_WATCH="1")
+        self.assertIn("stall_watch=1", meta)
+        self.assertEqual(files, ["felixperf-broker-0.stall.jsonl.gz"])
+        start = [s for s in sent if "felix-stall-watch start 'one'" in s]
+        self.assertEqual((len(start), len([s for s in sent if "felix-stall-watch stop 'one'" in s])), (1, 1))
+        body = start[0].split("<<'STALL_WATCH_EOF'\n")[1].split("\nSTALL_WATCH_EOF\n")[0]
+        self.assertEqual(body, (HERE / "remote/stall-watch.py").read_text().rstrip("\n"))
+        # The metrics address is read on the broker.
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "broker.env").write_text("A=1\nFELIX_BROKER_METRICS_BIND=0.0.0.0:9100\n")
+            tail = start[0].split("\nSTALL_WATCH_EOF\n")[1].replace("/etc/felix/broker.env", f"{t}/broker.env").replace("python3 ", "echo ")
+            self.assertIn("start one http://0.0.0.0:9100/metrics", subprocess.run(["sh", "-c", tail], capture_output=True, text=True).stdout)
+        self.assertNotIn("felix-stall-watch", "".join(self.run_cell()[0]))
+        self.assertIn("felixperf-broker-0: no stall record", self.run_cell(STALL_WATCH="1", NO_FILE="1")[2])
 
     def test_the_whole_script_reaches_the_generator(self):
         with tempfile.TemporaryDirectory() as t:

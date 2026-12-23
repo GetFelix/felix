@@ -132,6 +132,55 @@ class Pairs(Final):
         self.assertStopped(out)
 
 
+class PauseOnly(Final):
+    """PAUSE_ONLY: the shapes that paused, with a record of why."""
+
+    plan = {"PAUSE_ONLY": "1", "BASELINE_REF": "", "BASE_ARM": "", "CELL_ARM": "", "PAUSE_TRIALS": "2", "ONE_PORT": "all", "WRONG_BUILD": NEW}
+    fakes = FAKES.replace('  pretend_result "$1" "$*"', """  echo "settings ${STALL_WATCH:-} ${CELL_CLIENT_MODE:-} ${LISTENER_REPORT_ONLY:-} ${NO_APPEND_COUNTER_REFS:-}" >> "$STATE/log"
+  [ -n "${NO_STALL:-}" ] || touch "$STATE/stall"
+  pretend_result "$1" "$*\"""") + r"""
+single_ready() { :; }
+use_lg() { :; }
+stop_nats_for_felix() { NATS_ACTIVE=0; }
+python3() {
+  case "$*" in *--stall-check*) if [ -e "$STATE/stall" ]; then echo "PASS record: here"; else echo "FAIL record: none"; fi ;; *) command python3 "$@" ;; esac
+}
+"""
+
+    def setUp(self):
+        super().setUp()
+        (self.own / "setup.ok").unlink()   # the whole setup runs
+        (self.state / "lg").write_text("v080 a\n")
+
+    def test_the_first_cell_guards_the_rest(self):
+        rc, log, out = self.run_it()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.cells(log), [f"{c}-t{t}" for t in (1, 2) for c in ("lc-dur-p4096-f1", "m-dur-p4096-b64-ack-spread", "m-dur-p256-b64-ack-spread")])
+        self.assertEqual({line for line in log if line.startswith("settings")}, {"settings 1 cluster all be0c1bad2"})
+        self.assertEqual({line.split()[-1] for line in log if line.startswith("cell ")}, {"secs=90"})
+        for c in self.cells(log):   # every one on a new stream, as in the run that paused
+            i = next(i for i, line in enumerate(log) if line.startswith(f"cell {c} "))
+            self.assertEqual(log[i - 1], "recreate perf-durable", c)
+        self.assertIn("- m-dur-p4096-b64-ack-spread-t1: felixperf-broker-0: port 5000 took 100%", (self.out / "summary.md").read_text())
+        self.assertStopped(out)
+
+    def test_without_a_record_nothing_more_is_paid_for(self):
+        rc, log, out = self.run_it(NO_STALL="1")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.cells(log), ["lc-dur-p4096-f1-t1"])
+        self.assertIn("smoke FAIL record: none", out)
+        self.assertStopped(out)
+
+    def test_a_budget_stop_leaves_a_report(self):
+        (self.c / "fakes.sh").write_text(self.fakes + 'eval "real_$(declare -f cell)"\ncell() { real_cell "$@"; DEADLINE=$(( $(date +%s) + 60 )); }\n')
+        rc, log, out = self.run_it()
+        self.assertNotEqual(rc, 0)
+        self.assertRegex(out, r"FAIL spend stop: \S+ would run past")
+        self.assertEqual(len(self.cells(log)), 1)
+        self.assertTrue((self.out / "summary.md").exists())
+        self.assertStopped(out)
+
+
 class Money(Final):
     def test_azure_holds_the_stop_time_before_anything_starts(self):
         (self.own / "setup.ok").unlink()
@@ -293,6 +342,17 @@ class Timeouts(unittest.TestCase):
         r, took = self.call(f"source {HERE}/campaign-lib.sh; bash -c 'source {HERE}/provider/azure.sh; az vm list'", AZ_TIMEOUT="1")
         self.assertNotEqual(r.returncode, 0)
         self.assertLess(took, 15)
+
+
+class PausePlan(unittest.TestCase):
+    def test_it_runs_one_build_alone(self):
+        base = {**os.environ, "SESSION": "t", "OUT": "/nonexistent", "FELIX_PERF_STATE": "/nonexistent", "BUILD_SHA": NEW, "PAUSE_ONLY": "1"}
+        for extra in ({"PAGE_ONLY": "1"}, {"BASELINE_REF": "v0.6.2"}):
+            self.assertEqual(subprocess.run([str(HERE / "campaign-final.sh"), "--dry-run"], capture_output=True, env={**base, **extra}).returncode, 2)
+        r = subprocess.run([str(HERE / "campaign-final.sh"), "--dry-run"], capture_output=True, text=True, env=base)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("cells 9 (9 plan lines)", r.stdout)
+        self.assertNotIn("nats", r.stdout)
 
 
 del Final   # a base class, with no tests of its own

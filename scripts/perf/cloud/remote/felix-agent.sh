@@ -272,9 +272,27 @@ series_ports() {
   echo "$PORT_INTERNAL"
 }
 
+# data_disks: the physical disks under /data, as named in /proc/diskstats. An
+# md device or a partition does not count flushes; the disks under it do.
+data_disks() {
+  src=$(findmnt -n -o SOURCE --target /data 2>/dev/null) || return 0
+  todo=$(basename "$(readlink -f "$src")")
+  while [ -n "$todo" ]; do
+    next=""
+    for d in $todo; do
+      under=$(ls "/sys/class/block/$d/slaves" 2>/dev/null || true)
+      if [ -n "$under" ]; then next="$next $under"
+      elif [ -e "/sys/class/block/$d/partition" ]; then basename "$(dirname "$(readlink -f "/sys/class/block/$d")")"
+      else echo "$d"; fi
+    done
+    todo="${next# }"
+  done | sort -u | tr '\n' ' '
+}
+
 # sampler-start <tag>: once a second until sampler-stop, one line of
 # /proc/stat, the felix process's CPU ticks, the broker's append and publish
-# byte counters, UDP InDatagrams/RcvbufErrors and the per-port byte counters.
+# byte counters, UDP InDatagrams/RcvbufErrors, the per-port byte counters, the
+# data disks' write counters and the broker's flush and write-hold counters.
 # Armed before the load: run-command dispatch takes seconds, so a sample taken
 # "during" the load from the operator often lands after it.
 #
@@ -294,11 +312,15 @@ cmd_sampler_start() {
 
 # Columns: t, cpu user+nice sys idle iowait irq softirq steal, proc ticks,
 # append bytes, publish bytes, udp InDatagrams, udp RcvbufErrors, then bytes
-# per port in series_ports order. Each line costs one scrape, one iptables
-# list and a few small /proc reads.
+# per port in series_ports order, then DISK_COLS summed over the data disks and
+# BROKER_COLS. A broker metric this build does not export is NA. Each line
+# costs one scrape, one iptables list and a few small /proc reads.
+DISK_COLS="disk_count disk_writes disk_write_sectors disk_write_ms disk_flushes disk_in_flight disk_io_ms"
+BROKER_COLS="hold_sum hold_count sync_sum sync_count unsynced_bytes"
 cmd__sample() {
   tag="$1"; url="${2:-}"; proc="${3:-}"; stats="${4:-felix}"; f="$SAMPLES/$tag.txt"; i=0
   ports=$(series_ports)
+  disks=$(data_disks)
   ipt=0
   if command -v iptables >/dev/null && iptables -w -nL FELIX_PORTS >/dev/null 2>&1; then ipt=1; fi
   while [ "$i" -lt 3600 ] && [ ! -e "$SAMPLES/$tag.stop" ]; do
@@ -313,7 +335,7 @@ cmd__sample() {
       pid=$(pidof -s felix-broker 2>/dev/null || pidof -s felix-loadgen 2>/dev/null || true)
       if [ -n "$pid" ]; then pt=$(awk '{ print $14 + $15 }' "/proc/$pid/stat" 2>/dev/null || echo 0); fi
     fi
-    m="0 0"
+    m="0 0"; x="NA NA NA NA NA"
     if [ "$stats" = nats ]; then
       # Appended bytes: records appended (the streams' last sequences)
       # times the mean stored record size. Unlike the stored total it keeps
@@ -333,26 +355,36 @@ cmd__sample() {
         /^#/ { next }
         { n = $1; sub(/\{.*/, "", n)
           if (n == "felix_storage_append_bytes_total") a += $NF
-          else if (n == "felix_publish_bytes_total") p += $NF }
-        END { if (NR == 0) printf "NA NA"; else printf "%.0f %.0f", a, p }')
+          else if (n == "felix_publish_bytes_total") p += $NF
+          else if (n ~ /^felix_storage_(raft_log_admit_wait_seconds|sync_duration_seconds)_(sum|count)$/ || n == "felix_storage_unsynced_bytes") { v[n] += $NF; has[n] = 1 } }
+        function opt(n, f) { n = "felix_storage_" n; return (n in has) ? sprintf(f, v[n]) : "NA" }
+        END { if (NR == 0) printf "NA NA"; else printf "%.0f %.0f", a, p
+          printf " %s %s", opt("raft_log_admit_wait_seconds_sum", "%.6f"), opt("raft_log_admit_wait_seconds_count", "%.0f")
+          printf " %s %s", opt("sync_duration_seconds_sum", "%.6f"), opt("sync_duration_seconds_count", "%.0f")
+          printf " %s", opt("unsynced_bytes", "%.0f") }')
+      x=${m#* * }; m=${m%" $x"}
     fi
     pb=""
     if [ "$ipt" = 1 ]; then
       pb=$(iptables -w -nvxL FELIX_PORTS 2>/dev/null | awk '/dpt:/ {
         for (i = 1; i <= NF; i++) if ($i ~ /^dpt:/) printf "%s:%s ", substr($i, 5), $2 }')
     fi
-    awk -v t="$t" -v pt="$pt" -v m="${m:-0 0}" -v pb="$pb" -v ports="$ports" '
+    awk -v t="$t" -v pt="$pt" -v m="${m:-0 0}" -v x="$x" -v pb="$pb" -v ports="$ports" -v disks="$disks" '
+      BEGIN { nd = split(disks, dl, " "); for (i = 1; i <= nd; i++) data[dl[i]] = 1 }
       FILENAME == "/proc/stat" && /^cpu / { c = ($2 + $3) " " $4 " " $5 " " $6 " " $7 " " $8 " " $9 }
       FILENAME == "/proc/net/snmp" && /^Udp:/ {
         if (!h) { for (i = 2; i <= NF; i++) k[$i] = i; h = 1 }
         else { ind = $(k["InDatagrams"]); rb = $(k["RcvbufErrors"]) }
       }
+      FILENAME == "/proc/diskstats" && ($3 in data) { nf++; dw += $8; ds += $10; dms += $11; df += $19; dq += $12; dio += $13 }
       END {
-        n = split(pb, kv, " "); for (i = 1; i <= n; i++) { split(kv[i], x, ":"); b[x[1]] = x[2] }
+        n = split(pb, kv, " "); for (i = 1; i <= n; i++) { split(kv[i], y, ":"); b[y[1]] = y[2] }
         line = t " " c " " pt " " m " " (ind + 0) " " (rb + 0)
         n = split(ports, pp, " "); for (i = 1; i <= n; i++) line = line " " (b[pp[i]] + 0)
-        print line
-      }' /proc/stat /proc/net/snmp >> "$f" || true
+        if (nd && nf == nd) line = line sprintf(" %d %.0f %.0f %.0f %.0f %.0f %.0f", nd, dw, ds, dms, df, dq, dio)
+        else line = line " NA NA NA NA NA NA NA"
+        print line " " x
+      }' /proc/stat /proc/net/snmp /proc/diskstats >> "$f" || true
     i=$((i + 1))
     sleep 1
   done
@@ -407,6 +439,7 @@ cmd_sampler_stop() {
     echo "# hz=$(getconf CLK_TCK) nproc=$(nproc) host=$(hostname) stats=$(cat "$SAMPLES/$tag.stats" 2>/dev/null || echo felix)"
     printf 't\tproc_ticks\tappend_bytes\tpublish_bytes\tudp_in\tudp_rcvbuf_errors'
     for p in $(series_ports); do printf '\tport.%s.bytes' "$p"; done
+    for c in $DISK_COLS $BROKER_COLS; do printf '\t%s' "$c"; done
     echo
     # Milliseconds are plenty, and the shorter stamp keeps the fetch small.
     awk 'NF >= 14 { $1 = sprintf("%.3f", $1); $2 = $3 = $4 = $5 = $6 = $7 = $8 = ""; print }' "$f" \
