@@ -33,6 +33,8 @@
 #   PROFILE_LEAD_SECS=10     ingest cells: start recording this long after the
 #                            shared start, inside the publishing window
 #   SETTLE_SECS=8            pause after brokers report ready
+#   ALLOW_RESTART=1          keep a cell in which a broker restarts (failover)
+#   EXPECT_BUILD=<sha>       a cell is invalid unless the brokers and control plane run it
 #   START_DELAY_SECS=45      ingest cells: every generator starts publishing this
 #                            long after the cell launches, at the same instant
 
@@ -281,6 +283,43 @@ want_profile() {
   [ -n "${PROFILE_CELLS}" ] && [[ "$1" =~ ${PROFILE_CELLS} ]]
 }
 
+# cell_problems <dir>: why a finished cell must not be published, a line each; empty when it may.
+# A broker that crashed and came back mid-cell looks slow, not broken.
+cell_problems() {
+  local dir="$1" vm b a k before after g n
+  if [ "${ALLOW_RESTART:-0}" != 1 ]; then
+    for vm in "${BROKER_VMS[@]}" "$(cp_vm)"; do
+      b="${dir}/${vm}.before.txt"; a="${dir}/${vm}.after.txt"
+      for k in boot proc.pid proc.start run.ref; do
+        before="$(sed -n "s/^${k}=//p" "${b}" 2>/dev/null | tail -1)"
+        after="$(sed -n "s/^${k}=//p" "${a}" 2>/dev/null | tail -1)"
+        if [ -z "${before}" ] || [ -z "${after}" ]; then echo "${vm}: no ${k} $([ -n "${before}" ] && echo after || echo before) the cell"; break; fi
+        if [ "${before}" != "${after}" ]; then echo "${vm}: restarted during the cell (${k} ${before} -> ${after})"; break; fi
+      done
+      [ -z "${EXPECT_BUILD:-}" ] || sed -n 's/^run\.ref=//p' "${b}" 2>/dev/null | grep -q "${EXPECT_BUILD}" || echo "${vm}: does not run ${EXPECT_BUILD}"
+    done
+    n="$(loadgen_sum "${dir}" failed_sends)"
+    [ "${n}" = 0 ] || echo "${n} failed sends"
+  fi
+  for g in $(sed -n 's/^generators=//p' "${dir}/meta.env"); do
+    grep -q '^LOADGEN_JSON' "${dir}/${g}.run.txt" 2>/dev/null || echo "${g}: no result"
+    [ -z "${EXPECT_BUILD:-}" ] || grep -h 'but the broker says' "${dir}/${g}.run.txt" 2>/dev/null
+  done
+}
+# loadgen_sum <dir> <field>: summed over the generators; a missing field counts as 0.
+loadgen_sum() {
+  cat "$1"/*.run.txt 2>/dev/null | python3 -I -c '
+import json, sys
+n = 0
+for line in sys.stdin:
+    if line.startswith("LOADGEN_JSON "):
+        try:
+            n += int(json.loads(line.split(" ", 1)[1]).get(sys.argv[1]) or 0)
+        except ValueError:
+            pass
+print(n)' "$2"
+}
+
 # cell <name> <generators> [loadgen flags...]: one measured run on the first
 # <generators> generators at once, each running the same flags. Set
 # CELL_LOADGEN_ENV for per-cell client knobs. The broker configuration is
@@ -307,7 +346,7 @@ cell() {
   fi
   local gens=("${LOADGEN_VMS[@]:0:${ngen}}")
   local start_at=""
-  rm -rf "${dir}"; mkdir -p "${dir}"
+  fresh_cell_dir "${dir}"
   # shellcheck disable=SC2086 # both are lists of words
   for kv in ${CELL_LOADGEN_ENV:-} ${EXTRA_LOADGEN_ENV}; do lg_env="${lg_env}export ${kv}
 "; done
@@ -315,6 +354,9 @@ cell() {
     echo "cell=${name}"
     echo "session=${SESSION}"
     echo "ref=${CURRENT_REF}"
+    [ -z "${CELL_ARM:-}" ] || echo "arm=${CELL_ARM}"
+    # A build named here never counts an append; summarize.py reads accepted bytes for it.
+    for kv in ${NO_APPEND_COUNTER_REFS:-}; do case "${CURRENT_REF}" in "${kv}"*) echo "append_counter=none"; break ;; esac; done
     echo "loadgen_ref=$(cat "${here}/sessions/${SESSION}.loadgen-ref" 2>/dev/null || echo "${LOADGEN_SPEC:-}")"
     echo "generators=${gens[*]}"
     echo "args=$*"
@@ -324,14 +366,21 @@ cell() {
   } > "${dir}/meta.env"
   log "cell ${name} (${ngen} gen): $*"
 
+  ( par_on "${dir}" before "felix-agent snapshot" "$(cp_vm)" ) & p=$!
   par_on "${dir}" before "felix-agent snapshot --env
 felix-agent sampler-start '${name}'" "${BROKER_VMS[@]}" || rc=1
+  wait "${p}" || rc=1
   par_on "${dir}" armed "felix-agent sampler-start '${name}'" "${gens[@]}" || true
   # Launching generators through run-command staggers them by seconds, so an
   # ingest cell gives them one wall-clock start instead (#723). Taken here,
   # after the snapshots, which take longer than the delay.
   case " $* " in *" --scenario ingest "*) start_at="$(( $(date +%s) + START_DELAY_SECS ))" ;; esac
   echo "start_at=${start_at}" >> "${dir}/meta.env"
+
+  # A stream recreated with another shard count than the cell asks for. Keys kept to one shard ask
+  # for 1 on purpose.
+  local shards_line="grep -h 'but the broker says' \$e | head -1 || true"
+  case " $* " in *" --shards 1 "*) shards_line="" ;; esac
 
   # The instrument's stderr goes to a file on the VM, and only the tail of
   # stdout comes back: run-command keeps the last ~4 KB of output.
@@ -343,7 +392,8 @@ mkdir -p /var/tmp/felix-cells
 o=/var/tmp/felix-cells/${name}.out; e=/var/tmp/felix-cells/${name}.err
 s=\$(date +%s.%N)
 # Ingest goes straight to each shard's leader when this build can; older builds run plain.
-cl=; case " $* " in *" --scenario ingest "*) h=\$(felix-loadgen --help 2>&1 || true); case "\$h" in *--cluster*) cl=--cluster;; esac;; esac
+cl=
+if [ -n '${start_at}' ]; then h=\$(felix-loadgen --help 2>&1 || true); case \"\$h\" in *--cluster*) cl=--cluster;; esac; fi
 felix-loadgen --brokers '${BROKER_ADDRS}' --tenant perf --token-file '${TOKEN_FILE}' --environment '${CLOUD:-azure}-${SESSION}-${name}' $* \${cl} ${start_at:+--start-at ${start_at}} > \$o 2> \$e || { echo '!! case failed'; tail -15 \$e; exit 1; }
 t=\$(date +%s.%N)
 echo gen.launch=\$s
@@ -351,6 +401,7 @@ echo gen.launch=\$s
 [ -z '${start_at}' ] || s=\$(awk -v s=\$s -v a='${start_at}' 'BEGIN { printf \"%.3f\\n\", (a > s) ? a : s }')
 grep -v '^LOADGEN_JSON' \$o | tail -c 1200
 grep '^LOADGEN_JSON' \$o | tail -1
+${shards_line}
 echo gen.start=\$s
 echo gen.end=\$t
 echo __RUNOK__" > "${dir}/${lg}.run.txt" 2>&1 ) &
@@ -367,8 +418,10 @@ echo __RUNOK__" > "${dir}/${lg}.run.txt" 2>&1 ) &
   for p in ${pids[@]+"${pids[@]}"}; do wait "${p}" || rc=1; done
   [ -z "${prof_pid}" ] || wait "${prof_pid}" || true
 
+  ( par_on "${dir}" after "felix-agent snapshot" "$(cp_vm)" ) & p=$!
   par_on "${dir}" after "felix-agent sampler-stop '${name}'
 felix-agent snapshot" "${BROKER_VMS[@]}" || rc=1
+  wait "${p}" || rc=1
   par_on "${dir}" after "felix-agent sampler-stop '${name}'" "${gens[@]}" || true
   fetch_series "${dir}" "${name}"
   if want_profile "${name}"; then
@@ -383,11 +436,33 @@ felix-agent profile-collapse '${name}'" "${BROKER_VMS[@]}" || true
     done
   fi
 
+  finish_cell "${dir}" "${rc}"
   cell_line "${dir}"
-  if [ "${rc}" = 0 ] && grep -q '^LOADGEN_JSON' "${dir}"/*.run.txt; then
+  return 0
+}
+
+# fresh_cell_dir <dir>: empty, with an earlier invalid try kept beside the results.
+fresh_cell_dir() {
+  if [ -e "$1/invalid.txt" ]; then
+    mkdir -p "${OUT}/cells-invalid"; mv "$1" "${OUT}/cells-invalid/$(basename "$1").$(date +%s)"
+  fi
+  rm -rf "$1"; mkdir -p "$1"
+}
+
+# finish_cell <dir> <rc>: mark the cell done, or say why it is not.
+finish_cell() {
+  local dir="$1" name why retries
+  name="$(basename "${dir}")"
+  why="$(cell_problems "${dir}")"
+  [ "$2" = 0 ] || why="a remote step failed${why:+
+}${why}"
+  retries="$(loadgen_sum "${dir}" publish_retries)"
+  [ "${retries}" = 0 ] || log "   ${name}: ${retries} publish retries"
+  if [ -z "${why}" ]; then
     touch "${dir}/done"
   else
-    echo "!! ${name} incomplete; recorded and continuing" >&2
+    printf '%s\n' "${why}" > "${dir}/invalid.txt"
+    echo "!! ${name} is not valid ($(printf '%s' "${why}" | tr '\n' ';')); recorded and continuing" >&2
     FAILED_CELLS="${FAILED_CELLS} ${name}"
   fi
   return 0

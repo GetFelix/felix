@@ -9,7 +9,7 @@
 
 use felix_client::{
     AckLost, AuthError, BrokerError, CommitError, NotLeaderError, RecordHeadersError, RetryClass,
-    SubscribeCursorError, SubscriptionLost,
+    SubscribeCursorError, SubscriptionDropped, SubscriptionLagged, SubscriptionLost,
 };
 
 /// The result of every fallible call. `FELIX_STATUS_OK` is zero; every other
@@ -35,8 +35,8 @@ pub const FELIX_STATUS_INVALID_ARGUMENT: FelixStatus = 10;
 pub const FELIX_STATUS_PANIC: FelixStatus = 11;
 /// A failure with no more specific class.
 pub const FELIX_STATUS_ERROR: FelixStatus = 20;
-/// The broker could not be reached, the connection was lost mid-call, or the
-/// broker is shutting down. Worth retrying.
+/// The broker could not be reached, its name did not resolve, the connection
+/// was lost mid-call, or the broker is shutting down. Worth retrying.
 pub const FELIX_STATUS_CONNECTION: FelixStatus = 21;
 /// The token was rejected or lacks the permission the call needs. Retrying
 /// will not help.
@@ -57,6 +57,14 @@ pub const FELIX_STATUS_OUTCOME_UNKNOWN: FelixStatus = 27;
 /// retrying the same call will not help. Other missing broker features are
 /// still reported as `FELIX_STATUS_ERROR`.
 pub const FELIX_STATUS_UNSUPPORTED: FelixStatus = 28;
+/// The subscription fell behind and records of a durable stream were dropped.
+/// `felix_last_lag_error` gives the first dropped offset. Only a range reports
+/// it: other subscriptions resume by themselves. The subscription is over.
+pub const FELIX_STATUS_LAGGED: FelixStatus = 29;
+/// The subscription fell behind and records of an in-memory stream were
+/// dropped. They cannot be read again, so state built from the stream is
+/// incomplete. The subscription is over; subscribe again for what comes next.
+pub const FELIX_STATUS_DROPPED: FelixStatus = 30;
 
 /// The status for an error from the Rust client.
 ///
@@ -96,6 +104,12 @@ pub(crate) fn classify(err: &anyhow::Error) -> FelixStatus {
     // Written, but the connection failed before the ack came back.
     if err.chain().any(|e| e.is::<AckLost>()) {
         return FELIX_STATUS_OUTCOME_UNKNOWN;
+    }
+    if err.chain().any(|e| e.is::<SubscriptionLagged>()) {
+        return FELIX_STATUS_LAGGED;
+    }
+    if err.chain().any(|e| e.is::<SubscriptionDropped>()) {
+        return FELIX_STATUS_DROPPED;
     }
     if err.chain().any(|e| e.is::<SubscriptionLost>()) {
         return FELIX_STATUS_CONNECTION;

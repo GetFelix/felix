@@ -64,6 +64,116 @@ async fn effective_permissions_skips_unknown_actions() {
     assert!(perms.is_empty());
 }
 
+fn ns_admin_policy() -> PolicyRule {
+    PolicyRule {
+        subject: "role:ns-admin".to_string(),
+        object: "namespace:tenant-a/payments".to_string(),
+        action: "ns.manage".to_string(),
+    }
+}
+
+fn grouping(user: &str, role: &str) -> GroupingRule {
+    GroupingRule {
+        user: user.to_string(),
+        role: role.to_string(),
+    }
+}
+
+async fn permissions_of(
+    policies: &[PolicyRule],
+    groupings: &[GroupingRule],
+    principal: &str,
+    asked_domain: &str,
+) -> Vec<String> {
+    let enforcer = build_enforcer(policies, groupings, "tenant-a")
+        .await
+        .expect("enforcer");
+    effective_permissions(&enforcer, principal, asked_domain)
+}
+
+#[tokio::test]
+async fn non_member_gets_no_permissions() {
+    let perms = permissions_of(
+        &[ns_admin_policy()],
+        &[grouping("p:user", "role:ns-admin")],
+        "p:other",
+        "tenant-a",
+    )
+    .await;
+    assert!(perms.is_empty(), "{perms:?}");
+}
+
+#[tokio::test]
+async fn empty_policy_gives_no_permissions() {
+    let groupings = [grouping("p:user", "role:ns-admin")];
+    for groupings in [&groupings[..], &[]] {
+        let perms = permissions_of(&[], groupings, "p:user", "tenant-a").await;
+        assert!(perms.is_empty(), "{perms:?}");
+    }
+}
+
+#[tokio::test]
+async fn role_in_one_tenant_gives_nothing_in_another() {
+    let policies = [ns_admin_policy()];
+    let groupings = [grouping("p:user", "role:ns-admin")];
+
+    let own = permissions_of(&policies, &groupings, "p:user", "tenant-a").await;
+    assert!(!own.is_empty());
+
+    let other = permissions_of(&policies, &groupings, "p:user", "tenant-b").await;
+    assert!(other.is_empty(), "{other:?}");
+}
+
+#[tokio::test]
+async fn inherited_role_gives_its_permissions() {
+    let policies = [ns_admin_policy()];
+    let groupings = [
+        grouping("p:user", "role:oncall"),
+        grouping("role:oncall", "role:ns-admin"),
+    ];
+
+    let perms = permissions_of(&policies, &groupings, "p:user", "tenant-a").await;
+    assert!(perms.contains(&"ns.manage:namespace:tenant-a/payments".to_string()));
+}
+
+// Bootstrap uses `key_match2` to decide whether a caller's policy already covers
+// a seed rule. It reads `:name` as a path parameter, so the tenant id in a
+// pattern matches any tenant. These cases record that, not what it should do.
+#[test]
+fn key_match2_matches_these_and_nothing_wider() {
+    use casbin::function_map::key_match2;
+
+    for (key, pattern) in [
+        ("tenant:tenant-a", "tenant:tenant-a"),
+        ("tenant:tenant-b", "tenant:tenant-a"),
+        ("namespace:tenant-a/payments", "namespace:tenant-a/*"),
+        ("namespace:tenant-b/payments", "namespace:tenant-a/*"),
+        (
+            "stream:tenant-b/payments/orders",
+            "stream:tenant-a/payments/*",
+        ),
+    ] {
+        assert!(key_match2(key, pattern), "{key} should match {pattern}");
+    }
+
+    for (key, pattern) in [
+        ("tenant", "tenant:tenant-a"),
+        ("tenant:tenant-a/payments", "tenant:tenant-a"),
+        ("namespace:tenant-a/payments", "tenant:tenant-a"),
+        ("namespace:tenant-a", "namespace:tenant-a/*"),
+        ("stream:tenant-a/payments", "namespace:tenant-a/*"),
+        (
+            "stream:tenant-a/billing/orders",
+            "stream:tenant-a/payments/*",
+        ),
+    ] {
+        assert!(
+            !key_match2(key, pattern),
+            "{key} should not match {pattern}"
+        );
+    }
+}
+
 #[test]
 fn expand_inheritance_handles_wildcards_and_malformed_permissions() {
     let mut perms: HashSet<String> = vec![

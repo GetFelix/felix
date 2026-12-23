@@ -882,7 +882,7 @@ pub(crate) async fn deliver_from_log(handle: &StreamHandle) -> Result<LogDeliver
         for LogBatch { batch, is_commit } in group_records(log, page, &mut skip_from) {
             // Committed, so it cannot be cut: a trim may rely on it.
             if is_commit {
-                state.commits.seen.store(true, Ordering::Release);
+                state.commits.saw();
             }
             next = batch.first_offset + batch.payloads.len() as u64;
             let mut completion = Completion::released(handle.clone(), batch, log_capacity);

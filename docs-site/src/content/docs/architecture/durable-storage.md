@@ -445,13 +445,14 @@ Startup cost is bounded: the active segment is always scanned in full, sealed
 segments only past their last index entry. Every read verifies the checksum of
 every record it returns, so bit rot in cold data is still caught, though when it
 is read rather than at boot. Set `FELIX_DURABLE_VERIFY_ALL_ON_OPEN=true` to trade
-startup time for eager detection.
+startup time for eager detection: the broker then checks every record of a
+shard's log before it opens the shard, and does not open one that is damaged.
 
 Recovery plans every repair before it makes any, and
 `felixctl data inspect segments` runs that plan alone: it reports what startup would
 do with a data directory, read-only, without a broker, and
-`felixctl data inspect records` decodes the records around one offset the same
-way. See
+`felixctl data inspect records` decodes the records around one offset of a log
+that a release before 0.8 wrote. See
 [Diagnosing a cluster](/deployment/diagnosing/#a-broker-will-not-start-or-will-not-open-a-shard).
 
 Anything that deletes segments does it one synced unlink at a time, in an
@@ -553,17 +554,13 @@ FELIX_DURABLE_FSYNC_MODE=on_commit \
 
 | Metric | Answers |
 | --- | --- |
-| `felix_storage_append_duration_seconds` | how long a durable publish takes end to end |
-| `felix_storage_sync_duration_seconds` | how much of that is the device |
+| `felix_storage_sync_duration_seconds` | how long one device flush takes |
 | `felix_storage_sync_batch_appends` | group-commit fan-in in records per flush; near 1 under single-record load means no batching |
-| `felix_storage_unsynced_bytes` | data a crash would lose right now |
 | `felix_storage_sync_failures_total` | non-zero means acknowledged durability is in doubt |
 | `felix_storage_full_total` | writes and log creations refused because the disk or quota was full; none of them wrote anything |
-| `felix_storage_recovery_truncated_bytes` | bytes discarded from a torn tail |
-| `felix_storage_producer_state_rebuilt_total` | opens or truncations that read sealed segments to rebuild idempotent producers' state, because the snapshot was missing or out of date |
 
-The first two together tell you whether durability is the bottleneck. If sync
-dominates append, the fsync policy is the cost.
+Compare the flush time with your publish latency to see whether durability is
+the bottleneck. If the flush is most of it, the fsync policy is the cost.
 
 ## See it work
 
@@ -581,25 +578,11 @@ printing wrong numbers.
 - **Retention is off by default.** A stream's own `retention` bounds its shard
   logs, and a bound it leaves unset comes from `FELIX_DURABLE_RETENTION_BYTES`
   or `FELIX_DURABLE_RETENTION_SECONDS`. A patch takes effect without a restart.
-- **Offload, but no cold reads.** With `FELIX_DURABLE_OFFLOAD_DIR` set, a
-  stream log's sealed segments are copied to that directory, checked by size
-  and CRC-32, and recorded in a per-shard `offload.manifest` before retention
-  may delete them. Keys start with the broker's node id (`FELIX_NODE_ID`, or an
-  id kept in `node-id` under the data directory), so brokers can share one
-  offload directory. A crash at any step leaves the local segment or a recorded
-  copy. Nothing reads the copies yet, so a read below the local head is still
-  `Trimmed`, and the only backend is a local directory. A missing or
-  read-only offload directory does not stop a log from opening or taking
-  publishes, but retention keeps every segment without a copy until the
-  directory is back, so an outage grows local disk; watch
-  `felix_storage_offload_held_bytes` and see
-  [Diagnosing a cluster](/deployment/diagnosing/#local-disk-is-filling-while-offload-is-on).
-  Deleting a stream deletes its copies before its local directories. A copy
-  that cannot be removed, or a manifest that cannot be read, keeps the local
-  directories and is retried. Two cases leave copies behind: a delete while the
-  offload directory is unmounted (a missing copy counts as removed), and
-  recorded copies outside the broker's own prefix when the manifest does not
-  decode. See [`docs/durable-storage.md`](https://github.com/GetFelix/felix/blob/main/docs/durable-storage.md), "Tiered storage: offload".
+- **No tiered storage.** Nothing copies a segment anywhere before retention
+  drops it, so size retention for the history you need. A broker refuses to
+  start with `FELIX_DURABLE_OFFLOAD_DIR` set, because the log its shards keep
+  cannot offload yet
+  ([#2285](https://github.com/GetFelix/felix/issues/2285)).
 - **Single node.** This page describes one broker's storage; replication
   across brokers is layered on top of it, and `seal`'s checksum and
   `read_range`'s bounded paging exist to serve that.

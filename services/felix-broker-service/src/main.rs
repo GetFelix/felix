@@ -136,7 +136,8 @@ Settings: https://docs.getfelix.dev/reference/environment-variables/
 /// Unrecognised variables go to stderr rather than into the document, so the
 /// warnings survive a `> config.yml` and the document stays a document.
 fn print_config() -> Result<()> {
-    for warning in felix_common::env_registry::unrecognised_warnings() {
+    let unrecognised = felix_common::env_registry::unrecognised_warnings();
+    for warning in unrecognised.into_iter().chain(config::ignored_settings()) {
         eprintln!("warning: {warning}");
     }
     let config = config::BrokerConfig::from_env_or_yaml().context("load broker configuration")?;

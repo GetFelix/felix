@@ -439,14 +439,16 @@ pub(crate) enum Command {
                       the subcommand through unchanged, --help included, and ends with its \
                       exit status.\n\n\
                       `data inspect segments|records` reads a data directory, read-only: \
-                      what startup would decide about every shard's segments, and the \
-                      records around an offset. `data restore-point` cuts a stopped \
-                      broker's logs back to a backup point written by `felixctl \
-                      backup-point`. For their own usage run `felixctl data inspect \
+                      what startup would decide about every shard's segments and, for a \
+                      log an older release wrote, the records around an offset. `data \
+                      restore-point` cuts a stopped broker's logs back to a backup point \
+                      written by `felixctl backup-point`, and with --check says whether \
+                      a copy can be cut back. For their own usage run `felixctl data inspect \
                       --help` or `felixctl data restore-point --help`.",
         after_long_help = "Examples:
   felixctl data inspect segments /var/lib/felix/data
   felixctl data inspect records /var/lib/felix/data acme/default/orders/3 --offset 1500
+  felixctl data restore-point --check ./backup --point nightly.backup-point.json --node broker-1
   felixctl data restore-point --point nightly.backup-point.json --node broker-1"
     )]
     Data(DataCommand),

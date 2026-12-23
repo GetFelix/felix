@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use felix_wire::{ErrorCode, RetryClass};
 
-use crate::BrokerError;
+use crate::{AckLost, BrokerError};
 
 /// How long `not_found` stays worth retrying, counted from the first one an
 /// operation got.
@@ -245,6 +245,105 @@ pub(crate) enum Next {
     Reroute,
     /// Wait out the backoff, but no less than `at_least`, and try again.
     Backoff { at_least: Duration },
+}
+
+/// Why an attempt of an operation may have been applied.
+#[derive(Debug, Clone)]
+pub(crate) enum Doubt {
+    AckLost(AckLost),
+    Broker(BrokerError),
+}
+
+impl Doubt {
+    /// The doubt `error` leaves, by the rule of [`crate::outcome_unknown`].
+    pub(crate) fn of(error: &anyhow::Error) -> Option<Self> {
+        error.chain().find_map(|cause| {
+            if let Some(lost) = cause.downcast_ref::<AckLost>() {
+                return Some(Self::AckLost(lost.clone()));
+            }
+            cause
+                .downcast_ref::<BrokerError>()
+                .filter(|broker| broker.retry == RetryClass::OutcomeUnknown)
+                .map(|broker| Self::Broker(broker.clone()))
+        })
+    }
+
+    /// The error for an operation that ended with `last` after an attempt that
+    /// left this doubt: [`crate::outcome_unknown`] accepts it, and a
+    /// [`crate::PublishRefused`] in `last` can still be downcast.
+    pub(crate) fn settle(self, last: anyhow::Error) -> anyhow::Error {
+        if crate::outcome_unknown(&last) {
+            return last;
+        }
+        let mut error = match self {
+            Self::AckLost(lost) => anyhow::Error::new(lost),
+            Self::Broker(broker) => anyhow::Error::new(broker),
+        };
+        if let Some(refused) = last.downcast_ref::<crate::PublishRefused>().cloned() {
+            error = error.context(refused);
+        }
+        error.context(LastAttempt(last))
+    }
+}
+
+/// How the last attempt failed, on an error an earlier attempt decided.
+#[derive(Debug)]
+struct LastAttempt(anyhow::Error);
+
+impl std::fmt::Display for LastAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an earlier attempt may have been applied; the last one ")?;
+        // A refusal is a cause of its own, so it is printed after this.
+        if self.0.is::<crate::PublishRefused>() {
+            f.write_str("was refused")
+        } else {
+            write!(f, "failed: {:#}", self.0)
+        }
+    }
+}
+
+/// The error of the last attempt behind `error`, which is `error` itself
+/// unless [`Doubt::settle`] put an earlier attempt's in front.
+pub(crate) fn last_attempt(error: &anyhow::Error) -> &anyhow::Error {
+    error
+        .downcast_ref::<LastAttempt>()
+        .map_or(error, |last| &last.0)
+}
+
+/// What the attempts of a publish left in doubt.
+///
+/// A later attempt that fails cleanly says so only of itself, so a loop that
+/// sends ambiguous writes again turns every error into an [`Unsettled`] here.
+/// Only [`Self::settle`] turns one back into an error that can be returned.
+#[derive(Debug, Default)]
+pub(crate) struct Doubts(Option<Doubt>);
+
+impl Doubts {
+    pub(crate) fn failed(&mut self, error: anyhow::Error) -> Unsettled {
+        if let Some(doubt) = Doubt::of(&error) {
+            self.0 = Some(doubt);
+        }
+        Unsettled(error)
+    }
+
+    pub(crate) fn settle(self, last: Unsettled) -> anyhow::Error {
+        match self.0 {
+            Some(doubt) => doubt.settle(last.0),
+            None => last.0,
+        }
+    }
+}
+
+/// One attempt's error, to look at but not to return: see [`Doubts`].
+#[derive(Debug)]
+pub(crate) struct Unsettled(anyhow::Error);
+
+impl std::ops::Deref for Unsettled {
+    type Target = anyhow::Error;
+
+    fn deref(&self) -> &anyhow::Error {
+        &self.0
+    }
 }
 
 /// What a retrying loop remembers between attempts.

@@ -149,11 +149,7 @@ fn ok(offset: u64) -> Row {
 }
 
 fn denied() -> Failure {
-    Failure {
-        status: FELIX_STATUS_AUTH,
-        message: "denied".to_string(),
-        cursor: None,
-    }
+    Failure::new(FELIX_STATUS_AUTH, "denied".to_string())
 }
 
 /// A piece is appended contiguously, so each record's offset follows from

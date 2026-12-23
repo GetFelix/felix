@@ -30,9 +30,8 @@ use crate::observability::tenants;
 use crate::serving::auth::BrokerAuth;
 use crate::serving::limits::{PerIpLimiter, TenantRates};
 use crate::shards::lifecycle::fence;
-use crate::shards::routing::{
-    Dispatch, RaftRefusal, Reason, StreamEngine, dispatch, dispatch_write,
-};
+use crate::shards::routing::{Dispatch, Reason, StreamEngine, dispatch, dispatch_write};
+use crate::shards::write::{self, ShardWrite, WriteAt, WriteFailure};
 use crate::shards::{ShardKey, ShardKind};
 use felix_replication::engine::CommitError;
 
@@ -381,31 +380,23 @@ impl BrokerCluster {
         // `refuses_record_headers` turned away headers the group cannot
         // store yet, before the quota was charged.
         let headers = produce.headers;
+        let at = WriteAt {
+            broker,
+            handle,
+            term,
+            timeout: self.quorum_timeout,
+        };
         let Some((producer_id, sequence)) = produce.producer else {
             let attribution = Attribution {
                 publisher: None,
                 headers: headers.map(<[_]>::to_vec),
             };
-            let proposed = self.replication.publish_on_raft(
-                broker,
-                handle,
-                key,
-                term,
-                produce.payloads.to_vec(),
+            let write = ShardWrite::Plain {
+                payloads: produce.payloads.to_vec(),
                 attribution,
-                self.quorum_timeout,
-            );
-            let proposed = raft_proposed(proposed, term)?;
-            return Ok(Box::pin(async move {
-                let offsets = proposed.complete_offsets().await.map_err(commit_failure)?;
-                Ok(IdempotentOutcome {
-                    outcome: PublishOutcome {
-                        subscribers: 0,
-                        offsets,
-                    },
-                    duplicate: false,
-                })
-            }));
+            };
+            let proposed = self.replication.write(key, at, write);
+            return produced(proposed);
         };
         let first = broker.record_sequence(handle, producer_id, sequence);
         let turn = broker.producer_turn(handle, producer_id).await;
@@ -413,45 +404,42 @@ impl BrokerCluster {
             publisher: None,
             headers: headers.map(<[_]>::to_vec),
         };
-        let proposed = self.replication.publish_records_idempotent_on_raft(
-            broker,
-            handle,
-            key,
-            term,
+        let write = ShardWrite::IdempotentRecords {
             turn,
-            first,
-            produce.payloads.to_vec(),
-            attribution,
+            first_sequence: first,
             // Kafka answers a re-send by its numbers alone.
-            SequenceReuse::AnswerDuplicate,
-            self.quorum_timeout,
-        );
-        let proposed = raft_proposed(proposed, term)?;
-        Ok(Box::pin(async move {
-            proposed.complete_outcome().await.map_err(commit_failure)
-        }))
+            reuse: SequenceReuse::AnswerDuplicate,
+            payloads: produce.payloads.to_vec(),
+            attribution,
+        };
+        produced(self.replication.write(key, at, write))
     }
 }
 
-/// What was proposed, or why nothing was.
-fn raft_proposed<T>(
-    proposed: Option<Result<T, RaftRefusal>>,
-    term: u64,
-) -> Result<T, ProduceError> {
-    match proposed.unwrap_or(Err(RaftRefusal::NotLeading { term })) {
-        Ok(proposed) => Ok(proposed),
-        Err(RaftRefusal::NotLeading { .. }) => Err(ProduceError::Write(WriteError::NotLeader)),
-        Err(RaftRefusal::Broker(err)) => Err(ProduceError::Broker(err)),
-    }
+/// What a Raft write of a produce answers the client.
+fn produced(proposed: Result<write::Proposed, WriteFailure>) -> Result<Proposed, ProduceError> {
+    let proposed = proposed.map_err(produce_error)?;
+    Ok(Box::pin(async move {
+        let written = proposed.complete().await.map_err(produce_error)?;
+        Ok(IdempotentOutcome {
+            outcome: PublishOutcome {
+                subscribers: 0,
+                offsets: written.offsets,
+            },
+            duplicate: written.duplicate,
+        })
+    }))
 }
 
-/// A proposed batch that was not committed in time, or whose leader moved
-/// first, as a hybrid write whose quorum wait ended the same way.
-fn commit_failure(err: CommitError) -> ProduceError {
-    ProduceError::Write(match err {
-        CommitError::TimedOut { .. } => WriteError::QuorumTimeout,
-        _ => WriteError::LeadershipLost,
-    })
+fn produce_error(failed: WriteFailure) -> ProduceError {
+    match failed {
+        WriteFailure::NotLeading(_) => ProduceError::Write(WriteError::NotLeader),
+        WriteFailure::Broker(err) => ProduceError::Broker(err),
+        WriteFailure::Engine(CommitError::TimedOut { .. }) => {
+            ProduceError::Write(WriteError::QuorumTimeout)
+        }
+        WriteFailure::Engine(_) => ProduceError::Write(WriteError::LeadershipLost),
+    }
 }
 
 /// A bound Kafka listener, not yet accepting.

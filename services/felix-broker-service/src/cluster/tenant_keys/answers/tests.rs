@@ -1,0 +1,582 @@
+use felix_keys::{KeyCustody, KeyError, KeyId, LocalCustody, RootSet, SecretKey};
+use felix_storage::encryption::{TenantKeys, TenantStatus, Wait, WrapKey};
+
+use super::super::tests::{
+    CLUSTER, answer, answer_at, answer_retiring, answers, copy_kids, older_keyring, parsed,
+    rewrapped, root_of, sealed, snapshot, started, store, store_under, tenant, waits_for_copy,
+};
+use super::*;
+
+/// Makes every write of the copy in `dir` fail until dropped: the write goes
+/// through a temporary file, and a directory has its name.
+struct Unwritable(PathBuf);
+
+impl Unwritable {
+    fn new(dir: &Path) -> Self {
+        let temporary = dir.join(FILE_NAME).with_extension("tmp");
+        std::fs::create_dir(&temporary).unwrap();
+        Self(temporary)
+    }
+}
+
+impl Drop for Unwritable {
+    fn drop(&mut self) {
+        std::fs::remove_dir(&self.0).unwrap();
+    }
+}
+
+fn kids(keys: &[&Sealed]) -> Vec<String> {
+    let mut kids: Vec<String> = keys.iter().map(|key| key.kid.clone()).collect();
+    kids.sort();
+    kids
+}
+
+fn current_kid(store: &TenantKeyStore, tenant: &str) -> String {
+    store.current(tenant).unwrap().public_key().id().to_string()
+}
+
+/// The answer for one tenant, fetched because a shard opened while it was
+/// unknown, does not drop a version the copy holds.
+#[tokio::test]
+async fn a_single_tenant_answer_keeps_the_copys_other_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, _) = sealed(&root, CLUSTER, "t1");
+    write(dir.path(), &snapshot(vec![("t1", tenant(&[&x, &y], &y))])).unwrap();
+    let store = store(root);
+    let mut answers = answers(&store, dir.path());
+    let _ = store.status("t1");
+    assert_eq!(answers.due(), ["t1"]);
+    let ask = answers.ask("t1");
+    answers
+        .take_one(ask, Ok(Some(tenant(&[&x], &x))))
+        .await
+        .unwrap();
+    let kept = read(dir.path()).unwrap().unwrap();
+    assert_eq!(kept.tenants["t1"].keys.len(), 2);
+    assert_eq!(
+        kept.tenants["t1"].current, x.kid,
+        "the answer's current wins"
+    );
+}
+
+/// A copy that cannot be written while one tenant's answer is taken loses
+/// nothing: the next whole answer still merges with what the copy held.
+#[tokio::test]
+async fn a_failed_write_of_one_tenants_answer_loses_no_version_from_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, _) = sealed(&root, CLUSTER, "t1");
+    let (z, _) = sealed(&root, CLUSTER, "t2");
+    write(dir.path(), &snapshot(vec![("t1", tenant(&[&x, &y], &y))])).unwrap();
+    let store = store(root);
+    let mut answers = answers(&store, dir.path());
+    answers.start_from_copy().await.unwrap();
+
+    let unwritable = Unwritable::new(dir.path());
+    let ask = answers.ask("t2");
+    answers
+        .take_one(ask, Ok(Some(tenant(&[&z], &z))))
+        .await
+        .unwrap_err();
+    drop(unwritable);
+
+    // A restored control plane lists t1 without Y.
+    let restored = answer(&snapshot(vec![
+        ("t1", tenant(&[&x], &x)),
+        ("t2", tenant(&[&z], &z)),
+    ]));
+    answers.take(parsed(&restored)).await.unwrap();
+    assert_eq!(
+        copy_kids(dir.path(), "t1"),
+        kids(&[&x, &y]),
+        "the copy lost a version its shards may be wrapped to"
+    );
+}
+
+/// A version taken into memory by an answer whose write failed reaches the
+/// copy later, even when no later answer lists it: a keyring may have been
+/// made under it meanwhile.
+#[tokio::test]
+async fn a_version_whose_write_failed_reaches_the_copy_though_no_longer_listed() {
+    for one in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LocalCustody::generate().unwrap();
+        let (x, _) = sealed(&root, CLUSTER, "t1");
+        let (y, _) = sealed(&root, CLUSTER, "t1");
+        let before = answer(&snapshot(vec![("t1", tenant(&[&x], &x))]));
+        let store = store(root);
+        let mut answers = started(&store, dir.path(), before.clone()).await;
+
+        let unwritable = Unwritable::new(dir.path());
+        let rotated = tenant(&[&x, &y], &y);
+        if one {
+            let ask = answers.ask("t1");
+            answers.take_one(ask, Ok(Some(rotated))).await.unwrap_err();
+        } else {
+            let rotated = answer(&snapshot(vec![("t1", rotated)]));
+            answers.take(parsed(&rotated)).await.unwrap_err();
+        }
+        assert_eq!(current_kid(&store, "t1"), y.kid, "Y is in use");
+        assert_eq!(copy_kids(dir.path(), "t1"), kids(&[&x]));
+        drop(unwritable);
+
+        // The control plane is restored from before the rotation.
+        answers.take(parsed(&before)).await.unwrap();
+        assert_eq!(copy_kids(dir.path(), "t1"), kids(&[&x, &y]), "one: {one}");
+        assert_eq!(current_kid(&store, "t1"), x.kid);
+        assert!(matches!(older_keyring(&store, "t1"), WrapKey::This(_)));
+    }
+}
+
+/// Rewraps wait from the moment a new current key is held until a write of
+/// the copy lands, and the next answer writes again though it is the same.
+#[tokio::test]
+async fn rewraps_wait_for_the_write_and_an_unchanged_answer_writes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    let first = answer(&snapshot(vec![("t1", tenant(&[&x], &x))]));
+    let mut answers = started(&store, dir.path(), first).await;
+    assert!(matches!(older_keyring(&store, "t1"), WrapKey::This(_)));
+
+    let rotated = answer(&snapshot(vec![("t1", tenant(&[&x, &y], &y))]));
+    let unwritable = Unwritable::new(dir.path());
+    for _ in 0..2 {
+        answers.take(parsed(&rotated)).await.unwrap_err();
+        assert_eq!(current_kid(&store, "t1"), y.kid);
+        assert!(
+            waits_for_copy(&store, "t1"),
+            "the copy lacks the current key"
+        );
+    }
+    drop(unwritable);
+    answers.take(parsed(&rotated)).await.unwrap();
+    assert_eq!(copy_kids(dir.path(), "t1"), kids(&[&x, &y]));
+    assert!(matches!(older_keyring(&store, "t1"), WrapKey::This(_)));
+}
+
+/// A listed key that does not open is an error, and the copy takes the entry
+/// all the same: the next start checks it again and refuses.
+#[tokio::test]
+async fn the_copy_keeps_a_listed_key_that_does_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let other_root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (bad, _) = sealed(&other_root, CLUSTER, "t1");
+    let store = store(root);
+    let first = answer(&snapshot(vec![("t1", tenant(&[&x], &x))]));
+    let mut answers = started(&store, dir.path(), first).await;
+    let next = answer(&snapshot(vec![("t1", tenant(&[&x, &bad], &bad))]));
+    answers.take(parsed(&next)).await.unwrap_err();
+    assert_eq!(
+        current_kid(&store, "t1"),
+        x.kid,
+        "the tenant keeps what it had"
+    );
+    assert_eq!(copy_kids(dir.path(), "t1"), kids(&[&x, &bad]));
+    let err = Answers::open(Arc::clone(&store), dir.path().to_owned())
+        .unwrap()
+        .start_from_copy()
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("do not open"), "{err:#}");
+}
+
+/// One tenant's key that does not open is not kept, and the tenant is not
+/// asked about again until the pause is over or a tenant is deleted.
+#[tokio::test]
+async fn one_tenants_key_that_does_not_open_is_not_kept_and_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bad, _) = sealed(&LocalCustody::generate().unwrap(), CLUSTER, "t1");
+    let store = store(LocalCustody::generate().unwrap());
+    let mut answers = started(&store, dir.path(), answer(&snapshot(vec![]))).await;
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+    assert_eq!(answers.due(), ["t1"]);
+    let ask = answers.ask("t1");
+    answers
+        .take_one(ask, Ok(Some(tenant(&[&bad], &bad))))
+        .await
+        .unwrap_err();
+    assert_eq!(read(dir.path()).unwrap(), Some(snapshot(vec![])));
+
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+    assert!(answers.due().is_empty(), "asked again within the pause");
+    store.forget_tenant("t1");
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+    assert_eq!(
+        answers.due(),
+        ["t1"],
+        "a deletion does not wait out old failures"
+    );
+}
+
+/// A fetch that fails leaves the tenant unknown and waiting.
+#[tokio::test]
+async fn a_failed_fetch_of_one_tenant_leaves_it_unknown_and_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(LocalCustody::generate().unwrap());
+    let mut answers = started(&store, dir.path(), answer(&snapshot(vec![]))).await;
+    let _ = store.status("t1");
+    assert_eq!(answers.due(), ["t1"]);
+    let ask = answers.ask("t1");
+    let err = answers
+        .take_one(ask, Err(anyhow::anyhow!("down")))
+        .await
+        .unwrap_err();
+    assert_eq!(format!("{err:#}"), "tenant t1: down");
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+    assert!(answers.due().is_empty());
+}
+
+/// A "no key" answer to a question asked before a tenant was deleted is
+/// about the old tenant, so it does not make the new one plaintext.
+#[tokio::test]
+async fn a_no_key_answer_from_before_a_deletion_is_discarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(LocalCustody::generate().unwrap());
+    let mut answers = started(&store, dir.path(), answer(&snapshot(vec![]))).await;
+    let ask = answers.ask("t1");
+    store.forget_tenant("t1");
+    answers.take_one(ask, Ok(None)).await.unwrap();
+    assert!(matches!(store.status("t1"), TenantStatus::Unknown));
+    let ask = answers.ask("t1");
+    answers.take_one(ask, Ok(None)).await.unwrap();
+    assert!(matches!(store.status("t1"), TenantStatus::Plaintext));
+}
+
+/// One tenant's answer moves no `seq` and retires nothing. It says nothing
+/// of how fresh the other tenants' keys are.
+#[tokio::test]
+async fn one_tenants_answer_moves_no_seq_and_retires_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    let first = answer_at(&snapshot(vec![("t1", tenant(&[&x, &y], &y))]), 4);
+    let mut answers = started(&store, dir.path(), first).await;
+    let mut keys = tenant(&[&y], &y);
+    keys.retired = vec![RetiredKid { kid: x.kid.clone() }];
+    let ask = answers.ask("t1");
+    answers.take_one(ask, Ok(Some(keys))).await.unwrap();
+    assert_eq!(store.applied_view(), (Some(4), Vec::new()));
+    assert!(store.retired_seen().is_empty());
+    let copy = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+    assert!(
+        !copy.contains("retired"),
+        "a tombstone is never kept: {copy}"
+    );
+}
+
+/// A retired version is noted only once the answer naming it is written, so
+/// no census drops a version while the copy lags.
+#[tokio::test]
+async fn a_retire_is_noted_only_once_the_copy_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, _) = sealed(&root, CLUSTER, "t1");
+    let (z, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    let first = answer_at(&snapshot(vec![("t1", tenant(&[&x, &y], &y))]), 1);
+    let mut answers = started(&store, dir.path(), first).await;
+    let next = answer_retiring(
+        &snapshot(vec![("t1", tenant(&[&y, &z], &z))]),
+        3,
+        "t1",
+        &[&x],
+    );
+    let unwritable = Unwritable::new(dir.path());
+    answers.take(parsed(&next)).await.unwrap_err();
+    assert!(store.retired_seen().is_empty());
+    drop(unwritable);
+    answers.take(parsed(&next)).await.unwrap();
+    assert_eq!(
+        store.retired_seen(),
+        Retired::from([("t1".to_owned(), x.kid.clone())])
+    );
+    assert_eq!(copy_kids(dir.path(), "t1"), kids(&[&x, &y, &z]));
+}
+
+/// A retire named by an answer that changes nothing in the copy is noted: a
+/// broker that started from a copy taken after an earlier such answer would
+/// otherwise never drop the version.
+#[tokio::test]
+async fn an_unchanged_answer_notes_what_it_names_retired() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, _) = sealed(&root, CLUSTER, "t1");
+    // The order an answer that leaves X out gives the copy.
+    let copy = snapshot(vec![("t1", tenant(&[&y, &x], &y))]);
+    write(dir.path(), &copy).unwrap();
+    let store = store(root);
+    let mut answers = answers(&store, dir.path());
+    answers.start_from_copy().await.unwrap();
+    let next = answer_retiring(&snapshot(vec![("t1", tenant(&[&y], &y))]), 3, "t1", &[&x]);
+    let _unwritable = Unwritable::new(dir.path());
+    answers.take(parsed(&next)).await.unwrap();
+    assert_eq!(
+        store.retired_seen(),
+        Retired::from([("t1".to_owned(), x.kid.clone())])
+    );
+    assert_eq!(read(dir.path()).unwrap(), Some(copy));
+}
+
+/// A root key that calls `opening` each time it opens a tenant key.
+struct Watched {
+    root: LocalCustody,
+    opening: Box<dyn Fn() + Send + Sync>,
+}
+
+impl KeyCustody for Watched {
+    fn root_id(&self) -> KeyId {
+        self.root.root_id()
+    }
+
+    fn wrap(&self, key: &SecretKey, context: &[u8]) -> Result<Vec<u8>, KeyError> {
+        self.root.wrap(key, context)
+    }
+
+    fn unwrap(&self, wrapped: &[u8], context: &[u8]) -> Result<SecretKey, KeyError> {
+        (self.opening)();
+        self.root.unwrap(wrapped, context)
+    }
+}
+
+/// A version listed again is no longer retired by the time any key of that
+/// answer opens, which can take long: a census that finishes then would drop
+/// a version the answer has just put back.
+#[tokio::test]
+async fn a_version_listed_again_is_not_retired_while_the_answer_applies() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, _) = sealed(&root, CLUSTER, "t1");
+    let (z, _) = sealed(&root, CLUSTER, "t1");
+    let watched: Arc<OnceLock<Arc<TenantKeyStore>>> = Arc::default();
+    let retired_at_open = Arc::new(AtomicUsize::new(usize::MAX));
+    let store = store_under(Arc::new(Watched {
+        root,
+        opening: {
+            let (watched, seen) = (Arc::clone(&watched), Arc::clone(&retired_at_open));
+            Box::new(move || {
+                if let Some(store) = watched.get() {
+                    seen.store(store.retired_seen().len(), Ordering::SeqCst);
+                }
+            })
+        },
+    }));
+    write(dir.path(), &snapshot(vec![("t1", tenant(&[&x, &y], &y))])).unwrap();
+    let first = answer_retiring(&snapshot(vec![("t1", tenant(&[&y], &y))]), 3, "t1", &[&x]);
+    let mut answers = started(&store, dir.path(), first).await;
+    assert_eq!(store.retired_seen().len(), 1);
+    assert!(watched.set(Arc::clone(&store)).is_ok());
+
+    let again = answer_at(&snapshot(vec![("t1", tenant(&[&x, &y, &z], &z))]), 4);
+    answers.take(parsed(&again)).await.unwrap();
+    assert_eq!(retired_at_open.load(Ordering::SeqCst), 0);
+}
+
+/// The copy taken at a start is not an answer: its tenants get no new
+/// keyring until an answer applies, even one that changes nothing.
+#[tokio::test]
+async fn the_copy_is_not_an_answer_and_an_unchanged_one_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let keys = snapshot(vec![("t1", tenant(&[&x], &x))]);
+    write(dir.path(), &keys).unwrap();
+    let store = store(root);
+    let mut answers = answers(&store, dir.path());
+    assert!(answers.has_copy());
+    answers.start_from_copy().await.unwrap();
+    assert_eq!(current_kid(&store, "t1"), x.kid);
+    assert!(matches!(
+        older_keyring(&store, "t1"),
+        WrapKey::NotYet(Wait::Answer)
+    ));
+    assert_eq!(store.applied_view(), (None, Vec::new()));
+
+    answers.take(parsed(&answer_at(&keys, 7))).await.unwrap();
+    assert!(matches!(older_keyring(&store, "t1"), WrapKey::This(_)));
+    assert_eq!(store.applied_view(), (Some(7), Vec::new()));
+}
+
+/// A start that is refused may be tried again with only the earlier root, so
+/// it moves no kept key to the new one.
+#[tokio::test]
+async fn a_refused_start_leaves_kept_keys_under_the_earlier_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Arc::new(LocalCustody::generate().unwrap());
+    let new = Arc::new(LocalCustody::generate().unwrap());
+    let (kept, _) = sealed(&old, CLUSTER, "gone");
+    let (x, _) = sealed(&old, CLUSTER, "t1");
+    let (bad, _) = sealed(&LocalCustody::generate().unwrap(), CLUSTER, "t2");
+    write(
+        dir.path(),
+        &snapshot(vec![("gone", tenant(&[&kept], &kept))]),
+    )
+    .unwrap();
+    let both: Arc<dyn KeyCustody> = Arc::new(RootSet::new(
+        new.clone(),
+        vec![old.clone() as Arc<dyn KeyCustody>],
+    ));
+    let root_in_copy = || root_of(&read(dir.path()).unwrap().unwrap().tenants["gone"].keys[0]);
+
+    let listed = answer(&snapshot(vec![
+        ("t1", tenant(&[&x], &x)),
+        ("t2", tenant(&[&bad], &bad)),
+    ]));
+    let store = store_under(Arc::clone(&both));
+    answers(&store, dir.path())
+        .start(parsed(&listed))
+        .await
+        .unwrap_err();
+    assert_eq!(root_in_copy(), old.root_id());
+
+    // t2 is fixed, and the start that goes on moves it.
+    let (t2, _) = sealed(&old, CLUSTER, "t2");
+    let t2 = rewrapped(&t2, &old, &new, "t2");
+    let listed = answer(&snapshot(vec![
+        ("t1", tenant(&[&x], &x)),
+        ("t2", tenant(&[&t2], &t2)),
+    ]));
+    started(&store_under(both), dir.path(), listed).await;
+    assert_eq!(root_in_copy(), new.root_id());
+}
+
+/// A start whose answer cannot be kept is refused: the next one, with the
+/// control plane down, would lack keys this one's shards are wrapped to.
+#[tokio::test]
+async fn a_start_that_cannot_write_the_copy_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    let _unwritable = Unwritable::new(dir.path());
+    answers(&store, dir.path())
+        .start(parsed(&answer(&snapshot(vec![("t1", tenant(&[&x], &x))]))))
+        .await
+        .unwrap_err();
+    assert_eq!(read(dir.path()).unwrap(), None);
+}
+
+/// A copy that does not read is not taken for none: writing over it would
+/// lose the versions only it holds.
+#[test]
+fn a_damaged_copy_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(FILE_NAME), b"not json").unwrap();
+    let store = store(LocalCustody::generate().unwrap());
+    assert!(Answers::open(store, dir.path().to_owned()).is_err());
+}
+
+/// A rotation lands in the middle of a pass at rest and its copy cannot be
+/// written: the keyrings the pass has not reached stay on a key the copy
+/// holds (#4067).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_during_a_pass_at_rest_moves_nothing_to_an_unwritten_key() {
+    use felix_storage::encryption::{Keyring, KeyringSource};
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, _) = sealed(&root, CLUSTER, "t1");
+    let (z, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    let first = answer(&snapshot(vec![("t1", tenant(&[&x], &x))]));
+    let mut answers = started(&store, dir.path(), first).await;
+    let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    store.rewrap(Arc::clone(&shards));
+    let closed = [dir.path().join("a"), dir.path().join("b")];
+    for shard in &closed {
+        drop(shards.open(shard, "t1").unwrap().unwrap());
+    }
+    let next = answer(&snapshot(vec![("t1", tenant(&[&x, &y], &y))]));
+    answers.take(parsed(&next)).await.unwrap();
+
+    // The pass asks whether to stop before each keyring: rotate again before
+    // the second, with the copy unwritable.
+    let unwritable = Unwritable::new(dir.path());
+    let rotated = answer(&snapshot(vec![("t1", tenant(&[&x, &y, &z], &z))]));
+    let runtime = tokio::runtime::Handle::current();
+    let calls = std::cell::Cell::new(0);
+    let answers = std::cell::RefCell::new(answers);
+    tokio::task::block_in_place(|| {
+        store.rewrap_at_rest(&[dir.path().to_path_buf()], &|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                runtime
+                    .block_on(answers.borrow_mut().take(parsed(&rotated)))
+                    .unwrap_err();
+            }
+            false
+        });
+    });
+    drop(unwritable);
+    assert!(waits_for_copy(&store, "t1"));
+    let copy = copy_kids(dir.path(), "t1");
+    for shard in &closed {
+        let on = Keyring::load(shard)
+            .unwrap()
+            .unwrap()
+            .tenant_key()
+            .to_string();
+        assert!(copy.contains(&on), "a keyring is on a key the copy lacks");
+    }
+}
+
+/// Every reason a keyring gets no key, and that only a refused new keyring
+/// makes the broker ask the control plane.
+#[tokio::test]
+async fn each_reason_for_no_key_is_told_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, x_id) = sealed(&root, CLUSTER, "t1");
+    let keys = snapshot(vec![("t1", tenant(&[&x], &x))]);
+    write(dir.path(), &keys).unwrap();
+    let store = Arc::new(TenantKeyStore::new(Arc::new(root), CLUSTER));
+    let mut answers = answers(&store, dir.path());
+    answers.start_from_copy().await.unwrap();
+
+    let finalized = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    assert!(matches!(
+        store.wrap_key("t1", None),
+        WrapKey::NotYet(Wait::Status)
+    ));
+    let may = Arc::clone(&finalized);
+    store.seal_when(move || may.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(matches!(store.wrap_key("t1", None), WrapKey::Never));
+    finalized.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    assert!(matches!(store.wrap_key("t1", Some(x_id)), WrapKey::Already));
+    assert!(matches!(
+        older_keyring(&store, "new"),
+        WrapKey::NotYet(Wait::Status)
+    ));
+    assert_eq!(answers.due(), Vec::<String>::new(), "only an open asks");
+    assert!(matches!(
+        store.wrap_key("t1", None),
+        WrapKey::NotYet(Wait::Answer)
+    ));
+    assert_eq!(answers.due(), ["t1"]);
+    assert!(matches!(
+        store.wrap_key("new", None),
+        WrapKey::NotYet(Wait::Status)
+    ));
+    assert_eq!(answers.due(), ["new"], "t1 was just asked about");
+
+    answers.take(parsed(&answer(&keys))).await.unwrap();
+    assert!(matches!(store.wrap_key("t1", None), WrapKey::This(_)));
+    let ask = answers.ask("new");
+    answers.take_one(ask, Ok(None)).await.unwrap();
+    assert!(matches!(store.wrap_key("new", None), WrapKey::Never));
+}

@@ -554,6 +554,11 @@ pub(crate) fn reseal_sealed(
     sealed::reseal(old, new, input, len, out, what)
 }
 
+/// Whether the snapshot stored in `dir` is sealed.
+pub(crate) fn sealed_in(dir: &Path) -> io::Result<bool> {
+    Ok(state_file::load(dir, FILE_NAME)?.is_some_and(|bytes| sealed::is_sealed(&bytes)))
+}
+
 /// The snapshot stored in `dir`, opened under `keys` when it is sealed.
 pub(crate) fn read(dir: &Path, keys: Option<&OpenKeyring>) -> io::Result<Option<StoredSnapshot>> {
     let Some(mut bytes) = state_file::load(dir, FILE_NAME)? else {

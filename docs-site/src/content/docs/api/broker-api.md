@@ -1108,7 +1108,8 @@ Besides QUIC, each broker serves plain HTTP on its metrics listener
 (`FELIX_BROKER_METRICS_BIND`, `0.0.0.0:8080` by default): `/metrics`, `/live`,
 `/ready` (see
 [Observability](/features/observability/)) and the one below. The
-listener has no authentication, so everything on it is read-only.
+listener has no authentication, so it changes nothing, except that reading
+the backup offsets holds cache snapshots back for a while.
 
 ### Backup offsets
 
@@ -1135,7 +1136,8 @@ of its log: one past the last record a reader may see. It is what the leader
 has acknowledged, so a restore cut there keeps every acknowledged write.
 `generation` is the leader's term, and `end_term` is the term of the entry
 below `records`. A shard whose leader has no committed answer yet is left out,
-so ask again shortly. A broker with no cluster leads nothing and answers with empty
+so ask again shortly. An in-memory stream's shard has no log and is never
+listed. A broker with no cluster leads nothing and answers with empty
 lists.
 
 On a Raft broker the answer also has `raft_members`: every Raft member open
@@ -1146,6 +1148,13 @@ its log: one, or two during a change) and `membership_at` (`[term, index]`
 of the entry that membership is from). `felixctl` takes a shard's point
 only when a majority of each voter set answered. Only the member that leads
 and serves its term gives a `shards` entry.
+
+A request also holds the broker's cache snapshots back for ten minutes, so the
+logs can be copied while they still reach below these offsets. The logs may
+gain at most 5 GiB in that time, or 1 GiB for one shard, before snapshots
+resume. If a snapshot is being built when the request arrives, the answer waits
+for it, up to five seconds. See
+[what a backup point does not guarantee](/deployment/backup-and-restore/#what-it-does-not-guarantee).
 
 `felixctl backup-point` is what reads this; see
 [Backup and restore](/deployment/backup-and-restore/).

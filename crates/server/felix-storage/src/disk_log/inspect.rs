@@ -10,6 +10,8 @@
 //! are safe, but the active segment may be mid-write and can show a torn tail
 //! that is only an append in flight.
 
+#[cfg(feature = "raft")]
+mod frames;
 mod records;
 
 pub use records::{
@@ -22,6 +24,7 @@ use std::path::{Path, PathBuf};
 use super::durable_mark::{self, DurableMark};
 use super::offload;
 use super::recovery::{self, End, IndexRebuild, Removal, Step};
+use crate::encryption::KEYRING_FILE;
 use crate::log::{LogConfig, Offset, SegmentId, ShardKey};
 use crate::segment::{
     ScanStart, SparseIndex, TailRepair, index_file_name, read_segment_header, segment_file_name,
@@ -151,6 +154,10 @@ pub struct ShardReport {
     pub startup: Startup,
     /// The writes startup would make, in order. Not made here.
     pub actions: Vec<Action>,
+    /// Sealed files whose contents were not opened, by name: every sealed
+    /// segment of a Raft log, and the other files when their key was not
+    /// given. Whether they open under the key is not known.
+    pub unchecked: Vec<String>,
 }
 
 /// Startup's verdict on a shard.
@@ -194,6 +201,9 @@ pub enum Action {
     },
     /// No segments: start the log with an empty segment 0.
     CreateFirstSegment,
+    /// A storage error poisoned this Raft copy: move it aside and open empty
+    /// under a new copy id, to catch up from the group.
+    ReplaceCopy,
 }
 
 /// One segment file, checked in full.
@@ -245,8 +255,22 @@ pub struct Damage {
 /// Inspect the shard in `dir`, with startup's verdict for `config`. Only
 /// `index_spacing_bytes`, `repair_checksum_tail` and `verify_all_on_open`
 /// affect the result.
+///
+/// # Errors
+/// When `dir` cannot be read as a shard's log. A Raft shard's log is read
+/// from its frames; a directory that holds something else and no log is an
+/// error too, never a clean shard.
 pub fn inspect_shard(dir: &Path, config: &LogConfig) -> Result<ShardReport> {
     let label = label_of(dir);
+    if holds_raft_log(dir, &label)? {
+        #[cfg(feature = "raft")]
+        return frames::inspect(dir, &label, config);
+        #[cfg(not(feature = "raft"))]
+        return Err(StorageError::Unsupported(
+            "this build does not read Raft logs",
+        ));
+    }
+    refuse_unknown_log(dir)?;
     let offloaded = offload::manifest::load(dir)?;
     let plan = recovery::plan_recovery(dir, &label, config, &offloaded)?;
     let (startup, actions) = verdict(&plan);
@@ -267,6 +291,7 @@ pub fn inspect_shard(dir: &Path, config: &LogConfig) -> Result<ShardReport> {
         ),
         startup,
         actions,
+        unchecked: Vec::new(),
     })
 }
 
@@ -298,6 +323,48 @@ pub fn any_repair_pending(data_dir: &Path, config: &LogConfig) -> bool {
             }
         }
     })
+}
+
+/// Whether `dir` is a Raft shard's: marked as one, or holding a file only
+/// one writes.
+pub(super) fn holds_raft_log(dir: &Path, label: &str) -> Result<bool> {
+    if !crate::fs::exists(dir) {
+        return Ok(false);
+    }
+    if crate::fs::try_exists(dir.join(super::RAFT_COPY_FILE))?
+        || super::engine_marker::read_marker(dir, label)?.is_some()
+    {
+        return Ok(true);
+    }
+    for entry in crate::fs::read_dir(dir)? {
+        if let Some(name) = entry?.file_name().to_str()
+            && crate::segment::frame::parse_frame_segment_file_name(name).is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuse a directory with files in it and no segment. It is no log this
+/// build knows, and an empty report would read as a clean one.
+fn refuse_unknown_log(dir: &Path) -> Result<()> {
+    if !crate::fs::exists(dir) || !recovery::discover_segment_ids(dir)?.is_empty() {
+        return Ok(());
+    }
+    // A shard's keyring is stored before its log.
+    let mut others = crate::fs::read_dir(dir)?
+        .filter(|entry| !matches!(entry, Ok(entry) if entry.file_name() == KEYRING_FILE));
+    if others.next().is_none() {
+        return Ok(());
+    }
+    Err(StorageError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "{} holds files and no log segment, so there is nothing here to check",
+            dir.display()
+        ),
+    )))
 }
 
 fn label_of(dir: &Path) -> String {
@@ -460,7 +527,12 @@ fn compare_index(
     let Some(on_disk) = SparseIndex::load(&dir.join(index_file_name(id)), base_offset) else {
         return IndexState::Missing;
     };
-    let (on_disk, rebuilt) = (on_disk.entries(), rebuilt.entries());
+    compare_entries(on_disk.entries(), rebuilt.entries())
+}
+
+/// How the entries of an index file compare with those rebuilt from its
+/// segment.
+pub(crate) fn compare_entries<T: PartialEq>(on_disk: &[T], rebuilt: &[T]) -> IndexState {
     if on_disk == rebuilt {
         IndexState::Matches
     } else if on_disk.len() < rebuilt.len() && rebuilt.starts_with(on_disk) {

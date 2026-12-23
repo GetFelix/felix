@@ -123,7 +123,9 @@ pub struct LogConfig {
     /// that reaches it and closed again when this many others have been used
     /// since. The index is about 1/256 of its segment at the default spacing,
     /// so this bounds both descriptors and index memory by what is being read
-    /// rather than by what is retained. The active segment of every open log
+    /// rather than by what is retained. The indexes together take at most
+    /// 1 MiB for each segment allowed here. A Raft log of frames keeps only
+    /// the index, not the file. The active segment of every open log
     /// is always open and does not count.
     pub max_open_sealed_segments: usize,
     /// One cache of open sealed segments for every log opened with this
@@ -195,7 +197,9 @@ impl SealedFileCache {
 
 impl std::fmt::Debug for SealedFileCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SealedFileCache").finish_non_exhaustive()
+        f.debug_struct("SealedFileCache")
+            .field("capacity", &self.0.capacity())
+            .finish_non_exhaustive()
     }
 }
 
@@ -435,7 +439,7 @@ impl LogConfig {
         mut self,
         dir: &std::path::Path,
         tenant: &str,
-        status: Option<crate::encryption::source::Encrypting>,
+        status: Option<crate::encryption::TenantStatus>,
     ) -> Result<Self> {
         if let Some(keyrings) = &self.keyrings {
             let opened = match status {
@@ -491,7 +495,7 @@ impl LogConfig {
     /// The tenant's status in [`Self::keyrings`], read once, for
     /// [`Self::keyed_in_as`] and [`Self::may_seal_as`].
     #[cfg(feature = "raft")]
-    pub(crate) fn tenant_status(&self) -> Option<crate::encryption::source::Encrypting> {
+    pub(crate) fn tenant_status(&self) -> Option<crate::encryption::TenantStatus> {
         match (&self.tenant, &self.keyrings) {
             (Some(tenant), Some(keyrings)) => Some(keyrings.0.encrypting(tenant)),
             _ => None,
@@ -503,7 +507,7 @@ impl LogConfig {
     pub(crate) fn keyed_in_as(
         &self,
         dir: &std::path::Path,
-        status: Option<crate::encryption::source::Encrypting>,
+        status: Option<crate::encryption::TenantStatus>,
     ) -> std::io::Result<Self> {
         match &self.tenant {
             Some(tenant) => self
@@ -523,8 +527,8 @@ impl LogConfig {
 
     /// Whether `status` is a tenant with a key.
     #[cfg(feature = "raft")]
-    pub(crate) fn may_seal_as(status: Option<&crate::encryption::source::Encrypting>) -> bool {
-        status == Some(&crate::encryption::source::Encrypting::Yes)
+    pub(crate) fn may_seal_as(status: Option<&crate::encryption::TenantStatus>) -> bool {
+        status == Some(&crate::encryption::TenantStatus::Encrypts)
     }
 }
 

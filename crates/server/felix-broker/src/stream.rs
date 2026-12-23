@@ -29,5 +29,5 @@ pub(crate) use committed::{HeldBatch, Pass, ReadSource, TrimRecord};
 pub(crate) use delivery::QueuedDelivery;
 pub(crate) use producers::Sequenced;
 pub(crate) use ring::RingBytes;
-pub(crate) use state::{Rejoin, StreamState, SubscriberEntry};
+pub(crate) use state::{CommitInFlight, Rejoin, ScanEnd, StreamState, SubscriberEntry};
 pub(crate) use subscription::Lag;

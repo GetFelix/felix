@@ -31,9 +31,12 @@ mod open_files;
 pub(crate) mod peer_dispatch;
 mod run_guard;
 mod shutdown;
+mod standalone;
 mod startup;
 pub(crate) mod storage;
 mod sync;
+
+pub use standalone::StandaloneGroups;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -72,6 +75,9 @@ where
     // variables meant for something else, and refusing to start over one is
     // worse than the mistake it guards against.
     for warning in felix_common::env_registry::unrecognised_warnings() {
+        tracing::warn!("{warning}");
+    }
+    for warning in config::ignored_settings() {
         tracing::warn!("{warning}");
     }
 

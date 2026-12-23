@@ -1,8 +1,16 @@
 //! Small assertions on broker responses, each an error naming what differed.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use felix_wire::{Frame, Message};
+
+/// How long the expiry checks let a cache entry live. The value is read back
+/// before it expires, so this has to outlast a slow runner's round trip.
+pub(crate) const CACHE_TTL: Duration = Duration::from_secs(2);
+/// Long enough after the put that the entry is gone.
+pub(crate) const PAST_CACHE_TTL: Duration = Duration::from_millis(2100);
 
 pub(crate) fn parse_subscribe_response(response: Option<Message>) -> Result<u64> {
     match response {

@@ -425,8 +425,8 @@ an ephemeral stream has nothing older.
 ### Tiered storage
 
 Copying sealed segments to a second location before retention deletes them
-locally. Today the only target is a directory (`FELIX_DURABLE_OFFLOAD_DIR`), and
-nothing reads the copies back yet.
+locally, and reading them back from there. Felix does not do this yet, and a
+broker refuses to start with `FELIX_DURABLE_OFFLOAD_DIR` set.
 
 ### Storage format version
 

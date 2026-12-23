@@ -502,8 +502,9 @@ broker, and writes them to `NAME.backup-point.json` (or `--out`). It asks the
 control plane for the shard leaders and then reads each leader's
 `/backup/offsets` on its metrics port (`--metrics-port`, 8080 by default), so
 run it somewhere that can reach those. `--broker NODE=URL` names the URL for a
-broker whose registered address is not the one to use. It fails rather than
-write a partial point. A restore cuts a broker back to the point with
+broker whose registered address is not the one to use. In-memory streams have
+no log, so their shards are left out and named in the output. For any other
+shard it cannot read, it fails rather than write a partial point. A restore cuts a broker back to the point with
 `felixctl data restore-point`. See [Backup and restore](/deployment/backup-and-restore/).
 It needs `node.view` on the cluster.
 
@@ -662,8 +663,8 @@ with `behind` added when it has a position) and `next_cursor`, or `node_id` and
 
 A broker that will not start cannot answer these. Its data directory is read
 offline with `felixctl data inspect segments` for the segments and what
-startup would do, and `felixctl data inspect records` for the records around
-an offset. See
+startup would do. For a log an older release wrote,
+`felixctl data inspect records` shows the records around an offset. See
 [Diagnosing a cluster](/deployment/diagnosing/#a-broker-will-not-start-or-will-not-open-a-shard).
 
 ### Permissions

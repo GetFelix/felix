@@ -9,7 +9,7 @@ use super::*;
 pub(super) struct Gauges(Arc<Mutex<std::collections::HashMap<String, f64>>>);
 
 impl Gauges {
-    /// The last value `name` was set to.
+    /// The last value gauge `name` was set to, or counter `name`'s total.
     pub(super) fn get(&self, name: &str) -> Option<f64> {
         self.0.lock().expect("gauges").get(name).copied()
     }
@@ -28,6 +28,16 @@ impl metrics::GaugeFn for GaugeHandle {
             .lock()
             .expect("gauges")
             .insert(self.name.clone(), value);
+    }
+}
+
+impl metrics::CounterFn for GaugeHandle {
+    fn increment(&self, by: u64) {
+        let mut values = self.values.lock().expect("gauges");
+        *values.entry(self.name.clone()).or_default() += by as f64;
+    }
+    fn absolute(&self, value: u64) {
+        metrics::GaugeFn::set(self, value as f64);
     }
 }
 
@@ -53,8 +63,11 @@ impl metrics::Recorder for Gauges {
         _: metrics::SharedString,
     ) {
     }
-    fn register_counter(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
-        metrics::Counter::noop()
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        metrics::Counter::from_arc(Arc::new(GaugeHandle {
+            name: key.name().to_string(),
+            values: Arc::clone(&self.0),
+        }))
     }
     fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
         metrics::Gauge::from_arc(Arc::new(GaugeHandle {

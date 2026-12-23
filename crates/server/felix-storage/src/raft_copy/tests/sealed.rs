@@ -4,28 +4,16 @@
 
 use super::*;
 use crate::disk_log::crash_point;
-use crate::encryption::{KEYRING_FILE, Keyring, KeyringSource, Keyrings, TenantKeys};
+use crate::encryption::test_keys::TestKeys;
+use crate::encryption::{KEYRING_FILE, Keyring, KeyringSource, Keyrings};
 use crate::raft_log::RaftLog;
 use crate::raft_log::tests::writes::append;
 use crate::raft_log::tests::{Codec, Types, normal};
-use felix_keys::{HybridPrivateKey, KeyId};
+use felix_keys::HybridPrivateKey;
 
 type Log = RaftLog<Types, Codec, crate::raft_log::FrameStore>;
 
 const SECRET: &str = "sealed-at-rest";
-
-/// Tenant `t` has one key; no other tenant has any.
-struct OneTenant(Arc<HybridPrivateKey>);
-
-impl TenantKeys for OneTenant {
-    fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>> {
-        (tenant == "t").then(|| Arc::clone(&self.0))
-    }
-
-    fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
-        (tenant == "t" && id == self.0.public_key().id()).then(|| Arc::clone(&self.0))
-    }
-}
 
 /// The copy configuration for `tenant`'s shard, with one key for `t`.
 fn keyed(tenant: &str) -> LogConfig {
@@ -33,7 +21,7 @@ fn keyed(tenant: &str) -> LogConfig {
     LogConfig {
         keyrings: Some(Keyrings::new(KeyringSource::new(
             "cluster",
-            Arc::new(OneTenant(key)),
+            TestKeys::one("t", key),
         ))),
         tenant: Some(Arc::from(tenant)),
         ..config()
@@ -468,25 +456,13 @@ async fn a_restore_that_makes_a_keyring_marks_the_root() {
     assert!(crate::run_state::has_encrypted_storage(root.path()).expect("marker"));
 }
 
-/// A tenant that reads unknown once, then encrypts.
-struct FlipsAfterOneRead(Arc<HybridPrivateKey>, std::sync::atomic::AtomicBool);
-
-impl TenantKeys for FlipsAfterOneRead {
-    fn status(&self, _: &str) -> crate::encryption::TenantStatus {
-        if self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            crate::encryption::TenantStatus::Encrypts(Arc::clone(&self.0))
-        } else {
-            crate::encryption::TenantStatus::Unknown
-        }
-    }
-
-    fn current(&self, _: &str) -> Option<Arc<HybridPrivateKey>> {
-        Some(Arc::clone(&self.0))
-    }
-
-    fn by_id(&self, _: &str, _: KeyId) -> Option<Arc<HybridPrivateKey>> {
-        Some(Arc::clone(&self.0))
-    }
+/// Tenant `t` reads unknown once, then encrypts.
+fn unknown_at_first() -> Arc<TestKeys> {
+    let keys = TestKeys::default();
+    keys.rotate("t");
+    keys.unknown_reads
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    Arc::new(keys)
 }
 
 /// A tenant turning from unknown to encrypting during a restore never gets
@@ -495,11 +471,10 @@ impl TenantKeys for FlipsAfterOneRead {
 async fn a_restore_reads_the_tenant_status_once() {
     let root = Root::new();
     let dir = root.shard_dir();
-    let key = Arc::new(HybridPrivateKey::generate().expect("key"));
     let config = LogConfig {
         keyrings: Some(Keyrings::new(KeyringSource::new(
             "cluster",
-            Arc::new(FlipsAfterOneRead(key, false.into())),
+            unknown_at_first(),
         ))),
         tenant: Some(Arc::from("t")),
         ..config()
@@ -534,11 +509,10 @@ fn adoption_refuses_a_staged_segment_with_an_undecodable_header() {
 async fn an_open_reads_the_tenant_status_once() {
     let root = Root::new();
     let dir = root.shard_dir();
-    let key = Arc::new(HybridPrivateKey::generate().expect("key"));
     let config = LogConfig {
         keyrings: Some(Keyrings::new(KeyringSource::new(
             "cluster",
-            Arc::new(FlipsAfterOneRead(key, false.into())),
+            unknown_at_first(),
         ))),
         tenant: Some(Arc::from("t")),
         ..config()
@@ -550,4 +524,40 @@ async fn an_open_reads_the_tenant_status_once() {
             || crate::run_state::has_encrypted_storage(root.path()).expect("marker"),
         "a keyring before the marker"
     );
+}
+
+/// **A sealed copy is never reported as restorable by a check that holds no
+/// key**, which a restore with none refuses too. With its keys it is checked
+/// like any other.
+#[tokio::test]
+async fn a_sealed_copy_checked_without_its_key_is_refused() {
+    let root = Root::new();
+    let dir = root.shard_dir();
+    let config = keyed("t");
+    {
+        let copies = root.open();
+        let opened = open(&copies, &dir, &config).await;
+        write(&opened, 6).await;
+        opened.log.close().await.expect("close");
+    }
+    let check = |config: &LogConfig, point| {
+        crate::raft_copy::check_copy(&dir, "t/ns/orders/0", point, Some(1), config, None)
+    };
+    let plain = LogConfig {
+        keyrings: None,
+        ..config.clone()
+    };
+    let err = check(&plain, 4).expect_err("no key");
+    assert!(matches!(err, crate::StorageError::Unsupported(_)), "{err}");
+    assert!(err.to_string().contains("#4039"), "{err}");
+    crate::raft_copy::restore_copy(root.path(), &dir, "t/ns/orders/0", 4, Some(1), plain, None)
+        .await
+        .expect_err("a restore without the key");
+
+    let keyed = config.keyed_in(&dir).expect("the copy's keys");
+    check(&keyed, 4).expect("a sound copy");
+    check(&keyed, 60).expect_err("past the end");
+    crate::raft_copy::restore_copy(root.path(), &dir, "t/ns/orders/0", 4, Some(1), config, None)
+        .await
+        .expect("a sound copy is cut");
 }

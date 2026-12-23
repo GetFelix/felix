@@ -970,7 +970,7 @@ async fn a_restore_whose_commit_flush_fails_poisons_the_log() {
     spare_ready(&store).await;
     sim_fs::fail_flush(&sim.0, 0).expect("fail");
     store
-        .restore_to(Index::new(2), None, None)
+        .restore_to(Index::new(2), None)
         .await
         .expect_err("the commit flush failed");
     assert!(sim_fs::flush_failed(&sim.0).expect("failed"));

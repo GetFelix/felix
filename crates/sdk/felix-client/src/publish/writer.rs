@@ -18,11 +18,13 @@ use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use felix_wire::AckMode;
 use quinn::{RecvStream, SendStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::ack::read_ack;
 use super::{AckOutcome, Acked};
+use crate::answer::{self, Reply};
 use crate::connection::Renewal;
+use crate::frame_io::REFUSAL_WAIT;
 #[cfg(feature = "telemetry")]
 use crate::telemetry::frame_counters;
 #[cfg(feature = "telemetry")]
@@ -57,10 +59,10 @@ pub(crate) enum PublishRequest {
         ack: AckMode,
         request_id: Option<u64>,
         _permit: OwnedSemaphorePermit,
-        response: oneshot::Sender<AckOutcome>,
+        response: Reply<Acked>,
     },
     Finish {
-        response: oneshot::Sender<AckOutcome>,
+        response: Reply<Acked>,
     },
 }
 
@@ -70,7 +72,7 @@ pub(crate) enum PublishRequest {
 /// written.
 struct PendingAck {
     request_id: u64,
-    response: oneshot::Sender<AckOutcome>,
+    response: Reply<Acked>,
     _permit: OwnedSemaphorePermit,
     /// This publish's slot in the publish window, freed with the answer.
     _window: Option<OwnedSemaphorePermit>,
@@ -141,10 +143,7 @@ pub(crate) async fn run_publisher_writer_with_limit(
                         .fetch_add(stale.item_count, Ordering::Relaxed);
                 }
                 // Written but unanswered: the broker may have applied it.
-                let _ = stale.response.send(Err(crate::AckLost {
-                    reason: message.clone(),
-                }
-                .into()));
+                let _ = stale.response.send(Err(answer::lost(message.clone())));
             }
             drain_publish_queue(&mut rx, &message).await;
             return Err(anyhow::anyhow!(message));
@@ -234,7 +233,7 @@ pub(crate) async fn run_publisher_writer_with_limit(
             pending.push_back($pending);
         }};
     }
-    let mut finish_response: Option<oneshot::Sender<AckOutcome>> = None;
+    let mut finish_response: Option<Reply<Acked>> = None;
     loop {
         let request = if pending.is_empty() {
             match rx.recv().await {
@@ -458,6 +457,10 @@ pub(crate) async fn run_publisher_writer_with_limit(
             }
         }
     }
+    // Queued behind the finish, so never written: refused rather than dropped,
+    // which would read as a lost answer.
+    rx.close();
+    drain_publish_queue(&mut rx, "this publisher was finished; nothing was sent").await;
     // Every answer is settled by now, so no read holds the stream.
     let Some((mut recv, _)) = idle.take() else {
         anyhow::bail!("publish stream closed with an answer still being read");
@@ -488,9 +491,6 @@ pub(crate) async fn run_publisher_writer_with_limit(
     }
     result
 }
-
-/// How long a failed write waits for the refusal that explains it.
-const REFUSAL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn payload_len(frame: &[u8]) -> usize {
     frame.len().saturating_sub(felix_wire::FrameHeader::LEN)

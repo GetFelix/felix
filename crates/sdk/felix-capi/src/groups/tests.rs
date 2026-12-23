@@ -148,11 +148,7 @@ fn an_empty_poll_is_ok_and_a_failure_has_no_records() {
         .ok(Polled(Vec::new()));
     Completion::<Polled>::new(Some(polled), data)
         .unwrap()
-        .fail(Failure {
-            status: FELIX_STATUS_AUTH,
-            message: "denied".to_string(),
-            cursor: None,
-        });
+        .fail(Failure::new(FELIX_STATUS_AUTH, "denied".to_string()));
     let calls = calls.into_inner().unwrap();
     assert_eq!(calls[0].status, FELIX_STATUS_OK);
     assert_eq!(calls[0].records, Some(Vec::new()));

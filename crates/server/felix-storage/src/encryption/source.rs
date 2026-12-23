@@ -20,11 +20,13 @@ use super::keyring::{Keyring, KeyringError};
 use super::segment_keys::WeakSegmentKeys;
 use super::{RotationPolicy, SegmentKeys};
 
-/// What a node knows about whether a tenant's data is encrypted.
-#[derive(Clone)]
+/// What a node knows about whether a tenant's data is encrypted. It carries
+/// no key: [`TenantKeys::wrap_key`] is asked for that as a keyring is made,
+/// so a status read earlier cannot bring an older key with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TenantStatus {
-    /// The tenant encrypts, and this is the key a new keyring is wrapped to.
-    Encrypts(Arc<HybridPrivateKey>),
+    /// The tenant encrypts, so its shards need a keyring.
+    Encrypts,
     /// The tenant does not encrypt.
     Plaintext,
     /// The node cannot tell: the tenant encrypts but the node does not hold
@@ -34,86 +36,66 @@ pub enum TenantStatus {
     Unknown,
 }
 
-/// Whether a tenant encrypts, without its key: what a decision made once
-/// and kept (a marker, then the keyring made after it) holds on to. The key
-/// a new keyring is wrapped to is always read live, as it is made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Encrypting {
-    Yes,
-    No,
-    Unknown,
+/// What a keyring may be wrapped to now, as [`TenantKeys::wrap_key`] answers.
+#[derive(Clone)]
+pub enum WrapKey {
+    /// This key.
+    This(Arc<HybridPrivateKey>),
+    /// The keyring is on its tenant's current key already.
+    Already,
+    /// No key yet. Ask again later.
+    NotYet(Wait),
+    /// No key: the tenant does not encrypt.
+    Never,
 }
 
-impl From<&TenantStatus> for Encrypting {
-    fn from(status: &TenantStatus) -> Self {
-        match status {
-            TenantStatus::Encrypts(_) => Encrypting::Yes,
-            TenantStatus::Plaintext => Encrypting::No,
-            TenantStatus::Unknown => Encrypting::Unknown,
-        }
-    }
+/// What [`WrapKey::NotYet`] waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// Whether the tenant encrypts is unknown, or its current key is not
+    /// held.
+    Status,
+    /// No control-plane answer has applied for the tenant in this process.
+    /// Keys loaded from a copy at start may come from a restored backup and
+    /// name as current a version retired since.
+    Answer,
+    /// The node's own copy of the keys does not hold the current key yet. A
+    /// keyring moved to it would not open after a restart that reads only
+    /// the copy. This holds for every tenant at once.
+    Copy,
 }
 
 /// The tenant keys a node holds.
+///
+/// No method has a default, so an implementation cannot leave a rule out
+/// without saying so.
 pub trait TenantKeys: Send + Sync {
-    /// The key a new keyring for `tenant` is wrapped to, or `None` when the
-    /// tenant's data is not encrypted.
+    /// Whether `tenant` encrypts. Answers [`TenantStatus::Unknown`] when the
+    /// node cannot tell yet, so [`KeyringSource::open`] fails closed.
+    fn status(&self, tenant: &str) -> TenantStatus;
+
+    /// What a keyring of `tenant` may be wrapped to now. `from` is the
+    /// version an existing keyring is on, `None` for a new keyring. The
+    /// answer is one read: the key and every rule about it are of the same
+    /// moment, so callers never combine it with another question.
     ///
-    /// Implementations that can be unsure must override [`Self::status`]:
-    /// this cannot say "unknown", and [`KeyringSource`] only asks `status`.
-    fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>>;
+    /// A new keyring that gets no key is a refused open, so an
+    /// implementation that can ask for what it lacks asks here.
+    fn wrap_key(&self, tenant: &str, from: Option<KeyId>) -> WrapKey;
 
-    /// Whether `tenant` encrypts, with its current key. Answers
-    /// [`TenantStatus::Unknown`] when the node cannot tell yet, so
-    /// [`KeyringSource::open`] fails closed. The default trusts
-    /// [`Self::current`], which is only right for an implementation that is
-    /// always sure.
-    fn status(&self, tenant: &str) -> TenantStatus {
-        match self.current(tenant) {
-            Some(key) => TenantStatus::Encrypts(key),
-            None => TenantStatus::Plaintext,
-        }
-    }
-
-    /// The key with id `id`, current or older, for a keyring that was
-    /// wrapped before the tenant's key rotated. `None` when the node no
-    /// longer holds it.
+    /// The key with id `id`, current or older, to open a keyring with.
+    /// `None` when the node does not hold it.
     fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>>;
-
-    /// A shard of `tenant` opened on a keyring wrapped to an older key and
-    /// could not be rewrapped to the current one. The default does nothing;
-    /// an implementation that counts such keyrings recounts them.
-    fn rewrap_failed(&self, _tenant: &str) {}
 
     /// The tenant whose key has id `id`, current or older. A keyring on disk
     /// names only its version, and its wrapping scope needs the tenant: a
     /// keyring of a version this answers `None` for is not rewrapped at
     /// rest. Version ids are unique across tenants.
-    fn tenant_of(&self, _id: KeyId) -> Option<String> {
-        None
-    }
+    fn tenant_of(&self, id: KeyId) -> Option<String>;
 
-    /// Whether a keyring may be rewrapped to its tenant's current key now.
-    /// An implementation that keeps a copy of the keys answers false while
-    /// a new current key is not yet in it: a keyring moved to that key
-    /// would not open after a restart that reads only the copy.
-    fn may_rewrap(&self) -> bool {
-        true
-    }
-
-    /// Whether this process has applied an answer of the control plane for
-    /// `tenant`. No keyring of the tenant is made or rewrapped until then:
-    /// keys loaded from a copy at start may come from a restored backup and
-    /// name as current a version retired since. Keyrings already on disk
-    /// open either way. The default is true, for keys that have no copy.
-    fn answered(&self, _tenant: &str) -> bool {
-        true
-    }
-
-    /// A new keyring of `tenant` was refused because [`Self::answered`] is
-    /// false, so the implementation can ask for an answer. The default does
-    /// nothing.
-    fn unanswered(&self, _tenant: &str) {}
+    /// A shard of `tenant` opened on a keyring wrapped to an older key and
+    /// could not be rewrapped to the current one, so it is to be tried again.
+    fn rewrap_failed(&self, tenant: &str);
 }
 
 /// A shard's keyring open that was refused, with the shard's directory. It
@@ -163,9 +145,9 @@ pub struct KeyringSource {
     now_ms: fn() -> u64,
     rotation: RotationPolicy,
     open: Arc<Mutex<HashMap<PathBuf, Slot>>>,
-    /// A tenant whose [`Encrypting`] was read once and is kept, for
+    /// A tenant whose [`TenantStatus`] was read once and is kept, for
     /// [`Self::pinned`].
-    pin: Option<(String, Encrypting)>,
+    pin: Option<(String, TenantStatus)>,
     /// Held shared from a new keyring's read of its tenant's current key
     /// until it is stored, recorded and registered; taken exclusively by a
     /// census to read the registry and the change log.
@@ -320,16 +302,14 @@ impl KeyringSource {
         let Some(tenant) = keys.tenant() else {
             return Ok(false);
         };
-        if !self.tenants.may_rewrap() || !self.tenants.answered(tenant) {
-            return Ok(false);
-        }
-        let Some(current) = self.tenants.current(tenant) else {
+        // Keys that rotate name the version they are wrapped to.
+        let Some(from) = keys.wrapped_to() else {
             return Ok(false);
         };
-        if keys.wrapped_to() == Some(current.public_key().id()) {
-            return Ok(false);
+        match self.tenants.wrap_key(tenant, Some(from)) {
+            WrapKey::This(current) => keys.rewrap(current),
+            WrapKey::Already | WrapKey::NotYet(_) | WrapKey::Never => Ok(false),
         }
-        keys.rewrap(current)
     }
 
     /// Wrap every open shard's keyring to its tenant's current key, after a
@@ -358,11 +338,11 @@ impl KeyringSource {
             let (Some(tenant), Some(wrapped)) = (keys.tenant(), keys.wrapped_to()) else {
                 continue;
             };
-            let current = self
-                .tenants
-                .current(tenant)
-                .map(|key| key.public_key().id());
-            if current.is_some_and(|current| current != wrapped) {
+            let older = match self.tenants.wrap_key(tenant, Some(wrapped)) {
+                WrapKey::This(_) | WrapKey::NotYet(Wait::Answer | Wait::Copy) => true,
+                WrapKey::Already | WrapKey::NotYet(Wait::Status) | WrapKey::Never => false,
+            };
+            if older {
                 *out.entry((tenant.to_owned(), wrapped.to_string()))
                     .or_insert(0) += 1;
             }
@@ -383,9 +363,9 @@ impl KeyringSource {
     /// - Without one, and a tenant whose status is unknown, the open is
     ///   refused with [`KeyringError::UnknownTenantKey`] and nothing is
     ///   written.
-    /// - Without one, for a tenant [`TenantKeys::answered`] is false for, the
-    ///   open is refused with [`KeyringError::Unanswered`] and nothing is
-    ///   written.
+    /// - Without one, for a tenant that waits for a control-plane answer
+    ///   ([`Wait::Answer`]), the open is refused with
+    ///   [`KeyringError::Unanswered`] and nothing is written.
     pub fn open(&self, dir: &Path, tenant: &str) -> Result<Option<SegmentKeys>, KeyringError> {
         self.open_with(dir, tenant, || self.encrypting(tenant))
     }
@@ -397,7 +377,7 @@ impl KeyringSource {
         &self,
         dir: &Path,
         tenant: &str,
-        status: impl FnOnce() -> Encrypting,
+        status: impl FnOnce() -> TenantStatus,
     ) -> Result<Option<SegmentKeys>, KeyringError> {
         let slot = self.slot(dir);
         let mut held = slot.lock();
@@ -418,7 +398,7 @@ impl KeyringSource {
         &self,
         dir: &Path,
         tenant: &str,
-        status: impl FnOnce() -> Encrypting,
+        status: impl FnOnce() -> TenantStatus,
     ) -> Result<Option<SegmentKeys>, KeyringError> {
         let scope = scope(&self.cluster, tenant);
         if let Some(keyring) = Keyring::load(dir)? {
@@ -438,17 +418,11 @@ impl KeyringSource {
             return Ok(Some(keys));
         }
         match status() {
-            Encrypting::Yes => {}
-            Encrypting::No => return Ok(None),
-            Encrypting::Unknown => {
+            TenantStatus::Encrypts => {}
+            TenantStatus::Plaintext => return Ok(None),
+            TenantStatus::Unknown => {
                 return Err(KeyringError::UnknownTenantKey(tenant.to_string()));
             }
-        }
-        // Answers only ever arrive, so a check before the lock holds at the
-        // key read under it.
-        if !self.tenants.answered(tenant) {
-            self.tenants.unanswered(tenant);
-            return Err(KeyringError::Unanswered(tenant.to_string()));
         }
         // From the read of the current key until the handle is registered:
         // a census then finds the keyring on disk, in the change log or in
@@ -456,10 +430,16 @@ impl KeyringSource {
         let creating = self.creation.read();
         // Live, never the pin's: a key read before a rotation and held while
         // an operation awaits would make a keyring under the older version.
-        // A pin that says the tenant encrypts while the live status gives no
-        // key refuses the open; it never writes in the clear.
-        let TenantStatus::Encrypts(key) = self.tenants.status(tenant) else {
-            return Err(KeyringError::UnknownTenantKey(tenant.to_string()));
+        // A pin that says the tenant encrypts while there is no key now
+        // refuses the open; it never writes in the clear.
+        let key = match self.tenants.wrap_key(tenant, None) {
+            WrapKey::This(key) => key,
+            WrapKey::NotYet(Wait::Answer) => {
+                return Err(KeyringError::Unanswered(tenant.to_string()));
+            }
+            WrapKey::Already | WrapKey::NotYet(_) | WrapKey::Never => {
+                return Err(KeyringError::UnknownTenantKey(tenant.to_string()));
+            }
         };
         let (keyring, open) = Keyring::create(&scope, key.public_key(), (self.now_ms)())?;
         // Durable: the directory's own entry must survive a crash with the
@@ -497,17 +477,17 @@ impl KeyringSource {
 
     /// Whether `tenant` encrypts: as pinned, if this source pins it, and as
     /// the node knows now otherwise.
-    pub(crate) fn encrypting(&self, tenant: &str) -> Encrypting {
+    pub(crate) fn encrypting(&self, tenant: &str) -> TenantStatus {
         match &self.pin {
             Some((pinned, encrypting)) if pinned == tenant => *encrypting,
-            _ => Encrypting::from(&self.tenants.status(tenant)),
+            _ => self.tenants.status(tenant),
         }
     }
 
     /// Whether `tenant` has a current key, so a shard it opens now is
     /// sealed. `false` for an unknown tenant: [`Self::open`] refuses those.
     pub fn encrypts(&self, tenant: &str) -> bool {
-        self.encrypting(tenant) == Encrypting::Yes
+        self.encrypting(tenant) == TenantStatus::Encrypts
     }
 }
 

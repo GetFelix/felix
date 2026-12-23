@@ -59,7 +59,9 @@ impl ProducerHandle {
     /// sequence has not advanced and the batch may have landed. Call again with
     /// the same payloads and key to settle it; the leader answers a batch it
     /// holds without appending it. A different batch raises without being sent
-    /// until then.
+    /// until then. If the producer was refused after an attempt that may have
+    /// landed, this raises `OutcomeUnknownError` and the next call raises the
+    /// refusal.
     #[pyo3(signature = (tenant_id, namespace, stream, payloads, *, key=None))]
     fn publish_batch(
         &self,

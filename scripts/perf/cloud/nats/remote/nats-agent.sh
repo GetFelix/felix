@@ -256,6 +256,7 @@ cmd_snapshot() {
   if [ -n "$pid" ]; then
     awk '{ print "proc.ticks=" $14 + $15 }' "/proc/$pid/stat"
     awk '/^Threads/ { print "proc.threads=" $2 } /^VmRSS/ { print "proc.rss_kb=" $2 }' "/proc/$pid/status"
+    awk '{ print "proc.id=" $1 "/" $22 }' "/proc/$pid/stat"
   fi
   jsz=$(curl -fs -m 5 "$MON/jsz?streams=true" 2>/dev/null || true)
   varz=$(curl -fs -m 5 "$MON/varz" 2>/dev/null || true)

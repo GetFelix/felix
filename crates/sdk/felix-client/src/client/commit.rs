@@ -386,11 +386,8 @@ fn conditional_answer(request: &str, answer: Message) -> Result<ConditionalWrite
 /// An answer that belongs to no write this client sent. The request went
 /// out, so whether it landed is unknown.
 fn unexpected(request: &str, answer: &Message) -> anyhow::Error {
-    crate::AckLost {
-        reason: format!(
-            "unexpected answer to {request}: {:?}",
-            std::mem::discriminant(answer)
-        ),
-    }
-    .into()
+    crate::answer::lost(format!(
+        "unexpected answer to {request}: {:?}",
+        std::mem::discriminant(answer)
+    ))
 }

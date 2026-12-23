@@ -79,7 +79,7 @@ impl Own {
 }
 
 async fn kill(worker: &PublishWorker) {
-    let (response, answered) = tokio::sync::oneshot::channel();
+    let (response, answered) = crate::answer::for_write("the writer stopped");
     worker
         .tx
         .send(PublishRequest::Finish { response })
