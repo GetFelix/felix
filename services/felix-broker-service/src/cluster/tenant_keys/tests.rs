@@ -45,6 +45,17 @@ pub(super) fn snapshot(tenants: Vec<(&str, Tenant)>) -> Snapshot {
     }
 }
 
+/// What `store` says of a keyring of `tenant` on some other version than the
+/// current one.
+pub(super) fn older_keyring(store: &TenantKeyStore, tenant: &str) -> WrapKey {
+    let other = HybridPrivateKey::generate().unwrap().public_key().id();
+    store.wrap_key(tenant, Some(other))
+}
+
+pub(super) fn waits_for_copy(store: &TenantKeyStore, tenant: &str) -> bool {
+    matches!(older_keyring(store, tenant), WrapKey::NotYet(Wait::Copy))
+}
+
 pub(super) fn store(root: LocalCustody) -> Arc<TenantKeyStore> {
     let store = TenantKeyStore::new(Arc::new(root), CLUSTER);
     store.seal_when(|| true);
@@ -303,14 +314,14 @@ fn a_tenant_whose_newest_key_did_not_open_holds_back_no_rewraps() {
     store
         .apply(&snapshot(vec![("t1", tenant(&[&k1, &k2], &k2))]))
         .unwrap();
-    assert!(!store.may_rewrap());
+    assert!(waits_for_copy(&store, "t1"));
     // t2's newest key is named current but is not held here: t2 keeps j1.
     store.written(&snapshot(vec![
         ("t1", tenant(&[&k1, &k2], &k2)),
         ("t2", tenant(&[&j1, &j2], &j2)),
     ]));
     assert!(
-        store.may_rewrap(),
+        matches!(older_keyring(&store, "t1"), WrapKey::This(_)),
         "one tenant's unopened key held back every rewrap"
     );
 }
@@ -423,7 +434,7 @@ fn a_tenant_no_longer_listed_keeps_encrypting() {
     store.apply(&Snapshot::default()).unwrap();
     assert_eq!(store.current("t1").unwrap().public_key().id(), id);
     assert!(
-        matches!(store.status("t1"), TenantStatus::Encrypts(_)),
+        matches!(store.status("t1"), TenantStatus::Encrypts),
         "an empty answer must not turn a new shard of the tenant into plaintext"
     );
     assert!(store.by_id("t1", id).is_some());
@@ -501,10 +512,12 @@ fn a_listed_tenant_whose_key_does_not_open_is_unknown_until_it_does() {
     store
         .apply(&snapshot(vec![("t1", tenant(&[&good], &good))]))
         .unwrap();
-    match store.status("t1") {
-        TenantStatus::Encrypts(key) => assert_eq!(key.public_key().id(), good_id),
-        _ => panic!("t1 encrypts once its key opens"),
-    }
+    assert_eq!(
+        store.status("t1"),
+        TenantStatus::Encrypts,
+        "t1 encrypts once its key opens"
+    );
+    assert_eq!(store.current("t1").unwrap().public_key().id(), good_id);
 
     store
         .apply(&snapshot(vec![(
@@ -513,13 +526,13 @@ fn a_listed_tenant_whose_key_does_not_open_is_unknown_until_it_does() {
         )]))
         .unwrap_err();
     assert!(
-        matches!(store.status("t1"), TenantStatus::Encrypts(_)),
+        matches!(store.status("t1"), TenantStatus::Encrypts),
         "a failed rotation keeps the key it had"
     );
 
     store.apply(&snapshot(vec![])).unwrap();
     assert!(
-        matches!(store.status("t1"), TenantStatus::Encrypts(_)),
+        matches!(store.status("t1"), TenantStatus::Encrypts),
         "a tenant left out of an answer keeps encrypting"
     );
 }
@@ -829,7 +842,7 @@ fn before_the_fleet_seals_every_tenant_is_plaintext() {
         );
     }
     ready.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(matches!(store.status("t1"), TenantStatus::Encrypts(_)));
+    assert!(matches!(store.status("t1"), TenantStatus::Encrypts));
     assert!(matches!(store.status("t2"), TenantStatus::Unknown));
 }
 
@@ -872,10 +885,12 @@ async fn a_start_whose_control_plane_lost_a_tenant_keeps_it_encrypting_and_the_c
     let (base_url, _stop) = serve(Arc::new(RwLock::new(answer(&Snapshot::default())))).await;
     let store = store(root);
     load(&store, &source(base_url, dir.path())).await.unwrap();
-    match store.status("t1") {
-        TenantStatus::Encrypts(key) => assert_eq!(key.public_key().id(), id),
-        _ => panic!("a tenant that encrypted must still encrypt"),
-    }
+    assert_eq!(
+        store.status("t1"),
+        TenantStatus::Encrypts,
+        "a tenant that encrypted must still encrypt"
+    );
+    assert_eq!(store.current("t1").unwrap().public_key().id(), id);
     assert_eq!(read(dir.path()).unwrap(), Some(before), "copy kept whole");
 }
 
@@ -909,10 +924,12 @@ async fn a_refresh_that_drops_a_tenant_leaves_it_sealed_and_the_copy_unchanged()
     tokio::time::sleep(Duration::from_millis(300)).await;
     shutdown.cancel();
     follower.await.unwrap();
-    match store.status("t1") {
-        TenantStatus::Encrypts(key) => assert_eq!(key.public_key().id(), id),
-        _ => panic!("a dropped tenant must keep encrypting"),
-    }
+    assert_eq!(
+        store.status("t1"),
+        TenantStatus::Encrypts,
+        "a dropped tenant must keep encrypting"
+    );
+    assert_eq!(store.current("t1").unwrap().public_key().id(), id);
     assert_eq!(store.current("t2").unwrap().public_key().id(), other_id);
     assert_eq!(read(dir.path()).unwrap(), Some(full), "copy unchanged");
 }
@@ -948,8 +965,8 @@ async fn a_tenant_made_after_the_start_gets_no_plaintext_shard_while_it_is_unkno
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         match (store.status("keyed"), store.status("bare")) {
-            (TenantStatus::Encrypts(held), TenantStatus::Plaintext) => {
-                assert_eq!(held.public_key().id(), id);
+            (TenantStatus::Encrypts, TenantStatus::Plaintext) => {
+                assert_eq!(store.current("keyed").unwrap().public_key().id(), id);
                 break;
             }
             _ => {
@@ -1183,7 +1200,7 @@ async fn a_tenant_found_without_a_key_while_deleted_is_not_plaintext_once_made_a
         .take_one(ask, Ok(Some(tenant(&[&key], &key))))
         .await
         .unwrap();
-    assert!(matches!(store.status("t1"), TenantStatus::Encrypts(_)));
+    assert!(matches!(store.status("t1"), TenantStatus::Encrypts));
 }
 
 #[test]
@@ -1275,10 +1292,12 @@ async fn a_root_rotation_moves_a_deleted_tenants_kept_key_so_the_last_restart_op
     let store = store_under(new.clone());
     load(&store, &source(base_url, dir.path())).await.unwrap();
     assert_eq!(store.current("t1").unwrap().public_key().id(), id1);
-    match store.status("t2") {
-        TenantStatus::Encrypts(key) => assert_eq!(key.public_key().id(), id2),
-        _ => panic!("the deleted tenant's key must still open"),
-    }
+    assert_eq!(
+        store.status("t2"),
+        TenantStatus::Encrypts,
+        "the deleted tenant's key must still open"
+    );
+    assert_eq!(store.current("t2").unwrap().public_key().id(), id2);
 }
 
 /// A deleted tenant's kept key under a root no longer held does not refuse

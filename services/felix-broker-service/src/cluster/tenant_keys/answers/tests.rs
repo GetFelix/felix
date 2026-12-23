@@ -1,9 +1,9 @@
 use felix_keys::{KeyCustody, KeyError, KeyId, LocalCustody, RootSet, SecretKey};
-use felix_storage::encryption::{TenantKeys, TenantStatus};
+use felix_storage::encryption::{TenantKeys, TenantStatus, Wait, WrapKey};
 
 use super::super::tests::{
-    CLUSTER, answer, answer_at, answer_retiring, answers, copy_kids, parsed, rewrapped, root_of,
-    sealed, snapshot, started, store, store_under, tenant,
+    CLUSTER, answer, answer_at, answer_retiring, answers, copy_kids, older_keyring, parsed,
+    rewrapped, root_of, sealed, snapshot, started, store, store_under, tenant, waits_for_copy,
 };
 use super::*;
 
@@ -127,7 +127,7 @@ async fn a_version_whose_write_failed_reaches_the_copy_though_no_longer_listed()
         answers.take(parsed(&before)).await.unwrap();
         assert_eq!(copy_kids(dir.path(), "t1"), kids(&[&x, &y]), "one: {one}");
         assert_eq!(current_kid(&store, "t1"), x.kid);
-        assert!(store.may_rewrap());
+        assert!(matches!(older_keyring(&store, "t1"), WrapKey::This(_)));
     }
 }
 
@@ -142,19 +142,22 @@ async fn rewraps_wait_for_the_write_and_an_unchanged_answer_writes_again() {
     let store = store(root);
     let first = answer(&snapshot(vec![("t1", tenant(&[&x], &x))]));
     let mut answers = started(&store, dir.path(), first).await;
-    assert!(store.may_rewrap());
+    assert!(matches!(older_keyring(&store, "t1"), WrapKey::This(_)));
 
     let rotated = answer(&snapshot(vec![("t1", tenant(&[&x, &y], &y))]));
     let unwritable = Unwritable::new(dir.path());
     for _ in 0..2 {
         answers.take(parsed(&rotated)).await.unwrap_err();
         assert_eq!(current_kid(&store, "t1"), y.kid);
-        assert!(!store.may_rewrap(), "the copy lacks the current key");
+        assert!(
+            waits_for_copy(&store, "t1"),
+            "the copy lacks the current key"
+        );
     }
     drop(unwritable);
     answers.take(parsed(&rotated)).await.unwrap();
     assert_eq!(copy_kids(dir.path(), "t1"), kids(&[&x, &y]));
-    assert!(store.may_rewrap());
+    assert!(matches!(older_keyring(&store, "t1"), WrapKey::This(_)));
 }
 
 /// A listed key that does not open is an error, and the copy takes the entry
@@ -397,11 +400,14 @@ async fn the_copy_is_not_an_answer_and_an_unchanged_one_is() {
     assert!(answers.has_copy());
     answers.start_from_copy().await.unwrap();
     assert_eq!(current_kid(&store, "t1"), x.kid);
-    assert!(!TenantKeys::answered(&*store, "t1"));
+    assert!(matches!(
+        older_keyring(&store, "t1"),
+        WrapKey::NotYet(Wait::Answer)
+    ));
     assert_eq!(store.applied_view(), (None, Vec::new()));
 
     answers.take(parsed(&answer_at(&keys, 7))).await.unwrap();
-    assert!(TenantKeys::answered(&*store, "t1"));
+    assert!(matches!(older_keyring(&store, "t1"), WrapKey::This(_)));
     assert_eq!(store.applied_view(), (Some(7), Vec::new()));
 }
 
@@ -472,4 +478,105 @@ fn a_damaged_copy_is_refused() {
     std::fs::write(dir.path().join(FILE_NAME), b"not json").unwrap();
     let store = store(LocalCustody::generate().unwrap());
     assert!(Answers::open(store, dir.path().to_owned()).is_err());
+}
+
+/// A rotation lands in the middle of a pass at rest and its copy cannot be
+/// written: the keyrings the pass has not reached stay on a key the copy
+/// holds (#4067).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_during_a_pass_at_rest_moves_nothing_to_an_unwritten_key() {
+    use felix_storage::encryption::{Keyring, KeyringSource};
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, _) = sealed(&root, CLUSTER, "t1");
+    let (z, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    let first = answer(&snapshot(vec![("t1", tenant(&[&x], &x))]));
+    let mut answers = started(&store, dir.path(), first).await;
+    let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    store.rewrap(Arc::clone(&shards));
+    let closed = [dir.path().join("a"), dir.path().join("b")];
+    for shard in &closed {
+        drop(shards.open(shard, "t1").unwrap().unwrap());
+    }
+    let next = answer(&snapshot(vec![("t1", tenant(&[&x, &y], &y))]));
+    answers.take(parsed(&next)).await.unwrap();
+
+    // The pass asks whether to stop before each keyring: rotate again before
+    // the second, with the copy unwritable.
+    let unwritable = Unwritable::new(dir.path());
+    let rotated = answer(&snapshot(vec![("t1", tenant(&[&x, &y, &z], &z))]));
+    let runtime = tokio::runtime::Handle::current();
+    let calls = std::cell::Cell::new(0);
+    let answers = std::cell::RefCell::new(answers);
+    tokio::task::block_in_place(|| {
+        store.rewrap_at_rest(&[dir.path().to_path_buf()], &|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                runtime
+                    .block_on(answers.borrow_mut().take(parsed(&rotated)))
+                    .unwrap_err();
+            }
+            false
+        });
+    });
+    drop(unwritable);
+    assert!(waits_for_copy(&store, "t1"));
+    let copy = copy_kids(dir.path(), "t1");
+    for shard in &closed {
+        let on = Keyring::load(shard)
+            .unwrap()
+            .unwrap()
+            .tenant_key()
+            .to_string();
+        assert!(copy.contains(&on), "a keyring is on a key the copy lacks");
+    }
+}
+
+/// Every reason a keyring gets no key, and that only a refused new keyring
+/// makes the broker ask the control plane.
+#[tokio::test]
+async fn each_reason_for_no_key_is_told_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, x_id) = sealed(&root, CLUSTER, "t1");
+    let keys = snapshot(vec![("t1", tenant(&[&x], &x))]);
+    write(dir.path(), &keys).unwrap();
+    let store = Arc::new(TenantKeyStore::new(Arc::new(root), CLUSTER));
+    let mut answers = answers(&store, dir.path());
+    answers.start_from_copy().await.unwrap();
+
+    let finalized = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    assert!(matches!(
+        store.wrap_key("t1", None),
+        WrapKey::NotYet(Wait::Status)
+    ));
+    let may = Arc::clone(&finalized);
+    store.seal_when(move || may.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(matches!(store.wrap_key("t1", None), WrapKey::Never));
+    finalized.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    assert!(matches!(store.wrap_key("t1", Some(x_id)), WrapKey::Already));
+    assert!(matches!(
+        older_keyring(&store, "new"),
+        WrapKey::NotYet(Wait::Status)
+    ));
+    assert_eq!(answers.due(), Vec::<String>::new(), "only an open asks");
+    assert!(matches!(
+        store.wrap_key("t1", None),
+        WrapKey::NotYet(Wait::Answer)
+    ));
+    assert_eq!(answers.due(), ["t1"]);
+    assert!(matches!(
+        store.wrap_key("new", None),
+        WrapKey::NotYet(Wait::Status)
+    ));
+    assert_eq!(answers.due(), ["new"], "t1 was just asked about");
+
+    answers.take(parsed(&answer(&keys))).await.unwrap();
+    assert!(matches!(store.wrap_key("t1", None), WrapKey::This(_)));
+    let ask = answers.ask("new");
+    answers.take_one(ask, Ok(None)).await.unwrap();
+    assert!(matches!(store.wrap_key("new", None), WrapKey::Never));
 }

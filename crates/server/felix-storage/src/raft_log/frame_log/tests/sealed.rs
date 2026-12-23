@@ -279,26 +279,15 @@ fn held_reads_of_a_sealed_log_need_no_key_but_bodies_do() {
 /// segments under every key.
 #[test]
 fn segments_rolled_after_a_rotation_take_the_new_key() {
-    struct OneKey(std::sync::Arc<HybridPrivateKey>);
-    impl crate::encryption::TenantKeys for OneKey {
-        fn current(&self, _: &str) -> Option<std::sync::Arc<HybridPrivateKey>> {
-            Some(std::sync::Arc::clone(&self.0))
-        }
-        fn by_id(
-            &self,
-            _: &str,
-            id: felix_keys::KeyId,
-        ) -> Option<std::sync::Arc<HybridPrivateKey>> {
-            (self.0.public_key().id() == id).then(|| std::sync::Arc::clone(&self.0))
-        }
-    }
     let tenant = std::sync::Arc::new(HybridPrivateKey::generate().expect("tenant key"));
-    let source =
-        crate::encryption::KeyringSource::new("cluster", std::sync::Arc::new(OneKey(tenant)))
-            .with_rotation(crate::encryption::RotationPolicy {
-                max_age: std::time::Duration::from_secs(1 << 40),
-                max_bytes: 1,
-            });
+    let source = crate::encryption::KeyringSource::new(
+        "cluster",
+        crate::encryption::test_keys::TestKeys::one("t", tenant),
+    )
+    .with_rotation(crate::encryption::RotationPolicy {
+        max_age: std::time::Duration::from_secs(1 << 40),
+        max_bytes: 1,
+    });
     let dir = new_dir();
     let keys = source.open(dir.path(), "t").expect("open").expect("sealed");
     let mut log = open_sealed(dir.path(), &keys).expect("open");
@@ -352,26 +341,15 @@ fn segments_rolled_after_a_rotation_take_the_new_key() {
 
 #[test]
 fn a_reencrypted_log_and_its_snapshot_name_one_new_key_and_read_back() {
-    struct OneKey(std::sync::Arc<HybridPrivateKey>);
-    impl crate::encryption::TenantKeys for OneKey {
-        fn current(&self, _: &str) -> Option<std::sync::Arc<HybridPrivateKey>> {
-            Some(std::sync::Arc::clone(&self.0))
-        }
-        fn by_id(
-            &self,
-            _: &str,
-            id: felix_keys::KeyId,
-        ) -> Option<std::sync::Arc<HybridPrivateKey>> {
-            (self.0.public_key().id() == id).then(|| std::sync::Arc::clone(&self.0))
-        }
-    }
     let tenant = std::sync::Arc::new(HybridPrivateKey::generate().expect("tenant key"));
-    let source =
-        crate::encryption::KeyringSource::new("cluster", std::sync::Arc::new(OneKey(tenant)))
-            .with_rotation(crate::encryption::RotationPolicy {
-                max_age: std::time::Duration::from_secs(1 << 40),
-                max_bytes: 1,
-            });
+    let source = crate::encryption::KeyringSource::new(
+        "cluster",
+        crate::encryption::test_keys::TestKeys::one("t", tenant),
+    )
+    .with_rotation(crate::encryption::RotationPolicy {
+        max_age: std::time::Duration::from_secs(1 << 40),
+        max_bytes: 1,
+    });
     let dir = new_dir();
     let keys = source.open(dir.path(), "t").expect("open").expect("sealed");
     let mut log = open_sealed(dir.path(), &keys).expect("open");

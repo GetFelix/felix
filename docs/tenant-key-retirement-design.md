@@ -323,7 +323,10 @@ copy that holds it among its versions. While rewraps wait,
 `felix_tenant_keys_rewraps_held` is 1, and the broker warns after a
 minute. A crash in
 that gap followed by a start with the control plane down would otherwise
-find keyrings wrapped to a key the copy lacks.
+find keyrings wrapped to a key the copy lacks. The rule covers rewraps
+only: a new shard gets its keyring under the new key at once, so one made in
+that gap does not open after such a start until the control plane answers
+(issue #4067).
 
 - **A shard directory** is rewrapped under the directory's slot lock in
   `KeyringSource`, the lock every open of that directory takes. If the shard

@@ -314,7 +314,7 @@ tenants that have keys, so a tenant not known to encrypt reads as unknown and
 its shards are refused until the control plane has answered once: the broker
 fails closed and never opens one in the clear. No new keyring is made either,
 and none is rewrapped, for any tenant until an answer from the control plane
-has applied for it in this process (`TenantKeys::answered`): the copy may come
+has applied for it in this process (`Wait::Answer`): the copy may come
 from a restored backup and name as current a version retired since. So with the
 control plane unreachable at start, shards that already have a keyring open
 and serve, but no new encrypted shard can be made; such an open is refused as

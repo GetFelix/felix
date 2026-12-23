@@ -93,7 +93,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use felix_keys::{HybridPrivateKey, KeyCustody, KeyId, SealedTenantKey};
-use felix_storage::encryption::{Census, KeyringSource, TenantKeys, TenantStatus};
+use felix_storage::encryption::{Census, KeyringSource, TenantKeys, TenantStatus, Wait, WrapKey};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use tokio::sync::Notify;
@@ -219,6 +219,12 @@ pub(crate) struct CensusReport {
 struct Held {
     current: Option<KeyId>,
     keys: HashMap<KeyId, Arc<HybridPrivateKey>>,
+}
+
+impl Held {
+    fn current_key(&self) -> Option<&Arc<HybridPrivateKey>> {
+        self.keys.get(&self.current?)
+    }
 }
 
 /// What an operator can read of the store: the tenants whose shards are being
@@ -530,7 +536,9 @@ impl TenantKeyStore {
     /// matter: one whose newest key did not open here still holds the one
     /// that did.
     pub(crate) fn written(&self, copy: &Snapshot) {
-        let holds_current = self.held.read().iter().all(|(tenant, held)| {
+        // Kept until the hold is lifted, so no key changes in between.
+        let held = self.held.read();
+        let holds_current = held.iter().all(|(tenant, held)| {
             held.current.is_none_or(|current| {
                 let kid = current.to_string();
                 copy.tenants
@@ -1128,16 +1136,27 @@ impl TenantKeyStore {
     }
 }
 
-impl TenantKeys for TenantKeyStore {
+impl TenantKeyStore {
+    /// `tenant`'s current key as held here, once sealing is allowed.
     fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>> {
         if !self.seals.get().is_some_and(|may| may()) {
             return None;
         }
-        let held = self.held.read();
-        let entry = held.get(tenant)?;
-        entry.keys.get(&entry.current?).cloned()
+        self.held.read().get(tenant)?.current_key().cloned()
     }
 
+    /// A shard of `tenant` was refused for want of a key: ask the control
+    /// plane about it now.
+    fn refused(&self, tenant: &str) {
+        let new = self.unresolved.lock().insert(tenant.to_owned());
+        self.status.refused(tenant);
+        if new {
+            self.wake.notify_one();
+        }
+    }
+}
+
+impl TenantKeys for TenantKeyStore {
     fn status(&self, tenant: &str) -> TenantStatus {
         // Not set yet: nothing is known about whether new data may be sealed,
         // so no shard without a keyring may open.
@@ -1150,8 +1169,8 @@ impl TenantKeys for TenantKeyStore {
         if !may() {
             return TenantStatus::Plaintext;
         }
-        if let Some(key) = self.current(tenant) {
-            return TenantStatus::Encrypts(key);
+        if self.current(tenant).is_some() {
+            return TenantStatus::Encrypts;
         }
         // Held without a usable current key: not plaintext.
         if self.held.read().contains_key(tenant) {
@@ -1160,12 +1179,51 @@ impl TenantKeys for TenantKeyStore {
         if self.plaintext.read().contains(tenant) {
             return TenantStatus::Plaintext;
         }
-        let new = self.unresolved.lock().insert(tenant.to_owned());
-        self.status.refused(tenant);
-        if new {
-            self.wake.notify_one();
-        }
+        self.refused(tenant);
         TenantStatus::Unknown
+    }
+
+    fn wrap_key(&self, tenant: &str, from: Option<KeyId>) -> WrapKey {
+        let Some(may) = self.seals.get() else {
+            return WrapKey::NotYet(Wait::Status);
+        };
+        if !may() {
+            return WrapKey::Never;
+        }
+        let wait = {
+            // One guard for the key and everything said about it: an answer
+            // changes them all under the write lock.
+            let held = self.held.read();
+            match held.get(tenant).map(Held::current_key) {
+                // Held without a usable current key: not plaintext.
+                Some(None) => return WrapKey::NotYet(Wait::Status),
+                Some(Some(current)) => {
+                    if from == Some(current.public_key().id()) {
+                        return WrapKey::Already;
+                    }
+                    if self.answered.read().contains(tenant) {
+                        // A new keyring does not wait for the copy. One made
+                        // before the write lands does not open after a
+                        // restart with the control plane down (#4067).
+                        if from.is_some() && self.unwritten.load(Ordering::Acquire) {
+                            return WrapKey::NotYet(Wait::Copy);
+                        }
+                        return WrapKey::This(Arc::clone(current));
+                    }
+                    Wait::Answer
+                }
+                None => {
+                    if self.plaintext.read().contains(tenant) {
+                        return WrapKey::Never;
+                    }
+                    Wait::Status
+                }
+            }
+        };
+        if from.is_none() {
+            self.refused(tenant);
+        }
+        WrapKey::NotYet(wait)
     }
 
     fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
@@ -1176,29 +1234,12 @@ impl TenantKeys for TenantKeyStore {
         self.rewrap_wanted.notify_one();
     }
 
-    fn may_rewrap(&self) -> bool {
-        !self.unwritten.load(Ordering::Acquire)
-    }
-
     fn tenant_of(&self, id: KeyId) -> Option<String> {
         self.held
             .read()
             .iter()
             .find(|(_, held)| held.keys.contains_key(&id))
             .map(|(tenant, _)| tenant.clone())
-    }
-
-    fn answered(&self, tenant: &str) -> bool {
-        self.answered.read().contains(tenant)
-    }
-
-    /// Ask the control plane about `tenant` now, as for an unknown one.
-    fn unanswered(&self, tenant: &str) {
-        let new = self.unresolved.lock().insert(tenant.to_owned());
-        self.status.refused(tenant);
-        if new {
-            self.wake.notify_one();
-        }
     }
 }
 

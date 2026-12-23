@@ -24,6 +24,8 @@ pub(crate) mod plaintext;
 mod reencrypt;
 mod segment_keys;
 pub(crate) mod source;
+#[cfg(test)]
+pub(crate) mod test_keys;
 
 pub use body_key::{FileSeal, SALT_LEN, SegmentKey, SegmentSalt, SnapshotKey, TAG_LEN};
 pub use census::{Census, Incomplete};
@@ -35,7 +37,7 @@ pub use reencrypt::{Reencrypted, reencrypt_shard};
 pub use segment_keys::{RotationPolicy, SegmentKeys};
 pub use source::{
     KeyringSource, Keyrings, Rewrapped, RewrappedAtRest, ShardKeyringError, TenantKeys,
-    TenantStatus, refused_keyring, scope,
+    TenantStatus, Wait, WrapKey, refused_keyring, scope,
 };
 
 use crate::error::{Corruption, CorruptionKind};
