@@ -19,7 +19,7 @@ const CENSUS_REFUSED_TOTAL: &str = "felix_tenant_keys_census_refused_total";
 const CHECK_EVERY: Duration = Duration::from_secs(10);
 
 /// How long a census the control plane did not take waits before it is
-/// sent again unchanged: a control plane below metadata level 66, or one
+/// sent again unchanged: a control plane below metadata level 67, or one
 /// that has not yet answered a `seq` this broker applied, takes it later.
 const RESEND_REFUSED_AFTER: Duration = Duration::from_secs(60);
 

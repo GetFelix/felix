@@ -500,7 +500,7 @@ pub struct NodeRegistrationRequest {
     pub storage_id: Option<String>,
     /// The storage id this broker rotated from before registering, when its
     /// data directory turned out to be an older copy of itself (its
-    /// `replaced-storage` marker). From metadata level 66 a registration
+    /// `replaced-storage` marker). From metadata level 67 a registration
     /// whose rotated-from id was declared dead is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_storage_id: Option<String>,

@@ -267,6 +267,7 @@ impl AppStateMachine for MetadataStateMachine {
             ),
         };
         refuse_unknown_fields(snapshot, &state, &applied, levels_used);
+        refuse_renumbered_keys(snapshot, levels_used);
         self.store
             .import_state(state)
             .await
@@ -395,6 +396,45 @@ fn refuse_unknown_fields(
         "snapshot carries fields this build does not know ({}); it was written by a newer \
          release. Run that release on this member instead of this one",
         dropped.join(", ")
+    );
+}
+
+/// The snapshot fields that hold tenant key state.
+const TENANT_KEY_FIELDS: &[&str] = &[
+    "tenant_encryption_keys",
+    "tenant_keys_seq",
+    "tenant_keys_floor",
+    "tenant_key_censuses",
+];
+
+/// Panics if the snapshot holds tenant key state above the level it records.
+///
+/// Development builds once numbered the tenant key levels 64 to 67, one below
+/// what they are now. A write that makes tenant key state raises the recorded
+/// level to at least that state's, so a lower one comes from such a build,
+/// and its join floor would be too low here.
+fn refuse_renumbered_keys(raw: &[u8], levels_used: u16) {
+    const OLD_KEY_LEVELS: std::ops::RangeInclusive<u16> = 64..=67;
+    if !OLD_KEY_LEVELS.contains(&levels_used) {
+        return;
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(raw).expect("snapshot is JSON");
+    let Some(state) = value
+        .get_mut("state")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    state.retain(|field, _| TENANT_KEY_FIELDS.contains(&field.as_str()));
+    let needs = crate::store::raft::command::fields::level_of(&serde_json::json!({
+        "op": "snapshot",
+        "state": state,
+    }));
+    assert!(
+        needs <= levels_used,
+        "snapshot holds tenant encryption keys that need metadata level {needs}, but records \
+         level {levels_used}: a development build that numbered these levels differently wrote \
+         it, and this build cannot use it. Create this cluster's control-plane metadata again"
     );
 }
 

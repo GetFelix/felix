@@ -270,13 +270,13 @@ open. A root rotation rewraps only the key-encryption key. The encoding is
 in `crates/server/felix-keys/src/tenant.rs`.
 
 A tenant has no key until `POST /v1/tenants/{t}/encryption-keys` makes one
-(metadata level 64), and a tenant with none is stored in the clear, so that
+(metadata level 65), and a tenant with none is stored in the clear, so that
 call is what turns encryption on. The control plane generates the pair,
 seals it under the root's public half (`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`)
 and stores the sealed form; each later call adds a version and makes it
 current, up to 16 versions per tenant (a 17th answers `409`; the check is in
 apply, so every replica refuses together). A retired version
-(`DELETE /v1/tenants/{t}/encryption-keys/{kid}`, metadata level 67) no longer
+(`DELETE /v1/tenants/{t}/encryption-keys/{kid}`, metadata level 68) no longer
 counts, so a retire frees a slot. The cluster in the context is the
 metadata group's id, empty for the in-memory store: the id brokers already check at start
 (`controlplane_group`). Brokers read every tenant's sealed keys at once
@@ -438,7 +438,7 @@ the reason for each.
   lock the census waits on. See "The census: what a broker counts" in
   [`tenant-key-retirement-design.md`](tenant-key-retirement-design.md).
   Once every node's census clears a version, an operator can retire it
-  (`DELETE /v1/tenants/{t}/encryption-keys/{kid}`, metadata level 67): the
+  (`DELETE /v1/tenants/{t}/encryption-keys/{kid}`, metadata level 68): the
   control plane removes its sealed form and keeps a tombstone, and each
   broker drops its copy after a census of its own finds nothing under it.
   Each offload manifest entry records the tenant key its keyring was
@@ -461,7 +461,7 @@ the reason for each.
      otherwise. It then reads every version, reseals each one still under
      the old root (the same key pair; only its key-encryption key is
      wrapped again) and puts it back with
-     `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 65). The
+     `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 66). The
      control plane takes only the same key pair, with the same sealed
      private half, under the root it now holds, from an operator with
      `tenant.manage` on the cluster. A version that does not decode or

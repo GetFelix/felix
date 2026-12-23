@@ -338,7 +338,7 @@ async fn an_import_raises_the_incarnation_from_level_35() {
     .export_state()
     .await;
     state.placement_incarnation = 3;
-    // A store with no group starts its key counter, a level-66 field.
+    // A store with no group starts its key counter, a level-67 field.
     state.tenant_keys_seq = 0;
     let carrying = encode_command(&MetaCommand::ImportState {
         state: Box::new(state),
@@ -670,6 +670,7 @@ fn a_self_reform_epoch_start_is_refused_below_level_55() {
             dead: Default::default(),
             starts: Default::default(),
         },
+        settle_target: false,
     });
     assert_eq!(op_of(&record).as_deref(), Some(REFORM_ALONE_OP));
     assert!(depends_on_level(&record));
@@ -773,6 +774,7 @@ fn a_reform_epoch_start_is_refused_below_level_51() {
             dead: Default::default(),
             starts: Default::default(),
         },
+        settle_target: false,
     });
     let level = super::super::REFORM_EPOCH_LEVEL;
     assert!(METADATA_VERSION >= level);
@@ -824,8 +826,8 @@ fn an_abandon_with_offsets_needs_level_61() {
     assert_eq!(finalize.version(), 61);
 }
 
-/// A retire is refused below level 67 when the leader appends it, as well
-/// as by the proposer: a member at 66 would fail to decode it and keep the
+/// A retire is refused below level 68 when the leader appends it, as well
+/// as by the proposer: a member at 67 would fail to decode it and keep the
 /// version every other member removed.
 #[test]
 fn a_tenant_key_retire_is_refused_below_its_level() {

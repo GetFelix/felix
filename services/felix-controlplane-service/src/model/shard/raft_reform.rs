@@ -121,6 +121,8 @@ pub(crate) enum ReformWriteError {
     Record(#[from] ReformRecordError),
     #[error("the shard has no record of the brokers placed in its epoch")]
     NotPlaced,
+    #[error(transparent)]
+    Target(#[from] super::RaftTargetError),
     #[error("the next epoch has no voter")]
     NoVoter,
     #[error("voter {0} is not placed in the next epoch")]
@@ -282,10 +284,14 @@ impl ShardAssignment {
     /// Until then a base must start its offsets at its first index, which a
     /// broker that predates the feature derives by itself
     /// ([`Self::check_first_offset`]).
+    ///
+    /// `settle_target`: also write the epoch's first target from the copy
+    /// ids held now ([`Self::settle_epoch_target`]).
     pub(crate) fn start_reform(
         &mut self,
         start: &ReformEpochStart,
         offsets: bool,
+        settle_target: bool,
     ) -> Result<(), ReformWriteError> {
         if start.incarnation != self.incarnation {
             return Err(ReformWriteError::OtherIncarnation {
@@ -303,6 +309,9 @@ impl ShardAssignment {
         )?;
         if let Some(seed) = &mut self.raft.seed {
             seed.starts = start.starts.clone();
+        }
+        if settle_target {
+            self.settle_epoch_target(&start.voters)?;
         }
         Ok(())
     }

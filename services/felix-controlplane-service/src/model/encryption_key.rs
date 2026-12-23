@@ -20,7 +20,7 @@ pub struct TenantEncryptionKey {
     pub created_at_secs: i64,
     /// The key counter's value when a later version replaced this one as
     /// current. 0 while it is current, and for a version replaced before
-    /// metadata level 66, which counts as replaced at 1.
+    /// metadata level 67, which counts as replaced at 1.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub superseded_seq: u64,
 }
@@ -40,7 +40,7 @@ pub struct EncryptionKeysSnapshot {
     pub root: Option<String>,
     /// The key counter, which every key add raises. A broker reports the
     /// `seq` of the last answer it applied with its census. Absent until
-    /// the metadata group is at level 66 and the counter has started.
+    /// the metadata group is at level 67 and the counter has started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
 }
@@ -54,7 +54,7 @@ pub struct TenantEncryptionKeys {
     pub keys: Vec<TenantEncryptionKey>,
     /// Versions retired, oldest first. Their sealed forms are gone; only
     /// the ids stay, so a broker can drop its own copy and no new version
-    /// reuses an id. They do not count toward the 16-version cap. Level 67.
+    /// reuses an id. They do not count toward the 16-version cap. Level 68.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired: Vec<RetiredEncryptionKey>,
 }
@@ -141,7 +141,7 @@ impl TenantKeyCensus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RetireBlockReason {
-    /// Some metadata member is below the level that retires (67).
+    /// Some metadata member is below the level that retires (68).
     MetadataLevel,
     /// The version is the tenant's current one.
     Current,

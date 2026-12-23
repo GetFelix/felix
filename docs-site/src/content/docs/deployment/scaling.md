@@ -243,7 +243,7 @@ curl -X DELETE -H "Authorization: Bearer $OPERATOR_TOKEN" \
 
 Declaring it dead cannot be undone: that directory never registers again,
 under any node id. Do it only once the disk is gone or wiped. From metadata
-level 66 the delete needs it, because a disk that could come back may still
+level 67 the delete needs it, because a disk that could come back may still
 hold keyrings under a tenant key version that is being retired.
 
 The delete is refused while the broker is `live` or `draining`, before it is

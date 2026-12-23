@@ -165,22 +165,27 @@ pub(crate) const RAFT_NATIVE_FLOOR_LEVEL: u16 = 62;
 /// that finalize needs.
 pub(crate) const RAFT_BATCH_ENTRIES_LEVEL: u16 = 63;
 
+/// The metadata level whose members write a re-formed epoch's first target
+/// in the write that starts the epoch
+/// (`MetaCommand::StartReformedEpoch::settle_target`).
+pub(crate) const REFORM_TARGET_LEVEL: u16 = 64;
+
 /// The metadata level whose members keep each tenant's sealed encryption
 /// keys (`MetaCommand::AddTenantEncryptionKey`).
-pub(crate) const TENANT_ENCRYPTION_KEYS_LEVEL: u16 = 64;
+pub(crate) const TENANT_ENCRYPTION_KEYS_LEVEL: u16 = 65;
 
 /// The metadata level whose members replace a tenant key's sealed form in a
 /// root rotation (`MetaCommand::ResealTenantEncryptionKey`).
-pub(crate) const TENANT_KEY_RESEAL_LEVEL: u16 = 65;
+pub(crate) const TENANT_KEY_RESEAL_LEVEL: u16 = 66;
 
 /// The metadata level whose members keep the tenant key counter and each
 /// node's tenant key census, and fence registrations, deletes and imports
 /// for tenant key retirement (`docs/tenant-key-retirement-design.md`).
-pub(crate) const TENANT_KEY_REPORTS_LEVEL: u16 = 66;
+pub(crate) const TENANT_KEY_REPORTS_LEVEL: u16 = 67;
 
 /// The metadata level whose members retire a tenant key version and keep
 /// its tombstone (`MetaCommand::RetireTenantEncryptionKey`).
-pub(crate) const TENANT_KEY_RETIRE_LEVEL: u16 = 67;
+pub(crate) const TENANT_KEY_RETIRE_LEVEL: u16 = 68;
 
 /// The metadata level whose members keep every Raft target ordered in a
 /// shard's epoch (`ShardAssignment::raft_ordered`).
