@@ -106,7 +106,10 @@ fresh_durable() {
   single_ready || return 1
   par_on "${OUT}/system" fresh "sync
 echo 3 > /proc/sys/vm/drop_caches
-fstrim /data || echo trim=failed
+t=\$(date +%s.%N)
+fstrim -v /data || echo trim=failed
+awk -v a=\$t -v b=\$(date +%s.%N) 'BEGIN { printf \"trim.end=%.3f\\ntrim.secs=%.3f\\n\", b, b - a }'
+echo free_bytes=\$(df --output=avail -B1 /data | tail -1 | tr -dc 0-9)
 used=\$(df --output=pcent /data | tail -1 | tr -dc 0-9)
 echo used=\$used
 test \$used -lt 60" "${BROKER_VMS[@]}" || { note "WARN /data was not freed (see ${OUT}/system/*.fresh.txt)"; return 1; }

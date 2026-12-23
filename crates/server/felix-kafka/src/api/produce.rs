@@ -198,6 +198,13 @@ impl From<WriteError> for Failure {
                         .to_string(),
                 ),
             },
+            WriteError::TooLarge => Self {
+                error: ResponseError::MessageTooLarge,
+                message: Some(
+                    "the batch is more than this partition takes in one write; send smaller batches"
+                        .to_string(),
+                ),
+            },
         }
     }
 }

@@ -129,6 +129,14 @@ impl MetadataStore {
         Ok(self.applied()?.all_tenant_encryption_keys().await)
     }
 
+    /// Which of `tenants` have an encryption key, sorted.
+    pub async fn encrypting_tenants(
+        &self,
+        tenants: &std::collections::BTreeSet<&str>,
+    ) -> StoreResult<Vec<String>> {
+        Ok(self.applied()?.encrypting_tenants(tenants).await)
+    }
+
     /// Add a version of the tenant's encryption key and make it current.
     /// `key` is generated and sealed by the caller, so every member stores
     /// the same bytes. `NotFound` when the tenant does not exist; `Conflict`
@@ -142,13 +150,13 @@ impl MetadataStore {
         writes::add_tenant_encryption_key(self.port(), tenant_id, key).await
     }
 
-    /// The tenant key counter, 0 until it starts at metadata level 66.
+    /// The tenant key counter, 0 until it starts at metadata level 67.
     pub async fn tenant_keys_seq(&self) -> StoreResult<u64> {
         Ok(self.applied()?.tenant_keys_seq().await)
     }
 
     /// Start the tenant key counter at 1 if it has not started. `Conflict`
-    /// below metadata level 66.
+    /// below metadata level 67.
     pub async fn start_tenant_key_counter(&self) -> StoreResult<u64> {
         writes::start_tenant_key_counter(self.port()).await
     }
@@ -157,7 +165,7 @@ impl MetadataStore {
     /// when it equals the one held, so a steady fleet writes nothing.
     /// `NotFound` for an unknown node; `Conflict` for a census from another
     /// registration or storage id, one whose `seq` is above the counter or
-    /// below the last import's, and below metadata level 66.
+    /// below the last import's, and below metadata level 67.
     pub async fn record_tenant_key_census(
         &self,
         node_id: &str,
@@ -187,7 +195,7 @@ impl MetadataStore {
     /// when the command applies. `Refused` names what blocked it then, and
     /// nothing changed. A version already retired answers `Retired`.
     /// `NotFound` for an unknown tenant or version; `Conflict` below
-    /// metadata level 67.
+    /// metadata level 68.
     pub async fn retire_tenant_encryption_key(
         &self,
         tenant_id: &str,

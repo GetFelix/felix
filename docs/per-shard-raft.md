@@ -888,6 +888,14 @@ felixctl raft reform apply <plan-id> --accept-loss t1/ns/orders/2 # also a group
 `reform` goes through three more rounds on the same survey channel, so the
 control plane still never calls a broker:
 
+Before the first of them it checks what the epoch write needs besides the
+copies: every control-plane member's metadata level, and, for a shard whose
+epoch needs a new target, every registered broker's acknowledgement of the
+placement incarnation ("Where a target comes from"). An unknown level
+refuses the whole `apply`. A missing acknowledgement ends that shard as
+`failed` with the brokers named. No copy was asked to stop, and the same plan
+can be applied again.
+
 1. **Stop.** The control plane asks every listed broker to stop its copy.
    A broker first checks again that its member leads no term of the epoch,
    and refuses the stop if it does. Otherwise it stops the member, fsyncs
@@ -1089,7 +1097,14 @@ mechanism:
   the point. A shard the point does not name, names at another incarnation,
   or whose base does not end at the point's offset is blocked with the
   reason: below the point the base would drop acknowledged records, above
-  it keep ones the point left out.
+  it keep ones the point left out. The base is chosen by index and the
+  point is an offset, and the two part at the first entry that holds no
+  record or several. So the plan compares the offset after the base's last
+  entry, which the source copy reports with the survey (`next_offset` for
+  its last entry, `ends` for a probed one), with the point. Any entry that
+  ends at the point can end the base, since the entries between them hold
+  no record. A report that leaves that offset out blocks the shard
+  (`NoEndOffset`), because the index plus one is only an upper bound.
 - The new epoch's first index is
 
   ```text
@@ -4159,7 +4174,10 @@ entries can be in the log:
 
 - **The control plane's survey.** Once `raft_batch_entries` is finalized, a
   shard where a broker it asked did not answer that it plans in offsets (a
-  broker rolled back to an older build) is blocked instead of planned. Every
+  broker rolled back to an older build) is blocked instead of planned. The
+  reason names the brokers that did not answer within the round's 30 s and
+  those that answered without `raft_reform_offsets`. A broker whose answers
+  the control plane refuses logs a warning, at most once a minute. Every
   request reads the gate again, so a plan made just before the gate was
   finalized blocks the same way when it settles or applies after it.
 - **A group of one, in a cluster or standalone.** Its broker plans by
@@ -6509,6 +6527,48 @@ target counter (metadata level 36):
   forms nothing. A placement write that
   keeps the set, a leader report and a doomed-set write leave it alone. So
   within one incarnation a version names exactly one member set.
+- **A re-form writes the new epoch's target.** The stored target was the
+  old group's. While that group stood formed, a copy id its reported voters
+  did not keep half of was recorded but held out of the target
+  ("Changing a formed group's set"). That is every broker but the first
+  after a restore from a backup point, where all of them reopen under new
+  copy ids, and the second wiped copy of three. A copy keeps its id across
+  the epoch's start, so its broker's next report changes nothing and would
+  never settle the target. So the write that starts the epoch
+  (`StartReformedEpoch`, `StartAloneEpoch`) also writes the target from the
+  recorded copy ids at the next counter value, and puts it first on the
+  epoch's list (`ShardAssignment::settle_epoch_target`, metadata level 64,
+  #4113). With a stale target the new leader is told to add copies that no
+  longer exist. Each refuses (`is not on this broker, which holds copy
+  ...`), and the group stays on the plan's voters. When the start does not
+  write a target:
+
+  - **The stored target already names the copies held.** Nothing needs
+    writing, and none of the checks below apply.
+  - **A registered broker has not acknowledged the placement incarnation.**
+    The start is refused and names the brokers. For one that never will,
+    see "Nothing moves until all brokers have acknowledged the incarnation"
+    below.
+  - **A control-plane member's metadata level is unknown.** No epoch start
+    is proposed until every member has answered the leader once since it
+    started.
+  - **The control plane is below level 64.** `apply` refuses a shard that
+    needs a new target and lets the others through. The epoch's leader
+    can report too few voters for a later copy id to move the target
+    (`holds_formed_target`), and a shard with a leader takes no second
+    re-form, so a shard started this way could stay on one copy for good.
+  - **The leader or a replica in the shard's set has no recorded copy id, or
+    no voter of the plan is recorded under the copy the plan read.** The
+    epoch starts, the old target stays and the control plane logs it. This
+    is not refused, because a stopped copy cannot report until the epoch
+    starts. A target of blank copies alone could form the epoch's group
+    without the base, so none is written. Once the copy opens in the new
+    epoch its broker reports an id the record does not hold, and that report
+    writes the target. A report of an id the record already holds changes
+    nothing.
+
+  `apply` checks for the refusals before it stops a copy, and the write
+  checks the level and the acknowledgements again.
 - **It counts within one stream incarnation.** A stream deleted and
   created again gets a new shard record under the same key, and its counter
   starts at 1 again. The feed sends the stream incarnation beside the
@@ -6536,8 +6596,14 @@ target counter (metadata level 36):
 
   A broker that never acknowledges, one that died after the restore, stops
   all of it, the move that would take its seat included. That costs
-  liveness only. The way out is to deregister it, which takes it out of
-  all brokers, and targets resume.
+  liveness only. The way out is to declare it dead (`felixctl node
+  declare-dead`) and delete its node (`DELETE /v1/nodes/{node_id}`), which
+  takes it out of all brokers, and targets resume. From metadata level 67 the
+  delete is refused without the declaration. `felixctl node deregister` is not
+  enough: it marks the node `left` and keeps the record. The delete is also
+  refused while a shard names the broker. In that case start a broker under
+  the same node id on an empty data directory: it registers as a new process
+  and acknowledges.
 
 How a broker reports its copy id:
 
@@ -6863,7 +6929,9 @@ plane keeps them all on the shard's record as `raft_ordered`: the stream
   no switch: its list starts in the write that stores its first copy id, if
   its record of placed brokers is complete (`start_native_raft_ordered`). A re-form starts the next epoch
   where it writes `PlacedInEpoch::next_epoch` and must start a new list in the
-  same write. A recreated stream is a new incarnation and a new group; a
+  same write. From metadata level 64 that write also stores the epoch's
+  first target when the copy ids name another set than the old target, and
+  the list starts with it ("Where a target comes from"). A recreated stream is a new incarnation and a new group; a
   placement write drops a list from another incarnation.
 - **Listed before a leader hears of it.** A new target is added in the same
   write that stores it (`record_raft_copy_id`). Brokers read a target only from
@@ -7040,7 +7108,9 @@ From level 51 the re-form's write is its own command,
 `StartReformedEpoch`, which carries the plan's incarnation, epoch, floor,
 base, voters and dead set and applies `ShardAssignment::start_reform`. Every
 member decides it from the record and the command alone, and the command
-is refused below level 51.
+is refused below level 51. From level 64 it carries `settle_target`, and
+the same apply writes the new epoch's target ("Where a target comes
+from"); `StartAloneEpoch` carries it too.
 
 From level 55 a group of one has a command of its own,
 `StartAloneEpoch { key, node_id, start }`, for the broker that holds its only
@@ -7850,6 +7920,11 @@ them. The cell is given a new budget only if longer idle timers and
 coalescing still miss, and sleep returns only after that ("Deferred: sleep
 and wake").
 
+The gate cell judges idle CPU with the brokers at the control-plane sync
+interval Felix ships with, 2000 ms (issue #4065). The test harness sets 200 ms,
+and the routing feed walks every shard at that interval, so the cell reports the
+200 ms figure too, with no verdict (release-gate.md, cell 10).
+
 Measured on the group runtime (Linux, release build, three runtimes in one
 process as three brokers, RF 3, real peers and no network, 1 s idle
 heartbeat): 1,500 members cost 2.1% to 2.3% of a core per broker and 2,000
@@ -7857,9 +7932,16 @@ cost 2.8%, so the limit is still missed. A profile puts about nine tenths
 of that inside openraft: a heartbeat round wakes the leader's core task
 three times and each follower's once, and every wake rebuilds and
 republishes the member's metrics. Felix's ticker and message envelope are
-the other tenth. A 2 s idle heartbeat measures 1.2%, at the price of
-noticing a dead leader of an idle group later ("Idle groups"). The
+the other tenth. A 2 s idle heartbeat measured 1.2% at 2,000 members, at the
+price of noticing a dead leader of an idle group later ("Idle groups"). The
 upstream asks are on issue #2215.
+
+That 1.2% had no network and does not hold over one. A later run of 2,000
+members with a 2 s idle heartbeat, three runtimes in one process joined by the
+real peer transport on loopback, measured 3.98% of a core per broker, over the
+2% limit: a hosted runner, one 30 s window (`raft-idle.yml` run 45903135784,
+2026-11-26, commit c332977e). That is the Raft runtime alone, not a whole
+broker.
 
 10,000 members is a stress run. Its numbers go upstream and nothing passes
 or fails on it.
@@ -8825,6 +8907,7 @@ numbers stay.
 
 15. **Does the due-group ticker meet the idle CPU limits without sleep?**
     Measured: no, at 2.8% of a core for 2,000 members with a 1 s idle
-    heartbeat, against 2% ("The groups-per-broker gate"). Decided (issue
+    heartbeat and no network, against 2% ("The groups-per-broker gate", which
+    also has the higher figure over the real transport). Decided (issue
     #2167): the limits stay. Recommended: first a longer idle heartbeat and
     coalescing, then a new budget for the cell, and sleep only after that.

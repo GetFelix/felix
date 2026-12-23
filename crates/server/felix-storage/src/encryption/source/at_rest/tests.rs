@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use felix_keys::KeyId;
@@ -297,40 +296,4 @@ fn a_pass_waits_for_a_same_node_copy_of_its_source() {
     });
     assert_eq!(wrapped_to(&src), new);
     assert_eq!(wrapped_to(&dest), old);
-}
-
-/// The current key changes twice during one pass: first with the copy of the
-/// keys written, then without. The keyrings the pass has not reached stay
-/// where they are, and the pass does not call itself whole.
-#[test]
-fn a_pass_moves_nothing_to_a_key_the_copy_does_not_hold_yet() {
-    let held = Arc::new(TestKeys::default());
-    let old = held.rotate("t");
-    let root = tempdir().unwrap();
-    let source = source(&held);
-    let shards = [root.path().join("a"), root.path().join("b")];
-    for shard in &shards {
-        closed_shard(&source, shard, "t");
-    }
-    let written = held.rotate("t");
-    let mut stores = 0;
-    let done = source.rewrap_at_rest_with(
-        &[root.path().to_path_buf()],
-        Duration::ZERO,
-        &|| false,
-        &mut |_| {
-            stores += 1;
-            held.copy_behind.store(true, Ordering::SeqCst);
-            held.rotate("t");
-        },
-    );
-    assert_eq!(stores, 1, "a keyring moved to a key the copy lacks");
-    assert_eq!(done.rewrapped, 1);
-    assert!(!done.whole, "the rest is for the pass after the write");
-    assert_eq!(shards.map(|shard| wrapped_to(&shard)), [written, old]);
-    assert!(source.rewrappable(old), "a later pass moves it");
-
-    held.copy_behind.store(false, Ordering::SeqCst);
-    let done = pass(&source, root.path());
-    assert_eq!((done.rewrapped, done.whole), (2, true));
 }

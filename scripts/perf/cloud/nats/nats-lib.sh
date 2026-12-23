@@ -197,7 +197,7 @@ nats_cell() {
   [ "${kind}" = js-atomic ] && procs=1
   per_client="$(calibrate "${mode}" "${kind}" "${size}" "${pubs}" "${window}" "${flow}" "${streams}" "${procs}" "${senv}")" || {
     FAILED_CELLS="${FAILED_CELLS} ${name}"; return 0; }
-  rm -rf "${dir}"; mkdir -p "${dir}"
+  fresh_cell_dir "${dir}"
 
   # The shape in felix-loadgen's flag names, so cells.csv lines NATS and Felix
   # rows up: batch is records per ack, in-flight what may be outstanding.
@@ -218,6 +218,7 @@ nats_cell() {
     echo "loadgen_env=NATS_PROCS=${procs} MSGS_PER_CLIENT=${per_client}"
     echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "expected_mtu=${EXPECT_MTU}"
+    echo "series=1"
     echo "override.NATS_SYNC=${mode}"
     echo "override.NATS_KIND=${kind}"
     [ "${kind}" != js-fast ] || echo "override.NATS_FAST_FLOW=${flow}"
@@ -278,13 +279,25 @@ nats-agent snapshot" "${NATS_VM}" || rc=1
     echo "flag.gen_saturated=${busy}" >> "${dir}/meta.env"
     echo "!! ${name}: a generator was ${busy}% busy; the client may be the limit" >&2
   fi
-  if [ "${rc}" = 0 ] && [ "${got}" = "${NGEN}" ] && [ -z "${bad}" ]; then
-    touch "${dir}/done"
-  else
-    echo "fail=${bad# }" >> "${dir}/meta.env"
-    echo "!! ${name} failed (${got}/${NGEN} results${bad:+;${bad}}); recorded and continuing" >&2
-    FAILED_CELLS="${FAILED_CELLS} ${name}"
-  fi
+  nats_finish "${dir}" "${rc}" "${got}/${NGEN}" "${bad}"
+}
+
+# nats_finish <dir> <rc> <results>/<wanted> <what went wrong>: finish_cell for a NATS cell. A cell
+# without its series is no more done than a Felix one.
+nats_finish() {
+  local dir="$1" bad="$4" name why
+  name="$(basename "${dir}")"
+  why="$(python3 -I "${here}/summarize.py" --problems "${dir}" || echo "summarize.py could not check the cell")"
+  [ "${3%/*}" = "${3#*/}" ] || why="$3 results${why:+
+}${why}"
+  [ "$2" = 0 ] || why="a remote step failed${why:+
+}${why}"
+  if [ -z "${why}${bad}" ]; then touch "${dir}/done"; return 0; fi
+  [ -z "${bad}" ] || why="${bad# }${why:+
+}${why}"
+  printf '%s\n' "${why}" > "${dir}/invalid.txt"
+  echo "!! ${name} failed ($(printf '%s' "${why}" | tr '\n' ';')); recorded and continuing" >&2
+  FAILED_CELLS="${FAILED_CELLS} ${name}"
 }
 
 # cell_name <mode> <kind> <size> <pubs> <window> <flow> <streams> [env...]

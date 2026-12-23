@@ -13,7 +13,7 @@ mod renewal;
 
 pub(crate) use event_router::{EventRouterCommand, spawn_event_router_with_config};
 pub(crate) use handshake::{Credentials, Negotiated, is_auth_refusal};
-pub(crate) use node::{NodeConnections, NodeLimits, OpenedStream, StreamLease};
+pub(crate) use node::{Carries, NodeConnections, NodeLimits, OpenedStream, StreamLease};
 pub(crate) use renewal::Renewal;
 
 use std::net::SocketAddr;

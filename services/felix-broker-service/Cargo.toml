@@ -119,6 +119,9 @@ libc = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+# `client` encodes requests and decodes responses, so a test sees the error
+# code a Kafka client gets.
+kafka-protocol = { workspace = true, features = ["broker", "client"] }
 # The MQTT tests speak to the listener with the real codec.
 felix-mqtt-wire = { path = "../../crates/protocol/felix-mqtt-wire", version = "0.9.0-preview.0" }
 # An independent WebSocket client, so the listener is checked against another
@@ -130,6 +133,7 @@ tempfile = { workspace = true }
 # The Kafka tests run kcat in a container.
 tokio = { workspace = true, features = ["process", "test-util"] }
 serial_test = { workspace = true }
+socket2 = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 # The tests use the demo signing key; see the `demo` feature. The broker a

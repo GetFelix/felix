@@ -93,7 +93,7 @@ pub struct ExportedState {
         skip_serializing_if = "crate::auth::jti::UsedJtiState::is_empty"
     )]
     pub(super) used_jtis: crate::auth::jti::UsedJtiState,
-    /// Each tenant's sealed encryption keys (level 64). Kept across a
+    /// Each tenant's sealed encryption keys (level 65). Kept across a
     /// restore or migration, or every keyring wrapped to them would stop
     /// opening. Absent from older snapshots and left out while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -148,15 +148,15 @@ pub struct ExportedState {
     /// (`MetadataStore::placement_acks`). Left out while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) placement_acks: Vec<(String, crate::model::PlacementAck)>,
-    /// The tenant key counter (level 66), 0 until it starts. Left out while
+    /// The tenant key counter (level 67), 0 until it starts. Left out while
     /// 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(super) tenant_keys_seq: u64,
     /// The lowest `keys_seq` a census may carry: the counter's value at the
-    /// last import (level 66). Left out while 0.
+    /// last import (level 67). Left out while 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(super) tenant_keys_floor: u64,
-    /// Each node's last accepted tenant key census, by node id (level 66).
+    /// Each node's last accepted tenant key census, by node id (level 67).
     /// Left out while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) tenant_key_censuses: Vec<(String, crate::model::TenantKeyCensus)>,

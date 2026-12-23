@@ -815,28 +815,28 @@ pub fn holds_log_without_copy(dir: &Path) -> io::Result<bool> {
     engine_marker::holds_segments(dir).map_err(io::Error::other)
 }
 
-/// A directory directly under `root` that holds a log and no copy file: the
-/// hybrid engine's data, which no Raft member may open. `None` for a root
-/// with none, or that does not exist yet. Directories starting with `.`
-/// (kept copies) are not shard directories.
-pub fn hybrid_log_under(root: &Path) -> io::Result<Option<PathBuf>> {
+/// Every directory directly under `root` that holds a log and no copy file:
+/// the hybrid engine's data, which no Raft member may open. None for a root
+/// that does not exist yet. Directories starting with `.` (kept copies) are
+/// not shard directories. Sorted, so an error names the same ones each run.
+fn hybrid_logs_in(root: &Path) -> io::Result<Vec<PathBuf>> {
     let entries = match crate::fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err),
     };
-    let mut found: Option<PathBuf> = None;
+    let mut found = Vec::new();
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
         let dir = entry.path();
-        // The smallest path, so the error names the same directory each run.
-        if holds_log_without_copy(&dir)? && found.as_ref().is_none_or(|first| dir < *first) {
-            found = Some(dir);
+        if holds_log_without_copy(&dir)? {
+            found.push(dir);
         }
     }
+    found.sort();
     Ok(found)
 }
 
@@ -853,11 +853,22 @@ pub fn hybrid_log_under(root: &Path) -> io::Result<Option<PathBuf>> {
 pub fn hybrid_data_under(data_dir: &Path) -> io::Result<Option<PathBuf>> {
     use crate::disk_log::inspect::Store;
     for store in [Store::Stream, Store::Cache, Store::Counters] {
-        if let Some(found) = hybrid_log_under(&store.root(data_dir))? {
+        if let Some(found) = hybrid_logs_in(&store.root(data_dir))?.into_iter().next() {
             return Ok(Some(found));
         }
     }
     Ok(None)
+}
+
+/// Every directory [`hybrid_data_under`] could name, for a tool that says
+/// what is wrong with a whole root.
+pub fn all_hybrid_data_under(data_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    use crate::disk_log::inspect::Store;
+    let mut found = Vec::new();
+    for store in [Store::Stream, Store::Cache, Store::Counters] {
+        found.extend(hybrid_logs_in(&store.root(data_dir))?);
+    }
+    Ok(found)
 }
 
 pub(super) fn parent_of(dir: &Path) -> io::Result<PathBuf> {

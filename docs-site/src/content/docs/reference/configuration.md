@@ -1103,7 +1103,7 @@ Clients have tunable parameters too:
 
 **Default**: `8`, `1024`
 
-**Description**: A `Client` holds one connection per broker and multiplexes every stream on it. The first is the most connections it will open to one broker, and the second is how many streams a connection carries before another opens. The connection pool sizes here apply to a `Connection` built with `Connection::connect`.
+**Description**: A `Client` holds one connection per broker and multiplexes every stream on it. If the broker has several listeners, it also opens one connection per further listener as its publishes need them. The first is the most connections it will open to one broker, and the second is how many streams a connection carries before another opens. The connection pool sizes here apply to a `Connection` built with `Connection::connect`.
 
 ### Cache Connection Pool
 

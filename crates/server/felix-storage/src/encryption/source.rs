@@ -59,10 +59,6 @@ pub enum Wait {
     /// Keys loaded from a copy at start may come from a restored backup and
     /// name as current a version retired since.
     Answer,
-    /// The node's own copy of the keys does not hold the current key yet. A
-    /// keyring moved to it would not open after a restart that reads only
-    /// the copy. This holds for every tenant at once.
-    Copy,
 }
 
 /// The tenant keys a node holds.
@@ -78,6 +74,10 @@ pub trait TenantKeys: Send + Sync {
     /// version an existing keyring is on, `None` for a new keyring. The
     /// answer is one read: the key and every rule about it are of the same
     /// moment, so callers never combine it with another question.
+    ///
+    /// The key answered must outlive a restart. An implementation that
+    /// starts from a copy on disk answers a new current key only once the
+    /// copy holds it: a keyring on any other may never open again.
     ///
     /// A new keyring that gets no key is a refused open, so an
     /// implementation that can ask for what it lacks asks here.
@@ -339,7 +339,7 @@ impl KeyringSource {
                 continue;
             };
             let older = match self.tenants.wrap_key(tenant, Some(wrapped)) {
-                WrapKey::This(_) | WrapKey::NotYet(Wait::Answer | Wait::Copy) => true,
+                WrapKey::This(_) | WrapKey::NotYet(Wait::Answer) => true,
                 WrapKey::Already | WrapKey::NotYet(Wait::Status) | WrapKey::Never => false,
             };
             if older {

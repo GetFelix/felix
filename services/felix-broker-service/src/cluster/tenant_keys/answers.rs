@@ -17,17 +17,20 @@
 //!    it. At a start nothing is held yet, so it runs after step 4, and only
 //!    when every key opened: a refused start may go back to the earlier
 //!    root.
-//! 4. **Apply**, opening each key. A tenant whose key does not open keeps
-//!    what it had. Rewraps stop here if a current key changed.
+//! 4. **Open the keys.** From here a keyring already on one opens, and a
+//!    listed tenant is no longer plaintext, but no key becomes current: no
+//!    keyring is made or moved to one the copy lacks. A tenant whose key
+//!    does not open keeps what it had.
 //! 5. **Write the copy**, also when a listed key did not open: the next
 //!    start checks every key again and refuses rather than use one that does
 //!    not. What the copy should hold is kept in memory first, so a write
 //!    that fails is made again with the next answer and loses nothing.
-//! 6. **Note what is retired**, only from a whole answer. A census started
-//!    after this may drop it.
-//! 7. **Let rewraps go on**, once the copy on disk holds every current key.
-//!    A keyring moved earlier would not open after a restart that has only
-//!    the copy.
+//! 6. **Use the keys.** Each opened tenant's current key changes, the answer
+//!    counts for it, and then `seq` moves. A broker that cannot write its
+//!    copy stops here, with the current keys and the `seq` it had.
+//! 7. **Note what is retired**, only from a whole answer. A census started
+//!    after this may drop it. After step 6, because a tombstone counts only
+//!    for a tenant the answer counts for.
 //!
 //! One tenant's answer says nothing about the others, so it moves no `seq`
 //! and retires nothing, and it is not kept when its key does not open: the
@@ -42,7 +45,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::TenantKeyStore;
+use super::{Opened, TenantKeyStore};
 
 /// The sealed keys' copy in the data directory.
 pub(crate) const FILE_NAME: &str = "tenant_keys";
@@ -64,6 +67,10 @@ pub(crate) struct Answers {
     copy: Option<Snapshot>,
     /// The last write of `copy` failed, so the file is older than it.
     unsaved: bool,
+    /// An answer stopped before step 6, so keys the copy names current may
+    /// not be in use. The next whole answer goes through every step, even
+    /// one that changes nothing.
+    unused: bool,
     /// Tenants the last whole answer left out, to warn once per change.
     left_out: Vec<String>,
     retry: Retry,
@@ -104,9 +111,15 @@ impl Answers {
             store,
             dir,
             unsaved: false,
+            unused: false,
             left_out: Vec::new(),
             retry: Retry::default(),
         })
+    }
+
+    /// Whether the control plane answered.
+    pub(crate) fn reached(&self, reached: bool) {
+        self.store.status.reached(reached);
     }
 
     /// Whether a start can go on without the control plane.
@@ -124,22 +137,29 @@ impl Answers {
             retired,
             ..
         } = self.merge(answer);
-        let applied = self
-            .apply(snapshot.clone(), kept.clone(), seq, true)
-            .await?;
-        if applied.is_ok() {
+        self.unused = true;
+        let (opened, errors) = self.open_keys(snapshot.clone(), kept.clone()).await?;
+        if errors.is_empty() {
             snapshot = self.move_kept_to_current_root(snapshot, kept).await?;
         }
-        self.keep(snapshot, retired)?;
-        applied.map_err(|errors| refused(errors, ""))
+        self.keep_and_use(snapshot, opened, seq)?;
+        self.unused = false;
+        self.store.saw_retired(retired);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(refused(errors, ""))
+        }
     }
 
     /// Start from the copy, with the control plane down. Which tenants it
     /// still lists is unknown, so every key must open.
     pub(crate) async fn start_from_copy(&mut self) -> Result<()> {
         let copy = self.copy.clone().context("no copy to start from")?;
-        self.apply(copy.clone(), Kept::default(), None, false)
-            .await?
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.apply_copy(&copy))
+            .await
+            .context("open tenant encryption keys")?
             .map_err(|errors| {
                 refused(
                     errors,
@@ -147,9 +167,7 @@ impl Answers {
                      reachable or with the earlier root in \
                      FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES)",
                 )
-            })?;
-        self.store.written(&copy);
-        Ok(())
+            })
     }
 
     /// Take the control plane's whole answer in a running broker. The errors
@@ -165,7 +183,7 @@ impl Answers {
         let snapshot = self
             .move_kept_to_current_root(snapshot, kept.clone())
             .await?;
-        let unchanged = self.copy.as_ref() == Some(&snapshot) && !self.unsaved;
+        let unchanged = self.copy.as_ref() == Some(&snapshot) && !self.unsaved && !self.unused;
         if unchanged && !self.store.lacks_listed(&fresh) {
             self.store.answered_same(&fresh);
             if let Some(seq) = seq {
@@ -174,9 +192,16 @@ impl Answers {
             self.store.saw_retired(retired);
             return Ok(());
         }
-        let applied = self.apply(snapshot.clone(), kept, seq, true).await?;
-        self.keep(snapshot, retired)?;
-        applied.map_err(joined)
+        self.unused = true;
+        let (opened, errors) = self.open_keys(snapshot.clone(), kept).await?;
+        self.keep_and_use(snapshot, opened, seq)?;
+        self.unused = false;
+        self.store.saw_retired(retired);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(joined(errors))
+        }
     }
 
     /// The tenants to ask about now: each that a shard open was refused for
@@ -239,12 +264,18 @@ impl Answers {
                 return Err(err);
             }
         };
-        // Only a whole answer's tombstones count (step 6).
+        // Only a whole answer's tombstones count (step 7).
         keys.retired.clear();
         let one = Snapshot {
             tenants: BTreeMap::from([(tenant.clone(), keys.clone())]),
         };
-        if let Err(errors) = self.apply(one, Kept::default(), None, true).await? {
+        self.store.unretire(&one);
+        // This answer uses only its own tenant's key: what a whole answer
+        // before it left unused stays so.
+        let unused = std::mem::replace(&mut self.unused, true);
+        let (opened, errors) = self.open_keys(one, Kept::default()).await?;
+        if !errors.is_empty() {
+            self.unused = unused;
             self.retry_later(tenant);
             return Err(joined(errors));
         }
@@ -252,8 +283,13 @@ impl Answers {
         if let Some(before) = copy.tenants.get(&tenant) {
             merge_versions(&mut keys, before, &tenant, &self.store.dropped.read());
         }
-        copy.tenants.insert(tenant, keys);
-        self.keep(copy, Retired::new())
+        copy.tenants.insert(tenant.clone(), keys);
+        if let Err(err) = self.keep_and_use(copy, opened, None) {
+            self.retry_later(tenant);
+            return Err(err);
+        }
+        self.unused = unused;
+        Ok(())
     }
 
     fn retry_later(&mut self, tenant: String) {
@@ -305,33 +341,34 @@ impl Answers {
 
     /// Step 4, on a blocking thread: opening a key may ask a KMS, and its
     /// custody blocks on its own client.
-    async fn apply(
+    async fn open_keys(
         &self,
         snapshot: Snapshot,
         kept: Kept,
-        seq: Option<u64>,
-        answered: bool,
-    ) -> Result<Result<(), Vec<anyhow::Error>>> {
+    ) -> Result<(Opened, Vec<anyhow::Error>)> {
         let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || store.apply_answer(&snapshot, &kept, seq, answered))
+        tokio::task::spawn_blocking(move || store.open_keys(&snapshot, &kept))
             .await
             .context("open tenant encryption keys")
     }
 
-    /// Steps 5 to 7. When the write fails, nothing is noted as retired and
-    /// rewraps stay stopped.
-    fn keep(&mut self, snapshot: Snapshot, retired: Retired) -> Result<()> {
+    /// Steps 5 and 6. When the write fails nothing changes for keyrings.
+    fn keep_and_use(&mut self, snapshot: Snapshot, opened: Opened, seq: Option<u64>) -> Result<()> {
         if self.copy.as_ref() != Some(&snapshot) {
             self.copy = Some(snapshot);
             self.unsaved = true;
         }
-        let copy = self.copy.as_ref().expect("set above");
         if self.unsaved {
-            write(&self.dir, copy)?;
+            let copy = self.copy.as_ref().expect("set above");
+            let written = write(&self.dir, copy);
+            self.store.status.copy_written(written.is_ok());
+            written.context(
+                "cannot write the copy of the tenant keys, so new keys stay unused and no \
+                 tenant key version can be retired",
+            )?;
             self.unsaved = false;
         }
-        self.store.saw_retired(retired);
-        self.store.written(copy);
+        self.store.use_keys(opened, seq, true);
         Ok(())
     }
 }

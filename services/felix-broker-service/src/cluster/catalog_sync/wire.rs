@@ -16,6 +16,10 @@ pub(super) struct StreamSnapshotResponse {
     /// Absent from a control plane that predates them.
     #[serde(default)]
     pub(super) tombstones: Vec<StreamTombstone>,
+    /// The tenants `items` name that have an encryption key. Absent from a
+    /// control plane that predates it: no claim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) encrypting_tenants: Vec<String>,
 }
 
 /// Every incarnation of a stream up to and including `incarnation` is
@@ -41,6 +45,10 @@ pub(super) struct CacheSnapshotResponse {
     /// Absent from a control plane that predates them.
     #[serde(default)]
     pub(super) tombstones: Vec<CacheTombstone>,
+    /// The tenants `items` name that have an encryption key. Absent from a
+    /// control plane that predates it: no claim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) encrypting_tenants: Vec<String>,
 }
 
 /// Every incarnation of a cache up to and including `incarnation` is
@@ -84,6 +92,10 @@ pub(super) struct StreamChangesResponse {
     /// group, or one that predates it: no claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) group_id: Option<String>,
+    /// The tenants `items` name that have an encryption key. Absent from a
+    /// control plane that predates it: no claim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) encrypting_tenants: Vec<String>,
 }
 
 /// Incremental change feed response for caches; used after snapshot seeding.
@@ -95,6 +107,10 @@ pub(super) struct CacheChangesResponse {
     /// group, or one that predates it: no claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) group_id: Option<String>,
+    /// The tenants `items` name that have an encryption key. Absent from a
+    /// control plane that predates it: no claim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) encrypting_tenants: Vec<String>,
 }
 
 /// Incremental change feed response for tenants; used after snapshot seeding.

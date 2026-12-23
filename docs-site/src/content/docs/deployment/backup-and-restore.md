@@ -259,14 +259,23 @@ metadata can make placement replace a leader that is still serving.
 
 ## Restoring
 
-On the default engine, stop the broker, put its copied shard directories under
-`FELIX_DURABLE_STORAGE_DIR`, run `felixctl data restore-point --point FILE
---node <broker>` on it, and start it. Each log is cut back to the point and the
-directory gets a new storage id. A Raft cluster takes the steps under
-[Restoring a Raft cluster](#restoring-a-raft-cluster).
+A cluster, even one with a single broker, takes the steps under
+[Restoring a Raft cluster](#restoring-a-raft-cluster). `felixctl data
+restore-point` cuts the copied logs back to the point, but no shard serves
+until you re-form it with `felixctl raft reform`.
 
-:::note[Offsets past the point on Raft]
-The re-form a Raft restore runs, `felixctl raft reform plan --restore-point
+A standalone broker, one with no `FELIX_NODE_ID`, has no backup point. You put
+its whole data directory back, run one tool and start it, and it re-forms its
+own shards. See
+[Restoring a standalone broker](#restoring-a-standalone-broker).
+
+A backup taken on 0.7 cannot be restored on 0.8 or later. `restore-point` and
+`rotate-storage-id` refuse it before they change anything, and name each shard
+directory that is not a Raft copy.
+Restore that backup on 0.7.
+
+:::note[Offsets past the point]
+The re-form a cluster restore runs, `felixctl raft reform plan --restore-point
 FILE`, starts each shard's next epoch at the larger of the point's end and 2^14
 offsets for every millisecond of the control plane's clock at plan time plus
 an offset gap (2^40 by default and at most, `--offset-gap N` to choose
@@ -328,6 +337,10 @@ offset gap above). Run these in order.
 
    The line marked `(raft)` is a Raft copy cut at the point, at the entry
    whose first record is at that offset. The command
+   first checks that every stream, cache and counter log in the data directory
+   is a Raft copy. If one is not, or a log the point needs is missing, it
+   changes nothing at all. This check does not read the records, so run
+   `restore-point --check` on the copies first to find a damaged one. It also
    refuses, and writes nothing to that copy, when the point falls inside an
    entry, when the copy holds a snapshot,
    a purge or a floor at or past the point: a copy taken after the point
@@ -363,6 +376,9 @@ offset gap above). Run these in order.
    A shard is `blocked`, with the reason, if the point does not name it, names
    another incarnation of it, or no restored copy ends at the point. Fix the
    cause (usually a missing or uncut leader copy) and plan again.
+   A reason that names brokers that did not answer means the plan waited
+   30 s for them. Check that they run and reach the control plane, look for
+   a warning about refused re-form reports in their logs, and plan again.
    The new epoch starts at 2^14 offsets per millisecond of the control
    plane's clock at plan time, plus a gap (`--offset-gap N`, 2^40 by
    default). That keeps a later restore, from this backup or an older one,
@@ -385,6 +401,34 @@ offset gap above). Run these in order.
    ```
 
    It prints each shard as `started` once its group has formed.
+
+   A shard can also end as `failed` with `no copy was asked to stop` and the
+   reason. Fix the cause and apply the same plan again. If the control
+   plane no longer holds the plan, plan again.
+
+   - *A broker has not acknowledged the placement incarnation.* After a
+     metadata restore every registered broker has to hear from the control
+     plane first, including one that holds none of these shards. Start it, or
+     check that it reaches the control plane. If it is gone for good, declare
+     its data directory dead and delete its node. The declaration cannot be
+     undone:
+
+     ```bash
+     felixctl node declare-dead broker-4
+     curl -X DELETE -H "Authorization: Bearer $OPERATOR_TOKEN" \
+       http://controlplane:8443/v1/nodes/broker-4
+     ```
+
+     `felixctl node deregister` is not enough, because it keeps the node's
+     record. The delete is refused while a shard still names the broker.
+     In that case start a new broker with the same `FELIX_NODE_ID` and an
+     empty data directory, then plan again.
+   - *The control plane is at an older metadata version.* Finish upgrading
+     every control-plane member, then plan again.
+
+   If the whole command fails because a control-plane member has not answered
+   with its metadata version, start that member, or remove it from the
+   control plane if it is gone, and apply the plan again.
 
 7. **Verify.**
 
@@ -437,7 +481,8 @@ different moments, and copying takes no lock, so nothing refuses it.
    one refuses to run while a broker still holds it, with an error naming
    the directory.
 
-4. Start the broker.
+4. Start the broker. It re-forms each shard by itself, so there is no
+   `felixctl raft reform` to run.
 
 Each stream and cache shard starts again from the records in the copy.
 Anything acknowledged after the copy was taken is gone, and so are its
@@ -502,7 +547,7 @@ way back from them.
 ## See also
 
 - [Durable storage](https://github.com/GetFelix/felix/blob/main/docs/durable-storage.md#restoring-to-a-backup-point)
-  for why a live copy is safe to take and what `restore_to` does to a log.
+  for why a live copy is safe to take and what the cut does to a log.
 - [Moving shards by hand](/deployment/moving-shards/) for
   `felixctl placement pause`, which keeps placement quiet while a point
   is taken.

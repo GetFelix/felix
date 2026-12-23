@@ -653,3 +653,21 @@ async fn a_trim_is_a_floor_and_never_a_record() {
     let next = batches[0].min_offset + i64::from(last_offset_delta(&bytes)) + 1;
     assert_eq!(next, 4);
 }
+
+/// A stream waiting for its tenant's key sends a consumer back to metadata,
+/// which it retries. "Unknown topic" would make it drop the partition.
+#[tokio::test]
+async fn a_parked_stream_is_not_an_unknown_topic() {
+    let fixture = Fixture::anonymous().await;
+    fixture.parked("orders", "created", 1).await;
+    let mut client = fixture.connect();
+    let response = client
+        .call(
+            &request(&[("orders.created", 0, 0), ("orders.created", 1, 0)], 1, 0),
+            11,
+        )
+        .await;
+    let partitions = &response.responses[0].partitions;
+    assert_eq!(partitions[0].error_code, 6, "NOT_LEADER_OR_FOLLOWER");
+    assert_eq!(partitions[1].error_code, 3, "past the stream's width");
+}

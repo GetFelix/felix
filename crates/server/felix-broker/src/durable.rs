@@ -1007,16 +1007,6 @@ impl StreamLog {
         })
     }
 
-    /// Cut this log back to `offset`, below its commit offset if need be,
-    /// to put a copy back as it stood at a backup point. Offline only; see
-    /// `DiskLog::restore_to`.
-    pub async fn restore_to(&self, offset: Offset) -> Result<()> {
-        self.disk()?
-            .restore_to(offset)
-            .await
-            .map_err(BrokerError::from)
-    }
-
     /// Discard this log and start again, empty, at `base_offset`.
     ///
     /// For a follower rebuilding a diverged copy of a shard; see

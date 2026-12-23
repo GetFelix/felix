@@ -75,6 +75,12 @@ async fn start() -> Result<Running> {
     broker
         .register_stream("ops", "default", "events", StreamMetadata::default())
         .await?;
+    // Waits for its tenant's encryption key.
+    let durable = StreamMetadata {
+        durable: true,
+        ..Default::default()
+    };
+    broker.park_stream("ops", "default", "waits", durable).await;
 
     let cert = generate_simple_self_signed(vec!["localhost".into()])?;
     let cert_der = cert.cert.der().clone();
@@ -228,5 +234,36 @@ async fn an_operator_lists_subscriptions_with_their_owners() -> Result<()> {
     );
     assert_eq!(listed.policy, "drop_new");
     assert!(page.next_cursor.is_none());
+    Ok(())
+}
+
+/// A stream waiting for its tenant's key is one this broker knows: it is
+/// inspected and discovered, and a subscribe to it is refused as not ready.
+#[tokio::test]
+async fn a_parked_stream_is_known_and_a_subscribe_is_not_ready() -> Result<()> {
+    let running = start().await?;
+    let operator = running.client(&["node.view:cluster:*"]).await?;
+    let view = operator
+        .inspect_shard(ShardKind::Stream, "ops", "default", "waits", 0)
+        .await?;
+    assert_eq!(view.shards, 1);
+
+    let reader = running
+        .client_as("p:reader", &["stream.subscribe:stream:ops/*/*"])
+        .await?;
+    for (stream, code) in [
+        ("waits", felix_wire::ErrorCode::ShardUnavailable),
+        ("missing", felix_wire::ErrorCode::NotFound),
+    ] {
+        let refused = reader
+            .subscribe("ops", "default", stream)
+            .await
+            .err()
+            .expect("the subscribe was refused");
+        let answered = refused
+            .downcast_ref::<felix_client::BrokerError>()
+            .map(|err| &err.code);
+        assert_eq!(answered, Some(&code), "{stream}: {refused:#}");
+    }
     Ok(())
 }

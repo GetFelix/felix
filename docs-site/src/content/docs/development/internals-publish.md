@@ -54,10 +54,14 @@ pub async fn publish(
    order, so a stalled shard's window slots, held until it answers, would
    starve the others on its stream, and one stream's shards on separate streams spread
    over the client's connections and listeners. Past `publish_shard_streams`
-   (16) shards, `select_worker()` picks one of the pool's
-   `PublishWorker`s, either round-robin or by hashing `(tenant_id, namespace,
-   stream)` (`PublishSharding::HashStream`, the mode that keeps a stream's
-   messages on one QUIC stream, preserving order). The hash result is cached
+   (4) shards, a broker with several listeners gets the rest of a stream's
+   shards spread over one pooled `PublishWorker` per listener. `PoolLanes`
+   (`publish/lanes.rs`) gives each shard its writer in the order the shards are
+   first published to, and never changes it. With one listener,
+   `select_worker()` picks one of the pool's `PublishWorker`s for the whole
+   stream by hashing `(tenant_id, namespace, stream)`
+   (`PublishSharding::HashStream`, which preserves each shard's order), or the
+   next one round-robin. The hash result is cached
    per-connection in `stream_cache: Mutex<StreamShardCache>` so repeat
    publishes to the same stream skip re-hashing.
 
@@ -212,7 +216,7 @@ do not mean more concurrent callers contending on shared stream state.
    | Job | Ordered, on the lane | Handed to its own task |
    |---|---|---|
    | Durable publish | the proposal to the stream's Raft group, for it and the durable publishes queued behind it | the group's commit, the answers, fanout |
-   | Ephemeral publish | fence check, `claim_publish`, the answer, fanout (on `Block`: fanout first) | on `Quorum` only: quorum wait, the answer |
+   | Ephemeral publish, with those queued behind it that can join | fence check, `claim_publish`, the answers, fanout (on `Block`: fanout first) | nothing |
    | Idempotent publish | sequence check and append (offsets taken), off the executor | device flush, quorum wait, the answer |
    | Forward | the whole round trip, off the executor | nothing |
 
@@ -227,6 +231,17 @@ do not mean more concurrent callers contending on shared stream state.
    join (an idempotent or empty publish, or one admitted at another term),
    so nothing overtakes it. `felix_broker_publish_claim_jobs` reports the
    group sizes.
+
+   An in-memory publish takes the ones queued behind it by the same rules,
+   once at least eight are waiting. A write to memory is cheap, so a smaller
+   group costs more than it saves.
+   They are one write to the shard's memory group and one fanout, and each
+   publish still gets its own answer. Two limits are tighter: a group stays
+   within one event frame (`FELIX_EVENT_BATCH_MAX_EVENTS`,
+   `FELIX_FANOUT_BATCH` and `FELIX_EVENT_BATCH_MAX_BYTES`), so subscribers
+   share one encoded frame,
+   and every publish in it has the same publisher, because an in-memory
+   stream always tells subscribers who published.
 
    Failures follow what the members share. A refused or failed proposal, or
    a commit wait that times out, fails every publish in the batch, because

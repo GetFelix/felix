@@ -174,6 +174,13 @@ pub(crate) async fn resolve_route(
                 error = %err,
                 "publish refused: stream does not resolve",
             );
+            // A shard that only has to open first is asked again, so it is
+            // neither cached nor called not found.
+            let refusal = ClientError::from_broker(&err, err.to_string());
+            if *refusal.code() == felix_wire::ErrorCode::ShardUnavailable {
+                count_publish("unroutable");
+                return PublishRoute::Refused(refusal);
+            }
             None
         }
     };
@@ -455,7 +462,11 @@ pub(crate) fn resolve_declared_shard(
         ));
     };
     let (shards, routing) = (placement.shards, placement.routing);
-    if (shards, routing) != (declared.shards, declared.routing) {
+    // Every mapping puts every key of a one-shard stream on shard 0, so there
+    // the width alone decides. A client that has not learned the stream's
+    // mapping declares one shard by modulo.
+    let one_shard = shards == 1 && declared.shards == 1;
+    if !one_shard && (shards, routing) != (declared.shards, declared.routing) {
         count_publish("stale_width");
         return Err(ClientError::new(
             felix_wire::ErrorCode::StaleWidth,

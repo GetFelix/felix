@@ -17,7 +17,7 @@ pub(crate) enum FleetRule {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DeadRule<'a> {
     /// Refuse a storage id declared dead under any node id, and
-    /// `replaced` if it was (level 66). Unset, only the node's own
+    /// `replaced` if it was (level 67). Unset, only the node's own
     /// declarations count, as before.
     pub(crate) by_storage: bool,
     /// The storage id the broker rotated from before registering.
@@ -219,7 +219,7 @@ fn dead_registration(
 /// Only a node that is not serving (down or left) can be declared dead:
 /// a live one could still vote and commit beside a group the re-form
 /// starts without it. A node that reported no storage id is refused, or
-/// with `unstored` (level 66) declared by its node id alone, so it stops
+/// with `unstored` (level 67) declared by its node id alone, so it stops
 /// holding a tenant key retire back and can be deleted.
 pub(super) async fn declare_node_dead(
     store: &InMemoryStore,

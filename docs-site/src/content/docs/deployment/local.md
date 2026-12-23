@@ -288,7 +288,8 @@ task coverage
 
 ## Logging
 
-Logs go to stdout. `RUST_LOG` sets the level, `info` by default:
+Logs go to stdout. `RUST_LOG` sets the level. The
+default is `info`, with the Raft library at `warn`:
 
 ```bash
 RUST_LOG=debug cargo run --release -p felix-broker-service

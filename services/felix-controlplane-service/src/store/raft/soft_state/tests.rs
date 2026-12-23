@@ -721,13 +721,15 @@ async fn a_reform_plan_asked_through_a_follower_is_the_leaders() {
     assert_eq!(surveys.len(), 1, "the follower's poll missed the plan");
     let survey = surveys.remove(0);
     assert_eq!(survey.plan_id, plan_id);
+    // Read at two indexes, as a shard with a floor or a base is from its
+    // first round: the terms are keyed by index, and a forwarded request is
+    // decoded from a buffered tagged enum, which hands map keys over as
+    // strings.
+    let probes = std::collections::BTreeSet::from([0, 4]);
     let reply = follower
         .reform(ReformRequest::Reports {
             node_id: "a".to_string(),
-            answers: vec![answer(
-                &survey,
-                copy(&LOG, Some(4), Some(2), &survey.probes),
-            )],
+            answers: vec![answer(&survey, copy(&LOG, Some(4), Some(2), &probes))],
         })
         .await
         .expect("answer");
@@ -853,7 +855,16 @@ async fn a_reform_epoch_reaches_followers_and_survives_a_leader_change() {
                 };
                 for survey in surveys.into_iter().filter(|s| s.kind == kind) {
                     any = true;
-                    let mut read = copy(&LOG, Some(4), Some(2), &survey.probes);
+                    // Terms and ends at two indexes whatever the round
+                    // asks, as a shard with a floor reports from its first.
+                    let mut probes = survey.probes.clone();
+                    probes.extend([0, 4]);
+                    let mut read = copy(&LOG, Some(4), Some(2), &probes);
+                    read.ends = read
+                        .terms
+                        .iter()
+                        .filter_map(|(index, term)| term.map(|_| (*index, index + 1)))
+                        .collect();
                     read.epoch = Some((incarnation, Vec::new()));
                     follower
                         .reform(ReformRequest::Reports {

@@ -214,7 +214,7 @@ impl ControlPlane {
 
     /// The store to read and write through now. In group mode that is a
     /// running member's, and which one changes as members are killed.
-    pub(crate) fn live_store(&self) -> Arc<felix_controlplane_service::store::MetadataStore> {
+    pub fn live_store(&self) -> Arc<felix_controlplane_service::store::MetadataStore> {
         match self.group.as_ref().and_then(|group| group.live_store()) {
             Some(store) => store,
             None => Arc::clone(&self.store),
