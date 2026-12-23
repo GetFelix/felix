@@ -159,3 +159,56 @@ async fn offset_bearing(
         ("state read", read.map(|_| ())),
     ]
 }
+
+/// **A stream waiting for its tenant's key refuses as not ready**, like a
+/// Raft shard that is not open here, instead of answering that the stream
+/// does not exist.
+#[tokio::test]
+async fn a_parked_stream_refuses_commits_trims_and_state_reads_as_not_ready() {
+    use felix_common::fleet::{ATOMIC_COMMIT, FleetGate, RAFT_ATOMIC_COMMIT};
+
+    let leader = Leader::start().await;
+    let names = [ATOMIC_COMMIT.name(), RAFT_ATOMIC_COMMIT.name()];
+    let gate = FleetGate::new(names);
+    gate.observe(names);
+    let publish_ctx = build_publish_context(
+        Arc::clone(&leader.broker),
+        &BrokerConfig::default(),
+        ClusterContext {
+            engine: Arc::new(StreamEngine::new(None).with_fleet(Arc::new(gate))),
+            ..ClusterContext::default()
+        },
+    );
+    let metadata = felix_broker::StreamMetadata {
+        durable: true,
+        shards: 1,
+        ..Default::default()
+    };
+    leader
+        .broker
+        .park_stream(leader::TENANT, leader::NAMESPACE, "waits", metadata)
+        .await;
+    for (what, refused) in offset_bearing(&leader, &publish_ctx, "waits", 0).await {
+        let refused = refused.expect_err(what);
+        assert_eq!(
+            refused.code(),
+            &felix_wire::ErrorCode::ShardUnavailable,
+            "the {what}: {refused:?}"
+        );
+        assert_eq!(refused.retry(), felix_wire::RetryClass::Retry, "the {what}");
+    }
+    // Routing refuses a state read before the stream is looked up, so only
+    // the writes tell a stream that does not exist.
+    let missing = offset_bearing(&leader, &publish_ctx, "missing", 0).await;
+    for (what, refused) in missing
+        .into_iter()
+        .filter(|(what, _)| *what != "state read")
+    {
+        let refused = refused.expect_err(what);
+        assert_eq!(
+            refused.code(),
+            &felix_wire::ErrorCode::NotFound,
+            "the {what}: {refused:?}"
+        );
+    }
+}

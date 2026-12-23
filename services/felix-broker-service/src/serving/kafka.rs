@@ -103,6 +103,13 @@ impl BrokerCluster {
             kind: ShardKind::Stream,
         }
     }
+
+    /// Whether `handle`'s stream is written only by its shard's Raft group,
+    /// as every durable stream is on a broker that runs Raft. True too while
+    /// the shard closes, when the group is gone and the stream still open.
+    fn written_on_raft(&self, handle: &StreamHandle) -> bool {
+        self.replication.runs_raft() && handle.is_durable()
+    }
 }
 
 #[async_trait]
@@ -295,10 +302,12 @@ impl Cluster for BrokerCluster {
         permit: &WritePermit,
         produce: Produce<'_>,
     ) -> Option<Result<Proposed, ProduceError>> {
-        let key = Self::key(shard);
-        if !self.replication.on_raft(&key) {
+        if !self.written_on_raft(handle) {
             return None;
         }
+        // Its group may have closed since the write was admitted. That is
+        // refused as not the leader, with nothing written.
+        let key = Self::key(shard);
         Some(
             self.produce_on_raft(broker, &key, handle, permit.generation(), produce)
                 .await,
@@ -312,8 +321,10 @@ impl Cluster for BrokerCluster {
         outcome: &PublishOutcome,
         _generation: u64,
     ) -> Result<(), WriteError> {
-        // `produce` answered at what the level asks for, or later.
-        if self.replication.on_raft(&Self::key(shard)) {
+        // `produce` answered at what the level asks for, or later. A group
+        // that closed since does not undo that, and an error here would have
+        // the producer write the batch again.
+        if self.written_on_raft(handle) {
             return Ok(());
         }
         let serving = self.replication.serving();
@@ -437,6 +448,10 @@ fn produce_error(failed: WriteFailure) -> ProduceError {
         WriteFailure::Broker(err) => ProduceError::Broker(err),
         WriteFailure::Engine(CommitError::TimedOut { .. }) => {
             ProduceError::Write(WriteError::QuorumTimeout)
+        }
+        // The group can never take the batch, so sending it again is no use.
+        WriteFailure::Engine(CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. }) => {
+            ProduceError::Write(WriteError::TooLarge)
         }
         WriteFailure::Engine(_) => ProduceError::Write(WriteError::LeadershipLost),
     }

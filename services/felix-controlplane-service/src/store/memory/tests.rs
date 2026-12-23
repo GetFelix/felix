@@ -1319,3 +1319,29 @@ async fn an_import_raises_the_key_counter_after_its_keys() {
     import.await.expect("join").expect("import");
     assert_eq!(store.tenant_key_counter.read().await.seq, 9);
 }
+
+/// A Raft member catching up from a snapshot serves feeds while it imports.
+/// A stream shown before its tenant's key would be answered as a plaintext
+/// tenant's, so the keys go in first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_shows_no_stream_before_the_tenant_keys() {
+    let (source, _) = crate::test_support::one_shard_cluster().await;
+    let state = source.applied_state().export_state().await;
+    let store = Arc::new(InMemoryStore::new(StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    }));
+    let held = store.tenant_encryption_keys.read().await;
+    let import = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.import_state(state).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        store.streams.read().await.is_empty(),
+        "a stream was shown before the tenant keys were imported"
+    );
+    drop(held);
+    import.await.expect("join").expect("import");
+    assert_eq!(store.streams.read().await.len(), 1);
+}

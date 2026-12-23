@@ -353,7 +353,11 @@ fn a_reencrypted_log_and_its_snapshot_name_one_new_key_and_read_back() {
     let dir = new_dir();
     let keys = source.open(dir.path(), "t").expect("open").expect("sealed");
     let mut log = open_sealed(dir.path(), &keys).expect("open");
-    append(&mut log, &history(1, 20)).expect("append");
+    for entry in history(1, 20) {
+        append(&mut log, &[entry]).expect("append");
+        // Rolls that arrive while a rotation runs share the next one.
+        keys.settle();
+    }
     let snapshot = crate::raft_log::snapshot::StoredSnapshot {
         last: None,
         meta: bytes::Bytes::from_static(b"snapshot meta"),
@@ -361,9 +365,6 @@ fn a_reencrypted_log_and_its_snapshot_name_one_new_key_and_read_back() {
     };
     crate::raft_log::snapshot::store_in(dir.path(), Some(&keys.current()), &snapshot)
         .expect("store the snapshot");
-    // A rotation still running in the background would add a key after
-    // this count.
-    keys.settle();
     let before = keys.current().key_ids().count();
     assert!(before > 2, "the log rotated");
     log.sync().expect("sync");

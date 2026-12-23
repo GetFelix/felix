@@ -510,6 +510,19 @@ impl Fixture {
             .expect("stream");
     }
 
+    /// Park a durable stream, as the broker does while its tenant's key is
+    /// unavailable.
+    pub(super) async fn parked(&self, namespace: &str, stream: &str, shards: u32) {
+        let metadata = StreamMetadata {
+            durable: true,
+            shards,
+            ..Default::default()
+        };
+        self.broker
+            .park_stream(TENANT, namespace, stream, metadata)
+            .await;
+    }
+
     pub(super) async fn publish(&self, namespace: &str, stream: &str, shard: u32, values: &[&str]) {
         let payloads: Vec<Bytes> = values
             .iter()

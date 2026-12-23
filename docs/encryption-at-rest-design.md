@@ -335,10 +335,57 @@ and the metrics listener's `GET /encryption/tenant-keys` reports
 and, once one has been taken, the last keyring `census`,
 with the gauges `felix_tenant_keys_unresolved_tenants` and
 `felix_tenant_keys_keyrings_on_older_keys`. A stream whose tenant is unresolved is
-skipped by the catalog sync and applied once the tenant resolves, so it does
-not hold up other tenants' streams or readiness. A tenant the control plane
+parked by the catalog sync, or at a start from the broker's saved view, and
+registered once the tenant resolves, so it does not hold up other tenants'
+streams or readiness. While it is parked, every lookup of it answers as for a
+Raft shard that is not open yet: `shard_unavailable` with reason `not_ready`
+to a Felix client, which retries, and `NOT_LEADER_OR_FOLLOWER` to a Kafka
+client, which refreshes its metadata and asks again. Shard discovery, Kafka
+metadata and the MQTT mount table list it like any other stream. A stream the
+control plane does not list is still not found. The parked set is in
+`crates/server/felix-broker/src/broker/parked.rs`. A tenant the control plane
 deletes is forgotten as unknown or listed, so one made again under the same id
 is asked about anew.
+
+A tenant's first key can arrive after the broker was told the tenant has
+none, and that answer stands until the next refresh. So the control plane
+also names encrypting tenants where a broker learns what to open: each
+snapshot and change page of streams, caches and shard assignments lists, in
+`encrypting_tenants`, the tenants of its items that have a key. The broker
+takes the names before the items: the "no key" answer is dropped, a later one
+from a lagging control-plane member is not taken, and the tenant is unknown,
+so its shards are refused until the key has arrived and been written to the
+broker's copy. The control plane reads the keys after the items, and both come
+from one log, so an item made after a key is never listed without the name.
+
+On a broker that seals, this means that once
+`POST /v1/tenants/{t}/encryption-keys` has answered, any stream or cache
+created afterwards, and any shard placed on it afterwards, is sealed from its
+first segment. It holds for a new tenant and for one that was plaintext until
+then. Two kinds of broker do not seal, whatever the feeds say:
+
+- A broker without a root key has no tenant key store, so it opens every shard
+  in the clear (`keyrings` in `node/encryption.rs`).
+- A cluster member that has not yet heard from a heartbeat that
+  `encrypted_storage` is finalized opens a shard without a keyring in the
+  clear, even when the rest of the fleet has heard
+  (`TenantKeyStore::seal_when`).
+
+A shard assigned before the key was added is a third case. If no page has
+named its tenant since, it can still open in the clear until the broker's next
+successful refresh. That is one sync interval while refreshes succeed, and as
+long as the outage lasts on a broker cut off from the control plane.
+
+In all three cases the shard stays plaintext until it is opened again by a
+broker that seals and knows the tenant has a key. Only segments written after
+that are sealed.
+
+The names are worked out as the page is answered. Nothing new is replicated,
+so this needs no metadata level. An older broker ignores the field and an
+older control plane leaves it out; in both cases the gap lasts until the
+refresh, as before. Creating a tenant together with its first key was
+considered and left out. It would not help a tenant that exists already, and
+a stream created after the key is covered without it.
 
 Each Raft copy names its tenant, and each open of its log takes the
 keyring in the directory it settles on (`docs/storage-format.md`,

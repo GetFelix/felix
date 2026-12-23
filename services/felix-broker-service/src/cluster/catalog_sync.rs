@@ -242,8 +242,6 @@ struct SyncState {
     provisional: Provisional,
     /// The metadata group snapshots must come from, when the directory has one.
     group: Option<Guard>,
-    /// Streams whose tenant's key is unavailable, applied again each pass.
-    parked: std::collections::BTreeMap<(String, String, String), felix_broker::StreamMetadata>,
 }
 
 impl SyncState {
@@ -279,7 +277,6 @@ impl SyncState {
             behind: BehindFeeds::default(),
             provisional: Provisional::default(),
             group: None,
-            parked: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -324,8 +321,9 @@ async fn parents(broker: &Broker, tenant_id: &str, namespace: &str) -> (bool, bo
 }
 
 /// Register `catalog`'s streams and caches as [`Provisional`] entries, so
-/// their logs open at the incarnation they had. An entry that fails is
-/// logged and left out: its shard then waits for the control plane.
+/// their logs open at the incarnation they had. A stream whose tenant's key
+/// is unavailable is parked. Any other entry that fails is logged and left
+/// out: its shard then waits for the control plane.
 pub(crate) async fn seed_provisional(
     broker: &Arc<Broker>,
     catalog: &crate::cluster::controlplane_view::Catalog,
@@ -369,7 +367,7 @@ pub(crate) async fn seed_provisional(
         let had = parents(broker, &stream.tenant_id, &stream.namespace).await;
         let applied = match stream.metadata() {
             Ok(metadata) => {
-                apply::apply_stream_upsert(
+                apply::apply_or_park(
                     broker,
                     stream.tenant_id.clone(),
                     stream.namespace.clone(),

@@ -1,6 +1,8 @@
 //! The Kafka listener's own limits: the per-address cap, and a produce
 //! charged to its tenant's quota.
 
+mod raft_refusals;
+
 use std::time::Duration;
 
 use felix_storage::EphemeralCache;

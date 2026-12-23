@@ -474,3 +474,77 @@ async fn the_view_keeps_the_floor() {
     assert_eq!(json["raft_floor"]["offset_floor"], 30, "{json}");
     assert_eq!(json["raft_floor"]["next_offset"], 31, "{json}");
 }
+
+/// Every feed a broker opens shards from names the tenants of its items that
+/// have a key, from the first answer after the key is added. Before that the
+/// field is left out, so the bytes are the ones an older broker always read.
+#[tokio::test]
+async fn the_feeds_name_the_tenants_that_encrypt() {
+    let fx = fixture().await;
+    fx.store
+        .create_cache(crate::model::Cache {
+            tenant_id: "t1".to_string(),
+            namespace: "ns".to_string(),
+            cache: "sessions".to_string(),
+            display_name: "Sessions".to_string(),
+            shards: 1,
+            replication_factor: 1,
+            consistency: crate::model::ConsistencyLevel::Leader,
+            incarnation: 0,
+        })
+        .await
+        .expect("cache");
+    fx.assign("broker-x").await;
+    let feeds = [
+        "/v1/streams/snapshot",
+        "/v1/streams/changes?since=0",
+        "/v1/caches/snapshot",
+        "/v1/caches/changes?since=0",
+        "/v1/shard-assignments/snapshot",
+        "/v1/shard-assignments/changes?since=0",
+    ];
+    let get = |uri: &'static str| {
+        let request = Request::builder()
+            .uri(uri)
+            .header("authorization", format!("Bearer {}", fx.bearer))
+            .body(Body::empty())
+            .expect("request");
+        let app = fx.app.clone();
+        async move {
+            let response = app.oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("json")
+        }
+    };
+    for uri in feeds {
+        let body = get(uri).await;
+        assert!(
+            !body["items"].as_array().expect("items").is_empty(),
+            "{uri}"
+        );
+        assert_eq!(body.get("encrypting_tenants"), None, "{uri}: {body}");
+    }
+    fx.store
+        .add_tenant_encryption_key(
+            "t1",
+            crate::model::TenantEncryptionKey {
+                kid: "k1".to_string(),
+                sealed: "sealed".to_string(),
+                created_at_secs: 1,
+                superseded_seq: 0,
+            },
+        )
+        .await
+        .expect("key");
+    for uri in feeds {
+        let body = get(uri).await;
+        assert_eq!(
+            body["encrypting_tenants"],
+            serde_json::json!(["t1"]),
+            "{uri}: {body}"
+        );
+    }
+}

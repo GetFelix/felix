@@ -4,15 +4,17 @@
 //! The point comes from `felixctl backup-point`, which read
 //! each shard's committed offsets from its leader. A copy of the leader's
 //! shard directories taken while it ran holds at least those records and
-//! usually more; this cuts each log back to the point, below its commit
-//! offset where it has to (see `DiskLog::restore_to`). A Raft copy is cut
-//! the same way to one past the furthest entry its leader acknowledged
-//! (`restore_copy`), which then counts as committed, and the group is
-//! re-formed from it at the point. Run with the broker
+//! usually more; this cuts each log back to one past the furthest entry its
+//! leader acknowledged (`restore_copy`), which then counts as committed, and
+//! the group is re-formed from it at the point. Run with the broker
 //! stopped, over the data directory its normal configuration names.
+//!
+//! Only a Raft copy can be restored. A root that holds data 0.7 wrote is
+//! refused before anything in it changes, since no broker would start on it.
 //!
 //! The runbook is `docs-site/src/content/docs/deployment/backup-and-restore.md`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -36,7 +38,7 @@ usage: felix-broker restore-point --point FILE [--node NODE]
 Cuts every shard log in the broker's durable storage back to the backup
 point in FILE. Run it with the broker stopped. With --node, only the shards
 the point names NODE as leader of; without it, every shard in the point
-whose data is present here.
+whose data is present here. A backup of 0.7 is refused and left as it was.
 
 --check changes nothing. It reads the copy of a broker's data directory in DIR
 and says which shards could not be cut back to the point, so a copy made too
@@ -83,18 +85,93 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     let durable = DurableStorageConfig::from_env()?
         .context("FELIX_DURABLE_STORAGE_DIR is not set, so this broker keeps no logs to restore")?;
     let config = BrokerConfig::from_env_or_yaml().context("load broker configuration")?;
-    // Held to the end, so a broker started meanwhile is refused.
-    let lock = crate::node::storage::lock_root(&durable.root)?;
-    let (broker, storage, _, _, _, _) =
-        crate::node::storage::open_with(&config, Some((durable.clone(), &lock)), None)?;
-
-    let restored = restore(&manifest, node.as_deref(), &durable.root, &broker, storage).await?;
+    let restored = restore_root(&manifest, node.as_deref(), &config, durable).await?;
     println!(
         "restored {restored} logs to point {:?}; start this broker, and start its followers \
          without these shards' directories once restore-point has run on them too",
         manifest.name
     );
     Ok(())
+}
+
+/// [`restore`] over the data directory `durable` names, opening it first.
+async fn restore_root(
+    manifest: &Manifest,
+    node: Option<&str>,
+    config: &BrokerConfig,
+    durable: DurableStorageConfig,
+) -> Result<usize> {
+    let root = durable.root.clone();
+    // Held to the end, so a broker started meanwhile is refused.
+    let lock = crate::node::storage::lock_root(&root)?;
+    // Opening storage records a run and can rotate the storage id, so a root
+    // that will be refused is refused before that.
+    raft_plan(manifest, node, &root)?;
+    let (broker, storage, _, _, _, _) =
+        crate::node::storage::open_with(config, Some((durable, &lock)), None)?;
+    restore(manifest, node, &root, &broker, storage).await
+}
+
+/// What [`restore`] cuts under `root`, refusing a root this broker could not
+/// start on afterwards: one where any of those logs, or any other, is not a
+/// Raft copy. Reads only.
+fn raft_plan(manifest: &Manifest, node: Option<&str>, root: &Path) -> Result<Vec<Cut>> {
+    let plan = manifest.plan(node, root)?;
+    let mut refused = unservable_logs(root)?;
+    for cut in &plan {
+        let dir = log_dir(root, cut.kind, &cut.shard);
+        if let Err(err) = ensure_raft_copy(&dir, &cut.shard.label()) {
+            refused.insert(dir, format!("{err:#}"));
+        }
+    }
+    ensure_servable(root, &refused)?;
+    Ok(plan)
+}
+
+/// The logs under `root` that a start refuses the whole root for, named by
+/// the point or not, and why.
+pub(crate) fn unservable_logs(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
+    let found = felix_storage::raft_copy::all_hybrid_data_under(root)?;
+    let why = |dir: PathBuf| {
+        let reason = match ensure_raft_copy(&dir, "a shard") {
+            Err(err) => format!("{err:#}"),
+            Ok(()) => format!(
+                "{} has no `raft-copy` file, so no broker opens it; copy it again",
+                dir.display()
+            ),
+        };
+        (dir, reason)
+    };
+    Ok(found.into_iter().map(why).collect())
+}
+
+/// Refuse `root` if anything in it was `refused`, naming each directory.
+pub(crate) fn ensure_servable(root: &Path, refused: &BTreeMap<PathBuf, String>) -> Result<()> {
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let reasons: Vec<&str> = refused.values().map(String::as_str).collect();
+    bail!(
+        "cannot restore {}, and nothing in it was changed:\n  {}",
+        root.display(),
+        reasons.join("\n  ")
+    )
+}
+
+/// Refuse `dir` unless a Raft member wrote it.
+fn ensure_raft_copy(dir: &Path, label: &str) -> Result<()> {
+    if engine_marker::copied_from_raft(dir, label)
+        .with_context(|| format!("read {}", dir.display()))?
+    {
+        return Ok(());
+    }
+    if std::fs::read_dir(dir)?.next().is_none() {
+        bail!("{} is empty; copy {label} again", dir.display());
+    }
+    bail!(
+        "{} is not a Raft copy. Felix 0.8 and later cannot serve data written by 0.7, or a plain log",
+        dir.display()
+    )
 }
 
 /// Check that every log [`restore`] would cut under `root` can be cut, writing
@@ -159,12 +236,7 @@ fn is_encrypted(err: &anyhow::Error) -> bool {
 fn check_one(cut: &Cut, root: &Path, config: &LogConfig) -> Result<()> {
     let shard = &cut.shard;
     let dir = log_dir(root, cut.kind, shard);
-    if !engine_marker::copied_from_raft(&dir, &shard.label())? {
-        bail!(
-            "{} is not a Raft copy, so it cannot be checked",
-            dir.display()
-        );
-    }
+    ensure_raft_copy(&dir, &shard.label())?;
     check_copy(
         &dir,
         &shard.label(),
@@ -186,7 +258,8 @@ fn records_term(cut: &Cut) -> Option<u64> {
 }
 
 /// Cut the logs under `root` back to `manifest` and give the directory a new
-/// storage id. Returns how many logs were cut.
+/// storage id. Returns how many logs were cut. A root [`raft_plan`] refuses is
+/// left as it was.
 pub(crate) async fn restore(
     manifest: &Manifest,
     node: Option<&str>,
@@ -194,7 +267,7 @@ pub(crate) async fn restore(
     broker: &felix_broker::Broker,
     storage: Option<felix_broker::DurableStorage>,
 ) -> Result<usize> {
-    let plan = manifest.plan(node, root)?;
+    let plan = raft_plan(manifest, node, root)?;
     // Before the first cut: a restore that fails or crashes part way must not
     // leave older data under the id peers know. A rotation with nothing cut
     // only makes peers resync.
@@ -205,61 +278,26 @@ pub(crate) async fn restore(
     }
     for cut in &plan {
         let shard = &cut.shard;
-        // Nothing is registered on a stopped broker; the point says which
-        // incarnation's logs it describes.
-        let (tenant_id, namespace, name) = (&shard.tenant_id, &shard.namespace, &shard.name);
-        match shard.kind {
-            PointKind::Stream => {
-                broker.set_stream_incarnation(tenant_id, namespace, name, Some(shard.incarnation));
-            }
-            PointKind::Cache => {
-                broker.set_cache_incarnation(tenant_id, namespace, name, Some(shard.incarnation));
-            }
-        }
-        // A Raft member's directory is never opened as a plain log; it is
-        // cut where it lies, so a re-form at the point reads it as the base.
+        // Cut where it lies and never opened as a plain log, so a re-form at
+        // the point reads it as the base.
         let dir = log_dir(root, cut.kind, shard);
-        if engine_marker::copied_from_raft(&dir, &shard.label())? {
-            let config = storage
-                .as_ref()
-                .context("a Raft copy needs durable storage")?
-                .config()
-                .clone();
-            restore_copy(
-                root,
-                &dir,
-                &shard.label(),
-                cut.offset,
-                records_term(cut),
-                config,
-                Some(snapshot_end_reader(shard.kind)),
-            )
-            .await
-            .with_context(|| format!("restore the Raft copy of {}", shard.label()))?;
-            println!("{} {:?} (raft): -> {}", shard.label(), cut.kind, cut.offset);
-            continue;
-        }
-        let log = broker
-            .shard_log(
-                cut.kind,
-                &shard.tenant_id,
-                &shard.namespace,
-                &shard.name,
-                shard.shard,
-            )
-            .await
-            .with_context(|| format!("open the {:?} log of {}", cut.kind, shard.label()))?;
-        let tail = log.tail_offset().await?;
-        log.restore_to(cut.offset)
-            .await
-            .with_context(|| format!("restore the {:?} log of {}", cut.kind, shard.label()))?;
-        println!(
-            "{} {:?}: {} -> {}",
-            shard.label(),
-            cut.kind,
-            tail,
-            cut.offset
-        );
+        let config = storage
+            .as_ref()
+            .context("a Raft copy needs durable storage")?
+            .config()
+            .clone();
+        restore_copy(
+            root,
+            &dir,
+            &shard.label(),
+            cut.offset,
+            records_term(cut),
+            config,
+            Some(snapshot_end_reader(shard.kind)),
+        )
+        .await
+        .with_context(|| format!("restore the Raft copy of {}", shard.label()))?;
+        println!("{} {:?} (raft): -> {}", shard.label(), cut.kind, cut.offset);
     }
     // The control plane is back at the point, so each stream's and cache's
     // incarnation is the point's again, even below one this broker registered
@@ -459,4 +497,4 @@ fn log_dir(root: &Path, kind: LogKind, shard: &PointShard) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

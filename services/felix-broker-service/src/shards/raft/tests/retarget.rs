@@ -628,6 +628,7 @@ async fn a_new_term_does_not_wait_for_a_long_poll_held_from_before_it() {
         Duration::from_millis(10),
         Some(Arc::clone(&lease)),
         false,
+        None,
         shutdown.clone(),
     ));
     // What the routing feed does on each wake.

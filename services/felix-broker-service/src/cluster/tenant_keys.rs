@@ -66,6 +66,12 @@
 //! shard's open is refused, and the refresher is woken to ask about that
 //! tenant; the open succeeds on retry.
 //!
+//! That "no key" answer stands until a refresh lists the tenant, or until
+//! the stream, cache or assignment feed names it as encrypting beside what
+//! it lists ([`TenantKeyStore::tenant_encrypts`]). So nothing made, or moved
+//! here, after a tenant's first key opens in the clear, however long the
+//! next refresh takes.
+//!
 //! A shard that opened before its tenant had a key stays plaintext until it
 //! next opens: the keyring is made when a shard opens, not when a key
 //! arrives.
@@ -170,6 +176,17 @@ struct Applied {
     /// Tenants the last answer listed whose keys did not open: they keep
     /// what they had, so may still make keyrings under an older version.
     behind: std::collections::BTreeSet<String>,
+    /// Tenants whose last apply failed, whether or not the answer carried a
+    /// `seq`. Like those in `behind`, they wait for their keys to change.
+    failed: HashSet<String>,
+}
+
+impl Applied {
+    /// Whether `tenant` still holds what it had before the last answer that
+    /// listed it.
+    fn left_behind(&self, tenant: &str) -> bool {
+        self.behind.contains(tenant) || self.failed.contains(tenant)
+    }
 }
 
 /// A tenant whose last answer did not apply, with the `seq` of the last one
@@ -298,6 +315,14 @@ impl Status {
         }
     }
 
+    /// The control plane named `tenant` as encrypting, beside something
+    /// whose shards this broker may be about to open.
+    pub(crate) fn tenant_encrypts(&self, tenant: &str) {
+        if let Some(store) = self.store.get().and_then(std::sync::Weak::upgrade) {
+            store.tenant_encrypts(tenant);
+        }
+    }
+
     pub(crate) fn report(&self) -> StatusReport {
         StatusReport {
             unresolved_tenants: self.pending.lock().len(),
@@ -421,8 +446,9 @@ pub(crate) struct TenantKeyStore {
     plaintext: RwLock<HashSet<String>>,
     /// Tenants asked about while unknown, for the refresher to resolve.
     unresolved: Mutex<HashSet<String>>,
-    /// Tenants any snapshot listed, whether or not their keys opened. The
-    /// control plane has said these have a key, so a per-tenant answer of
+    /// Tenants any snapshot listed, whether or not their keys opened, or a
+    /// catalog or assignment feed named as encrypting. The control plane has
+    /// said these have a key, so a per-tenant answer of
     /// "none" that was in flight meanwhile is stale.
     listed: RwLock<HashSet<String>>,
     /// Counts tenant deletions. A per-tenant answer is taken only if none
@@ -614,6 +640,26 @@ impl TenantKeyStore {
         plaintext.remove(tenant);
     }
 
+    /// `tenant` has a key, whether or not it is held here yet: a "no key"
+    /// answer from before its first key no longer stands, and one still in
+    /// flight, or from a control-plane member that lags, is not taken. Until
+    /// the key is in the copy and in use the tenant is unknown, so its shards
+    /// are refused.
+    fn tenant_encrypts(&self, tenant: &str) {
+        if self.listed.read().contains(tenant) {
+            return;
+        }
+        let mut plaintext = self.plaintext.write();
+        self.listed.write().insert(tenant.to_owned());
+        if plaintext.remove(tenant) {
+            tracing::info!(
+                tenant,
+                "a tenant without an encryption key now has one; its shards open once the key \
+                 arrives"
+            );
+        }
+    }
+
     /// The status the store reports into.
     #[cfg(test)]
     pub(crate) fn status_handle(&self) -> Arc<Status> {
@@ -766,6 +812,13 @@ impl TenantKeyStore {
             self.answered.write().extend(applied.cloned());
         }
         drop(held);
+        {
+            let mut applied = self.applied.lock();
+            applied
+                .failed
+                .retain(|tenant| !opened.current.contains_key(tenant));
+            applied.failed.extend(opened.failed.iter().cloned());
+        }
         // After the current keys: a census that reads this `seq` makes no
         // keyring under a version the answer superseded.
         if let Some(seq) = seq {
@@ -871,14 +924,14 @@ impl TenantKeyStore {
             .retain(|(tenant, kid)| !listed(tenant, kid));
     }
 
-    /// Whether `live` lists a version that a held tenant, not behind, lacks:
-    /// one a census dropped before the answer listing it again applied. The
-    /// answer must then apply even when the copy is unchanged.
+    /// Whether `live` lists a version that a held tenant, not left behind,
+    /// lacks: one a census dropped before the answer listing it again
+    /// applied. The answer must then apply even when the copy is unchanged.
     fn lacks_listed(&self, live: &Snapshot) -> bool {
-        let behind = self.applied.lock().behind.clone();
         let held = self.held.read();
+        let applied = self.applied.lock();
         live.tenants.iter().any(|(tenant, entry)| {
-            !behind.contains(tenant)
+            !applied.left_behind(tenant)
                 && held.get(tenant).is_some_and(|have| {
                     entry.keys.iter().any(|key| {
                         !have
@@ -893,12 +946,12 @@ impl TenantKeyStore {
     /// An answer that applied named `retired`. Kept only for tenants it
     /// applied for: one left behind still holds what it had.
     fn saw_retired(&self, retired: Retired) {
-        let behind = self.applied.lock().behind.clone();
         let retired: Vec<(String, String)> = {
             let answered = self.answered.read();
+            let applied = self.applied.lock();
             retired
                 .into_iter()
-                .filter(|(tenant, _)| !behind.contains(tenant) && answered.contains(tenant))
+                .filter(|(tenant, _)| !applied.left_behind(tenant) && answered.contains(tenant))
                 .collect()
         };
         self.retired_seen.lock().extend(retired);

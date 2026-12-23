@@ -52,3 +52,23 @@ fn a_directory_a_broker_holds_is_refused() {
     drop(broker);
     rotate(root).expect("rotate once the broker stopped");
 }
+
+/// **A directory 0.7 wrote is refused and stays as it was**: a broker would
+/// not start on it under any id.
+#[tokio::test]
+async fn a_directory_with_a_plain_log_is_refused() {
+    use crate::restore::tests::{assert_untouched, plain_log_in, tree};
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path();
+    felix_storage::storage_identity::load_or_create(root, || [3; 16]).expect("id");
+    let shard = root.join("caches").join("t_ns_prices_0-0123456789abcdef");
+    plain_log_in(&shard).await;
+    let before = tree(root);
+
+    let text = format!("{:#}", rotate(root).expect_err("a 0.7 directory"));
+    assert!(
+        text.contains(&shard.display().to_string()) && text.contains("written by 0.7"),
+        "{text}"
+    );
+    assert_untouched(root, &before);
+}

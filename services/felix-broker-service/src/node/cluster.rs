@@ -873,6 +873,10 @@ where
                 Duration::from_millis(config.controlplane_sync_interval_ms),
                 ingress.lease().cloned(),
                 true,
+                Some(Arc::new({
+                    let broker = Arc::clone(broker);
+                    move |tenant: &str| broker.tenant_encrypts(tenant)
+                })),
                 sync_shutdown.clone(),
             ));
             let feed = shard_routing::spawn_feed(

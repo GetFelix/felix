@@ -165,7 +165,7 @@ These are documented, and every one is kept:
 - Idempotent producer sequences last as long as the owner.
 - A replication factor above 1 is accepted and ignored: the shard has one
   copy (`placement/plan.rs:747-753` `replication_factor`, and the stream API
-  skips the live-broker check for it, `api/streams.rs:194` `durable`).
+  skips the live-broker check for it, `api/streams.rs:195` `durable`).
 - Waiting for the control plane: with it down, a lost owner is not replaced.
 
 The status tables say an in-memory stream "runs no Raft group" (rows
@@ -567,7 +567,7 @@ or returns offsets. Today's documented behaviour is kept for each one:
 | Request | Today on an in-memory stream | Raft path it would reach | Decision |
 | --- | --- | --- | --- |
 | Consumer-group poll, ack and the rest | An empty poll: nothing to hand out | `serving/group_ops/raft.rs:61` `raft_groups` | Keep the empty answer. The memory group keeps the shard's group table (`raft/memory_group/groups.rs`), and a poll of a shard with no log waits out its wait and answers empty without touching it (`serving/group_ops/raft.rs` `wait_out`). Every offset a group sees is 0 |
-| Kafka produce | Not a topic (`features/kafka.md`) | `serving/kafka.rs:303` `produce_on_raft` | Refuse as an unknown topic, checked before the Raft branch |
+| Kafka produce | Not a topic (`features/kafka.md`) | `serving/kafka.rs:312` `produce_on_raft` | Refuse as an unknown topic, checked before the Raft branch |
 | Conditional publish (`expected` offset) | Refused (`broker/publish.rs:239` `ExpectedOffsetNeedsDurableStream`, documented in `features/pubsub.md`) | The Raft claim, which supports it | Refuse with the same error before proposing |
 | Atomic commit | Refused (`CommitNeedsDurableStream`) | `serving/commit_ops.rs` `commit_on_raft` | Refuse with the same error before dispatching |
 | Trim | Not available without a log | `serving/commit_ops.rs` `trim_at_on_raft` | Refuse with `TrimNeedsDurableStream` before dispatching |

@@ -19,9 +19,9 @@ impl Client {
     /// with `tenant_id` and a token from `tokens`, and the broker checks each
     /// request against that token's grants alone. When it needs a broker,
     /// such as the new owner of a moved shard or a replacement for a failed
-    /// one, it uses this client's connection to that broker, opening one only
-    /// if this client has none, so a gateway serving many users holds one
-    /// connection per broker however many users it serves.
+    /// one, it uses this client's connections to that broker, opening one only
+    /// where this client would, so a gateway's connection count does not grow
+    /// with the users it serves.
     ///
     /// Routing state (shard owners, widths, group and cache routes) is its
     /// own, learned from its own requests. It starts from this client's
