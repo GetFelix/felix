@@ -364,10 +364,15 @@ impl StreamState {
     /// bounded by local durability alone, which matters once a failed flush
     /// poisons the log with a failed batch at its tail. A shard bounded at
     /// every level is held to both.
+    ///
+    /// On an engine's log only the engine says what is committed. While the
+    /// shard closes or opens again there is no engine to ask, and the log may
+    /// hold entries a later leader cuts, so no bound means no reads.
     pub(crate) fn read_bound(&self) -> ReadBound {
         let poisoned = || self.durable.as_ref().and_then(StreamLog::poisoned_read_end);
         if self.held.bounds_every_level() {
             return match (self.held.bound(), poisoned()) {
+                (ReadBound::Unbounded, _) if self.engine_log => ReadBound::Refused,
                 (ReadBound::Unbounded, Some(end)) => ReadBound::Committed(end),
                 (ReadBound::Committed(mark), Some(end)) => ReadBound::Committed(mark.min(end)),
                 (bound, _) => bound,

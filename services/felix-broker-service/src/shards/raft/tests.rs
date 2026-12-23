@@ -2066,6 +2066,44 @@ pub(crate) async fn close_group(shards: &RaftShards, shard: &ShardKey) {
     shards.runtime.close(shard).await;
 }
 
+/// **A durable shard with no group here has no read bound at any level**, a
+/// consumer group's (`None`) included: only the group knows what is
+/// committed. An in-memory stream on the same broker is still read freely.
+#[tokio::test]
+async fn a_closed_group_leaves_its_shard_unreadable() {
+    use felix_replication::engine::Unreadable;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+    take_formed(&shards, assigned(orders.clone(), INCARNATION)).await;
+    until("the term is served", || shards.leading(&orders).is_some()).await;
+    let engine = engine(&shards);
+    let levels = [
+        None,
+        Some(ConsistencyLevel::Leader),
+        Some(ConsistencyLevel::Quorum),
+    ];
+    for level in levels {
+        assert!(matches!(engine.read_bound(level, &orders), Ok(Some(_))));
+    }
+
+    close_group(&shards, &orders).await;
+
+    for level in levels {
+        let bound = engine.read_bound(level, &orders);
+        assert_eq!(bound, Err(Unreadable::NotServed), "{level:?}");
+    }
+    let bound = |stream: &'static str| {
+        let handle = broker.resolve_stream_handle("t1", "ns", stream, 0);
+        async move { handle.await.expect("handle").read_bound() }
+    };
+    assert_eq!(bound("orders").await, felix_broker::ReadBound::Refused);
+    assert_eq!(bound("scratch").await, felix_broker::ReadBound::Unbounded);
+    EngineShards::shutdown(&*shards).await;
+}
+
 /// Write `payload` to `shard`'s group as `producer_id`'s one-record batch
 /// `sequence`, with no check against the log. Returns its offset.
 pub(crate) async fn write_batch(

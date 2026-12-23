@@ -923,8 +923,9 @@ impl StreamEngine {
             .check_acknowledgeable(handle.consistency(), shard, outcome.offsets)?)
     }
 
-    /// The end of what a reader of `shard` may see, or `None` when its reads
-    /// are not bounded by replication.
+    /// The end of what a reader of durable shard `shard` may see, or `None`
+    /// when its reads are not bounded by replication. On a broker that runs
+    /// Raft a shard with no group here is not readable at any level.
     pub fn read_bound(
         &self,
         consistency: Option<felix_broker::ConsistencyLevel>,
@@ -933,6 +934,11 @@ impl StreamEngine {
         // One bound for every level: nothing above the commit index is read.
         if let Some(raft) = self.raft_shard(shard) {
             return Ok(Some(raft.0.read_bound()));
+        }
+        // The group is closed or not open yet, and only it knows what is
+        // committed: the log may hold entries a later leader cuts.
+        if self.runs_raft() {
+            return Err(Unreadable::NotServed);
         }
         self.local.read_bound(consistency, shard)
     }

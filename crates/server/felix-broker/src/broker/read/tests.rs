@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 
 use crate::durable::StreamLog;
 use crate::stream::{ReadBound, ReadBounds};
-use crate::{Broker, BrokerError, FollowerReads, NotReadable, StreamMetadata};
+use crate::{Broker, BrokerError, FollowerReads, NotReadable, StartPosition, StreamMetadata};
 
 #[derive(Debug)]
 struct Bound(Mutex<ReadBound>);
@@ -149,24 +149,48 @@ async fn a_lookup_refused_by_the_barrier_fails_instead_of_answering_nothing() {
 }
 
 /// A shard whose engine member is closing, or not open yet, can report no
-/// commit at all (`Unbounded`). The read is refused: on a follower the raw
-/// tail can hold entries a later leader cuts.
+/// commit at all (`Unbounded`). Every read is refused, on a `Leader` stream
+/// too: the raw tail can hold entries a later leader cuts.
 #[tokio::test]
-async fn an_engine_log_without_a_commit_bound_refuses_the_read() {
+async fn an_engine_log_without_a_commit_bound_refuses_every_read() {
     let dir = tempfile::tempdir().expect("dir");
     let broker = engine_log_stream(dir.path(), Some(ReadBound::Unbounded)).await;
-    let err = broker
-        .read_range("t1", "ns", "s", 0, 0, Some(3), 100, 1 << 20)
-        .await
-        .expect_err("refused");
-    assert!(
-        matches!(
-            err,
-            BrokerError::NotReadable {
-                reason: NotReadable::Refused,
-                ..
-            }
+    let at = StartPosition::Offset(0);
+    let read = [
+        (
+            "range",
+            broker
+                .read_range("t1", "ns", "s", 0, 0, Some(3), 100, 1 << 20)
+                .await
+                .err(),
         ),
-        "{err:?}"
-    );
+        (
+            "history",
+            broker
+                .read_committed("t1", "ns", "s", 0, 0, 1 << 20)
+                .await
+                .err(),
+        ),
+        ("tail", broker.cursor_tail("t1", "ns", "s", 0).await.err()),
+        (
+            "time",
+            broker.offset_for_time("t1", "ns", "s", 0, 0).await.err(),
+        ),
+        (
+            "subscribe",
+            broker.subscribe_from("t1", "ns", "s", 0, at).await.err(),
+        ),
+    ];
+    for (path, err) in read {
+        assert!(
+            matches!(
+                err,
+                Some(BrokerError::NotReadable {
+                    reason: NotReadable::Refused,
+                    ..
+                })
+            ),
+            "{path}: {err:?}"
+        );
+    }
 }
