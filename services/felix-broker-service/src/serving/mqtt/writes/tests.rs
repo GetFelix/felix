@@ -489,3 +489,41 @@ async fn a_dead_node_does_not_make_a_lone_broker_a_cluster() {
     endpoints.refresh(&catalog);
     assert!(writes.may_forward());
 }
+
+/// **What a failed Raft write says about the batch.** Only one that cannot
+/// have reached the log is refused or waited out. A lost leadership is sent
+/// again under its sequence, and a timeout is reported as unknown.
+#[test]
+fn a_raft_failure_is_refused_only_when_nothing_was_written() {
+    use crate::shards::write::NotLeading;
+
+    let (what, detail) = ("batch", "a newer leader");
+    let timeout = Duration::from_secs(1);
+    for (failed, sent) in [
+        (NotLeading { term: 2 }.into(), Sent::Leaderless),
+        (
+            BrokerError::ProposalsStalled { waited: timeout }.into(),
+            Sent::Unknown("write_failed"),
+        ),
+        (
+            CommitError::TimedOut { what, timeout }.into(),
+            Sent::Unknown("quorum_timeout"),
+        ),
+        (
+            CommitError::LeadershipLost { what, detail }.into(),
+            Sent::Unanswered("leadership_lost"),
+        ),
+        (
+            CommitError::NotAppended { what, detail }.into(),
+            Sent::Unanswered("leadership_lost"),
+        ),
+        (
+            CommitError::TooLarge { bytes: 3, max: 2 }.into(),
+            Sent::Refused(Refusal::TooLarge),
+        ),
+    ] {
+        let failed: WriteFailure = failed;
+        let named = format!("{failed:?}");
+        assert_eq!(raft_failure(failed), sent, "{named}");
+    }
+}
