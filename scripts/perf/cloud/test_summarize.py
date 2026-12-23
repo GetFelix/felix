@@ -32,7 +32,7 @@ def cell(root, name, *, append, stream="perf-durable", ref="c" * 40, publish=PUB
     d = Path(root) / "cells" / name
     d.mkdir(parents=True)
     (d / "meta.env").write_text(
-        f"cell={name}\nref={ref}\ngenerators=g\nargs=--scenario ingest --stream {stream} --payload-bytes {PAYLOAD}\n")
+        f"cell={name}\nref={ref}\ngenerators=g\nargs=--scenario ingest --stream {stream} --payload-bytes {PAYLOAD}\noverride.FELIX_QUIC_LISTENERS=1\n")
     (d / "done").write_text("")
     (d / "g.run.txt").write_text('gen.start=10\ngen.end=90\nLOADGEN_JSON {"throughput_mb_s": 50}\n')
     # Each broker leads an equal share of the publishes and appends a copy of all of them.
@@ -41,7 +41,7 @@ def cell(root, name, *, append, stream="perf-durable", ref="c" * 40, publish=PUB
         for when, t in (("before", 0), ("after", 100)):
             (d / f"felixperf-broker-{i}.{when}.txt").write_text(
                 f"t={t}\nm.append_bytes={t * append}\nm.append_records={t * append // PAYLOAD}\n"
-                f"m.publish_bytes={t * publish}\n")
+                f"m.publish_bytes={t * publish}\nlisten.ports=5000\n")
         rows = [f"{t}\t0\t{t * append}\t{t * publish}\t0\t0\t{t * INGRESS_PER_S}" for t in range(101)]
         (d / f"felixperf-broker-{i}.series.tsv").write_text(
             "# hz=100\nt\tproc_ticks\tappend_bytes\tpublish_bytes\tudp_in\tudp_rcvbuf_errors\tport.5000.bytes\n"
@@ -222,7 +222,7 @@ class Clients(unittest.TestCase):
         d = cell(tmp.name, "x-t1", append=APPEND_PER_S)
         ports = range(5000, 5000 + len(packets))
         text = (d / "meta.env").read_text().replace("args=--scenario ingest", f"args=--scenario ingest {args}".rstrip())
-        (d / "meta.env").write_text(text + meta)
+        (d / "meta.env").write_text(text + f"override.FELIX_QUIC_LISTENERS={len(packets)}\n" + meta)
         (d / "g.run.txt").write_text(f'gen.start=10\ngen.end=90\nLOADGEN_JSON {{"throughput_mb_s":50,"cluster":{str(ran).lower()}}}\n')
         for when, n in (("before", 0), ("after", 1)):
             with (d / f"felixperf-broker-0.{when}.txt").open("a") as f:
@@ -241,6 +241,59 @@ class Clients(unittest.TestCase):
             self.assertEqual(script("--problems", self.made((100, 0, 0, 0), args)), "", args)
         self.assertIn("took 100%", script("--problems", self.made((100, 0, 0, 0), "--in-flight 64 --shards 48")))
 
+    def test_missing_evidence_is_a_problem(self):
+        """In a reported cell too: its note comes from the same counts."""
+        b = "felixperf-broker-0"
+        for report in ("", "listener_check=report\n"):
+            for what, file, was, now, why in (
+                    ("no after-snapshot", "after", None, None, "no packet count for port 5000, 5001, 5002, 5003"),
+                    ("busy port uncounted", "after", "port.5000.pkts=107\n", "", "no packet count for port 5000"),
+                    ("no listeners seen", "before", "listen.ports=5000,5001,5002,5003", "x=", "bound 1 listeners, not the 4 asked for"),
+                    ("one bound", "before", "listen.ports=5000,5001,5002,5003", "listen.ports=5000", "bound 1 listeners, not the 4 asked for"),
+                    ("none bound", "before", "listen.ports=5000,5001,5002,5003", "listen.ports=", "bound 0 listeners, not the 4 asked for")):
+                d = self.made((100, 0, 0, 0), meta=report)
+                path = d / f"{b}.{file}.txt"
+                if was is None:
+                    path.unlink()
+                else:
+                    self.assertIn(was, path.read_text(), what)
+                    path.write_text(path.read_text().replace(was, now))
+                self.assertEqual(script("--problems", d), f"{b}: {why}\n", what)
+                self.assertFalse(summarize.cell_row(d)["done"], what)
+        d = self.made((25, 25, 25, 25))
+        (d / "meta.env").write_text((d / "meta.env").read_text().replace("override.FELIX_QUIC_LISTENERS", "x"))
+        self.assertEqual(script("--problems", d), f"{b}: nothing says how many listeners were asked for\n")
+        with (d / f"{b}.before.txt").open("a") as f:   # what the broker runs with says it as well
+            f.write("env.FELIX_QUIC_LISTENERS=4\n")
+        self.assertEqual(script("--problems", d), "")
+        self.assertEqual(script("--problems", self.made((0, 0, 0, 0))), f"{b}: no packets on any of its 4 listeners\n")
+
+    def test_the_mark_goes_where_the_rate_goes(self):
+        d = self.made((100, 0, 0, 0), meta="listener_check=report\n")
+        root = d.parent.parent
+        script(root)
+        head = (root / "cells.csv").read_text().splitlines()[0].split(",")
+        self.assertEqual(head.index("ss_append_mb_s") - head.index("listener_note"), 1)
+        self.assertEqual(head.count("listener_note"), 1)
+        groups = v060_tables.load(root)
+        self.assertIn("| x (one listener took most of it) | 1/1 |", v060_tables.table(groups, ["x"]))
+        d.rename(d.parent / "s0-new-x-t1")
+        cell(root, "s0-p9-x-t1", append=APPEND_PER_S)
+        self.assertIn("| x (one listener took most of it) |", v060_tables.gate(v060_tables.load(root)))
+
+    @unittest.skipIf(v060_charts is None, "needs matplotlib")
+    def test_a_chart_names_the_marked_cells_it_draws(self):
+        d = self.made((100, 0, 0, 0), meta="listener_check=report\n")
+        root = d.parent.parent
+        d.rename(d.parent / "m-mem-p4096-b64-ack-spread-t1")
+        done = []
+        groups = v060_charts.load(root)
+        v060_charts.chart_throughput(groups, root, done)
+        self.assertIn("took most of the packets in m-mem-p4096-b64-ack-spread.", done[0].read_text())
+        groups["m-mem-p4096-b64-ack-spread"][0]["one_listener"] = False
+        v060_charts.chart_throughput(groups, root, done)
+        self.assertNotIn("took most of the packets", done[1].read_text())
+
     def test_a_reported_cell_stands_with_a_note(self):
         d = self.made((100, 0, 0, 0), meta="listener_check=report\n")
         self.assertEqual(script("--problems", d), "")
@@ -257,6 +310,76 @@ class Clients(unittest.TestCase):
             head, row = ([c.strip() for c in line.split("|")] for line in (d.parent.parent / "summary.md").read_text().splitlines()
                          if line.startswith(("| cell ", "| x ")))
             self.assertEqual((len(head), row[head.index("client")]), (len(row), mode))
+
+
+class Counts(unittest.TestCase):
+    """What the summary says about trials that gave no figure."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_a_mean_names_the_trials_it_comes_from(self):
+        cell(self.root, "x-t1", append=APPEND_PER_S)
+        (cell(self.root, "x-t2", append=APPEND_PER_S) / "felixperf-broker-0.series.tsv").unlink()
+        script(self.root)
+        text = (self.root / "summary.md").read_text()
+        self.assertIn("| 55.0 (-%; 1 of 2 trials) | append |", text)
+
+    def test_a_cell_that_recorded_a_series_needs_it(self):
+        d = cell(self.root, "x-t1", append=APPEND_PER_S)
+        with (d / "meta.env").open("a") as f:
+            f.write("series=1\n")
+        self.assertEqual(script("--problems", d), "")
+        (d / "felixperf-broker-0.series.tsv").write_text("")
+        self.assertEqual(script("--problems", d), "felixperf-broker-0: no series\n")
+
+    def test_rejected_cells_are_counted(self):
+        cell(self.root, "x-t1", append=APPEND_PER_S)
+        d = cell(self.root, "x-t2", append=APPEND_PER_S)
+        (d / "done").unlink()
+        (d / "invalid.txt").write_text("4 failed sends\n")
+        (cell(self.root, "x-t3", append=APPEND_PER_S) / "done").unlink()
+        old = self.root / "cells-invalid/x-t1.170"
+        old.mkdir(parents=True)
+        (old / "invalid.txt").write_text("a remote step failed\ng: no result\n")
+        script(self.root)
+        text = (self.root / "summary.md").read_text()
+        self.assertIn("2 rejected: 1 in the table above without a figure, 1 earlier try of a cell that ran again. 1 did not finish.", text)
+        self.assertIn("- x-t2: 4 failed sends\n- x-t1.170: a remote step failed; g: no result\n", text)
+
+
+class FetchInChunks(unittest.TestCase):
+    """lib.sh's fallback for a file that blob storage would not take."""
+
+    def fetch(self, size, **env):
+        with tempfile.TemporaryDirectory() as t:
+            r = subprocess.run(["bash", "-c", f"""
+                set -uo pipefail; source {HERE}/lib.sh
+                agent_on() {{
+                  echo call >> {t}/calls
+                  case "$2" in *__SIZE_BEGIN__*) echo "__SIZE_BEGIN__{size}__SIZE_END__" ;; *) sleep "${{CALL_SECS:-0}}"; echo "__CHUNK_BEGIN__xyz__CHUNK_END__" ;; esac
+                }}
+                [ -z "${{LEFT:-}}" ] || DEADLINE=$(( $(date +%s) + LEFT ))
+                fetch_file_chunked vm /var/x {t}/out"""],
+                env={**os.environ, "CLOUD": "azure", "SESSION": "t", "AZURE_SUBSCRIPTION_ID": "0", **env}, capture_output=True, text=True, timeout=60)
+            return r.returncode, r.stderr, len((Path(t) / "calls").read_text().split())
+
+    def test_a_small_file_comes_home(self):
+        self.assertEqual(self.fetch(7000, LEFT="7200"), (0, "", 4))
+
+    def test_a_large_file_stays_there(self):
+        rc, err, calls = self.fetch(4_000_000)
+        self.assertEqual((rc, calls), (1, 1))
+        self.assertIn("too many to fetch in chunks", err)
+
+    def test_it_stops_on_time_and_before_the_money_runs_out(self):
+        rc, err, calls = self.fetch(90_000, FETCH_CHUNK_MAX_SECS="2", CALL_SECS="1")
+        self.assertEqual(rc, 1)
+        self.assertLess(calls, 6)
+        self.assertIn("out of time", err)
+        self.assertEqual(self.fetch(90_000, LEFT="200")[0::2], (1, 1))
 
 
 if __name__ == "__main__":

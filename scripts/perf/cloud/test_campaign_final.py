@@ -41,7 +41,9 @@ agent_on() {
   case "$2" in
     *"felix-agent wipe"*) echo "wipe" >> "$STATE/log" ;;
     *"felix-agent snapshot"*) snap 0 ;;
-    *lg.sha256=*) echo "$2" | sed -n 's/.*loadgen\.\([a-z0-9]*\)\.ref.*= \(.\).*/\1 \2/p' > "$STATE/lg"; echo "lg.sha256=$(cut -d' ' -f2 "$STATE/lg")" ;;
+    # The generators answer at once, so each reports from its own copy and moves a whole file into place.
+    *lg.sha256=*) local lg own; lg="$(echo "$2" | sed -n 's/.*loadgen\.\([a-z0-9]*\)\.ref.*= \(.\).*/\1 \2/p')"
+      own="$(mktemp "$STATE/lg.XXXXXX")"; echo "$lg" > "$own"; mv "$own" "$STATE/lg"; echo "lg.sha256=${lg#* }" ;;
     *loadgen.v080.ref*) echo "$BUILD_SHA" ;;
     *loadgen.v062.ref*) echo "$BASELINE_REF" ;;
   esac
@@ -119,6 +121,12 @@ class Pairs(Final):
         self.assertIn("SHARDS=12, and the cells expect 48", out)
         self.assertEqual(log, [])
 
+    def test_smoke_wants_the_listeners_the_plan_asked_for(self):
+        rc, log, out = self.run_it(ASKED="1")
+        self.assertNotEqual(rc, 0)
+        self.assertRegex(out, r"FAIL v080 listeners: .*\(0 of 1 brokers used 4\)")
+        self.assertEqual([c for c in self.cells(log) if "-smoke-" not in c], [])
+
     def test_smoke_trim_is_not_kept(self):
         plan = {"PAGE_ONLY": "0", "SKIP_GATE": "1", "MAX_HOURS": "40", "SMOKE_ONLY": "1", "NO_DEALLOC": "1"}
         rc, _, out = self.run_it(**plan)
@@ -138,8 +146,8 @@ class Pairs(Final):
 class PauseOnly(Final):
     """PAUSE_ONLY: the shapes that paused, with a record of why."""
 
-    plan = {"PAUSE_ONLY": "1", "BASELINE_REF": "", "BASE_ARM": "", "CELL_ARM": "", "PAUSE_TRIALS": "2", "ONE_PORT": "all", "WRONG_BUILD": NEW}
-    fakes = FAKES.replace('  pretend_result "$1" "$*"', """  echo "settings ${STALL_WATCH:-} ${CELL_CLIENT_MODE:-} ${LISTENER_REPORT_ONLY:-} ${NO_APPEND_COUNTER_REFS:-}" >> "$STATE/log"
+    plan = {"PAUSE_ONLY": "1", "BASELINE_REF": "", "BASE_ARM": "", "CELL_ARM": "", "PAUSE_TRIALS": "2", "WRONG_BUILD": NEW}
+    fakes = FAKES.replace('  pretend_result "$1" "$*"', """  echo "settings ${STALL_WATCH:-} ${CELL_CLIENT_MODE:-} report=${LISTENER_REPORT_ONLY:-} undeclared=${NO_APPEND_COUNTER_REFS:-}" >> "$STATE/log"
   [ -n "${NO_STALL:-}" ] || touch "$STATE/stall"
   pretend_result "$1" "$*\"""") + r"""
 single_ready() { :; }
@@ -162,7 +170,7 @@ python3() {
         rc, log, out = self.run_it()
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.cells(log), [f"{c}-t{t}" for t in (1, 2) for c in ("lc-dur-p4096-f1", "m-dur-p4096-b64-ack-spread", "m-dur-p256-b64-ack-spread")])
-        self.assertEqual({line for line in log if line.startswith("settings")}, {"settings 1 cluster all be0c1bad2"})
+        self.assertEqual({line for line in log if line.startswith("settings")}, {"settings 1 cluster report= undeclared="})
         self.assertEqual({line.split()[-1] for line in log if line.startswith("cell ")}, {"secs=300"})
         # Plain writes with Felix stopped, deleted again, before the first cell and only once.
         self.assertEqual([i for i, line in enumerate(log) if line == "prewrite"], [log.index("prewrite")])
@@ -174,7 +182,7 @@ python3() {
         for c in self.cells(log):   # every one on a new stream, as in the run that paused
             i = next(i for i, line in enumerate(log) if line.startswith(f"cell {c} "))
             self.assertEqual(log[i - 1], "recreate perf-durable", c)
-        self.assertIn("- m-dur-p4096-b64-ack-spread-t1: felixperf-broker-0: port 5000 took 100%", (self.out / "summary.md").read_text())
+        self.assertIn("0 rejected", (self.out / "summary.md").read_text())
         self.assertStopped(out)
 
     def test_without_a_record_nothing_more_is_paid_for(self):
@@ -183,6 +191,12 @@ python3() {
         self.assertEqual(self.cells(log), ["lc-dur-p4096-f1-t1"])
         self.assertIn("smoke FAIL record: none", out)
         self.assertStopped(out)
+
+    def test_a_build_that_uses_one_listener_is_rejected(self):
+        self.run_it(ONE_PORT="all")
+        text = (self.out / "summary.md").read_text()
+        self.assertIn("- m-dur-p4096-b64-ack-spread-t1: felixperf-broker-0: port 5000 took 100%", text)
+        self.assertRegex(text, r"[1-9]\d* rejected")
 
     def test_a_budget_stop_leaves_a_report(self):
         (self.c / "fakes.sh").write_text(self.fakes + 'eval "real_$(declare -f cell)"\ncell() { real_cell "$@"; DEADLINE=$(( $(date +%s) + 60 )); }\n')
@@ -324,6 +338,16 @@ class Page(unittest.TestCase):
         shapes = [f"m-{m}-p{p}-b64-ack-spread" for m in ("mem", "dur") for p in (256, 4096)]
         self.assertEqual(sorted(names), sorted(f"{arm}-{c}-t{t}" for arm in ("v062", "v080") for c in shapes for t in (1, 2)))
         self.assertIn("AB_PAIRS='dur-a64 inmem-b64' AB_PAYLOADS='4096 256' AB_TRIALS=2", r.stdout)
+
+    def test_the_baseline_client_is_not_a_choice(self):
+        # v0.6.2's cluster client uses one of four listeners, so the smoke check would stop such a run.
+        self.assertIn("ingest clients: v062 plain, v080 cluster", self.plan("campaign-final.sh", BASELINE_CLIENT="cluster")[0].stdout)
+
+    def test_a_build_without_the_listener_fix_is_refused(self):
+        for plan in ({}, {"PAUSE_ONLY": "1", "PAGE_ONLY": "0", "BASELINE_REF": ""}):
+            r = self.plan("campaign-final.sh", NO_SPREAD="1", **plan)[0]
+            self.assertEqual((r.returncode, r.stdout), (2, ""))
+            self.assertIn("is a 0.8 build without #4080", r.stderr)
 
     def test_no_trim_can_take_a_trial_away(self):
         for campaign in ("campaign-final.sh", "campaign-rf3.sh"):

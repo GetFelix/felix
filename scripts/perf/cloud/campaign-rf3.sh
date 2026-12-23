@@ -97,6 +97,11 @@ fi
 # The loadgen builds from BUILD_SHA unless overridden; it needs owner-aware batch
 # publishing and reconnect on broker loss (#1424).
 : "${LOADGEN_SHA:=${BUILD_SHA}}"
+# shellcheck source=build-check.sh
+source "${here}/build-check.sh"
+for sha in "${BUILD_SHA}" "${LOADGEN_SHA}"; do
+  [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]] || spreads_or_refuse "${sha}" || exit 2
+done
 # The baseline arm. Its loadgen builds from the same ref: no build speaks to both sides of 0.8.
 : "${BASELINE_REF:=}"
 : "${PAGE_ONLY:=0}"
@@ -202,7 +207,7 @@ SESSION=${SESSION} LOCATION=${LOCATION} TIER=t2 \\
   BROKER_COUNT=3 BROKER_VM_SIZE=Standard_L4as_v4 USE_LOCAL_NVME=true \\
   LOADGEN_COUNT=4 LOADGEN_VM_SIZE=Standard_D4as_v5 CONTROLPLANE_VM_SIZE=Standard_D2as_v5 \\
   REPLICATION_FACTOR=3 SHARDS=${SHARDS} BROKER_LISTENERS=2 \\
-  BROKER_REFS=${BROKER_REFS_ARG} LOADGEN_REF=${LOADGEN_SHA} TEARDOWN_AFTER_H=3 \\
+  BUILD_SHA=${BUILD_SHA} BROKER_REFS=${BROKER_REFS_ARG} LOADGEN_REF=${LOADGEN_SHA} TEARDOWN_AFTER_H=3 \\
   ${here}/session.sh
 # BROKER_REFS builds the SHA on generator 0 and installs it on the three brokers and
 # the control plane; LOADGEN_REF builds the instrument on every generator (set

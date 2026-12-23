@@ -132,14 +132,8 @@ if [ "${PAUSE_ONLY}" = 1 ]; then
   # stream, setup with nothing to build, and provisioning. The drives take about 1.4 GB/s.
   : "${MIN_ING_X10:=$(( 63 + CELL_SECS / 6 ))}" "${FRESH_X10:=0}" "${SETUP_MIN:=25}" "${PROVISION_MIN:=30}" "${MAX_HOURS:=3}"
   PREWRITE_X10=$(( PREWRITE_GB == 0 ? 0 : 15 + PREWRITE_GB * 10 / 84 ))
-  # The build that paused does not count appends (NO_APPEND_COUNTER_REFS in cells.sh).
-  : "${NO_APPEND_COUNTER_REFS:=be0c1bad2}"
-  export NO_APPEND_COUNTER_REFS STALL_WATCH=1 EXPECT_BUILD="${BUILD_SHA}"
-  # No rate is published from these, and the pauses were seen with every packet on one listener.
-  : "${LISTENER_REPORT_ONLY:=all}"
-  export LISTENER_REPORT_ONLY CELL_CLIENT_MODE=cluster
+  export STALL_WATCH=1 EXPECT_BUILD="${BUILD_SHA}" CELL_CLIENT_MODE=cluster
 fi
-: "${BASELINE_CLIENT:=plain}" # the baseline arm's ingest clients, the default of a v0.6 or v0.7 loadgen
 : "${SKIP_NATS_TUNE:=0}" # 1 drops the NATS stream-count tune; the pairings use KEYS streams
 : "${PER:=16}"            # publishers per generator
 : "${KEYS:=48}"
@@ -193,6 +187,9 @@ CLIENT_B="FELIX_UDP_RECV_BUFFER=25165824 FELIX_UDP_SEND_BUFFER=25165824 FELIX_MT
 OUT="${OUT:-${here}/sessions/${SESSION}-$([ "${PAUSE_ONLY}" = 1 ] && echo pause || echo final)-results}"
 # shellcheck source=campaign-lib.sh
 source "${here}/campaign-lib.sh"
+# shellcheck source=build-check.sh
+source "${here}/build-check.sh"
+[[ ! "${BUILD_SHA}" =~ ^[0-9a-f]{40}$ ]] || spreads_or_refuse "${BUILD_SHA}" || exit 2
 
 # ------------------------------------------------------------------ the plan
 # Entry: name|step|kind|ref|benv|cenv|loadgen|stream|payload|batch|inflight|shards|gens|check-listeners
@@ -252,7 +249,7 @@ PLACEMENT_PAUSED=0
 # shellcheck source=rf3-baseline.sh
 source "${here}/rf3-baseline.sh"
 # Each arm publishes the way its own release's load generator does by default.
-arm_client_mode() { if [ "$1" = "${BASE_ARM}" ]; then echo "${BASELINE_CLIENT}"; else echo cluster; fi; }
+arm_client_mode() { if [ "$1" = "${BASE_ARM}" ]; then echo plain; else echo cluster; fi; }
 LG_NEW=new   # the generators' copy of BUILD_SHA's loadgen
 [ -z "${RELEASE_SHA}" ] || LG_NEW="${NEW_ARM}"
 

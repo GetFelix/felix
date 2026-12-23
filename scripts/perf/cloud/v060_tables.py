@@ -71,6 +71,7 @@ def load(root):
             "wire": r.get("ss_ingress_mb_s"),
             "append": r.get("ss_append_mb_s"),
             "no_append": r.get("append_counter") == "missing",
+            "one_listener": bool(r.get("listener_note")),
             "cores": r.get("ss_cores"),
             "drops": r.get("ss_drops_s"),
             "durable": "durable" in (r.get("stream") or ""),
@@ -79,6 +80,14 @@ def load(root):
             "del": dl,
         })
     return groups
+
+
+ONE_LISTENER = "(one listener took most of it)"
+
+
+def marked(name, trials):
+    """The name, saying so when the rate is what one of a broker's listeners took."""
+    return f"{name} {ONE_LISTENER}" if any(t["one_listener"] for t in trials if t["done"]) else name
 
 
 def mid(vals, digits=0):
@@ -107,7 +116,7 @@ def table(groups, names):
         ok = [t for t in ts if t["done"]]
         durable = any(t["durable"] for t in ts)
         out.append("| " + " | ".join([
-            g, f"{len(ok)}/{len(ts)}",
+            marked(g, ts), f"{len(ok)}/{len(ts)}",
             mid([t["payload"] for t in ok]), mid([t["wire"] for t in ok]),
             "no counter" if any(t["no_append"] for t in ok) else mid([t["append"] for t in ok]) if durable else "-",
             mid([t["cores"] for t in ok], 2), mid([t["drops"] for t in ok]),
@@ -125,7 +134,7 @@ def gate(groups):
         if not old:
             continue
         key = "append" if any(t["durable"] for t in groups[g]) else "payload"
-        label = g[len("s0-new-"):]
+        label = marked(g[len("s0-new-"):], groups[g] + old)
         # One side without an append counter puts both on accepted payload.
         if key == "append" and any(t["no_append"] for t in groups[g] + old):
             key, label = "payload", label + " (accepted payload: no append counter)"

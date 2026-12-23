@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+os.environ["PATH"] = f"{HERE}/pretend:{os.environ['PATH']}"   # the git that knows the build of 40 a's
 SUB = "00000000-1111-2222-3333-444444444444"
 VMS = ["felixperf-" + v for v in ("broker-0", "broker-1", "broker-2", "controlplane", "loadgen", "loadgen-2")]
 
@@ -78,6 +79,14 @@ class Session(unittest.TestCase):
         self.assertEqual(bicep.count("Microsoft.DevTestLab/schedules@"), 3)
         for vms in ("brokers[i].id", "controlPlane.id", "loadgens[i].id"):
             self.assertIn(f"targetResourceId: {vms}", bicep)
+
+    def test_a_build_without_the_listener_fix_is_never_provisioned(self):
+        for env, why in (({"NO_SPREAD": "1"}, "is a 0.8 build without #4080"), ({"BUILD_SHA": "c" * 40}, "not in this checkout")):
+            rc, out = self.run_it(**env)
+            self.assertNotEqual(rc, 0)
+            self.assertIn(why, out)
+            self.assertEqual(self.az(""), [])
+            self.assertFalse(self.ledger.exists())
 
     def assertDeleted(self, out):
         self.assertTrue(self.az("group delete"), out)

@@ -82,6 +82,10 @@ broker_specs=""
 for r in ${BROKER_REFS}; do broker_specs="${broker_specs:+${broker_specs} }$(resolve_ref "${r}")"; done
 fp_specs=""
 for r in ${FP_REFS}; do fp_specs="${fp_specs:+${fp_specs} }$(resolve_ref "${r}")"; done
+# shellcheck source=build-check.sh
+source "${here}/build-check.sh"
+# shellcheck disable=SC2086 # a list of name@sha
+for r in ${BUILD_SHA:-} ${broker_specs} ${fp_specs}; do spreads_or_refuse "${r##*@}"; done
 if [ -n "${broker_specs}" ]; then
   release_url=""
   release_desc="source: ${broker_specs}${fp_specs:+ (+fp: ${fp_specs})}"

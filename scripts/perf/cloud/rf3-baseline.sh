@@ -382,12 +382,13 @@ smoke_check() {
       awk -v f="${fwd}" -v a="${acked}" 'BEGIN { exit !(f != "x" && a != "x" && a + 0 > 0 && f <= a / 100) }'
     # The smoke cell passes no --shards, so the loadgen spread its keys over what the broker told it.
     verdict "${arm} shards" "acks from ${shards}, the highest ${top}; want ${SHARDS}" [ "${shards} ${top}" = "${SHARDS} $((SHARDS - 1))" ]
-    # Every broker that bound several listeners has to show how they were used.
-    n="$(cat "${dir}"/felixperf-broker-*.before.txt | grep -c '^listen\.ports=.*,500')"
+    # Every broker has to have bound the listeners the plan asks for, and show how they were used.
+    want="$(printf ' %s' "${BASE_B}" | sed -n 's/.* FELIX_QUIC_LISTENERS=\([0-9]*\).*/\1/p')"
     spread="$(python3 -I "${here}/summarize.py" --listeners "${dir}")"
+    n="$(printf '%s\n' "${spread}" | awk -v w="${want:-0}" 'NF == w + 1 { n++ } END { print n + 0 }')"
     why="$(python3 -I "${here}/summarize.py" --problems "${dir}" 2>&1 | tr '\n' ';')"
-    verdict "${arm} listeners" "${why:-$(printf '%s' "${spread:-no packet counts}" | tr '\n' ';')} (${n} of ${NBROKERS} brokers bound several)" \
-      [ "${why}$(printf '%s' "${spread}" | grep -c .)" = "${n}" ]
+    verdict "${arm} listeners" "${why:-$(printf '%s' "${spread:-no packet counts}" | tr '\n' ';')} (${n} of ${NBROKERS} brokers used ${want:-?})" \
+      [ "${why}${n}" = "${NBROKERS}" ]
     n=0
     for vm in "${BROKER_VMS[@]}"; do
       [ "$(snapval "${dir}/${vm}.after.txt" m.sync_total)" -le "$(snapval "${dir}/${vm}.before.txt" m.sync_total)" ] || n=$((n + 1))

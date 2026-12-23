@@ -71,6 +71,17 @@ class Pauses(unittest.TestCase):
         for name, slow, want in (("steady", (), 0), ("paused", (30, 31, 32, 60), 4), ("ramp", (10, 11, 12, 88, 89), 0)):
             self.assertEqual(summarize.cell_row(paused_cell(self.root, f"{name}-t1", slow))["paused_s"], want, name)
 
+    def test_one_brokers_pause_counts_though_the_sum_hides_it(self):
+        d = paused_cell(self.root, "p-t1", ())
+        slow = paused_cell(self.root, "q-t1", (30, 31))
+        for i in (1, 2):
+            for f in ("before.txt", "after.txt", "series.tsv"):
+                (d / f"felixperf-broker-{i}.{f}").write_text((d / f"felixperf-broker-0.{f}").read_text())
+        (d / "felixperf-broker-2.series.tsv").write_text((slow / "felixperf-broker-0.series.tsv").read_text())
+        self.assertEqual(summarize.cell_row(d)["paused_s"], 2)
+        script(self.root)
+        self.assertIn("felixperf-broker-2 under half its own median: second 20, 21.", (self.root / "summary.md").read_text())
+
     def test_the_summary_counts_and_reports_them(self):
         d = paused_cell(self.root, "p-t1", (30, 31, 60))
         paused_cell(self.root, "p-t2", ())

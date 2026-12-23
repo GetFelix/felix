@@ -3,7 +3,7 @@
 
     summarize.py <results-dir>
     summarize.py --cell <cell-dir>     one console line for one cell
-    summarize.py --problems <cell-dir>   why the cell's client did not load the broker as planned
+    summarize.py --problems <cell-dir>   why the cell cannot be used: its client, its listeners, its series
     summarize.py --listeners <cell-dir>  each broker's packets by listener
     summarize.py --stall-check <cell-dir>  PASS or FAIL: the cell has what a pause would need explained
 
@@ -13,7 +13,7 @@ Reads <results-dir>/cells/*/ as written by cells.sh and writes:
               storage counters, client-side numbers, CPU, UDP errors,
               per-listener datagram share
   summary.md  trials of a cell grouped (name minus -tN): mean and spread,
-              then the seconds around every mid-run pause
+              then the rejected cells and the seconds around every mid-run pause
 
 The headline throughput is steady state, from each broker's 1 Hz counter
 series (<broker>.series.tsv): the window when every generator was running
@@ -62,7 +62,7 @@ TRIM_MAX_SECS = 10   # a long run ramps no longer than a short one
 # How far above an even share a broker's busiest listener may be. The pooled
 # client's 64 publishers each send nearly everything through one listener, picked
 # at random, so of four listeners the busiest takes 31% in the median run and
-# 40% or more in under 1%. Generators that each use one listener put 48% or more
+# more than 40% in 1 or 2 of 100. Generators that each use one listener put 48% or more
 # on one of them nine times in ten.
 LISTENER_MARGIN = 0.15
 # Columns a series may lack, or hold as NA: older runs, and metrics the build
@@ -164,12 +164,15 @@ def steady_state(series, gen_times):
     if len(grid) < 2:
         grid = [a, b]
     steps = {k: [] for k in ("append", "publish", "ingress", "cores", "datagrams", "drops")}
+    by_broker = {b: {k: [] for k in ("append", "publish", "ingress")} for b in series}
     starts = []
     for g0, g1 in zip(grid, grid[1:]):
         dt = g1 - g0
         acc = dict.fromkeys(steps, 0.0)
+        own = {}
         ok = True
-        for hz, rows in series.values():
+        for b_name, (hz, rows) in series.items():
+            was = dict(acc)
             for name, key in (("append", "append_bytes"), ("publish", "publish_bytes"), ("datagrams", "udp_in"),
                               ("drops", "udp_rcvbuf_errors"), ("cores", "proc_ticks")):
                 v0, v1 = at(rows, key, g0), at(rows, key, g1)
@@ -183,12 +186,16 @@ def steady_state(series, gen_times):
             i0 = ingress_at(rows, g0)
             i1 = ingress_at(rows, g1)
             acc["ingress"] += max(i1 - i0, 0.0)
+            own[b_name] = {k: acc[k] - was[k] for k in by_broker[b_name]}
         if ok:
             for k in steps:
                 steps[k].append(acc[k] / dt)
+            for b_name, moved in own.items():
+                for k, v in moved.items():
+                    by_broker[b_name][k].append(v / dt)
             starts.append(g0)
     n = len(steps["append"])
-    out["publishing_from"], out["starts"], out["steps"] = w0, starts, steps
+    out["publishing_from"], out["starts"], out["steps"], out["by_broker"] = w0, starts, steps, by_broker
     out["ss_secs"] = b - a
     out["ss_steps"] = n
     out["ss_all_gens_secs"] = w1 - w0
@@ -205,18 +212,33 @@ def steady_state(series, gen_times):
     return out
 
 
-def find_pause(ss, durable):
-    """The seconds of the steady window that ran under half its median rate, or
-    None without a window of ten seconds. The rate is what the headline uses:
-    appended bytes when durable and counted, else accepted, else received."""
-    steps = ss.get("steps") or {}
+def slow_seconds(starts, steps, durable):
+    """(rates, the seconds under half their median), or None without ten seconds.
+    The rate is what the headline uses: appended bytes when durable and counted,
+    else accepted, else received."""
     rates = next((steps[k] for k in (("append",) if durable else ()) + ("publish", "ingress")
                   if steps.get(k) and statistics.median(steps[k]) > 0), None)
     if not rates or len(rates) < 10:
         return None
-    median = statistics.median(rates)
-    slow = [t for t, r in zip(ss["starts"], rates) if r < median / 2]
-    return {"slow": slow, "median": median, "rates": dict(zip(ss["starts"], rates)), "from": ss["publishing_from"]}
+    return rates, [t for t, r in zip(starts, rates) if r < statistics.median(rates) / 2]
+
+
+def find_pause(ss, durable):
+    """The seconds of the steady window in which the cell as a whole, or any one
+    broker, ran under half its median rate. None without a window of ten seconds.
+    One of three brokers can stop while the sum still looks healthy."""
+    whole = slow_seconds(ss.get("starts"), ss.get("steps") or {}, durable)
+    if not whole:
+        return None
+    rates, slow = whole
+    brokers = {}
+    if len(ss["by_broker"]) > 1:
+        for b, steps in ss["by_broker"].items():
+            own = slow_seconds(ss["starts"], steps, durable)
+            if own and own[1]:
+                brokers[b] = own[1]
+    return {"slow": sorted({*slow, *(t for ts in brokers.values() for t in ts)}), "brokers": brokers,
+            "median": statistics.median(rates), "rates": dict(zip(ss["starts"], rates)), "from": ss["publishing_from"]}
 
 
 def second_detail(series, t):
@@ -248,10 +270,13 @@ def pause_report(cell, series, pause):
     """The paused seconds of one cell and the few around them, as a table."""
     near = [t for t in pause["rates"] if any(abs(t - s) <= PAUSE_CONTEXT_SECS for s in pause["slow"])]
     lines, last = [], None
+    alone = [f"{b} under half its own median: second " + ", ".join(f"{t - pause['from']:.0f}" for t in ts) + "."
+             for b, ts in pause["brokers"].items()]
     for t in near:
         detail = second_detail(series, t)
         if last is None:
             lines += [f"### {cell}: {len(pause['slow'])} of {len(pause['rates'])} s paused, median {fmt(pause['median'] / 1e6)} MB/s", "",
+                      *alone, *([""] if alone else []),
                       f"| second | MB/s | {' | '.join(detail)} |", "|---|---|" + "---|" * len(detail)]
         elif t - last > 1.5:
             lines.append("| ... | |" + " |" * len(detail))
@@ -604,26 +629,58 @@ def bound_listeners(before):
 
 def listener_packets(cdir):
     """broker -> {client port: packets during the cell}, for brokers that bound
-    several and whose counters moved."""
+    several and have a count for every one of them."""
     out = {}
     for path in sorted(cdir.glob("felixperf-broker-*.before.txt")):
         b = path.name.split(".")[0]
         before, after = kv_lines(path), kv_lines(cdir / f"{b}.after.txt")
-        ports = bound_listeners(before)
-        got = {p: delta(before, after, f"port.{p}.pkts") or 0 for p in ports}
-        if len(ports) > 1 and sum(got.values()):
+        got = {p: delta(before, after, f"port.{p}.pkts") for p in bound_listeners(before)}
+        if len(got) > 1 and None not in got.values() and sum(got.values()):
             out[b] = got
+    return out
+
+
+def judged_for_listeners(meta):
+    """A throughput cell. Left out: one publish in flight, where no listener is
+    near its limit, and a stream kept to one shard, which has nothing to spread."""
+    flags = parse_args(meta.get("args", ""))
+    return flags.get("scenario") == "ingest" and flags.get("in-flight") != "1" and flags.get("shards") != "1"
+
+
+def wanted_listeners(meta, before):
+    """How many listeners the cell asked for, or None when nothing says."""
+    want = meta.get("override.FELIX_QUIC_LISTENERS") or before.get("env.FELIX_QUIC_LISTENERS") or ""
+    return int(want) if want.isdigit() and int(want) else None
+
+
+def listener_gaps(cdir, meta):
+    """What is missing to say how a throughput cell used the listeners it asked
+    for. Without that the cell proves nothing, so each line spoils it."""
+    if not judged_for_listeners(meta):
+        return []
+    paths = sorted(cdir.glob("felixperf-broker-*.before.txt"))
+    out = [] if paths else ["no broker snapshot, so nothing says how the listeners were used"]
+    for path in paths:
+        b = path.name.split(".")[0]
+        before, after = kv_lines(path), kv_lines(cdir / f"{b}.after.txt")
+        ports, want = bound_listeners(before), wanted_listeners(meta, before)
+        if want is None:
+            out.append(f"{b}: nothing says how many listeners were asked for")
+        elif len(ports) != want:
+            out.append(f"{b}: bound {len(ports)} listeners, not the {want} asked for")
+        elif want > 1:
+            uncounted = [p for p in ports if delta(before, after, f"port.{p}.pkts") is None]
+            if uncounted:
+                out.append(f"{b}: no packet count for port {', '.join(map(str, uncounted))}")
+            elif b not in listener_packets(cdir):
+                out.append(f"{b}: no packets on any of its {want} listeners")
     return out
 
 
 def lopsided(cdir, meta):
     """A line per broker whose busiest listener took too much of a throughput
-    cell. One core reads a listener, so such a cell measures that core.
-
-    Not judged: one publish in flight, where no listener is near its limit,
-    and a stream kept to one shard, which has nothing to spread."""
-    flags = parse_args(meta.get("args", ""))
-    if flags.get("scenario") != "ingest" or flags.get("in-flight") == "1" or flags.get("shards") == "1":
+    cell. One core reads a listener, so such a cell measures that core."""
+    if not judged_for_listeners(meta):
         return []
     out = []
     for b, got in listener_packets(cdir).items():
@@ -636,8 +693,10 @@ def lopsided(cdir, meta):
 
 def client_mode(meta, results):
     """plain (each publisher its own pooled client) or cluster (one client per
-    generator), as the load generators reported it."""
+    generator), as the load generators reported it. pubsub reports its route:
+    the cluster client publishes to the owner, a plain one to the entry broker."""
     ran = {"cluster" if j["cluster"] else "plain" for j in results if "cluster" in j}
+    ran |= {{"owner": "cluster", "entry": "plain"}[j["publish_route"]] for j in results if j.get("publish_route") in ("owner", "entry")}
     return "/".join(sorted(ran)) or meta.get("client_mode", "")
 
 
@@ -646,8 +705,18 @@ def client_problems(cdir):
     results = [j for g in meta.get("generators", "").split() if (p := cdir / f"{g}.run.txt").exists() and (j := loadgen_json(p))]
     want, ran = meta.get("client_mode"), client_mode({}, results)
     wrong = [f"the generators ran the {ran} client, not {want}"] if want in ("plain", "cluster") and ran not in ("", want) else []
-    # An arm in LISTENER_REPORT_ONLY keeps its cell, with a note in the summary.
-    return wrong + (lopsided(cdir, meta) if meta.get("listener_check") != "report" else [])
+    # An arm in LISTENER_REPORT_ONLY keeps a lopsided cell, with a note in the
+    # summary. It needs the packet counts like any other: the note comes from them.
+    return wrong + series_gaps(cdir, meta) + listener_gaps(cdir, meta) + (lopsided(cdir, meta) if meta.get("listener_check") != "report" else [])
+
+
+def series_gaps(cdir, meta):
+    """The brokers whose series did not come home, in a cell that recorded one."""
+    if meta.get("series") != "1":
+        return []
+    brokers = [p.name.split(".")[0] for p in sorted(cdir.glob("felixperf-broker-*.before.txt"))]
+    return [f"{b}: no series" for b in brokers
+            if not (p := cdir / f"{b}.series.tsv").exists() or len(read_series(p)[1]) < 2]
 
 
 def fsum(values):
@@ -1031,7 +1100,9 @@ def main():
         return
     # A failed trial's rates look like results once they are in a table.
     rows = [r if r["done"] else {k: v if k in KEEP_UNDONE else None for k, v in r.items()} for r in rows]
-    cols = list(rows[0].keys())
+    # The mark sits beside the rate it qualifies.
+    cols = [c for c in rows[0] if c != "listener_note"]
+    cols.insert(cols.index("ss_append_mb_s"), "listener_note")
     with open(root / "cells.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
@@ -1087,8 +1158,9 @@ def main():
         "`legacy` marks cells recorded without a series; `client only` marks pubsub cells that published for under "
         "half the run, where the client rate is the number. Spread is (max-min)/mean over trials. "
         "Client is the load generator's layout: `plain` gives each publisher a pooled client of its own, "
-        "`cluster` shares one client per generator. Paused s counts, trial by trial, the seconds of the steady window under "
-        "half its median rate.",
+        "`cluster` shares one client per generator. Paused s counts, trial by trial, the seconds of the steady window in which the "
+        "cell, or any one of its brokers, ran under half its median rate. `k of n trials` beside a rate counts the trials it comes from, "
+        "when some have none.",
         "",
         "| cell | n | ref | knobs | MB/s (spread) | of | append MB/s | records/s | payload MB/s | ingress MB/s | accepted MB/s | drops/s | cores | fair | old append / client MB/s | p50 / p99 us | sync ms | fan-in | broker CPU % | gen CPU % | rcvbuf err | ports | client | paused s |",
         "|---" * 24 + "|",
@@ -1115,6 +1187,8 @@ def main():
         client_only = legacy and all(str(r["ss_window"] or "").startswith("publish ") for r in use)
         sa, ss = spread([r["ss_append_mb_s"] for r in use])
         sh, shs = spread([r[key] for r in use])
+        have = sum(r[key] is not None for r in use)
+        part = f"; {have} of {len(use)} trials" if have < len(use) else ""
         rr, _ = spread([r["ss_records_s"] for r in use])
         rp, _ = spread([r["ss_payload_mb_s"] for r in use])
         si, _ = spread([r["ss_ingress_mb_s"] for r in use])
@@ -1144,7 +1218,7 @@ def main():
             knobs += " client:" + r0["loadgen_env"]
         lines.append(
             f"| {g}{na_note} | {len(ok)}/{len(rs)} | {' '.join(filter(None, (r0['arm'], r0['ref'], r0['build_sha'])))} | {knobs} | "
-            f"{('client only' if client_only else 'legacy') if legacy else f'{fmt(sh)} ({fmt(shs, 0)}%)'} | {metric} | {fmt(sa)} | {fmt(rr, 0)} | {fmt(rp)} | {fmt(si)} | {fmt(ac)} | {fmt(sd, 0)} | {fmt(sc, 2)} | {fmt(sf, 2)} | "
+            f"{('client only' if client_only else 'legacy') if legacy else f'{fmt(sh)} ({fmt(shs, 0)}%{part})'} | {metric} | {fmt(sa)} | {fmt(rr, 0)} | {fmt(rp)} | {fmt(si)} | {fmt(ac)} | {fmt(sd, 0)} | {fmt(sc, 2)} | {fmt(sf, 2)} | "
             f"{fmt(bm)} / {fmt(cm)} | {fmt(p50, 0)} / {fmt(p99, 0)} | {fmt(sm, 2)} | {fmt(fi)} | "
             f"{fmt(cpu, 0)} | {fmt(lcpu, 0)} | {fmt(rb, 0)} | {r0['port_share']} | {mode} | {paused} |"
         )
@@ -1153,11 +1227,25 @@ def main():
     if notes:
         lines += ["Cells marked `one listener took most of it` stand because that is how their version's client works, or because no rate "
                   "is taken from them. One core reads a listener, so their rates are that client's, not all the broker could take:", "", *notes, ""]
+    rejected = [(r["cell"], r["invalid"]) for r in rows if r["invalid"]]
+    # cells.sh moves an earlier try aside, named with the time, when the cell runs again.
+    earlier = [(d.name, "; ".join((d / "invalid.txt").read_text(errors="replace").split("\n")).strip("; ") if (d / "invalid.txt").exists() else "")
+               for d in sorted((root / "cells-invalid").glob("*")) if d.is_dir()]
+    unfinished = sum(not r["done"] and not r["invalid"] for r in rows)
+    lines += [
+        "## Rejected cells",
+        "",
+        f"{len(rejected) + len(earlier)} rejected: {len(rejected)} in the table above without a figure, {len(earlier)} earlier "
+        f"{'try' if len(earlier) == 1 else 'tries'} of a cell that ran again. {unfinished} did not finish.",
+        "",
+        *(f"- {name}: {why or 'no reason recorded'}" for name, why in rejected + earlier),
+        *([""] if rejected or earlier else []),
+    ]
     if pauses:
         lines += [
             "## Mid-run pauses",
             "",
-            "Seconds under half the median rate are bold; `second` counts from when publishing began. Disk figures are summed over "
+            "Seconds in which the cell, or any one of its brokers, ran under half its median rate are bold; `second` counts from when publishing began. Disk figures are summed over "
             "the disks under `/data`, busy is their average. A hold (a Raft leader keeping writes back) or a sync is counted in the "
             "second it ends, so a long one shows after the pause it caused. `-` is a figure this run or build does not have.",
             "",

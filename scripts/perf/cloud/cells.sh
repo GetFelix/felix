@@ -362,7 +362,14 @@ cell() {
   fi
   case " $* " in
     *" --scenario ingest "*) client_mode="${CELL_CLIENT_MODE:-}" ;;
-    *" --scenario pubsub "*) client_mode=plain ;;
+    # pubsub picks for itself: the cluster client at batch 1, a plain one to the first broker otherwise.
+    *" --scenario pubsub "*)
+      case " $* " in
+        *" --via-entry "*) client_mode=plain ;;
+        *" --batch 1 "*) client_mode=cluster ;;
+        *" --batch "*) client_mode=plain ;;
+        *) client_mode=cluster ;;
+      esac ;;
   esac
   fresh_cell_dir "${dir}"
   # shellcheck disable=SC2086 # both are lists of words
@@ -375,6 +382,7 @@ cell() {
     [ -z "${CELL_ARM:-}" ] || echo "arm=${CELL_ARM}"
     [ -z "${client_mode}" ] || echo "client_mode=${client_mode}"
     case " ${LISTENER_REPORT_ONLY:-} " in *" all "*|*" ${CELL_ARM:-none} "*) echo "listener_check=report" ;; esac
+    echo "series=1"
     [ "${STALL_WATCH:-0}" != 1 ] || echo "stall_watch=1"
     # A build named here never counts an append; summarize.py reads accepted bytes for it.
     for kv in ${NO_APPEND_COUNTER_REFS:-}; do case "${CURRENT_REF}" in "${kv}"*) echo "append_counter=none"; break ;; esac; done
@@ -499,7 +507,7 @@ finish_cell() {
 }
 
 # fetch_series <dir> <tag>: each broker's raw sampler series into the cell
-# dir. A cell without one still summarizes, from the snapshots alone.
+# dir. The throughput comes from it, so a cell of cell() without one is not valid.
 fetch_series() {
   local dir="$1" tag="$2" vm pids=() p
   for vm in "${BROKER_VMS[@]}"; do
