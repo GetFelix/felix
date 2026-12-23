@@ -16,8 +16,8 @@ use utoipa::ToSchema;
 
 use crate::api::AppState;
 use crate::api::error::{ApiError, api_internal};
-use crate::auth::bearer::{Refusal, refused, require_cluster_action, tenant_permissions};
-use crate::auth::rbac::authorize::{ACTION_NODE_VIEW, ACTION_RBAC_VIEW};
+use crate::auth::bearer::{require_cluster_action, require_tenant_action};
+use crate::auth::rbac::authorize::{ACTION_NODE_VIEW, ACTION_RBAC_VIEW, ParsedObject};
 use crate::auth::rbac::policy_store::GroupingRule;
 use crate::store::StoreResult;
 
@@ -176,9 +176,11 @@ pub async fn principal_revocation_changes(
 /// acts for the tenant's principals and must stop when one loses rights,
 /// such as felixd's admission. The same feed as
 /// [`principal_revocation_changes`], with only the tenant's rows, read with
-/// `rbac.view` on the tenant instead of a cluster credential. `since` and
-/// `next_seq` are positions in the whole feed, so a page can be empty while
-/// `next_seq` moves on; a reader is caught up once `next_seq` stops moving.
+/// `rbac.view` on the whole tenant instead of a cluster credential: a row
+/// names a principal and no namespace, so a narrower grant cannot be served a
+/// part of it. `since` and `next_seq` are positions in the whole feed, so a
+/// page can be empty while `next_seq` moves on; a reader is caught up once
+/// `next_seq` stops moving.
 #[utoipa::path(
     get,
     path = "/v1/tenants/{tenant_id}/principal-revocations/changes",
@@ -190,7 +192,7 @@ pub async fn principal_revocation_changes(
     responses(
         (status = 200, body = PrincipalRevocationChangesResponse),
         (status = 401, description = "Missing or invalid bearer token", body = crate::api::types::ErrorResponse),
-        (status = 403, description = "Missing rbac.view on the tenant", body = crate::api::types::ErrorResponse)
+        (status = 403, description = "Missing rbac.view on the whole tenant", body = crate::api::types::ErrorResponse)
     )
 )]
 pub async fn tenant_principal_revocation_changes(
@@ -199,13 +201,10 @@ pub async fn tenant_principal_revocation_changes(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<PrincipalRevocationChangesResponse>, ApiError> {
-    let permissions = tenant_permissions(&state, &tenant_id, &headers).await?;
-    if !permissions
-        .iter()
-        .any(|permission| permission.action == ACTION_RBAC_VIEW)
-    {
-        return Err(refused(Refusal::Forbidden, "missing required permission"));
-    }
+    let target = ParsedObject::Tenant {
+        tenant_id: tenant_id.clone(),
+    };
+    require_tenant_action(&state, &tenant_id, &headers, ACTION_RBAC_VIEW, &target).await?;
     let changes = state
         .store
         .principal_revocations(query.since)

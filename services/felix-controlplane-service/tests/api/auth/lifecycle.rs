@@ -6,7 +6,7 @@ use felix_controlplane_service::auth::rbac::policy_store::{GroupingRule, PolicyR
 use felix_controlplane_service::auth::refresh_token::RefreshTokenTake;
 use tower::ServiceExt;
 
-use super::admin::{add_auth, setup, token};
+use super::admin::{add_auth, setup, setup_with_page, token};
 use crate::common::{json_request, read_json};
 
 fn reader_policy(object: &str) -> PolicyRule {
@@ -266,21 +266,56 @@ async fn a_tenant_reads_its_own_revocations_with_rbac_view() {
     let page: serde_json::Value = read_json(response).await;
     assert!(page["items"].as_array().unwrap().is_empty(), "{page}");
 
-    // Another tenant's rows are refused to a token of this one, and a tenant
-    // permission without rbac.view reads nothing.
+    // Another tenant's rows are refused to a token of this one.
     let response = feed(
         "/v1/tenants/t2/principal-revocations/changes?since=0",
         &viewer,
     )
     .await;
-    assert!(response.status().is_client_error(), "{}", response.status());
-    let manager = token(&keys, vec!["rbac.assignment.manage:tenant:t1"]);
-    let response = feed(
-        "/v1/tenants/t1/principal-revocations/changes?since=0",
-        &manager,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // A row names no namespace, so rbac.view on a part of the tenant reads
+    // nothing, and neither does another permission on all of it.
+    for perm in [
+        "rbac.view:namespace:t1/payments",
+        "rbac.view:stream:t1/payments/*",
+        "rbac.assignment.manage:tenant:t1",
+    ] {
+        let response = feed(
+            "/v1/tenants/t1/principal-revocations/changes?since=0",
+            &token(&keys, vec![perm]),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{perm}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_of_other_tenants_revocations_is_empty_and_moves_on() {
+    let (app, store, keys) = setup_with_page(2).await;
+    let others = (0..4).map(|n| format!("p:other-{n}")).collect();
+    store.revoke_principals("t2", others, 100).await.unwrap();
+    store
+        .revoke_principals("t1", vec!["p:bob".into()], 100)
+        .await
+        .unwrap();
+
+    let viewer = token(&keys, vec!["rbac.view:tenant:t1"]);
+    let mut since = 0;
+    let mut pages = Vec::new();
+    loop {
+        let path = format!("/v1/tenants/t1/principal-revocations/changes?since={since}");
+        let response = app.clone().oneshot(get(&path, &viewer)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page: serde_json::Value = read_json(response).await;
+        let next = page["next_seq"].as_u64().unwrap();
+        if next == since {
+            break;
+        }
+        pages.push(page["items"].as_array().unwrap().len());
+        since = next;
+    }
+    assert_eq!(pages, vec![0, 0, 1], "two pages of t2's rows, then t1's");
 }
 
 #[tokio::test]
