@@ -385,7 +385,7 @@ rest need the matching manage or view permission for the tenant, or
 
 ```bash
 felixctl tenant create acme --display-name 'Acme Corp'
-felixctl namespace create payments --tenant acme
+felixctl namespace create payments
 felixctl stream create orders --shards 4 --replication 3 --consistency quorum
 felixctl stream set orders --retention-secs 86400
 felixctl cache create sessions --shards 2
@@ -395,7 +395,9 @@ felixctl namespace rm payments --yes
 ```
 
 Streams and caches go in the current tenant and namespace, namespaces in the
-current tenant. `stream create` defaults to one shard, a replication factor
+current tenant. A tenant made with `tenant create` has no identity provider or
+policies, so no token for it can be had yet. To get one you can use, initialize
+it through [bootstrap mode](/security/authentication/#bootstrap-mode-day-0). `stream create` defaults to one shard, a replication factor
 of 1, `leader` consistency, `at-least-once` delivery, a durable log and the
 broker's own retention bounds:
 

@@ -89,6 +89,9 @@ Content-Type: application/json
 }
 ```
 
+A principal such as `p:alice` above stands for a principal id. For a token
+exchanged from an IdP, that is the SHA-256 of `iss|sub`.
+
 3. Disable bootstrap after the initial setup.
 
 Initialization is atomic and happens exactly once per tenant: the signing keys,

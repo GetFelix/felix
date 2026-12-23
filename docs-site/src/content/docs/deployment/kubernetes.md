@@ -223,6 +223,11 @@ curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/ops/initialize
   }'
 ```
 
+`p:alice` and `p:broker` stand for principal ids. For a token exchanged from
+your IdP, the id is the SHA-256 of its issuer and subject
+(`printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum`), and that is what
+`initial_admin_principals` and `groupings` have to name.
+
 Then exchange an IdP token for the broker principal (the
 [token exchange](/security/authentication/#token-exchange-oidc--felix) flow)
 and put the Felix token in a Secret:
@@ -426,10 +431,18 @@ instead: scale everything to zero, start on new volumes.
 
 The 0.7 release leaves the `<release>-felix-controlplane-raft-formed` ConfigMap
 behind, and while it exists every control-plane member starts with `existing`,
-so empty members never form a group. Delete it before the upgrade. Deleting a
-claim deletes its volume under the default reclaim policy, so snapshot first if
-you may go back to 0.7. For a release named `felix` with three members and
-three brokers:
+so empty members never form a group. Delete it before the upgrade.
+
+:::danger
+These commands destroy all of the cluster's data. Run them only when moving from
+0.7, never on a cluster already on 0.8. First take the
+[inventory](/release-notes/upgrading-to-0-8/#before-you-stop-07) and read out
+any records you want to keep, while 0.7 is still running. Deleting a claim
+deletes its volume under the default reclaim policy, so snapshot the volumes if
+you may go back to 0.7.
+:::
+
+For a release named `felix` with three members and three brokers:
 
 ```bash
 kubectl -n felix scale statefulset felix-broker felix-controlplane --replicas=0
@@ -446,7 +459,8 @@ set it back to `""` afterwards.
 Then go through [Install](#install) again, running `helm upgrade` where it says
 `helm install`: the control plane with bootstrap on and brokers off, the day-0
 tenant and a new broker credential (the 0.7 one no longer works), then brokers
-on. Pass your usual chart values again. The peer and bootstrap Secrets can stay,
+on. Before step 3 turns bootstrap off, initialize each of your other tenants as
+in [steps 7 and 8 of Upgrading to 0.8](/release-notes/upgrading-to-0-8/#moving-to-08). Pass your usual chart values again. The peer and bootstrap Secrets can stay,
 and `felix-broker-credential` has to be replaced.
 
 ### Scaling out

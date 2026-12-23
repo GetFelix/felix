@@ -131,12 +131,30 @@ Content-Type: application/json
 
 ## Example
 
-On a local cluster, with `felixctl` pointed at the control plane
-([setup](/getting-started/felixctl/#try-it-against-a-local-cluster)):
+A new tenant is initialized through
+[bootstrap mode](/security/authentication/#bootstrap-mode-day-0), which gives it
+its identity provider and first admin. `<principal id>` is the SHA-256 of
+`iss|sub` in the admin's IdP token:
 
 ```bash
-felixctl tenant create acme --display-name 'Acme Corp'
-felixctl namespace create projects --tenant acme
+curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/acme/initialize \
+  -H "X-Felix-Bootstrap-Token: $FELIX_BOOTSTRAP_TOKEN" \
+  -H 'Content-Type: application/json' -d '{
+    "display_name": "Acme Corp",
+    "idp_issuers": [ { "issuer": "https://idp.example", "audiences": ["api://felix-controlplane"],
+                       "claim_mappings": { "subject_claim": "sub", "groups_claim": "groups" } } ],
+    "initial_admin_principals": ["<principal id>"]
+  }'
+```
+
+Then [exchange](/security/authentication/#token-exchange-oidc--felix) the
+admin's IdP token for a Felix token of `acme` and use it:
+
+```bash
+export FELIX_CONTROLPLANE_TOKEN=<acme's Felix token>
+export FELIX_AUTH_TENANT=acme FELIX_NAMESPACE=projects
+
+felixctl namespace create projects
 felixctl stream create events --shards 4 --replication 3 --consistency quorum
 felixctl cache create presence --shards 2
 

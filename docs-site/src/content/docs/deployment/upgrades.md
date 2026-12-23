@@ -802,12 +802,16 @@ for exactly what it checks.
    `FELIX_RAFT_DATA_DIR` and `FELIX_RAFT_INITIAL_CLUSTER_STATE=new`, as for a
    new cluster, with
    [bootstrap mode](/security/authentication/#bootstrap-mode-day-0) enabled.
-5. Bootstrap an operator tenant and mint new broker credentials. 0.7 tokens no
-   longer work.
+5. Initialize an operator tenant and mint new broker credentials. 0.7 tokens
+   no longer work.
 6. Start every broker on 0.8 with an empty data directory and its new
    credential.
-7. Recreate tenants, namespaces, streams, caches and RBAC policies, and issue
-   new client tokens.
+7. While bootstrap mode is still on, initialize each of your other tenants with
+   its issuers, admins and RBAC rules. A tenant made with
+   `felixctl tenant create` has none, so no token for it can be had.
+8. With a token minted for each tenant, create its namespaces, streams and
+   caches.
+9. Turn bootstrap mode off, and issue new client tokens.
 
 [Upgrading to 0.8](/release-notes/upgrading-to-0-8/) has the same steps with
 commands.

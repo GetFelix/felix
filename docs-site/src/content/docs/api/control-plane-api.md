@@ -895,6 +895,7 @@ Brokers see changes later still, by up to the poll interval above.
 
 The [audit log](/security/audit-log/) records every request that changes
 something, bootstrap included, and every request refused for its credential.
+Refusals over the rate limit are only counted.
 The reports brokers send every few seconds are recorded only when refused.
 
 ## Running it well

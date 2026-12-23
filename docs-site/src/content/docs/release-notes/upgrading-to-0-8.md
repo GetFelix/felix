@@ -23,7 +23,7 @@ will recreate while 0.7 is still running:
 Apart from `tenant ls`, each of these commands covers one tenant or one
 namespace. Run `namespace ls` and the two `rbac` commands for every tenant, and
 `stream ls` and `cache ls` for every namespace of every tenant, with a
-control-plane token allowed to read it:
+control-plane token minted for that tenant:
 
 ```bash
 felixctl tenant ls --json > tenants.json
@@ -68,23 +68,50 @@ Keep the old data directories if you may want to go back to 0.7.
    `FELIX_RAFT_DATA_DIR` and `FELIX_RAFT_INITIAL_CLUSTER_STATE=new`, as for a
    new cluster, with
    [bootstrap mode](/security/authentication/#bootstrap-mode-day-0) enabled.
-5. Bootstrap an operator tenant and mint a new credential for each broker (the
+5. Initialize an operator tenant and mint a new credential for each broker
+   (the
    [Kubernetes day 0](/deployment/kubernetes/#2-day-0-an-operator-tenant-and-the-broker-credential)
    steps show the policies both need). Replace the brokers' old token files.
    Every 0.7 token is refused, and a broker holding one keeps asking the
    control plane for its identity and never starts serving.
 6. Start every broker on 0.8 with an empty `FELIX_DURABLE_STORAGE_DIR` and its
    new credential.
-7. Recreate tenants, namespaces, streams and caches, set up RBAC again, and
-   issue new client tokens. For example:
+7. While bootstrap mode is still on, initialize each of your other tenants with
+   its identity provider, its admins and the RBAC rules you saved. Do not use
+   `felixctl tenant create` here: a tenant made that way has no issuer or
+   policies, so no token for it can be had, and only a token minted for a
+   tenant can manage it.
 
    ```bash
-   felixctl tenant create acme
+   curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/acme/initialize \
+     -H "X-Felix-Bootstrap-Token: $FELIX_BOOTSTRAP_TOKEN" \
+     -H 'Content-Type: application/json' -d '{
+       "display_name": "Acme Corp",
+       "idp_issuers": [ { "issuer": "https://login.example.com/",
+                          "audiences": ["api://felix-controlplane"],
+                          "claim_mappings": { "subject_claim": "sub", "groups_claim": "groups" } } ],
+       "initial_admin_principals": ["<principal id>"],
+       "policies": [
+         { "subject": "role:reader", "object": "stream:acme/payments/*", "action": "stream.subscribe" }
+       ],
+       "groupings": [ { "user": "<principal id>", "role": "role:reader" } ]
+     }'
+   ```
+
+   A principal id is the SHA-256 of the token's issuer and subject:
+   `printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum`.
+8. [Exchange](/security/authentication/#token-exchange-oidc--felix) an identity
+   provider token for a token of each tenant, and create that tenant's
+   namespaces, streams and caches with it:
+
+   ```bash
+   export FELIX_CONTROLPLANE_TOKEN=<acme's Felix token>
    felixctl namespace create payments --tenant acme
    felixctl stream create orders --tenant acme -n payments --shards 4 --replication 3 --consistency quorum
    ```
 
-8. Publish any records you kept from 0.7.
+9. Turn bootstrap mode off, and issue new client tokens.
+10. Publish any records you kept from 0.7.
 
 To go back, stop everything and start 0.7 on the directories you moved aside.
 Do not start 0.7 on a directory 0.8 wrote.
