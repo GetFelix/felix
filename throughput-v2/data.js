@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797992896957,
+  "lastUpdate": 1797994227044,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89180,6 +89180,58 @@ window.BENCHMARK_DATA = {
             "range": "107856.99",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 845416.78\nmean: 795648.61\nstdev: 107856.99\ncv: 13.56%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "70674fe98921257d64014b33849bf706936ccf8c",
+          "message": "broker: one module takes a tenant-key answer (#4069) (#4073)\n\n* broker: a failed write of the tenant key copy drops no version from it (#4067)\n\nOne tenant's answer took the last answer out of the refresher before it\nwrote the copy, and a failed write left it empty. The next whole answer\nthen had nothing to merge with and overwrote the versions only the copy\nheld, so shards wrapped to them could not open after a restart.\n\nSpec-Unaffected: FelixTenantKeyRetire already keeps a version in the copy until the salvage rule drops it\n\n* broker: one module takes a tenant-key answer (#4069)\n\nStartup, the refresh loop and the one-tenant fetch each merged, applied and\nwrote in their own order. Answers now owns the copy, the merge, the retry\nstate and the point where rewraps may go on, and the callers only fetch.\n\nWhat the copy should hold is kept in memory before it is written, so a\nversion whose write failed reaches the copy with the next answer even if\nthat answer no longer lists it (#4067).\n\nSpec-Unaffected: FelixTenantKeyRetire already keeps a version in the copy until the salvage rule drops it\n\n* docs, broker: say how a failed key copy write is made good, and test a retire in an unchanged answer (#4069)\n\nSpec-Unaffected: documentation and tests only",
+          "timestamp": "2026-12-22T18:43:43-08:00",
+          "tree_id": "e5bb666866abfc0120121337f257d1a35b000377",
+          "url": "https://github.com/GetFelix/felix/commit/70674fe98921257d64014b33849bf706936ccf8c"
+        },
+        "date": 1797994226319,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 665595.37,
+            "range": "58479.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 665595.37\nmean: 655054.04\nstdev: 58479.08\ncv: 8.93%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 665595.37,
+            "range": "58479.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 665595.37\nmean: 655054.04\nstdev: 58479.08\ncv: 8.93%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 150738.43,
+            "range": "3448.79",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 150738.43\nmean: 152182.93\nstdev: 3448.79\ncv: 2.27%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1507384.26,
+            "range": "34487.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1507384.26\nmean: 1521829.28\nstdev: 34487.97\ncv: 2.27%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
