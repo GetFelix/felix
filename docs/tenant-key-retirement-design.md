@@ -324,9 +324,11 @@ copy that holds it among its versions. While rewraps wait,
 minute. A crash in
 that gap followed by a start with the control plane down would otherwise
 find keyrings wrapped to a key the copy lacks. The rule covers rewraps
-only: a new shard gets its keyring under the new key at once, so one made in
-that gap does not open after such a start until the control plane answers
-(issue #4067).
+only: a new shard gets its keyring under the new key at once. One made in
+that gap does not open after such a start until the control plane answers. If
+the control plane was meanwhile restored from a backup older than the key, its
+answer lacks the key as well, and the shard's data is unreadable for good
+unless the key is recovered from somewhere else (issue #4067).
 
 - **A shard directory** is rewrapped under the directory's slot lock in
   `KeyringSource`, the lock every open of that directory takes. If the shard
