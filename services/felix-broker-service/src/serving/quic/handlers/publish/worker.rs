@@ -560,12 +560,12 @@ impl LaneWork {
         let one_publisher = !handle.is_durable() || self.broker.records_publishers();
         // An in-memory batch stays within one event frame, which every
         // subscriber shares. A larger one is encoded again for each of them.
-        let limits = if handle.is_durable() {
-            (CLAIM_MAX_BYTES, CLAIM_MAX_RECORDS)
+        let (min_queued, limits) = if handle.is_durable() {
+            (0, (CLAIM_MAX_BYTES, CLAIM_MAX_RECORDS))
         } else {
-            self.event_frame
+            (IN_MEMORY_MIN_QUEUED, self.event_frame)
         };
-        let taken = lane.take_more(CLAIM_MAX_JOBS - 1, |next, _| {
+        let taken = lane.take_more(min_queued, CLAIM_MAX_JOBS - 1, |next, _| {
             let joins = joins_raft_proposal(
                 next,
                 handle,
@@ -859,6 +859,9 @@ impl LaneWork {
 
 /// Most publishes one claim takes from its lane, the first included.
 const CLAIM_MAX_JOBS: usize = 64;
+/// In-memory publishes are grouped once this many wait on the lane. A write to
+/// memory is cheap, so grouping two or three costs more than it saves.
+const IN_MEMORY_MIN_QUEUED: usize = 8;
 /// Most payload bytes the publishes joining a claim may bring it to. The first
 /// is claimed whatever its size.
 const CLAIM_MAX_BYTES: usize = 1024 * 1024;

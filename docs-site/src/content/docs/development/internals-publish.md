@@ -228,7 +228,9 @@ do not mean more concurrent callers contending on shared stream state.
    so nothing overtakes it. `felix_broker_publish_claim_jobs` reports the
    group sizes.
 
-   An in-memory publish takes the ones queued behind it by the same rules.
+   An in-memory publish takes the ones queued behind it by the same rules,
+   once at least eight are waiting. A write to memory is cheap, so a smaller
+   group costs more than it saves.
    They are one write to the shard's memory group and one fanout, and each
    publish still gets its own answer. Two limits are tighter: a group stays
    within one event frame (`FELIX_EVENT_BATCH_MAX_EVENTS`,

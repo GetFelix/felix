@@ -555,9 +555,11 @@ pub(crate) struct LaneGuard {
 impl LaneGuard {
     /// Take up to `max` more of this lane's queued jobs, in order, while
     /// `take` accepts the next one; it sees each job and its scheduling cost.
-    /// They run under this guard, as part of the job it was taken for.
+    /// They run under this guard, as part of the job it was taken for. Takes
+    /// none when fewer than `min` are queued.
     pub(crate) fn take_more(
         &self,
+        min: usize,
         max: usize,
         take: impl FnMut(&PublishJob, usize) -> bool,
     ) -> Vec<PublishJob> {
@@ -565,6 +567,9 @@ impl LaneGuard {
             return Vec::new();
         }
         let mut state = self.partition.state.lock();
+        if state.queue.queued_on(&self.lane) < min {
+            return Vec::new();
+        }
         let taken = state.queue.take_more(&self.lane, max, take);
         if taken.is_empty() {
             return taken;

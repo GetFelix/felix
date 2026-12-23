@@ -165,9 +165,19 @@ fn tick(n: usize) -> Bytes {
 /// records in the order they were queued.
 #[tokio::test]
 async fn queued_publishes_to_an_in_memory_shard_are_one_delivery() {
+    let sent: Vec<_> = (0..9).map(|n| (vec![tick(n)], None)).collect();
+    let got = deliveries(&BrokerConfig::default(), &sent).await;
+    assert_eq!(got, [((0..9).map(tick).collect(), None)]);
+}
+
+/// **A short queue is written one publish at a time**: a group of a few costs
+/// more than it saves.
+#[tokio::test]
+async fn a_few_queued_in_memory_publishes_are_written_alone() {
     let sent: Vec<_> = (0..8).map(|n| (vec![tick(n)], None)).collect();
     let got = deliveries(&BrokerConfig::default(), &sent).await;
-    assert_eq!(got, [((0..8).map(tick).collect(), None)]);
+    let alone: Vec<_> = (0..8).map(|n| (vec![tick(n)], None)).collect();
+    assert_eq!(got, alone);
 }
 
 /// **A record is never delivered under another publisher's name**, with
@@ -175,24 +185,25 @@ async fn queued_publishes_to_an_in_memory_shard_are_one_delivery() {
 /// the publisher either way.
 #[tokio::test]
 async fn queued_in_memory_publishes_keep_their_publisher() {
-    let got = deliveries(
-        &BrokerConfig::default(),
-        &[
-            (vec![tick(0)], Some("alice")),
-            (vec![tick(1)], Some("alice")),
-            (vec![tick(2)], Some("bob")),
-            (vec![tick(3)], Some("alice")),
-        ],
-    )
-    .await;
+    let mut sent = vec![
+        (vec![tick(0)], Some("alice")),
+        (vec![tick(1)], Some("alice")),
+        (vec![tick(2)], Some("bob")),
+        (vec![tick(3)], Some("alice")),
+    ];
+    // Enough behind them that each one could take a group.
+    sent.extend((4..14).map(|n| (vec![tick(n)], Some("carol"))));
+    let got = deliveries(&BrokerConfig::default(), &sent).await;
     let alice = Some(Bytes::from_static(b"alice"));
     let bob = Some(Bytes::from_static(b"bob"));
+    let carol = Some(Bytes::from_static(b"carol"));
     assert_eq!(
         got,
         [
             (vec![tick(0), tick(1)], alice.clone()),
             (vec![tick(2)], bob),
             (vec![tick(3)], alice),
+            ((4..14).map(tick).collect(), carol),
         ]
     );
 }
@@ -206,13 +217,14 @@ async fn queued_in_memory_publishes_stay_within_an_event_frame() {
         |config| config.fanout_batch_size = 2,
         |config| config.event_batch_max_bytes = 2 * tick(0).len(),
     ];
-    let sent: Vec<_> = (0..4).map(|n| (vec![tick(n)], None)).collect();
+    let sent: Vec<_> = (0..11).map(|n| (vec![tick(n)], None)).collect();
     for (at, limit) in limits.into_iter().enumerate() {
         let mut config = BrokerConfig::default();
         limit(&mut config);
         let got = deliveries(&config, &sent).await;
+        // The rest are too few to group.
         assert_eq!(
-            got,
+            got[..2],
             [
                 (vec![tick(0), tick(1)], None),
                 (vec![tick(2), tick(3)], None),
@@ -231,9 +243,9 @@ async fn a_refused_in_memory_group_answers_every_member() {
         .resolve_stream_handle("t1", "ns", "ticks", 0)
         .await
         .expect("handle");
-    let sent: Vec<_> = (0..4).map(|n| (vec![tick(n)], None)).collect();
+    let sent: Vec<_> = (0..12).map(|n| (vec![tick(n)], None)).collect();
     let answers = queue_together(&ctx, &handle, 4, &sent).await;
-    assert_eq!(answers.len(), 4);
+    assert_eq!(answers.len(), 12);
     assert!(answers.iter().all(Result::is_err), "{answers:?}");
 }
 
