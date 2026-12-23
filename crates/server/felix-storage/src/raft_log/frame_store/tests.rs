@@ -1187,6 +1187,162 @@ fn a_flush_records_the_storage_flush_metrics() {
     );
 }
 
+/// **A frame log counts its appends as a record log does**, per write and by
+/// record: a blank holds none, and a batch entry holds several.
+#[test]
+fn an_append_records_the_storage_append_metrics() {
+    use crate::metrics_names::{APPEND_BATCH_RECORDS, APPEND_BYTES_TOTAL, APPEND_RECORDS_TOTAL};
+    use crate::segment::frame::{Frame, FrameBody, FrameKind, FrameRecord};
+
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let mut log = store.inner.log.write();
+    let frame = |index: u64, offset: u64, records: usize| Frame {
+        switched: false,
+        kind: match records {
+            0 => FrameKind::Blank,
+            _ => FrameKind::Data { producer: None },
+        },
+        index: Index::new(index),
+        generation: 1,
+        base_offset: offset,
+        body: match records {
+            0 => FrameBody::Opaque(bytes::Bytes::from(1u64.to_be_bytes().to_vec())),
+            _ => FrameBody::Records(vec![
+                FrameRecord {
+                    timestamp_micros: 0,
+                    payload: bytes::Bytes::from_static(b"x"),
+                    headers: None,
+                    publisher: None,
+                };
+                records
+            ]),
+        },
+    };
+    let (index, offset) = (log.next_index().get(), log.next_offset());
+    let first = [frame(index, offset, 1), frame(index + 1, offset + 1, 0)];
+    // The blank takes an offset, and is still no record.
+    let after_blank = crate::segment::frame::offset_after(offset + 1, 0, false).expect("offset");
+    let second = [frame(index + 2, after_blank, 3)];
+    let last = crate::segment::frame::offset_after(after_blank, 3, false).expect("offset");
+    let only_blank = [frame(index + 3, last, 0)];
+    let bytes: Vec<f64> = [&first[..], &second[..], &only_blank[..]]
+        .iter()
+        .map(|frames| frames.iter().map(Frame::encoded_len).sum::<u64>() as f64)
+        .collect();
+
+    let appends = Flushes::default();
+    metrics::with_local_recorder(&appends, || {
+        log.append(&first).expect("append");
+        log.append(&second).expect("append");
+        log.append(&only_blank).expect("append");
+    });
+    let seen = appends.0.lock();
+    assert_eq!(seen.get(APPEND_RECORDS_TOTAL), Some(&vec![1.0, 3.0]));
+    assert_eq!(seen.get(APPEND_BATCH_RECORDS), Some(&vec![1.0, 3.0]));
+    assert_eq!(seen.get(APPEND_BYTES_TOTAL), Some(&bytes));
+}
+
+/// One record, as [`put`] writes it.
+fn one_record(mark: RecordMark) -> AppendRecord {
+    AppendRecord {
+        payload: bytes::Bytes::from_static(b"x"),
+        timestamp_micros: 0,
+        mark,
+        publisher: None,
+        headers: None,
+    }
+}
+
+/// Append the borrowed frames a broker's append builds from `records`, and
+/// return what was recorded and the bytes the segment grew by.
+fn count_append(store: &FrameStore, records: &[AppendRecord]) -> (Flushes, f64) {
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let mut log = store.inner.log.write();
+    let start = (log.next_offset(), log.next_switched());
+    let frames = super::writer::frames(records, log.next_index(), start, &writers).expect("frames");
+    let before = log.active().size_bytes();
+    let appends = Flushes::default();
+    metrics::with_local_recorder(&appends, || log.append(&frames).expect("append"));
+    let grew = (log.active().size_bytes() - before) as f64;
+    (appends, grew)
+}
+
+/// **The broker's borrowed frames are counted as owned ones are**: a blank
+/// holds no record, and a batch entry each of its own.
+#[test]
+fn an_append_of_borrowed_frames_counts_their_records() {
+    use crate::metrics_names::{APPEND_BATCH_RECORDS, APPEND_BYTES_TOTAL, APPEND_RECORDS_TOTAL};
+
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let mut packed = crate::segment::frame::PackedRecords::with_capacity(2, 2);
+    for payload in [b"a", b"b"] {
+        packed.push(0, payload, None, None);
+    }
+    let (count, payload) = packed.finish();
+    let batch = AppendRecord {
+        payload,
+        ..one_record(RecordMark::Batch(crate::log::EntryBatch {
+            count,
+            sequenced: false,
+            producer_id: 0,
+            sequence: 0,
+        }))
+    };
+    let blank = AppendRecord {
+        payload: bytes::Bytes::new(),
+        ..one_record(RecordMark::GenerationStart)
+    };
+    let (appends, grew) = count_append(&store, &[one_record(RecordMark::None), blank, batch]);
+    let seen = appends.0.lock();
+    assert_eq!(seen.get(APPEND_RECORDS_TOTAL), Some(&vec![3.0]));
+    assert_eq!(seen.get(APPEND_BATCH_RECORDS), Some(&vec![3.0]));
+    assert_eq!(seen.get(APPEND_BYTES_TOTAL), Some(&vec![grew]));
+}
+
+/// **A write the disk refused counts nothing.** The fault is process-wide, so
+/// it is armed in a child process that runs only this test.
+#[test]
+fn a_failed_append_counts_nothing() {
+    const CHILD: &str = "FELIX_TEST_FAILED_APPEND_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().expect("name").to_owned();
+        let out = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([name.as_str(), "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 1,
+        start_offset: 0,
+    }]);
+    let records = [one_record(RecordMark::None)];
+    let mut log = store.inner.log.write();
+    let start = (log.next_offset(), log.next_switched());
+    let frames =
+        super::writer::frames(&records, log.next_index(), start, &writers).expect("frames");
+    let appends = Flushes::default();
+    crate::fault::set_write_failure(crate::fault::WriteFailure::Io);
+    let failed = metrics::with_local_recorder(&appends, || log.append(&frames));
+    crate::fault::set_write_failure(crate::fault::WriteFailure::None);
+    failed.expect_err("the write was refused");
+    assert!(appends.0.lock().is_empty(), "{:?}", appends.0.lock());
+}
+
 /// **A new segment and its spare start with a small reservation**, not a
 /// whole segment's blocks, which hundreds of shards on one disk would run
 /// out of.
