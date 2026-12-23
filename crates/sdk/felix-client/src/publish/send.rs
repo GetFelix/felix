@@ -238,6 +238,7 @@ impl Publisher {
             .await
             .context("publish to a named shard response dropped")?;
         cancelled.answered();
+        self.forget_width_if_stream_gone(tenant_id, namespace, stream, &answer);
         answer
     }
 }

@@ -13,8 +13,8 @@
 //! on its first publish on the least-loaded of the client's connections. That
 //! also spreads one busy stream's shards over the connections, and so over
 //! the broker's listeners. A `Client`, which starts with one connection, opens
-//! one per listener as these streams need them. Past the cap, shards fall back
-//! to the hashed pool.
+//! one per listener as these streams need them. Past the cap, shards share the
+//! pool's streams, one per listener for each stream (`lanes`).
 //!
 //! A shard keeps its stream while the writer lives, so its publishes stay in
 //! order. A writer that fails has failed everything it held, so the shard's
@@ -36,9 +36,10 @@ use tokio::sync::OnceCell;
 
 use super::writer::PublishWorker;
 
-/// Opens and authenticates one publish stream and starts its writer.
+/// Opens and authenticates one publish stream and starts its writer, given the
+/// shard it is for, or its slot in the pool.
 pub(crate) type OpenWorker =
-    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<PublishWorker>> + Send>> + Send + Sync>;
+    Arc<dyn Fn(u32) -> Pin<Box<dyn Future<Output = Result<PublishWorker>> + Send>> + Send + Sync>;
 
 /// The per-shard publish streams of one client.
 pub(crate) struct ShardStreams {
@@ -107,9 +108,29 @@ impl ShardStreams {
         };
         let worker = slot
             .worker
-            .get_or_try_init(|| async { (self.open)().await.map(Arc::new) })
+            .get_or_try_init(|| async { (self.open)(shard).await.map(Arc::new) })
             .await?;
         Ok(Some(Arc::clone(worker)))
+    }
+
+    /// The writer of the shard's own stream, if it has one that is running.
+    pub(crate) fn running(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        shard: u32,
+    ) -> Option<Arc<PublishWorker>> {
+        let key = ShardStreamKeyRef {
+            tenant_id,
+            namespace,
+            stream,
+            shard,
+        };
+        match self.lookup(&key) {
+            Lookup::Live(worker) => Some(worker),
+            _ => None,
+        }
     }
 
     /// The writer in slot `index` of a publish pool whose streams open on

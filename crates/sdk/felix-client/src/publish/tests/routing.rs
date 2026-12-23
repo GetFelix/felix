@@ -87,7 +87,7 @@ fn stream_cache_eviction_preserves_recent_entries() {
 
 async fn selected_index(publisher: &crate::publish::Publisher, stream: &str) -> usize {
     let selected = publisher
-        .select_worker("t", "ns", stream)
+        .select_worker(StreamKeyRef::new("t", "ns", stream))
         .await
         .expect("select worker");
     publisher
@@ -152,5 +152,10 @@ async fn a_dead_worker_is_skipped_and_its_streams_stay_together() {
             kill_worker(&publisher, index).await;
         }
     }
-    assert!(publisher.select_worker("t", "ns", "orders").await.is_err());
+    assert!(
+        publisher
+            .select_worker(StreamKeyRef::new("t", "ns", "orders"))
+            .await
+            .is_err()
+    );
 }

@@ -34,7 +34,7 @@ fn accept(id: u64) -> Message {
 
 /// One broker with `count` listeners, each named in every `AuthOk`. The
 /// first is the one a client is given.
-fn listeners(count: usize) -> Result<(Vec<StubBroker>, ClientConfig)> {
+pub(super) fn listeners(count: usize) -> Result<(Vec<StubBroker>, ClientConfig)> {
     let (server_config, cert) = build_server_config()?;
     Ok((broker(&server_config, count)?, default_config(cert)?))
 }
@@ -50,7 +50,7 @@ fn broker(server_config: &quinn::ServerConfig, count: usize) -> Result<Vec<StubB
     Ok(stubs)
 }
 
-async fn connect(stubs: &[StubBroker], config: ClientConfig) -> Result<Arc<Client>> {
+pub(super) async fn connect(stubs: &[StubBroker], config: ClientConfig) -> Result<Arc<Client>> {
     Client::connect_with_policy(&[stubs[0].addr], "localhost", config, policy())
         .await
         .map(Arc::new)

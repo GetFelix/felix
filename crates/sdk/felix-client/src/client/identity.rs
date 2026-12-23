@@ -10,11 +10,12 @@ use tracing::debug;
 use super::Connection;
 use super::cache::CacheWorkers;
 use super::connect::{
-    WorkerSettings, note_connection, open_cache_worker, shard_streams, spawn_publish_worker,
-    stream_widths,
+    WorkerSettings, note_connection, open_cache_worker, pool_streams, shard_streams,
+    spawn_publish_worker, stream_widths,
 };
 use crate::auth::{StaticToken, TokenProvider};
-use crate::publish::PublishAdmission;
+use crate::connection::Carries;
+use crate::publish::{PoolLanes, PublishAdmission, PublishSharding};
 
 impl Connection {
     /// A client that acts as another principal over this client's connections.
@@ -54,11 +55,13 @@ impl Connection {
         let settings: WorkerSettings = self.worker_settings;
         let mut worker_connections: Vec<QuicConnection> = Vec::new();
 
-        let opened = self.publish_node.open_as(&credentials).await?;
+        let mut opened = self.publish_node.open_as(&credentials).await?;
         debug!("identity publish stream authenticated");
         let server_features = opened.negotiated.server_features;
         let server_features_hi = opened.negotiated.server_features_hi;
         note_connection(&mut worker_connections, opened.lease.connection());
+        let first = Carries::Pooled { round: 0 };
+        self.publish_node.count_publishes(&mut opened, first);
         let publish_worker = spawn_publish_worker(opened, &self.runtime_config, settings);
 
         // Lazy when the parent's are: an identity's cache worker opens on its
@@ -85,6 +88,24 @@ impl Connection {
             self.runtime_config,
             settings,
         );
+        // One more stream per further listener of the broker, once this
+        // identity publishes to more shards than get a stream of their own.
+        let listeners = self.publish_node.usable_listeners();
+        let spreads = self.publish_node.spreads_publishes()
+            && self.publish_sharding == PublishSharding::HashStream;
+        let publish_pool_streams = spreads.then(|| {
+            pool_streams(
+                &self.publish_node,
+                &credentials,
+                &worker_connections,
+                self.runtime_config,
+                settings,
+                listeners,
+            )
+        });
+        let publish_lanes = spreads
+            .then(|| PoolLanes::on_demand(listeners, listeners))
+            .flatten();
         let cache_request_counter = Arc::new(AtomicU64::new(1));
         let publish_widths = stream_widths(
             &self.event_node,
@@ -100,7 +121,8 @@ impl Connection {
             event_node: Arc::clone(&self.event_node),
             worker_connections,
             publish_workers: Arc::new(vec![publish_worker]),
-            publish_pool_streams: None,
+            publish_pool_streams,
+            publish_lanes: publish_lanes.map(Arc::new),
             publish_sharding: self.publish_sharding,
             publish_admission: Arc::new(PublishAdmission::new(settings.publish_inflight_bytes)),
             publish_stream_hasher: ahash::RandomState::new(),

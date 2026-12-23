@@ -1913,9 +1913,10 @@ if it cannot be learned, every keyed publish to that stream goes on shard 0's
 stream. Each shard stream is placed on the least-loaded connection, so
 one hot stream's shards spread over the client's connections and the
 broker's listeners. A client keeps at most `publish_shard_streams` such
-streams per broker (16 by default); shards past that share the hashed pool,
-and a shard never changes stream while its writer lives, so its publishes
-stay in order. Nothing on the wire changes: the broker cannot tell these
+streams per broker (4 by default). Shards past that share the pool's streams:
+one of them for each stream when the broker has one listener, and one per
+listener, taken in turn, when it has several. A shard never changes stream
+while its writer lives, so its publishes stay in order. Nothing on the wire changes: the broker cannot tell these
 streams from any other.
 
 **Why the order matters to an idempotent producer.** With answers in request

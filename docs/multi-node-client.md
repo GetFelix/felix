@@ -92,9 +92,15 @@ publishes that all arrive on one are held to what one core can read. When the
 broker names more than one:
 
 - Each publish stream goes to the listener with the fewest of this client's
-  publish streams. The client connects to a listener when the first publish
-  stream goes there. Four busy shards on a broker with four listeners use four
-  connections, still under `cluster_conn_pool`.
+  publish streams of its kind. The client connects to a listener when the first
+  publish stream goes there. Four busy shards on a broker with four listeners
+  use four connections, still under `cluster_conn_pool`.
+- The first four shards get a stream each, one per listener. The rest of a
+  stream's shards take turns over one pooled stream per listener, so a client
+  publishing to 48 shards has 12 on each of four listeners. It opens no more
+  than that, because every extra stream costs throughput. How many it uses is
+  fixed when it connects. If a listener cannot be reached, its share goes to
+  the others and stays there.
 - Subscriptions, cache requests, group requests and discovery stay on the first
   connection, so a client that does not publish holds one.
 - A shard stays on the stream its first publish opened, so its order holds. It

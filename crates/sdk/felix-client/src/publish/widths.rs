@@ -196,6 +196,31 @@ impl StreamWidths {
         (shard, width)
     }
 
+    /// Whether the stream's keyed publishes are routed by a width the broker
+    /// gave, rather than all kept on one writer because none could be learned.
+    ///
+    /// Settles it for the stream if nothing is kept yet, with `given` when the
+    /// caller has a width of the broker's.
+    pub(super) async fn is_learned(
+        &self,
+        stream: StreamKeyRef<'_>,
+        given: Option<&Arc<Width>>,
+    ) -> bool {
+        let entry = self.entry(stream);
+        let width = entry
+            .width
+            .get_or_init(|| async {
+                let width = match given {
+                    Some(given) => Arc::clone(given),
+                    None => Arc::new(self.ask(stream).await),
+                };
+                entry.due.store(self.due_from_now(), Ordering::Relaxed);
+                width
+            })
+            .await;
+        width.learned
+    }
+
     /// Drop what is kept for the stream, so its next keyed publish asks again.
     pub(crate) fn forget(&self, tenant_id: &str, namespace: &str, stream: &str) {
         self.known

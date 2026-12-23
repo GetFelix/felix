@@ -63,7 +63,7 @@ export FELIX_QUIC_LISTENERS=4          # binds 5000, 5001, 5002, 5003
   drivers.
 - The broker advertises the port set during authentication, and clients spread
   over it. A `Client` connects to the other listeners as its publishes need
-  them; one that only subscribes stays on the port it dialled. A `Connection`
+  them, and gives each about the same number of a stream's shards; one that only subscribes stays on the port it dialled. A `Connection`
   spreads its pools. A client that predates this keeps using the single address
   it dialled.
 - **Why the default stops at half the cores**: on an 8-vCPU Azure broker,
@@ -1232,9 +1232,10 @@ export FELIX_PUB_STREAMS_PER_CONN="4"  # More concurrency
 **Description**: Most publish streams a client opens per broker for one shard
 each, beside the pooled ones (client). Each publish goes on its shard's own
 stream, so a stalled shard uses up only its own publish window and one
-stream's shards spread over the client's connections. Shards past the cap share the pool.
-`0` turns them off, which puts every publish to a stream on one pooled
-stream.
+stream's shards spread over the client's connections. Shards past the cap share the pool:
+one pooled stream for all of a stream's shards when the broker has one
+listener, or one per listener, with the shards taking turns, when it has several.
+`0` turns them off, which puts every shard on the pool.
 
 **Type**: Non-negative integer (count)
 

@@ -10,7 +10,7 @@ use super::fake_worker;
 use crate::publish::routing::Selected;
 use crate::publish::writer::PublishWorker;
 use crate::publish::{
-    LearnWidth, OpenWorker, PublishSharding, Publisher, PublisherInner, StreamWidths,
+    LearnWidth, OpenWorker, PoolLanes, PublishSharding, Publisher, PublisherInner, StreamWidths,
 };
 
 const SHARDS: u32 = 4;
@@ -50,7 +50,7 @@ fn fixture_checking(every: Option<std::time::Duration>) -> Fixture {
             })
         })
     };
-    let open: OpenWorker = Arc::new(|| Box::pin(async { Ok(fake_worker()) }));
+    let open: OpenWorker = Arc::new(|_| Box::pin(async { Ok(fake_worker()) }));
     let pool = Arc::new(vec![fake_worker(), fake_worker()]);
     Fixture {
         publisher: Publisher {
@@ -162,7 +162,7 @@ async fn round_robin_does_not_ask_the_width() {
             Box::pin(async { Ok((SHARDS, ShardRouting::Modulo)) })
         })
     };
-    let open: OpenWorker = Arc::new(|| Box::pin(async { Ok(fake_worker()) }));
+    let open: OpenWorker = Arc::new(|_| Box::pin(async { Ok(fake_worker()) }));
     let mut inner = PublisherInner::with_widths(Arc::new(vec![fake_worker()]), 16, open, learn);
     inner.sharding = PublishSharding::RoundRobin;
     let publisher = Publisher {
@@ -413,4 +413,119 @@ async fn a_re_ask_that_hangs_does_not_stop_the_checks() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     panic!("the width was never asked again after a re-ask hung");
+}
+
+/// [`fixture`] over a pool on two listeners, with `cap` shards allowed streams
+/// of their own.
+fn spread_fixture(cap: usize) -> Fixture {
+    let mut f = fixture();
+    let old = Arc::get_mut(&mut f.publisher.inner).expect("sole owner");
+    let open: OpenWorker = Arc::new(|_| Box::pin(async { Ok(fake_worker()) }));
+    let mut inner =
+        PublisherInner::with_shard_streams(Arc::new(vec![fake_worker(), fake_worker()]), cap, open);
+    inner.widths = old.widths.take();
+    let listeners: Vec<std::net::SocketAddr> = [1, 2]
+        .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .into();
+    inner.lanes = PoolLanes::opened(&listeners).map(Arc::new);
+    assert!(inner.lanes.is_some());
+    f.publisher.inner = Arc::new(inner);
+    f
+}
+
+fn id(routed: &crate::publish::routing::Routed<'_>) -> *const PublishWorker {
+    &**routed
+}
+
+/// **A client that cannot learn a width does not know its keys' shards**, so
+/// it keeps the whole stream on one writer. Publishes that do name their
+/// shard, by number or by a caller's width, have to join it.
+#[tokio::test]
+async fn without_a_width_every_publish_shares_one_writer() {
+    for cap in [0, 4] {
+        for named_first in [false, true] {
+            let f = spread_fixture(cap);
+            let p = &f.publisher;
+            f.fail.store(true, Ordering::SeqCst);
+            let named = || async {
+                let mut writers = Vec::new();
+                for shard in 0..SHARDS {
+                    let routed = p.route_to_shard("t", "ns", "orders", shard).await;
+                    writers.push(id(&routed.expect("route")));
+                }
+                writers
+            };
+            let mut writers = if named_first {
+                named().await
+            } else {
+                Vec::new()
+            };
+            for n in 0..8 {
+                let key = format!("k{n}");
+                let routed = p
+                    .route("t", "ns", "orders", Some(key.as_bytes()), None)
+                    .await;
+                writers.push(id(&routed.expect("route")));
+            }
+            writers.extend(named().await);
+            f.fail.store(false, Ordering::SeqCst);
+            let given = learned_width(&f).await;
+            for shard in 0..SHARDS {
+                let key = key_on(shard, 0);
+                let given = Some(Arc::clone(&given));
+                let routed = p
+                    .route_by("t", "ns", "orders", Some(&key), None, given)
+                    .await
+                    .expect("route");
+                assert!(routed.declaration.is_some(), "still checked by the broker");
+                writers.push(id(&routed));
+            }
+            assert!(
+                writers.iter().all(|writer| *writer == writers[0]),
+                "cap {cap}, named first {named_first}: {writers:?}"
+            );
+        }
+    }
+}
+
+/// A width the broker gave, as a caller would hold it.
+async fn learned_width(f: &Fixture) -> Arc<crate::publish::Width> {
+    let widths = f.publisher.inner.widths.as_ref().expect("widths");
+    widths.shard_of("t", "ns", "elsewhere", b"k").await.1
+}
+
+/// A caller's width stands in for asking, so a later failure to ask cannot
+/// move the stream's keys to another writer.
+#[tokio::test]
+async fn a_callers_width_settles_the_streams() {
+    let f = spread_fixture(4);
+    let given = learned_width(&f).await;
+    f.fail.store(true, Ordering::SeqCst);
+    let key = key_on(3, 0);
+    let p = &f.publisher;
+    let first = p
+        .route_by("t", "ns", "orders", Some(&key), None, Some(given))
+        .await
+        .expect("route");
+    let later = p
+        .route("t", "ns", "orders", Some(&key), None)
+        .await
+        .expect("route");
+    assert_eq!(id(&first), id(&later));
+    let unkeyed = p.route("t", "ns", "orders", None, None).await;
+    assert_ne!(id(&first), id(&unkeyed.expect("route")), "on shard 0's");
+}
+
+/// A pool that splits a stream's shards declares the width they were split
+/// by, also when no shard has a stream of its own.
+#[tokio::test]
+async fn a_split_pool_declares_the_width() {
+    let f = spread_fixture(0);
+    let key = key_on(1, 0);
+    let routed = f
+        .publisher
+        .route("t", "ns", "orders", Some(&key), None)
+        .await
+        .expect("route");
+    assert!(routed.declaration.is_some());
 }

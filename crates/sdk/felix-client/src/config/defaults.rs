@@ -31,7 +31,8 @@ pub(crate) const DEFAULT_PUB_STREAMS_PER_CONN: usize = 2;
 ///
 /// Four dedicated streams per broker, first come first served across every
 /// stream the client publishes to: the first four shards seen each get their
-/// own stream, every later shard uses the shared pool for good. Isolation
+/// own stream, every later shard uses the shared pool for good (one of its
+/// streams per listener of the broker). Isolation
 /// matters when a shard can stall on its own (quorum waits, a dead follower),
 /// but on wide streams any cap protects only the first N shards seen, and
 /// each extra stream costs throughput when keys spread over many shards

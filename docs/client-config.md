@@ -145,7 +145,9 @@ only under heavy stream load (see "Cluster Client Connections").
     broker uses up only its own publish window, and one stream's shards spread over the
     client's connections and listeners. Opened on the shard's first publish,
     on the least-loaded connection, and kept. Shards past the cap use the
-    pool. Only with `hash_stream`. A plain `Connection` learns a stream's width
+    pool: one pooled stream for all of them when the broker has one listener,
+    or one per listener when it has several, with the shards taking turns over
+    those. Only with `hash_stream`. A plain `Connection` learns a stream's width
     from the broker on its first keyed publish to it; a `Client`
     already knows it. The
     width is declared ahead of keyed batches and checked by the broker, and
@@ -266,6 +268,6 @@ bench_embed_ts: false
 - Client throughput is gated by publish parallelism. A single connection with one stream will bottleneck regardless of broker tuning.
 - The shared in-flight byte budget prevents additional publish streams from multiplying hidden backlog.
 - `publish_sharding=hash_stream` preserves per-stream ordering while spreading across workers; `rr` is best for uniform, high-concurrency loads.
-- When the broker binds several listeners (`FELIX_QUIC_LISTENERS`), one client's publishes spread over all of them once it publishes to that many shards or streams. A shard always uses one connection within a client. Which listener a client picks first is random, and so is a `Connection`'s `hash_stream` seed, so separate clients publishing the same stream land on different listeners.
+- When the broker binds several listeners (`FELIX_QUIC_LISTENERS`), one client's publishes to a wide stream spread over all of them. Each listener gets about the same number of the client's shards: 12 each for a client publishing to 48 shards of a stream on a broker with four. A shard always uses one connection within a client. Which listener a client picks first is random, and so is a `Connection`'s `hash_stream` seed, so separate clients publishing the same stream land on different listeners.
 - A listener port the client cannot reach is skipped. Publishes that would use it wait for at most the first 250 ms of the dial, then go over a connection that is already up. After a minute the client may try the port again, but only when it opens another publish stream. Shards that already have a stream do not move.
 - If connecting to a listener takes more than 250 ms, the first burst of shards stays on the first connection. Connections to further listeners are not closed when idle.

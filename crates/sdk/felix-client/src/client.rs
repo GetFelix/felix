@@ -35,7 +35,7 @@ use felix_transport::QuicConnection;
 use crate::config::ClientRuntimeConfig;
 use crate::connection::{Credentials, NodeConnections};
 use crate::publish::{
-    PublishAdmission, PublishSharding, PublishWorker, ShardStreams, StreamWidths,
+    PoolLanes, PublishAdmission, PublishSharding, PublishWorker, ShardStreams, StreamWidths,
 };
 
 /// A single connection to one broker, over multiplexed QUIC connections.
@@ -66,6 +66,8 @@ pub struct Connection {
     // The rest of that pool, opened as publishes need it, when the broker has
     // several listeners to spread it over. `None` when it is all open.
     publish_pool_streams: Option<Arc<ShardStreams>>,
+    // How the pool's streams share out the shards without one of their own.
+    publish_lanes: Option<Arc<PoolLanes>>,
     publish_sharding: PublishSharding,
     publish_admission: Arc<PublishAdmission>,
     // Shared by every publisher from this client, so a stream keeps one

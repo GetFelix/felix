@@ -45,6 +45,7 @@ impl Connection {
             self.runtime_config.bench_embed_ts,
         );
         inner.pool_streams = self.publish_pool_streams.clone();
+        inner.lanes = self.publish_lanes.clone();
         inner.finish_timeout = Some(self.runtime_config.finish_timeout);
         Publisher {
             inner: Arc::new(inner),

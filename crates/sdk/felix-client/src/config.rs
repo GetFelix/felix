@@ -48,9 +48,9 @@ pub struct ClientConfig {
     /// Most publish streams a [`crate::Client`] opens per broker for one
     /// shard each, beside the pool. Each of its publishes goes on its shard's
     /// own stream, so a shard stalled on the broker holds up only itself.
-    /// Shards past this share the pool. `0` puts every publish on the pool. A
-    /// plain [`crate::Connection`] does not use these: it does not know a stream's
-    /// width, so it keeps each stream on one pooled writer.
+    /// Shards past this share the pool: one of its streams, or one per
+    /// listener when the broker has several. `0` puts every publish on the
+    /// pool.
     pub publish_shard_streams: usize,
     /// The tenant every stream authenticates as. Required to connect.
     pub auth_tenant_id: Option<String>,

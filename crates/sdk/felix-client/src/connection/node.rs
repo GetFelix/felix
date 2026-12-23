@@ -11,8 +11,8 @@
 //! stream, up to the ceiling: a pool that opens only the connections in use.
 //!
 //! Publish streams are placed differently when the broker has several
-//! listeners (`listeners`): each goes to the listener with the fewest, over a
-//! connection opened for it if need be.
+//! listeners (`listeners`): each goes to the listener with the fewest like it,
+//! over a connection opened for it if need be.
 //!
 //! What a stream carries is its owner's business: a publish writer, a cache
 //! worker and a subscription all hold a stream and its lease the same way.
@@ -43,6 +43,8 @@ use super::{
 };
 
 mod listeners;
+
+pub(crate) use listeners::Carries;
 
 /// The connections to one broker, grown on demand up to a ceiling.
 pub(crate) struct NodeConnections {
@@ -415,6 +417,11 @@ impl StreamLease {
             return None;
         }
         Some(Arc::new(Semaphore::new(size)))
+    }
+
+    /// The listener this stream's connection was dialled to.
+    pub(crate) fn target(&self) -> SocketAddr {
+        self.link.target
     }
 
     /// The connection's position in the set, stable while it lives and below

@@ -4,7 +4,8 @@
 //! that all arrive on one are held to what one core can read. A shared client
 //! starts with a single connection, made before the broker has named its
 //! ports. Each publish stream opened after that goes to the listener carrying
-//! the fewest, dialling it if there is no connection to it yet.
+//! the fewest like it ([`Carries`]), dialling it if there is no connection to
+//! it yet.
 //!
 //! An advertised port may not be reachable from here (a firewall, NAT). The
 //! dial runs beside the publish: a stream waits for it once, briefly, and
@@ -51,11 +52,25 @@ const FIRST_ANSWER: Duration = Duration::from_millis(500);
 #[cfg(test)]
 const FIRST_ANSWER: Duration = Duration::from_secs(1);
 
-/// One of the broker's listeners.
+/// What a publish stream carries. Each kind is spread over the listeners by
+/// itself: a stream of the pool can carry many times what one shard's does.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Carries {
+    OneShard,
+    /// A stream of the pool, which is spread one round at a time, a round
+    /// having one stream per listener.
+    Pooled {
+        round: usize,
+    },
+}
+
+/// One of the broker's listeners, and the publish streams on a connection to
+/// it or waiting for one.
 pub(super) struct Listener {
     pub(super) addr: SocketAddr,
-    /// Publish streams on a connection to it, or waiting for one.
-    publishes: Arc<AtomicUsize>,
+    one_shard: Arc<AtomicUsize>,
+    /// By round.
+    pooled: Vec<Arc<AtomicUsize>>,
     /// The dial in progress. Changes when it is no longer worth waiting for,
     /// and closes when it ends.
     dialling: Option<watch::Receiver<()>>,
@@ -66,7 +81,8 @@ impl Listener {
     pub(super) fn new(addr: SocketAddr) -> Self {
         Self {
             addr,
-            publishes: Arc::default(),
+            one_shard: Arc::default(),
+            pooled: Vec::new(),
             dialling: None,
             avoid_until: None,
         }
@@ -79,15 +95,32 @@ impl Listener {
     pub(super) fn is_avoided(&self) -> bool {
         self.avoid_until.is_some_and(|until| Instant::now() < until)
     }
+
+    fn carrying(&self, what: Carries) -> usize {
+        let count = match what {
+            Carries::OneShard => Some(&self.one_shard),
+            Carries::Pooled { round } => self.pooled.get(round),
+        };
+        count.map_or(0, |count| count.load(Ordering::Relaxed))
+    }
 }
 
 /// One publish stream's place in its listener's count.
 pub(super) struct Publishing(Arc<AtomicUsize>);
 
 impl Publishing {
-    fn on(listener: &Listener) -> Self {
-        listener.publishes.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::clone(&listener.publishes))
+    fn on(listener: &mut Listener, what: Carries) -> Self {
+        let count = match what {
+            Carries::OneShard => &listener.one_shard,
+            Carries::Pooled { round } => {
+                if listener.pooled.len() <= round {
+                    listener.pooled.resize_with(round + 1, Arc::default);
+                }
+                &listener.pooled[round]
+            }
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(count))
     }
 }
 
@@ -101,19 +134,35 @@ impl NodeConnections {
     /// Whether publish streams are spread over several listeners. A
     /// spreading set already puts each on a connection of its own.
     pub(crate) fn spreads_publishes(&self) -> bool {
-        !self.spread && self.ceiling > 1 && self.state.lock().expect("node state").targets.len() > 1
+        !self.spread && self.usable_listeners() > 1
+    }
+
+    /// The most of the broker's listeners this set can have connections to at
+    /// once. Fixed once [`NodeConnections::learn_listeners`] has run.
+    pub(crate) fn usable_listeners(&self) -> usize {
+        let named = self.state.lock().expect("node state").targets.len();
+        named.min(self.ceiling)
+    }
+
+    /// Count a stream opened by [`NodeConnections::open_as`] as one that
+    /// carries publishes.
+    pub(crate) fn count_publishes(&self, opened: &mut OpenedStream, what: Carries) {
+        let mut state = self.state.lock().expect("node state");
+        let listener = state.listener(opened.lease.link.target);
+        opened.lease.publishing = listener.map(|listener| Publishing::on(listener, what));
     }
 
     /// [`NodeConnections::open_as`] for a stream that carries publishes.
     pub(crate) async fn open_publish_as(
         self: &Arc<Self>,
         credentials: &Arc<Credentials>,
+        what: Carries,
     ) -> Result<OpenedStream> {
         let mut failed_on = None;
         if self.spreads_publishes() {
             // Token first, as in `open_as`.
             let token = credentials.current_token().await?;
-            if let Some(lease) = self.place_publish().await
+            if let Some(lease) = self.place_publish(what).await
                 && let Probe::Opened(first) = try_open_bi(lease.connection())
             {
                 let opened = credentials
@@ -143,16 +192,14 @@ impl NodeConnections {
             }
         }
         let mut opened = self.open_as(credentials).await?;
-        let mut state = self.state.lock().expect("node state");
         // Another connection took the stream, so the fault is that
         // listener's own.
         if let Some(addr) = failed_on
             && addr != opened.lease.link.target
         {
-            state.avoid(addr);
+            self.state.lock().expect("node state").avoid(addr);
         }
-        opened.lease.publishing = state.listener(opened.lease.link.target).map(Publishing::on);
-        drop(state);
+        self.count_publishes(&mut opened, what);
         Ok(opened)
     }
 
@@ -204,15 +251,15 @@ impl NodeConnections {
         }
     }
 
-    /// A connection to the listener with the fewest publish streams. `None`
-    /// when no listener has a connection with room.
-    async fn place_publish(self: &Arc<Self>) -> Option<StreamLease> {
+    /// A connection to the listener with the fewest publish streams like this
+    /// one. `None` when no listener has a connection with room.
+    async fn place_publish(self: &Arc<Self>, what: Carries) -> Option<StreamLease> {
         let (addr, publishing, mut dialling) = {
             let mut state = self.state.lock().expect("node state");
             state.prune();
-            let index = self.pick_listener(&state)?;
+            let index = self.pick_listener(&state, what)?;
             let addr = state.targets[index].addr;
-            let publishing = Publishing::on(&state.targets[index]);
+            let publishing = Publishing::on(&mut state.targets[index], what);
             if let Some(link) = self.link_with_room(&state, addr) {
                 return Some(StreamLease::publishing(link, publishing));
             }
@@ -222,7 +269,7 @@ impl NodeConnections {
             };
             if state.missed_wait {
                 drop(publishing);
-                return self.place_on_connected(&state);
+                return self.place_on_connected(&mut state, what);
             }
             (addr, publishing, dialling)
         };
@@ -234,12 +281,12 @@ impl NodeConnections {
             return Some(StreamLease::publishing(link, publishing));
         }
         drop(publishing);
-        self.place_on_connected(&state)
+        self.place_on_connected(&mut state, what)
     }
 
-    /// The listener with the fewest publish streams, out of those that have a
-    /// connection with room or could get one.
-    fn pick_listener(&self, state: &State) -> Option<usize> {
+    /// The listener with the fewest publish streams like this one, out of
+    /// those that have a connection with room or could get one.
+    fn pick_listener(&self, state: &State, what: Carries) -> Option<usize> {
         let dialling = state.targets.iter().filter(|l| l.is_dialling());
         let can_dial = state.links.len() + dialling.count() < self.ceiling;
         let count = state.targets.len();
@@ -256,23 +303,24 @@ impl NodeConnections {
                         && state.links_to(listener.addr).next().is_none())
             })
             .min_by_key(|index| {
-                let publishes = state.targets[*index].publishes.load(Ordering::Relaxed);
                 (
-                    publishes,
+                    state.targets[*index].carrying(what),
                     (index + count - self.first_choice % count) % count,
                 )
             })
     }
 
     /// [`NodeConnections::pick_listener`] among the connections already up.
-    fn place_on_connected(&self, state: &State) -> Option<StreamLease> {
-        let (listener, link) = state
+    fn place_on_connected(&self, state: &mut State, what: Carries) -> Option<StreamLease> {
+        let (index, link) = state
             .targets
             .iter()
-            .filter(|listener| !listener.is_avoided())
-            .filter_map(|listener| Some((listener, self.link_with_room(state, listener.addr)?)))
-            .min_by_key(|(listener, _)| listener.publishes.load(Ordering::Relaxed))?;
-        Some(StreamLease::publishing(link, Publishing::on(listener)))
+            .enumerate()
+            .filter(|(_, listener)| !listener.is_avoided())
+            .filter_map(|(index, l)| Some((index, self.link_with_room(state, l.addr)?)))
+            .min_by_key(|(index, _)| state.targets[*index].carrying(what))?;
+        let publishing = Publishing::on(&mut state.targets[index], what);
+        Some(StreamLease::publishing(link, publishing))
     }
 
     fn link_with_room(&self, state: &State, addr: SocketAddr) -> Option<Arc<Link>> {
@@ -322,7 +370,7 @@ impl NodeConnections {
     fn finish_dial(&self, addr: SocketAddr, dialled: Result<QuicConnection>) {
         let mut state = self.state.lock().expect("node state");
         state.prune();
-        if let Some(listener) = state.targets.iter_mut().find(|l| l.addr == addr) {
+        if let Some(listener) = state.listener(addr) {
             listener.dialling = None;
         }
         let first = state.first.as_ref().and_then(|first| first.upgrade());
@@ -362,12 +410,12 @@ impl State {
         })
     }
 
-    fn listener(&self, addr: SocketAddr) -> Option<&Listener> {
-        self.targets.iter().find(|listener| listener.addr == addr)
+    fn listener(&mut self, addr: SocketAddr) -> Option<&mut Listener> {
+        self.targets.iter_mut().find(|l| l.addr == addr)
     }
 
     fn avoid(&mut self, addr: SocketAddr) {
-        if let Some(listener) = self.targets.iter_mut().find(|l| l.addr == addr) {
+        if let Some(listener) = self.listener(addr) {
             listener.avoid_until = Some(Instant::now() + LISTENER_RETRY);
         }
     }

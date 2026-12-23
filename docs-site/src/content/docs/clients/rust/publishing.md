@@ -359,7 +359,10 @@ spreads over the client's connections and the broker's listeners instead of
 riding one. The stream opens on the shard's first publish, which costs one
 extra round trip to authenticate it, and stays open. A client keeps at most
 `publish_shard_streams` of them per broker (4 by default,
-`FELIX_PUB_SHARD_STREAMS`); shards past that share the pool.
+`FELIX_PUB_SHARD_STREAMS`); shards past that share the pool. When the broker
+has several listeners, they take turns over one pooled stream per listener, so
+a wide stream's traffic is spread evenly however many shards it has. With one
+listener they share one pooled stream.
 
 The cap is per broker and first come, first served across every stream the
 client publishes to: the first four shards (tenant, namespace, stream, shard)
@@ -546,9 +549,8 @@ shard, so the producer keeps one sequence per shard: keys on the same shard
 share it, and an unkeyed batch is shard 0's. The producer works out the shard
 itself from the stream's width, asked once of a broker advertising
 `FEATURE_STREAM_SHARDS`, and fails without sending if it cannot learn it.
-Under a `Client` each shard's batches go on that shard's own publish
-stream, as its other publishes do; a plain `Connection`'s producer stays on the
-hashed pool with the rest of that client's publishes.
+Each shard's batches go on the same publish stream as the client's other
+publishes to that shard.
 
 ```rust
 use bytes::Bytes;

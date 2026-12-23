@@ -41,6 +41,21 @@ pub(super) type Sequenced = (Option<bytes::Bytes>, u64);
 /// An acked batch as the broker received it: its routing key and payloads.
 pub(super) type Received = (Option<bytes::Bytes>, Vec<bytes::Bytes>);
 
+/// One acked batch that named its shard, or had a key, as it arrived at one
+/// of several stubs keeping the same log.
+#[derive(Clone, Debug)]
+pub(super) struct Arrival {
+    pub(super) listener: SocketAddr,
+    /// The connection and QUIC stream it came on: one per writer.
+    pub(super) writer: (u64, u64),
+    pub(super) shard: Option<u32>,
+    pub(super) key: Option<bytes::Bytes>,
+    pub(super) payload: bytes::Bytes,
+}
+
+/// What several stubs were sent, in one order.
+pub(super) type Arrivals = Arc<Mutex<Vec<Arrival>>>;
+
 /// The `client_flags` and `client_flags_ext` an `Auth` offered.
 pub(super) type Offered = (Option<u16>, Option<u32>);
 
@@ -314,6 +329,11 @@ impl StubBroker {
         *self.seen.listener_ports.lock().unwrap() = Some(ports);
     }
 
+    /// Note every acked batch in `arrivals` from now on.
+    pub(super) fn log_to(&self, arrivals: &Arrivals) {
+        *self.seen.arrivals.lock().unwrap() = Some((self.addr, Arc::clone(arrivals)));
+    }
+
     /// Close every client connection, as a broker that lost its network
     /// would, while still accepting new ones.
     pub(super) fn drop_connections(&self) {
@@ -378,6 +398,7 @@ struct Seen {
     lost_hellos: Arc<AtomicUsize>,
     /// The ports `AuthOk` names.
     listener_ports: Arc<Mutex<Option<Vec<u16>>>>,
+    arrivals: Arc<Mutex<Option<(SocketAddr, Arrivals)>>>,
 }
 
 impl Default for Seen {
@@ -411,6 +432,7 @@ impl Default for Seen {
             named: Arc::default(),
             lost_hellos: Arc::default(),
             listener_ports: Arc::default(),
+            arrivals: Arc::default(),
         }
     }
 }
@@ -452,6 +474,15 @@ async fn serve_stream(
                 continue;
             }
             seen.publishes.fetch_add(1, Ordering::SeqCst);
+            if let Some((listener, arrivals)) = &*seen.arrivals.lock().unwrap() {
+                arrivals.lock().unwrap().push(Arrival {
+                    listener: *listener,
+                    writer: (connection.info().id.0, u64::from(recv.id())),
+                    shard: batch.batch.shard,
+                    key: batch.batch.key.clone(),
+                    payload: batch.batch.payloads[0].clone(),
+                });
+            }
             seen.blocks
                 .lock()
                 .unwrap()
