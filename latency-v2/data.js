@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797992892445,
+  "lastUpdate": 1797994223518,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -113256,6 +113256,72 @@ window.BENCHMARK_DATA = {
             "range": "532.29",
             "unit": "us",
             "extra": "trials: 5\nmedian: 668.00\nmean: 958.20\nstdev: 532.29\ncv: 55.55%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "70674fe98921257d64014b33849bf706936ccf8c",
+          "message": "broker: one module takes a tenant-key answer (#4069) (#4073)\n\n* broker: a failed write of the tenant key copy drops no version from it (#4067)\n\nOne tenant's answer took the last answer out of the refresher before it\nwrote the copy, and a failed write left it empty. The next whole answer\nthen had nothing to merge with and overwrote the versions only the copy\nheld, so shards wrapped to them could not open after a restart.\n\nSpec-Unaffected: FelixTenantKeyRetire already keeps a version in the copy until the salvage rule drops it\n\n* broker: one module takes a tenant-key answer (#4069)\n\nStartup, the refresh loop and the one-tenant fetch each merged, applied and\nwrote in their own order. Answers now owns the copy, the merge, the retry\nstate and the point where rewraps may go on, and the callers only fetch.\n\nWhat the copy should hold is kept in memory before it is written, so a\nversion whose write failed reaches the copy with the next answer even if\nthat answer no longer lists it (#4067).\n\nSpec-Unaffected: FelixTenantKeyRetire already keeps a version in the copy until the salvage rule drops it\n\n* docs, broker: say how a failed key copy write is made good, and test a retire in an unchanged answer (#4069)\n\nSpec-Unaffected: documentation and tests only",
+          "timestamp": "2026-12-22T18:43:43-08:00",
+          "tree_id": "e5bb666866abfc0120121337f257d1a35b000377",
+          "url": "https://github.com/GetFelix/felix/commit/70674fe98921257d64014b33849bf706936ccf8c"
+        },
+        "date": 1797994207625,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 66,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 66.00\nmean: 66.00\nstdev: 0.71\ncv: 1.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 96,
+            "range": "14.67",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 96.00\nmean: 102.40\nstdev: 14.67\ncv: 14.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 122,
+            "range": "334.32",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 122.00\nmean: 272.00\nstdev: 334.32\ncv: 122.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 82,
+            "range": "1.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 82.00\nmean: 82.20\nstdev: 1.10\ncv: 1.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 207,
+            "range": "14.01",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 207.00\nmean: 203.80\nstdev: 14.01\ncv: 6.87%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 691,
+            "range": "396.06",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 691.00\nmean: 666.40\nstdev: 396.06\ncv: 59.43%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
