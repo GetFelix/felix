@@ -11,10 +11,13 @@ by the question they answer. Every metric named here is one the code emits.
 Felix logs through `tracing`, filtered by the standard `RUST_LOG` variable:
 
 ```bash
-RUST_LOG=info                                  # default
+RUST_LOG=info                                  # everything, with each shard's Raft heartbeats
 RUST_LOG=felix_broker=debug                    # one module, louder
 RUST_LOG=felix_broker=trace,felix_wire=debug   # several modules
 ```
+
+Unset, the filter is `info` for Felix and `warn` for the Raft library, plus
+that library's leader changes.
 
 Log lines are structured key-value events (tenant, stream, subscription id,
 error), so they grep and parse cleanly. There is no JSON output mode today;

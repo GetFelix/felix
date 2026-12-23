@@ -1933,7 +1933,9 @@ than the nearest arbitrary name.
 
 **Type**: String (filter expression)
 
-**Default**: Varies by build
+**Default**: `info,openraft=warn,openraft::engine::handler::server_state_handler=info`.
+Plain `info` also logs every shard's Raft heartbeats, which is hundreds of
+lines a second on a broker with many shards.
 
 **Example**:
 ```bash

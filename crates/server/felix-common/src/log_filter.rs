@@ -4,8 +4,10 @@
 /// per-tick info and heartbeat warnings that would bury real output.
 pub const QUIET_TEST_LOG: &str = "warn,openraft=error";
 
-/// Filter for a running service without `RUST_LOG`.
-pub const DEFAULT_LOG: &str = "info";
+/// Filter for a running service without `RUST_LOG`. openraft logs every
+/// heartbeat of every shard at `info`; only its leader changes are kept.
+pub const DEFAULT_LOG: &str =
+    "info,openraft=warn,openraft::engine::handler::server_state_handler=info";
 
 /// The filter for an unset `RUST_LOG`. Callers pass `cfg!(test)`, which this
 /// crate cannot see for them.
@@ -28,5 +30,24 @@ mod tests {
     fn quiet_only_in_tests() {
         assert_eq!(default_filter(true), QUIET_TEST_LOG);
         assert_eq!(default_filter(false), DEFAULT_LOG);
+    }
+
+    /// A quiet broker with many shards must not fill a disk with heartbeats.
+    #[cfg(feature = "logging")]
+    #[test]
+    fn the_default_keeps_leader_changes_and_drops_heartbeats() {
+        use tracing::Level;
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(DEFAULT_LOG))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!tracing::enabled!(target: "openraft::core::raft_core", Level::INFO));
+            assert!(tracing::enabled!(target: "openraft::core::raft_core", Level::WARN));
+            assert!(tracing::enabled!(
+                target: "openraft::engine::handler::server_state_handler",
+                Level::INFO
+            ));
+            assert!(tracing::enabled!(target: "felix_broker_service", Level::INFO));
+        });
     }
 }
