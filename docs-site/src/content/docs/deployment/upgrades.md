@@ -31,7 +31,9 @@ clients assume support that old brokers do not have.
 An unknown flag bit is *rejected*, not masked off, because a flag selects the
 payload layout and ignoring one means confidently misparsing the body.
 
-**So clients and brokers upgrade independently, in either order.** A new client
+**So within 0.8, clients and brokers upgrade independently, in either order.**
+0.7 and 0.8 do not mix: a 0.8 broker refuses a 0.7 client with `below_baseline`,
+and a 0.8 client refuses a 0.7 broker. Between two 0.8 releases, a new client
 against an old broker loses the features the old broker did not advertise, and
 nothing else.
 

@@ -341,5 +341,9 @@ Groups per broker, Raft against v0.7.3, three brokers, RF 3 (one trial per size)
 | 4,000 | 836 | 63.7% | 609 | 187.3% |
 | 5,000 (idle only) | 982 | 85.6% | not run | not run |
 
+The three brokers shared one c2d-standard-16, and the harness set the control-plane sync interval to
+200 ms, where the default is 2 s. Each sync goes through every shard, so the CPU columns are not
+figures for the default settings (#4065).
+
 Raft's resident memory fits about 98 MB plus 0.18 MB per member over 100 to 5,000. With one
 broker killed under load at 4,000 members the survivors peaked at 993,116 kB (970 MB in the table's units, one trial).

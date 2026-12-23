@@ -359,9 +359,11 @@ ratios. With three brokers at RF 3 each broker holds 1,500 members, about
 per broker on top of what the v0.7 release uses on the same 1,500 shards,
 measured in the same job, 60 s after settling. Idle CPU is the design's
 limit for 2,000 members, under 2% of one core. A small base makes a
-ratio of memory swing. 0.8 is over the CPU limits (12.3% at 1,000 members and
-85.6% at 5,000 on dedicated hosts, against v0.7.3's 45.3% at 1,000). Decided:
-v0.8.0 ships with that as a known limit
+ratio of memory swing. 0.8 is over the CPU limits: 12.3% at 1,000 members and
+85.6% at 5,000 on December 5, against v0.7.3's 45.3% at 1,000. The three
+brokers shared one machine, and the test harness syncs with the control plane
+every 200 ms where the default is 2 s, which costs CPU for every shard. The
+default has not been measured. Decided: v0.8.0 ships with this as a known limit
 ([#4065](https://github.com/GetFelix/felix/issues/4065)).
 
 `gate-groups.yml` measures it: the v0.7 release and the candidate each start

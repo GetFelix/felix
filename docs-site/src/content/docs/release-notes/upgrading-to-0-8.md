@@ -59,11 +59,22 @@ Keep the old data directories if you may want to go back to 0.7.
    felixctl stream create orders --shards 4 --replication 3 --consistency quorum
    ```
 
-6. Publish any records you kept from 0.7.
-7. Remove retired variables from your configuration (see
+6. Upgrade every client to 0.8. A 0.8 broker refuses a 0.7 client with
+   `below_baseline`, and a 0.8 client refuses a 0.7 broker. See
+   [Client connections](#client-connections) if many clients share an address.
+7. Publish any records you kept from 0.7.
+8. Remove retired variables from your configuration (see
    [Retired settings](#retired-settings)). `FELIX_DURABLE_OFFLOAD_DIR` has to
    go before step 4, since a 0.8 broker
    [refuses to start with it set](#felix_durable_offload_dir-is-refused).
+
+On Kubernetes, write a new values file. The 0.8 chart refuses the values of a
+0.7.3 release, so `helm upgrade --reuse-values` fails. The Postgres backend is
+gone, and the control plane now defaults to a Raft group of three, which needs
+a peer token Secret. If you ran 0.7 with the `raft` backend, delete the
+`<release>-felix-controlplane-raft-formed` ConfigMap along with the old
+volumes, or install into a new namespace. See
+[Kubernetes](/deployment/kubernetes/).
 
 To go back, stop everything and start 0.7 on the directories you moved aside.
 Do not start 0.7 on a directory 0.8 wrote.
@@ -158,10 +169,35 @@ directory you moved aside say which offsets each one holds, so keep that
 directory for as long as you keep the copies. If you go back to 0.7 on it, with
 the variable set again, 0.7 carries on from those manifests.
 
-## What stays the same
+## Client connections
 
-Failover never needs the control plane: when a shard's leader dies, its Raft
-group elects a new one among the copies that are left. In-memory streams
-still have one owner that the control plane places, and wait for it as
-before. The client protocol is negotiated as in every release (see
-[Upgrades and compatibility](/deployment/upgrades/#client-protocol-negotiated-so-order-does-not-matter)).
+A 0.7.3 client held one connection to each broker it used. A 0.8 client that
+publishes to many shards or streams opens up to one per listener of the broker
+(`FELIX_QUIC_LISTENERS`), so four on a broker with four listeners. A standalone
+broker has four by default from 8 cores and two from 4. The Helm chart sets one,
+and there nothing changes. A client that only subscribes keeps one connection.
+
+A broker takes 512 connections from one source address
+(`FELIX_MAX_CONNECTIONS_PER_IP`). With four listeners, 128 publishing clients
+behind one NAT gateway use all of them, and the broker refuses the next
+connection. If you have more, raise the limit on the brokers, or set
+`cluster_conn_pool` to `1` in the clients to keep one connection each.
+
+## Publishing right after a stream is created
+
+A client asks the broker how many shards a stream has before it sends keyed
+publishes to it. If the broker does not know the stream yet, the client asks
+again every 200 ms while it publishes. Until it has the answer, the broker does
+not write its keyed publishes to a stream of several shards:
+
+- With an ack, the publish is refused with `stale_width`. `Client` retries it. With
+  a plain `Connection`, publish it again.
+- With `AckMode::None`, the publish is dropped and the client is not told. Use an
+  ack for the first publishes to a new stream if you cannot lose them.
+
+## Failover
+
+Failover never needs the control plane, and there is nothing to turn on: when a
+shard's leader dies, its Raft group elects a new one among the copies that are
+left. In-memory streams still have one owner that the control plane places, and
+wait for it as before.

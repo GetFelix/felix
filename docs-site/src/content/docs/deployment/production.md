@@ -76,6 +76,12 @@ one trial per size, resident memory is about 98 MB plus 0.18 MB per member:
 | 4,000 | 836 MB | 63.7% |
 | 5,000 (idle only) | 982 MB | 85.6% |
 
+The CPU column is not a figure for the default settings. The three brokers
+shared one machine, and the test set `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS` to
+200 where the default is 2,000. Each sync goes through every shard, so a shorter
+interval costs more. Expect idle CPU to grow with the number of members
+([#4065](https://github.com/GetFelix/felix/issues/4065)).
+
 With one broker killed under load at 4,000 members, the survivors peaked at
 970 MB, so size memory for a failure and not for the idle figure.
 

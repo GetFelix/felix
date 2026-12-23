@@ -1052,6 +1052,10 @@ per group member, from 100 to 5,000 members.
 | 4,000 | 836 MB | 63.7% |
 | 5,000 (idle only) | 982 MB | 85.6% |
 
+The brokers shared one machine and synced with the control plane every 200 ms,
+where the default is 2 s, so the CPU column is not a figure for the default
+settings (#4065).
+
 With one broker killed under load at 4,000 members, the survivors peaked at
 970 MB. Not measured yet: per-group memory with traffic, file descriptors,
 disk before data, ack latency with load spread over every group, and leader
