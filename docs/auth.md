@@ -568,7 +568,11 @@ the change reached, or with `"principal_id": "*"` for the whole tenant.
 
 Brokers poll `GET /v1/principal-revocations/changes?since=<n>` on the catalog
 sync interval (`FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`), with the same
-`node.view:cluster:*` credential. The feed holds each principal once, at its
+`node.view:cluster:*` credential. A service that acts for one tenant's principals reads
+the same feed for that tenant alone with `rbac.view` on it, at
+`GET /v1/tenants/{tenant_id}/principal-revocations/changes?since=<n>`: only
+the tenant's rows come back, while `since` and `next_seq` stay positions in
+the whole feed, so a page can be empty while `next_seq` moves on. The feed holds each principal once, at its
 latest revocation, so `since=0` is the whole set. When a broker learns of one:
 
 - An `Auth` with a revoked token is refused with the `revoked` error code.

@@ -226,6 +226,64 @@ async fn revoking_a_principal_ends_its_refresh_tokens() {
 }
 
 #[tokio::test]
+async fn a_tenant_reads_its_own_revocations_with_rbac_view() {
+    let (app, store, keys) = setup().await;
+    store
+        .revoke_principals("t1", vec!["p:bob".into()], 100)
+        .await
+        .unwrap();
+    store
+        .revoke_principals("t2", vec!["p:dave".into()], 100)
+        .await
+        .unwrap();
+    let feed = |path: &str, token: &str| {
+        let request = get(path, token);
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap() }
+    };
+
+    let viewer = token(&keys, vec!["rbac.view:tenant:t1"]);
+    let response = feed(
+        "/v1/tenants/t1/principal-revocations/changes?since=0",
+        &viewer,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page: serde_json::Value = read_json(response).await;
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{page}");
+    assert_eq!(items[0]["tenant_id"], "t1");
+    assert_eq!(items[0]["principal_id"], "p:bob");
+    // The position is the whole feed's, past t2's row too, so nothing is
+    // read twice and nothing is missed.
+    let next = page["next_seq"].as_u64().unwrap();
+    assert!(next > items[0]["seq"].as_u64().unwrap(), "{page}");
+    let response = feed(
+        &format!("/v1/tenants/t1/principal-revocations/changes?since={next}"),
+        &viewer,
+    )
+    .await;
+    let page: serde_json::Value = read_json(response).await;
+    assert!(page["items"].as_array().unwrap().is_empty(), "{page}");
+
+    // Another tenant's rows are refused to a token of this one, and a tenant
+    // permission without rbac.view reads nothing.
+    let response = feed(
+        "/v1/tenants/t2/principal-revocations/changes?since=0",
+        &viewer,
+    )
+    .await;
+    assert!(response.status().is_client_error(), "{}", response.status());
+    let manager = token(&keys, vec!["rbac.assignment.manage:tenant:t1"]);
+    let response = feed(
+        "/v1/tenants/t1/principal-revocations/changes?since=0",
+        &manager,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn removing_a_rule_revokes_everyone_it_reached() {
     let (app, store, keys) = setup().await;
     let policy = reader_policy("stream:t1/payments/*");

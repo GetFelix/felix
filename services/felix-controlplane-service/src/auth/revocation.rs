@@ -9,15 +9,15 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::api::AppState;
 use crate::api::error::{ApiError, api_internal};
-use crate::auth::bearer::require_cluster_action;
-use crate::auth::rbac::authorize::ACTION_NODE_VIEW;
+use crate::auth::bearer::{Refusal, refused, require_cluster_action, tenant_permissions};
+use crate::auth::rbac::authorize::{ACTION_NODE_VIEW, ACTION_RBAC_VIEW};
 use crate::auth::rbac::policy_store::GroupingRule;
 use crate::store::StoreResult;
 
@@ -168,6 +168,55 @@ pub async fn principal_revocation_changes(
         .map_err(|err| api_internal("failed to load revocations", &err))?;
     Ok(Json(PrincipalRevocationChangesResponse {
         items: changes.items,
+        next_seq: changes.next_seq,
+    }))
+}
+
+/// One tenant's principal revocations since a position, for a service that
+/// acts for the tenant's principals and must stop when one loses rights,
+/// such as felixd's admission. The same feed as
+/// [`principal_revocation_changes`], with only the tenant's rows, read with
+/// `rbac.view` on the tenant instead of a cluster credential. `since` and
+/// `next_seq` are positions in the whole feed, so a page can be empty while
+/// `next_seq` moves on; a reader is caught up once `next_seq` stops moving.
+#[utoipa::path(
+    get,
+    path = "/v1/tenants/{tenant_id}/principal-revocations/changes",
+    tag = "auth",
+    params(
+        ("tenant_id" = String, Path, description = "Tenant id"),
+        ("since" = Option<u64>, Query, description = "Last next_seq seen; 0 for all")
+    ),
+    responses(
+        (status = 200, body = PrincipalRevocationChangesResponse),
+        (status = 401, description = "Missing or invalid bearer token", body = crate::api::types::ErrorResponse),
+        (status = 403, description = "Missing rbac.view on the tenant", body = crate::api::types::ErrorResponse)
+    )
+)]
+pub async fn tenant_principal_revocation_changes(
+    Path(tenant_id): Path<String>,
+    Query(query): Query<ChangesQuery>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<PrincipalRevocationChangesResponse>, ApiError> {
+    let permissions = tenant_permissions(&state, &tenant_id, &headers).await?;
+    if !permissions
+        .iter()
+        .any(|permission| permission.action == ACTION_RBAC_VIEW)
+    {
+        return Err(refused(Refusal::Forbidden, "missing required permission"));
+    }
+    let changes = state
+        .store
+        .principal_revocations(query.since)
+        .await
+        .map_err(|err| api_internal("failed to load revocations", &err))?;
+    Ok(Json(PrincipalRevocationChangesResponse {
+        items: changes
+            .items
+            .into_iter()
+            .filter(|row| row.tenant_id == tenant_id)
+            .collect(),
         next_seq: changes.next_seq,
     }))
 }
