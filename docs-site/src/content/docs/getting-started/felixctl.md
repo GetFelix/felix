@@ -39,7 +39,7 @@ brew uninstall felixctl     # and `brew untap getfelix/tap` to drop the tap
 From crates.io, which puts `felixctl` in `~/.cargo/bin`:
 
 ```bash
-cargo install felixctl --version 0.7.3
+cargo install felixctl --version 0.8.0
 ```
 
 A preview has to be named with `--version`, because cargo skips pre-releases
@@ -53,7 +53,7 @@ archive is `felixctl-<tag>-<target>.tar.gz` (`.zip` on Windows) with a
 pages in `man/`:
 
 ```bash
-tag=v0.7.3 target=aarch64-apple-darwin
+tag=v0.8.0 target=aarch64-apple-darwin
 base=https://github.com/GetFelix/felix/releases/download/$tag
 curl -fsSLO "$base/felixctl-$tag-$target.tar.gz"
 curl -fsSLO "$base/felixctl-$tag-$target.tar.gz.sha256"

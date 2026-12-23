@@ -814,7 +814,8 @@ for exactly what it checks.
    `felixctl tenant create` has none, so no token for it can be had.
 8. With a `felix-controlplane` token exchanged for each tenant, create its
    namespaces, streams and caches.
-9. Turn bootstrap mode off, and issue new client tokens.
+9. Turn bootstrap mode off, upgrade every client to 0.8 and issue new client
+   tokens.
 
 [Upgrading to 0.8](/release-notes/upgrading-to-0-8/) has the same steps with
 commands.

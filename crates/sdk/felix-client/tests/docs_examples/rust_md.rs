@@ -13,7 +13,7 @@ mod prelude {
     pub(crate) use std::time::Duration;
 }
 
-/// rust.md line 43: "Basic Publish/Subscribe", block 1.
+/// rust.md line 44: "Basic Publish/Subscribe", block 1.
 mod basic_publish_subscribe_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use std::net::SocketAddr;
@@ -50,7 +50,7 @@ mod basic_publish_subscribe_1 {
     }
 }
 
-/// rust.md line 84: "Basic Cache Operations", block 1.
+/// rust.md line 85: "Basic Cache Operations", block 1.
 mod basic_cache_operations_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -72,7 +72,7 @@ mod basic_cache_operations_1 {
     }
 }
 
-/// rust.md line 199: "Getting and refreshing a token", block 1.
+/// rust.md line 200: "Getting and refreshing a token", block 1.
 mod getting_and_refreshing_a_token_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use std::future::Future;
@@ -168,7 +168,7 @@ mod getting_and_refreshing_a_token_1 {
     }
 }
 
-/// rust.md line 307: "ClientConfig", block 1.
+/// rust.md line 308: "ClientConfig", block 1.
 mod clientconfig_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -210,7 +210,7 @@ mod clientconfig_1 {
     }
 }
 
-/// rust.md line 347: "Acting for many users", block 1.
+/// rust.md line 348: "Acting for many users", block 1.
 mod acting_for_many_users_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -238,7 +238,7 @@ mod acting_for_many_users_1 {
     }
 }
 
-/// rust.md line 412: "TLS and ALPN", block 1.
+/// rust.md line 413: "TLS and ALPN", block 1.
 mod tls_and_alpn_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -252,7 +252,7 @@ mod tls_and_alpn_1 {
     }
 }
 
-/// rust.md line 426: "TLS and ALPN", block 2.
+/// rust.md line 427: "TLS and ALPN", block 2.
 mod tls_and_alpn_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -269,7 +269,7 @@ mod tls_and_alpn_2 {
     }
 }
 
-/// rust.md line 445: "Configuration Tuning", block 1.
+/// rust.md line 446: "Configuration Tuning", block 1.
 mod configuration_tuning_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -287,7 +287,7 @@ mod configuration_tuning_1 {
     }
 }
 
-/// rust.md line 458: "Configuration Tuning", block 2.
+/// rust.md line 459: "Configuration Tuning", block 2.
 mod configuration_tuning_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;

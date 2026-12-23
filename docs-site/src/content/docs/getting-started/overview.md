@@ -101,7 +101,7 @@ flowchart TB
   subscriber registry, fanout, cache index, consumer groups.
 - **`felix-storage`** writes the durable log to disk as append-only segments.
   See [Durable Storage](/architecture/durable-storage/).
-- **`felix-replication`** replicates each shard's log. On `main` a durable
+- **`felix-replication`** replicates each shard's log. A durable
   shard is one Raft group, whose commit is the majority a `Quorum` write
   waits for.
 - **`felix-client`** is the Rust SDK: publisher, subscription, and cache APIs
