@@ -2060,6 +2060,12 @@ pub(crate) fn engine(shards: &Arc<RaftShards>) -> crate::shards::routing::Stream
     engine
 }
 
+/// Close `shard`'s group and leave its stream open: where a shard's close
+/// stands before it gets to the stream.
+pub(crate) async fn close_group(shards: &RaftShards, shard: &ShardKey) {
+    shards.runtime.close(shard).await;
+}
+
 /// Write `payload` to `shard`'s group as `producer_id`'s one-record batch
 /// `sequence`, with no check against the log. Returns its offset.
 pub(crate) async fn write_batch(
