@@ -105,6 +105,32 @@ impl ShardAssignment {
         Ok(true)
     }
 
+    /// Write the target a re-formed epoch starts with, from the copy ids
+    /// the placed brokers hold now, and list it as the epoch's first.
+    /// Returns whether the target changed.
+    ///
+    /// The target stored until now was the old group's. While that group
+    /// stood formed, a copy id its reported voters did not keep half of was
+    /// recorded and held out of the target (#2905), and a copy keeps its id
+    /// across the epoch's start, so no later report would settle it.
+    ///
+    /// Left as it is unless it would name a copy of `seed`, the copies that
+    /// hold the base: a target of blank copies only could form a group
+    /// without the base.
+    pub(crate) fn settle_epoch_target(
+        &mut self,
+        seed: &BTreeMap<String, u64>,
+    ) -> Result<bool, RaftTargetError> {
+        let names_seed = seed
+            .iter()
+            .any(|(node, copy)| self.raft.copy_ids.get(node) == Some(copy));
+        if !names_seed || !self.settle_raft_target(true)? {
+            return Ok(false);
+        }
+        self.order_raft_target(true);
+        Ok(true)
+    }
+
     /// Keep `existing`'s copy ids and target when this write names the same
     /// brokers, so a leader move leaves a membership change in flight and its
     /// version alone. A different set drops both: the target named the old

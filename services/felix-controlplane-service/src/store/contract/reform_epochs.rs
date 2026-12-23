@@ -16,6 +16,7 @@ pub(crate) async fn run_reform_epoch_contract(store: Arc<MetadataStore>) {
     let store: &MetadataStore = store.as_ref();
     on_streams_of_its_own(store, async {
         a_reform_starts_the_next_epoch_once(store).await;
+        a_reform_names_the_copies_its_brokers_hold_now(store).await;
         a_group_of_one_starts_its_next_epoch_alone_once(store).await;
     })
     .await;
@@ -120,6 +121,88 @@ async fn a_reform_starts_the_next_epoch_once(store: &MetadataStore) {
         "{refused:?}"
     );
     assert_eq!(read(store, &shard.key).await, held);
+}
+
+/// A formed group on {broker-x, broker-y} whose brokers both reopened under
+/// new copy ids before any re-form, as a restore from a backup point leaves
+/// them: broker-y's id (52) was taken into the target, and broker-x's (51)
+/// is recorded but held out of it, since the group's reported voters keep
+/// neither copy (#2905). Returns the shard and the plan that re-forms it
+/// from broker-x's copy.
+pub(crate) async fn reopened_under_new_copy_ids(
+    store: &MetadataStore,
+) -> (ShardAssignment, ReformEpochStart) {
+    let shard = held_set(store).await;
+    store.delete_node("broker-z").await.expect("deregister");
+    let at = Some(shard.incarnation);
+    let mut formed = super::raft_floors::entry(&shard, 1, 1);
+    formed.voters = shard.raft.target().map(|target| target.members.clone());
+    store
+        .record_raft_floors("broker-x", vec![formed])
+        .await
+        .expect("floors");
+    for (node, id) in [("broker-y", 52), ("broker-x", 51)] {
+        assert!(
+            try_native_report(store, &shard, node, id, at)
+                .await
+                .expect("recorded")
+        );
+    }
+    let held = read(store, &shard.key).await;
+    assert_eq!(
+        held.raft.target().map(|target| &target.members),
+        Some(&[("broker-x".to_string(), 41), ("broker-y".to_string(), 52)].into()),
+        "the second new id is held out of the formed group's target"
+    );
+    let mut plan = start(&held, 0, 10);
+    plan.voters = [("broker-x".to_string(), 51)].into();
+    plan.planned_floor = Some(1);
+    (held, plan)
+}
+
+/// The brokers keep those copy ids across the re-form, so nothing reports
+/// one again. The epoch's start writes the target from them, at the next
+/// counter and first on the epoch's list, or the new leader would be told
+/// the old group's target and send to copies that no longer exist (#4113).
+async fn a_reform_names_the_copies_its_brokers_hold_now(store: &MetadataStore) {
+    let (held, plan) = reopened_under_new_copy_ids(store).await;
+    let counter = held.raft.target().expect("target").counter;
+
+    let written = store
+        .start_reformed_epoch(&held.key, plan.clone())
+        .await
+        .expect("epoch 1");
+    let target = written.raft.target().cloned().expect("target");
+    assert_eq!(
+        (target.counter, &target.members),
+        (
+            counter + 1,
+            &[("broker-x".to_string(), 51), ("broker-y".to_string(), 52)].into()
+        )
+    );
+    assert_eq!(
+        written.ordered_voter_sets(),
+        Some(vec![target.members.clone().into_iter().collect()]),
+        "listed before any leader of the epoch reads it"
+    );
+    assert_eq!(read(store, &held.key).await, written);
+
+    // A retried apply and a late report of a held id change nothing.
+    assert!(store.start_reformed_epoch(&held.key, plan).await.is_err());
+    let process = store.get_node("broker-x").await.expect("node").status;
+    let again = store
+        .record_raft_copy_id(
+            &held.key,
+            "broker-x",
+            process.registered_at_millis,
+            process.incarnation,
+            51,
+            Some(held.incarnation),
+            Some(1),
+        )
+        .await;
+    assert_eq!(again.ok(), Some(false));
+    assert_eq!(read(store, &held.key).await, written);
 }
 
 /// An active shard of a replication factor 1 stream that started on Raft,
