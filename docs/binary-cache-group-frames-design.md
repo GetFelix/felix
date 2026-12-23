@@ -10,8 +10,8 @@ gives those requests a binary layout.
 
 The issue asks for binary frames behind a negotiated bit, and a small number (a
 handle) that stands for a cache or group once the client has opened it. This
-page specifies the binary frames with names in every request. It recommends
-leaving handles for [later](#handles-later), which is [to decide](#to-decide).
+first version ships without handles: every binary request carries its names, and
+[handles come later](#handles-later) if a measurement supports them.
 
 ## In short
 
@@ -22,7 +22,8 @@ leaving handles for [later](#handles-later), which is [to decide](#to-decide).
   the identity of the group or cache it expects. A broker that serves another
   one does nothing and says so. A client that cannot send the identity does not
   send the request.
-- Frames between brokers do not change.
+- Frames between brokers do not change. 0.9 refuses a peer that does not check
+  incarnations, so a cluster on a 0.8 preview upgrades to 0.8.0 first.
 - Rare group administration, opening a watch and every other request stay JSON.
 - The Rust client has to keep its group streams open for the group half to pay.
   Today each group request opens and authenticates a stream of its own.
@@ -511,8 +512,26 @@ frames do not change.
 The check behind a forward depends on the owner making it. An owner that skips
 it reports success, so the sender has to know beforehand. 0.8.0 brokers say they
 check with a capability bit
-(`internal/capabilities.rs:117` `RAFT_FORWARD_INCARNATION`), which nothing requires yet and no 0.8 preview has.
-Whether 0.9 requires it is [to decide](#to-decide).
+(`internal/capabilities.rs:117` `RAFT_FORWARD_INCARNATION`), which no 0.8
+preview has.
+
+0.9 adds that bit to `PeerCapabilities::BASELINE`, and so refuses a peer that
+does not check. A 0.9 broker then never forwards to an owner that would ignore
+the expected identity, and needs no fallback. 0.9 and 0.8.0 brokers can be
+upgraded in any order. This depends on 0.8.0 being released with the check.
+
+The cost is that the whole peer connection is refused, Raft included, not just
+forwards (`pool/connection.rs:276` `BASELINE`). A cluster on a 0.8 preview has to
+upgrade to 0.8.0 before 0.9. The upgrade notes and the refusal's message, which
+today says "upgrade it to 0.8", have to name 0.8.0.
+
+Checking per request instead, by leaving the identity out of reads and refusing
+a write that expects one for an owner without the bit, would let previews roll
+straight to 0.9. It is rejected because it is a second path to build and test.
+
+In-memory caches do not depend on this. A broker refuses a forwarded cache
+operation when it has no Raft member for the shard, which is always so for a
+cache in memory (`forward/owner.rs:584` `runs_raft`).
 
 ## The client
 
@@ -689,7 +708,7 @@ until slice 5, so nothing before that changes a client frame.
    accepted extension bits, vectors, the fuzz target, and the layout in
    `docs/protocol.md` marked as not yet served.
 3. Caches and counters on the broker. The identity in answers, the check on
-   local writes (replicated and in memory) and forwarded replicated writes, and, if decided, the capability in the
+   local writes (replicated and in memory) and forwarded replicated writes, and the capability in the
    0.9 baseline. Tests: delete and re-create, then a versioned put, on each of
    those paths, and a holder that has seen the re-creation before the owner.
 4. Group operations on the broker. The identity bytes, the token check under the
@@ -707,6 +726,12 @@ Slices 1 and 2 are independent. 3 needs 2; 4 needs 3; 5 needs 4; 6 needs 5; 7
 needs 1 and 6.
 
 ## Handles, later
+
+The issue asks for handles. The first version ships without them, because most
+of the saving is the binary layout: a 100-byte put is 294 bytes in JSON, 169 with
+names and 149 with a handle. The cost is that each request stays 20 to 32 bytes
+larger than it could be, and adding handles later means a second extension bit
+and a second request layout to maintain.
 
 A handle would replace the names in a request with a `u16`. It saves 20 bytes on
 a cache request and 32 on a group request with the names above, more with longer
@@ -728,34 +753,6 @@ Handles are worth designing only if a measurement shows both:
 - A prototype gets it back. Against the names form on the same build, small
   cache operations or settles gain more than that spread in throughput, p99
   latency or CPU per operation, with names of a length applications use.
-
-## To decide
-
-**Ship without handles?** Recommendation: yes. Most of the saving is the binary
-layout: a 100-byte put is 294 bytes in JSON, 169 with names and 149 with a
-handle. The cost: the issue asks for handles, each request stays 20 to 32 bytes
-larger than it could be, and adding handles later means a second bit and a
-second request layout to maintain.
-
-**Should 0.9 refuse a peer that does not check incarnations?** Recommendation:
-yes, if 0.8.0 is released with the check, by adding
-`RAFT_FORWARD_INCARNATION` to `PeerCapabilities::BASELINE`. A 0.9 broker then
-never forwards to an owner that would ignore the expected identity, and needs no
-fallback. 0.9 and 0.8.0 brokers can be upgraded in any order.
-
-The cost: a broker refuses the whole peer connection to one without the bit,
-Raft included, not just forwards (`pool/connection.rs:276` `BASELINE`). A
-cluster on a 0.8 preview has to upgrade to 0.8.0 before 0.9. The upgrade notes
-and the refusal's message, which today says "upgrade it to 0.8", have to name
-0.8.0.
-
-The other way is to check per request: for an owner without the bit, leave the
-identity out of reads and refuse a write that expects one. Previews could then
-roll straight to 0.9, at the price of a second path to build and test.
-
-In-memory caches do not depend on this. A broker refuses a forwarded cache
-operation when it has no Raft member for the shard, which is always so for a
-cache in memory (`forward/owner.rs:584` `runs_raft`).
 
 ## What stays open
 
