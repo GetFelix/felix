@@ -23,11 +23,13 @@ use felix_wire::internal::{AckMode, ForwardProducer, ShardRef};
 use tempfile::TempDir;
 
 use super::*;
+use incarnation::Owner;
 
 mod client_certs;
 mod incarnation;
 mod memory_group;
 mod mqtt_no_copy;
+mod served_limit;
 
 const TENANT: &str = "t1";
 const NAMESPACE: &str = "ns";
@@ -325,46 +327,55 @@ fn unauthorized_publish(answer: InternalMessage) -> String {
 /// written -- and nothing lands in the log.
 #[tokio::test]
 async fn a_forward_without_a_credential_is_refused_and_writes_nothing() {
-    let (broker, _dir) = broker_with(ConsistencyLevel::Leader).await;
-    let handler = handler(Arc::clone(&broker), Duration::from_secs(1));
+    let owner = Owner::new(Credentials::new().auth).await;
 
-    let detail = unauthorized_publish(handler.apply(forwarded_with(String::new())).await);
+    let detail = unauthorized_publish(owner.handler.apply(forwarded_with(String::new())).await);
     assert!(detail.contains("no credential"), "{detail}");
 
-    let tail = broker
-        .cursor_tail(TENANT, NAMESPACE, STREAM, 0)
-        .await
-        .expect("tail");
-    assert_eq!(tail.next_seq(), 0, "a refused forward reached the log");
+    assert_eq!(
+        owner.stored().await,
+        [""; 0],
+        "a refused forward reached the log"
+    );
+    owner.stop().await;
 }
 
 /// A forward that carries record headers is stored with them, so the owner's
-/// log holds what the client sent through the ingress broker.
+/// log holds what the client sent through the ingress broker. The same for a
+/// batch that names its producer, which is proposed another way.
 #[tokio::test]
 async fn a_forward_with_headers_is_stored_with_them() {
-    let (broker, _dir) = broker_with(ConsistencyLevel::Leader).await;
-    broker.record_headers_when(|| true);
-    let handler = handler(Arc::clone(&broker), Duration::from_secs(1));
-    let blocks = vec![Some(Bytes::from_static(b"trace")), None];
-    let mut publish = forwarded();
-    publish.payloads = vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")];
-    publish.headers = Some(blocks.clone());
+    let owner = Owner::new(Credentials::new().auth).await;
+    let mut plain = forwarded();
+    plain.payloads = vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")];
+    plain.headers = Some(vec![Some(Bytes::from_static(b"trace")), None]);
 
-    let answer = handler.apply(publish).await;
-    assert!(
-        matches!(answer, InternalMessage::ForwardPublishOk(_)),
-        "{answer:?}"
-    );
+    for publish in [plain, sequenced(b"c")] {
+        let answer = owner.handler.apply(over_the_wire(publish)).await;
+        assert!(
+            matches!(answer, InternalMessage::ForwardPublishOk(_)),
+            "{answer:?}"
+        );
+    }
 
-    let log = broker
-        .shard_log(felix_broker::LogKind::Stream, TENANT, NAMESPACE, STREAM, 0)
+    let stored = owner
+        .broker
+        .read_durable(TENANT, NAMESPACE, STREAM, 0, 0, 1 << 20)
         .await
-        .expect("log");
-    let stored = log.read_replicated_from(0, 1 << 20).await.expect("read");
+        .expect("read");
+    let stored: Vec<_> = stored
+        .iter()
+        .map(|record| (record.payload.as_ref(), record.headers.as_deref()))
+        .collect();
     assert_eq!(
-        felix_broker::replication::headers_to_wire(&stored),
-        Some(blocks)
+        stored,
+        [
+            (&b"a"[..], Some(&Bytes::from_static(b"trace"))),
+            (b"b", None),
+            (b"c", Some(&Bytes::from_static(b"block"))),
+        ]
     );
+    owner.stop().await;
 }
 
 /// A forward that names its producer and sequence.
@@ -502,37 +513,37 @@ async fn a_sequence_reused_for_another_batch_is_refused() {
 }
 
 /// An owner that does not accept headers refuses a forward that has them, and
-/// writes nothing, rather than store the records without.
+/// writes nothing, rather than store the records without. Nor does one that
+/// takes them while its Raft members may not.
 #[tokio::test]
 async fn a_forward_with_headers_is_refused_while_the_owner_does_not_accept_them() {
-    let (broker, _dir) = broker_with(ConsistencyLevel::Leader).await;
-    let handler = handler(Arc::clone(&broker), Duration::from_secs(1));
-    let mut publish = forwarded();
-    publish.headers = Some(vec![Some(Bytes::from_static(b"trace"))]);
+    for (broker, raft) in [(false, true), (true, false)] {
+        let gates = incarnation::Headers { broker, raft };
+        let owner = Owner::with_headers(Credentials::new().auth, gates).await;
+        let mut publish = forwarded();
+        publish.headers = Some(vec![Some(Bytes::from_static(b"trace"))]);
 
-    let answer = handler.apply(publish).await;
-    assert!(
-        matches!(&answer, InternalMessage::ForwardPublishError(err) if err.code == ErrorCode::UnsupportedKind),
-        "{answer:?}"
-    );
-    let tail = broker
-        .cursor_tail(TENANT, NAMESPACE, STREAM, 0)
-        .await
-        .expect("tail");
-    assert_eq!(tail.next_seq(), 0, "a refused forward reached the log");
+        let answer = owner.handler.apply(publish).await;
+        assert!(
+            matches!(&answer, InternalMessage::ForwardPublishError(err) if err.code == ErrorCode::UnsupportedKind),
+            "{answer:?}"
+        );
+        assert_eq!(
+            owner.stored().await,
+            [""; 0],
+            "a refused forward reached the log"
+        );
+        owner.stop().await;
+    }
 }
 
 /// A credential that can only subscribe is exactly what the ingress broker
 /// would have refused -- the case a compromised forwarder skips.
 #[tokio::test]
 async fn a_forward_whose_credential_cannot_publish_is_refused() {
-    let (broker, _dir) = broker_with(ConsistencyLevel::Leader).await;
     let credentials = Credentials::new();
-    let handler = handler_with(
-        broker,
-        Duration::from_secs(1),
-        Arc::clone(&credentials.auth),
-    );
+    let owner = Owner::new(Arc::clone(&credentials.auth)).await;
+    let handler = &owner.handler;
 
     let subscriber = credentials.token(&[&format!(
         "stream.subscribe:stream:{TENANT}/{NAMESPACE}/{STREAM}"
@@ -549,28 +560,21 @@ async fn a_forward_whose_credential_cannot_publish_is_refused() {
     let forged = "eyJhbGciOiJFZERTQSJ9.eyJ0aWQiOiJ0MSJ9.bm9wZQ".to_string();
     let detail = unauthorized_publish(handler.apply(forwarded_with(forged)).await);
     assert!(detail.contains("refused"), "{detail}");
+    assert_eq!(
+        owner.stored().await,
+        [""; 0],
+        "a refused forward reached the log"
+    );
+    owner.stop().await;
 }
 
 /// A cache write needs `cache.write`; a read-only credential is refused for
 /// it and accepted for a `Get`.
 #[tokio::test]
 async fn a_forwarded_cache_op_is_checked_against_its_own_action() {
-    let (broker, _dir) = broker_with(ConsistencyLevel::Leader).await;
-    broker
-        .register_cache(
-            TENANT,
-            NAMESPACE,
-            CACHE,
-            felix_broker::CacheMetadata::default(),
-        )
-        .await
-        .expect("cache");
     let credentials = Credentials::new();
-    let handler = handler_with(
-        broker,
-        Duration::from_secs(1),
-        Arc::clone(&credentials.auth),
-    );
+    let owner = Owner::new(Arc::clone(&credentials.auth)).await;
+    let handler = &owner.handler;
     let reader = credentials.token(&[&format!("cache.read:cache:{TENANT}/{NAMESPACE}/{CACHE}")]);
 
     match handler
@@ -596,6 +600,7 @@ async fn a_forwarded_cache_op_is_checked_against_its_own_action() {
         InternalMessage::ForwardCacheError(err) => assert_eq!(err.code, ErrorCode::Unauthorized),
         other => panic!("a cache op with no credential was served: {other:?}"),
     }
+    owner.stop().await;
 }
 
 /// **The owner re-checks a forwarded cache op with its key.** A key grant
@@ -603,22 +608,9 @@ async fn a_forwarded_cache_op_is_checked_against_its_own_action() {
 /// whole-cache grant still covers them all.
 #[tokio::test]
 async fn a_forwarded_cache_op_is_checked_against_its_key() {
-    let (broker, _dir) = broker_with(ConsistencyLevel::Leader).await;
-    broker
-        .register_cache(
-            TENANT,
-            NAMESPACE,
-            CACHE,
-            felix_broker::CacheMetadata::default(),
-        )
-        .await
-        .expect("cache");
     let credentials = Credentials::new();
-    let handler = handler_with(
-        broker,
-        Duration::from_secs(1),
-        Arc::clone(&credentials.auth),
-    );
+    let owner = Owner::new(Arc::clone(&credentials.auth)).await;
+    let handler = &owner.handler;
     let token = |object: &str| {
         credentials.token(&[
             &format!("cache.read:{object}"),
@@ -654,22 +646,13 @@ async fn a_forwarded_cache_op_is_checked_against_its_key() {
             assert_eq!(refused, !allowed, "{object} {op:?}: {answer:?}");
         }
     }
+    owner.stop().await;
 }
 
 /// The owner of a lease cache key mints for a forwarded claim from the
 /// credential it verified itself, and refuses before writing when it may not.
 #[tokio::test]
 async fn a_forwarded_lease_claim_is_minted_by_the_owner() {
-    let (broker, _dir) = broker_with(ConsistencyLevel::Leader).await;
-    broker
-        .register_cache(
-            TENANT,
-            NAMESPACE,
-            CACHE,
-            felix_broker::CacheMetadata::default(),
-        )
-        .await
-        .expect("cache");
     let credentials = Credentials::new();
     let lease = crate::serving::lease::LeaseTokens::from_keys(
         &base64::engine::general_purpose::STANDARD.encode([3u8; 32]),
@@ -681,7 +664,8 @@ async fn a_forwarded_lease_claim_is_minted_by_the_owner() {
             .clone()
             .with_lease_tokens(Some(Arc::new(lease))),
     );
-    let handler = handler_with(broker, Duration::from_secs(1), auth);
+    let owner = Owner::new(auth).await;
+    let handler = &owner.handler;
     let write = format!("cache.write:cache:{TENANT}/{NAMESPACE}/{CACHE}");
     let template = format!("stream.publish:stream:{TENANT}/{NAMESPACE}/wl.{{{CACHE}}}.out");
     let claim = |credential: String, condition| ForwardCacheOp {
@@ -718,6 +702,7 @@ async fn a_forwarded_lease_claim_is_minted_by_the_owner() {
     };
     assert!(!lost.outcome.applied);
     assert_eq!(lost.lease, ForwardLease::NotMinted);
+    owner.stop().await;
 }
 
 /// A forwarded cache op the owner's store refused is answered as an error,
