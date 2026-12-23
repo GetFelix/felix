@@ -455,7 +455,11 @@ pub(crate) fn resolve_declared_shard(
         ));
     };
     let (shards, routing) = (placement.shards, placement.routing);
-    if (shards, routing) != (declared.shards, declared.routing) {
+    // Every mapping puts every key of a one-shard stream on shard 0, so there
+    // the width alone decides. A client that has not learned the stream's
+    // mapping declares one shard by modulo.
+    let one_shard = shards == 1 && declared.shards == 1;
+    if !one_shard && (shards, routing) != (declared.shards, declared.routing) {
         count_publish("stale_width");
         return Err(ClientError::new(
             felix_wire::ErrorCode::StaleWidth,

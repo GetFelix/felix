@@ -273,8 +273,10 @@ spec:
               value: {{ $cp.shutdown.predrainMs | quote }}
             - name: FELIX_SHUTDOWN_DRAIN_TIMEOUT_MS
               value: {{ $cp.shutdown.drainTimeoutMs | quote }}
+            {{- with $cp.logLevel }}
             - name: RUST_LOG
-              value: {{ $cp.logLevel | quote }}
+              value: {{ . | quote }}
+            {{- end }}
             {{- with $cp.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

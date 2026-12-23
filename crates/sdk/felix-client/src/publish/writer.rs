@@ -554,7 +554,10 @@ pub(crate) async fn run_publisher_writer(
     .await
 }
 
+/// Fail everything queued. The queue is closed first, so the client sees that
+/// this writer is gone and opens another for the next publish.
 pub(crate) async fn drain_publish_queue(rx: &mut mpsc::Receiver<PublishRequest>, message: &str) {
+    rx.close();
     while let Some(request) = rx.recv().await {
         match request {
             PublishRequest::BinaryBytes { response, .. } | PublishRequest::Finish { response } => {

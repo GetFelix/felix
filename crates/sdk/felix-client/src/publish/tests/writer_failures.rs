@@ -434,8 +434,12 @@ async fn a_publish_written_then_dropped_reports_a_lost_ack() -> Result<()> {
     .context("send request")?;
     let err = answer.await.unwrap_err();
     assert!(err.is::<crate::AckLost>(), "{err:#}");
-    drop(tx);
-    let _ = writer_task.await;
+    // The writer goes away while the client still holds its queue, which is
+    // how the client knows to open another.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), writer_task)
+        .await
+        .context("the writer kept serving a broken stream")?;
+    assert!(tx.is_closed());
     server_task.await??;
     Ok(())
 }

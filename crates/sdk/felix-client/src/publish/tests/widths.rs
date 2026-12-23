@@ -10,7 +10,7 @@ use super::fake_worker;
 use crate::publish::routing::Selected;
 use crate::publish::writer::PublishWorker;
 use crate::publish::{
-    LearnWidth, OpenWorker, PublishSharding, Publisher, PublisherInner, StreamWidths,
+    LearnWidth, OpenWorker, PoolLanes, PublishSharding, Publisher, PublisherInner, StreamWidths,
 };
 
 const SHARDS: u32 = 4;
@@ -50,7 +50,7 @@ fn fixture_checking(every: Option<std::time::Duration>) -> Fixture {
             })
         })
     };
-    let open: OpenWorker = Arc::new(|| Box::pin(async { Ok(fake_worker()) }));
+    let open: OpenWorker = Arc::new(|_| Box::pin(async { Ok(fake_worker()) }));
     let pool = Arc::new(vec![fake_worker(), fake_worker()]);
     Fixture {
         publisher: Publisher {
@@ -129,26 +129,26 @@ async fn concurrent_first_publishes_ask_the_width_once() {
     assert_eq!(f.learned.load(Ordering::SeqCst), 1);
 }
 
-/// A width that could not be learned keeps every key of the stream on one
-/// writer, and is not asked again: a later answer would move shards to new
-/// writers while publishes on the old ones are still in flight.
+/// A width that could not be learned is asked again, and an answer of one
+/// shard counts as learning it.
 #[tokio::test]
-async fn an_unlearned_width_keeps_the_stream_on_one_writer_for_good() {
-    let f = fixture();
-    f.fail.store(true, Ordering::SeqCst);
-    let first = writer_for(&f.publisher, "orders", Some(&key_on(1, 0))).await;
-    f.fail.store(false, Ordering::SeqCst);
-    for shard in 0..SHARDS {
-        let writer = writer_for(&f.publisher, "orders", Some(&key_on(shard, 0))).await;
-        assert!(
-            Arc::ptr_eq(&first, &writer),
-            "shard {shard} left the writer"
-        );
+async fn an_unlearned_width_is_asked_again() {
+    for width in [SHARDS, 1] {
+        let f = fixture_checking(Some(std::time::Duration::ZERO));
+        f.width.store(width, Ordering::SeqCst);
+        f.fail.store(true, Ordering::SeqCst);
+        let widths = f.publisher.inner.widths.as_ref().expect("widths");
+        let (shard, guess) = widths.shard_of("t", "ns", "orders", &key_on(1, 0)).await;
+        assert_eq!((shard, guess.shards, guess.learned), (0, 1, false));
+        f.fail.store(false, Ordering::SeqCst);
+        let mut learned = false;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            let (_, held) = widths.shard_of("t", "ns", "orders", b"k").await;
+            learned |= held.learned && held.shards == width;
+        }
+        assert!(learned, "{width} shards never learned");
     }
-    assert_eq!(f.learned.load(Ordering::SeqCst), 1);
-    // Another stream asks for its own.
-    writer_for(&f.publisher, "payments", Some(b"k")).await;
-    assert_eq!(f.learned.load(Ordering::SeqCst), 2);
 }
 
 /// Round-robin spreads every publish anyway, so it never pays for a width.
@@ -162,7 +162,7 @@ async fn round_robin_does_not_ask_the_width() {
             Box::pin(async { Ok((SHARDS, ShardRouting::Modulo)) })
         })
     };
-    let open: OpenWorker = Arc::new(|| Box::pin(async { Ok(fake_worker()) }));
+    let open: OpenWorker = Arc::new(|_| Box::pin(async { Ok(fake_worker()) }));
     let mut inner = PublisherInner::with_widths(Arc::new(vec![fake_worker()]), 16, open, learn);
     inner.sharding = PublishSharding::RoundRobin;
     let publisher = Publisher {
@@ -284,9 +284,8 @@ async fn a_stale_width_refusal_drops_the_kept_width() {
 }
 
 /// The width a keyed publish was routed by travels with it, so the broker
-/// can refuse it if the stream has another. The one-shard fallback for a
-/// width that could not be learned keeps the stream on one writer and
-/// declares nothing.
+/// can refuse it if the stream has another. That includes the one shard taken
+/// for a width that could not be learned.
 #[tokio::test]
 async fn a_keyed_publish_carries_the_width_it_was_routed_by() {
     let f = fixture();
@@ -295,18 +294,7 @@ async fn a_keyed_publish_carries_the_width_it_was_routed_by() {
         .route("t", "ns", "orders", Some(&key_on(2, 0)), None)
         .await
         .expect("route");
-    let declaration = routed.declaration.clone().expect("a declaration");
-    let frame = felix_wire::Frame::decode(declaration).expect("frame");
-    assert_eq!(
-        felix_wire::Message::decode(frame).expect("message"),
-        felix_wire::Message::PublishWidth {
-            tenant_id: "t".to_string(),
-            namespace: "ns".to_string(),
-            stream: "orders".to_string(),
-            shards: SHARDS,
-            routing: None,
-        }
-    );
+    assert_eq!(declared(&routed), ("orders".to_string(), SHARDS));
     let unkeyed = f
         .publisher
         .route("t", "ns", "orders", None, None)
@@ -320,7 +308,22 @@ async fn a_keyed_publish_carries_the_width_it_was_routed_by() {
         .route("t", "ns", "payments", Some(b"k"), None)
         .await
         .expect("route");
-    assert!(fallback.declaration.is_none());
+    assert_eq!(declared(&fallback), ("payments".to_string(), 1));
+}
+
+/// The stream and width a publish declares.
+fn declared(routed: &crate::publish::routing::Routed<'_>) -> (String, u32) {
+    let declaration = routed.declaration.clone().expect("a declaration");
+    let frame = felix_wire::Frame::decode(declaration).expect("frame");
+    match felix_wire::Message::decode(frame).expect("message") {
+        felix_wire::Message::PublishWidth {
+            stream,
+            shards,
+            routing: None,
+            ..
+        } => (stream, shards),
+        other => panic!("not a width: {other:?}"),
+    }
 }
 
 /// The case nothing refuses: a stream deleted and created again two shards
@@ -413,4 +416,106 @@ async fn a_re_ask_that_hangs_does_not_stop_the_checks() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     panic!("the width was never asked again after a re-ask hung");
+}
+
+/// [`fixture`] over a pool on two listeners, with `cap` shards allowed streams
+/// of their own.
+fn spread_fixture(cap: usize) -> Fixture {
+    let mut f = fixture();
+    let old = Arc::get_mut(&mut f.publisher.inner).expect("sole owner");
+    let open: OpenWorker = Arc::new(|_| Box::pin(async { Ok(fake_worker()) }));
+    let mut inner =
+        PublisherInner::with_shard_streams(Arc::new(vec![fake_worker(), fake_worker()]), cap, open);
+    inner.widths = old.widths.take();
+    let listeners: Vec<std::net::SocketAddr> = [1, 2]
+        .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .into();
+    inner.lanes = PoolLanes::opened(&listeners).map(Arc::new);
+    assert!(inner.lanes.is_some());
+    f.publisher.inner = Arc::new(inner);
+    f
+}
+
+fn id(routed: &crate::publish::routing::Routed<'_>) -> *const PublishWorker {
+    &**routed
+}
+
+/// **A shard's writer does not depend on what is known of the width.** A
+/// publish that names its shard asks nothing, before or after the width is
+/// learned or lost. A key whose shard is not known goes to shard 0's writer,
+/// and says so.
+#[tokio::test]
+async fn a_shard_keeps_its_writer_whatever_is_known_of_the_width() {
+    for cap in [0, 2, 4] {
+        let f = spread_fixture(cap);
+        let p = &f.publisher;
+        let named = || async {
+            let mut writers = Vec::new();
+            for shard in 0..SHARDS {
+                let routed = p.route_to_shard("t", "ns", "orders", shard).await;
+                writers.push(id(&routed.expect("route")));
+            }
+            writers
+        };
+        let keyed = || async {
+            let mut writers = Vec::new();
+            for shard in 0..SHARDS {
+                let key = key_on(shard, 0);
+                let routed = p.route("t", "ns", "orders", Some(&key), None).await;
+                let routed = routed.expect("route");
+                writers.push((id(&routed), declared(&routed).1));
+            }
+            writers
+        };
+        f.fail.store(true, Ordering::SeqCst);
+        let writers = named().await;
+        assert_eq!(f.learned.load(Ordering::SeqCst), 0, "asked for no reason");
+        let guessed = vec![(writers[0], 1); SHARDS as usize];
+        let known: Vec<_> = writers.iter().map(|writer| (*writer, SHARDS)).collect();
+        for learned in [false, true, false] {
+            f.fail.store(!learned, Ordering::SeqCst);
+            let widths = p.inner.widths.as_ref().expect("widths");
+            widths.forget("t", "ns", "orders");
+            let expected = if learned { &known } else { &guessed };
+            assert_eq!(&keyed().await, expected, "cap {cap}, learned {learned}");
+            assert_eq!(named().await, writers, "cap {cap}, learned {learned}");
+        }
+    }
+}
+
+/// **A batch put together by a guessed width is declared by that guess**, also
+/// by a publisher that knows the width. It can hold keys of several shards,
+/// and under the right width the broker would write them all to the first
+/// one's.
+#[tokio::test]
+async fn a_callers_guess_is_declared_as_one() {
+    let caller = fixture();
+    caller.fail.store(true, Ordering::SeqCst);
+    let widths = caller.publisher.inner.widths.as_ref().expect("widths");
+    let key = key_on(1, 0);
+    let (_, guess) = widths.shard_of("t", "ns", "orders", &key).await;
+
+    let f = spread_fixture(4);
+    let p = &f.publisher;
+    let known = p.route("t", "ns", "orders", Some(&key), None).await;
+    assert_eq!(declared(&known.expect("route")).1, SHARDS);
+    let routed = p
+        .route_by("t", "ns", "orders", Some(&key), None, Some(guess))
+        .await
+        .expect("route");
+    assert_eq!(declared(&routed).1, 1);
+}
+
+/// A pool that splits a stream's shards declares the width they were split
+/// by, also when no shard has a stream of its own.
+#[tokio::test]
+async fn a_split_pool_declares_the_width() {
+    let f = spread_fixture(0);
+    let key = key_on(1, 0);
+    let routed = f
+        .publisher
+        .route("t", "ns", "orders", Some(&key), None)
+        .await
+        .expect("route");
+    assert!(routed.declaration.is_some());
 }
