@@ -1087,6 +1087,22 @@ class GroupsPart(unittest.TestCase):
         self.assertEqual(gate_groups.verdict(checks), "fail")
         self.assertIn("300 of 1500", [c["detail"] for c in checks if "placed leader" in c["name"]][0])
 
+    def test_a_shipped_run_that_never_balances_fails(self):
+        a, b = self.full()[:2]
+        lopsided = dict(a, sync_ms=2000, balanced_secs=None, census={"total": 1500, "serving": 1500, "placed": 1200})
+        checks = gate_groups.idle_cpu_checks(lopsided, dict(b, sync_ms=2000), a, b, 1500, 2, 2000, 200)
+        self.assertEqual(gate_groups.verdict(checks), "fail")
+        self.assertIn("placed leader at 2000 ms", [c["name"] for c in checks if c["status"] == "fail"][0])
+
+    def test_a_baseline_that_never_balances_decides_nothing(self):
+        a, b, c, d = self.full()
+        self.assertEqual(self.judge(a, dict(b, balanced_secs=None), c, d), "unavailable")
+        self.assertEqual(self.judge(a, b, c, dict(d, balanced_secs=None)), "unavailable")
+        # Over the bound, its CPU would have decided the fail.
+        noisy, lopsided = dict(a, sync_ms=2000, cpu_percent=[2.5] * 3), dict(b, sync_ms=2000, balanced_secs=None)
+        checks = gate_groups.idle_cpu_checks(noisy, lopsided, a, b, 1500, 2, 2000, 200)
+        self.assertEqual(self.cpu_verdict_check(checks)["status"], "unavailable")
+
     def test_baseline_that_never_formed_is_unavailable(self):
         a, b, c, d = self.full()
         lost = {"failed": "up", "up_secs": 300, "reason": "Too many open files"}

@@ -368,8 +368,8 @@ sync interval (`FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`) at the shipped 2000 ms
 every shard ten times as often. Each side and size therefore runs twice, on a
 fresh cluster each time, v0.7 and the candidate at the same interval. The
 2000 ms run gives the idle CPU verdict. The 200 ms run gives every other check,
-and its idle CPU is reported without a verdict, so it can be set beside runs up
-to 2026-12-05, which had only that interval. The trial script reads the
+and its idle CPU is reported without a verdict, so it can be set beside runs
+before this change, which had only that interval. The trial script reads the
 interval back from each broker's `/proc/<pid>/environ` and fails if it is not
 the one asked for.
 
@@ -396,7 +396,9 @@ decides nothing: the checks that read that run are `unavailable`. At 5,000
 shards, in the 200 ms run, the candidate then takes ingest load, one broker is killed ten
 seconds in, and the survivors' peak memory minus v0.7's idle mean is the
 figure held under 1 GB. If availability is reached and balance is not, the
-memory and CPU figures are still read, and the part fails on balance. A
+memory and CPU figures are still read, and the part fails on balance, in either
+of the candidate's runs. A v0.7 run that never balanced is not compared against:
+a check that needs its figure is `unavailable`. A
 candidate in which some group is served by nobody after ten minutes fails.
 
 The memory limits are absolute. Availability is judged against v0.7 measured

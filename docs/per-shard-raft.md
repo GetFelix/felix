@@ -7866,16 +7866,12 @@ the other tenth. A 2 s idle heartbeat measured 1.2% at 2,000 members, at the
 price of noticing a dead leader of an idle group later ("Idle groups"). The
 upstream asks are on issue #2215.
 
-That 1.2% had no network and does not hold over one. Two later runs of 2,000
+That 1.2% had no network and does not hold over one. A later run of 2,000
 members with a 2 s idle heartbeat, three runtimes in one process joined by the
-real peer transport on loopback, measured more than the 2% limit:
-
-- 3.98% of a core per broker on a hosted runner, one 30 s window
-  (`raft-idle.yml` run 45903135784, 2026-11-26, commit c332977e);
-- 5.4% on a GCP n2-standard-16, the median of three 30 s windows (2026-11-18,
-  main of that day).
-
-Both are the Raft runtime alone, not a whole broker.
+real peer transport on loopback, measured 3.98% of a core per broker, over the
+2% limit: a hosted runner, one 30 s window (`raft-idle.yml` run 45903135784,
+2026-11-26, commit c332977e). That is the Raft runtime alone, not a whole
+broker.
 
 10,000 members is a stress run. Its numbers go upstream and nothing passes
 or fails on it.
@@ -8842,6 +8838,6 @@ numbers stay.
 15. **Does the due-group ticker meet the idle CPU limits without sleep?**
     Measured: no, at 2.8% of a core for 2,000 members with a 1 s idle
     heartbeat and no network, against 2% ("The groups-per-broker gate", which
-    also has the higher figures over the real transport). Decided (issue
+    also has the higher figure over the real transport). Decided (issue
     #2167): the limits stay. Recommended: first a longer idle heartbeat and
     coalescing, then a new budget for the cell, and sleep only after that.

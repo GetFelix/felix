@@ -96,14 +96,18 @@ def formed(cell, shards, side):
                  + ("" if cell.get("settled") else ", cap reached"))
 
 
-def unsettled(cell):
-    """Why this side's idle sample cannot be used, or None. A sample taken while CPU was still moving decides nothing."""
+def unsettled(cell, baseline=False):
+    """Why this side's idle sample cannot be used, or None. A sample taken while CPU was still moving decides
+    nothing, and nor does a v0.7 sample from a cluster that never led every group as placed (a head
+    that did not fails on `balanced`)."""
     if cell is None or cell.get("failed"):
         return None
     if not cell.get("settled"):
         return f"{cell.get('side', 'trial')} not settled in {cell['settle_secs']} s"
     if not cell.get("rss_kb"):
         return f"{cell.get('side', 'trial')} gave no resident-memory reading"
+    if baseline and cell.get("balanced_secs") is None:
+        return "v0.7 never led every group as placed"
     return None
 
 
@@ -141,7 +145,7 @@ def cpu_check(head, base, shards, cpu_limit):
     top = max(head["cpu_percent"])
     shown = cpu_shown(head, base)
     name = f"{shards}: idle CPU per broker under {cpu_limit}% of one core at {head['sync_ms']} ms sync interval"
-    why = unsettled(head) or (unsettled(base) if base is not None and top >= cpu_limit else None)
+    why = unsettled(head) or (unsettled(base, baseline=True) if base is not None and top >= cpu_limit else None)
     if why:
         return check(name, "unavailable", f"{why}; {shown}")
     if top < cpu_limit:
@@ -162,13 +166,15 @@ def idle_cpu_checks(shipped_head, shipped_base, head, base, shards, cpu_limit, s
         c = formed(cell, shards, side)
         out.append(dict(c, name=f"{c['name']} at {shipped_ms} ms sync interval"))
     if shipped_head is not None and not shipped_head.get("failed"):
+        placed = balanced(shipped_head, shards)
+        out.append(dict(placed, name=f"{placed['name']} at {shipped_ms} ms sync interval"))
         usable = shipped_base if shipped_base is None or not shipped_base.get("failed") else None
         out.append(cpu_check(shipped_head, usable, shards, cpu_limit))
     if head is None or head.get("failed") or not head.get("cpu_percent"):
         shown = "not measured"
     else:
         shown = cpu_shown(head, base)
-        notes = [w for w in (unsettled(head), unsettled(base)) if w]
+        notes = [w for w in (unsettled(head), unsettled(base, baseline=True)) if w]
         shown = "; ".join([shown] + notes)
     out.append(check(f"{shards}: idle CPU per broker at {harness_ms} ms sync interval (not judged)", "reported", shown))
     return out
@@ -202,7 +208,7 @@ def _small(head, base, shards, over_mb):
             "unavailable", "the v0.7 baseline trial did not run",
         ))
         return out
-    why = unsettled(head) or unsettled(base)
+    why = unsettled(head) or unsettled(base, baseline=True)
     if why:
         out.append(check(f"{shards}: resident memory per broker at most {over_mb} MB over v0.7", "unavailable", why))
         return out
@@ -240,7 +246,7 @@ def _large(head, base, shards, kill_mb):
     out.append(check(f"{shards}: total memory (reported)", "reported", total))
     name = f"{shards}: Raft adds under {kill_mb} MB per broker with one broker killed under load"
     killed = head.get("killed")
-    why = unsettled(head) or unsettled(base)
+    why = unsettled(head) or unsettled(base, baseline=True)
     if base is None:
         out.append(check(name, "unavailable", "the v0.7 baseline trial did not run"))
     elif why:

@@ -34,7 +34,7 @@ on:
         options: ["", raft]
         default: ""
       rounds:
-        description: "Trials per side and size, run in one job with the order alternating each round"
+        description: "Trials per side, size and sync interval, 1 to 7, run in one job with the order alternating each round (about 33 minutes a round)"
         type: string
         default: "1"
       small_members:
@@ -247,7 +247,7 @@ jobs:
           done
           [[ "$SETTLE" =~ ^[0-9]{1,4}$ ]] || { echo "settle_secs is not a number"; exit 1; }
           case "$BASELINE_ENGINE" in ""|raft) ;; *) echo "baseline_engine must be empty or raft"; exit 1 ;; esac
-          [[ "$ROUNDS" =~ ^[1-9]$ ]] || { echo "rounds must be 1 to 9"; exit 1; }
+          [[ "$ROUNDS" =~ ^[1-7]$ ]] || { echo "rounds must be 1 to 7: a round takes about 33 minutes, and 8 or more do not fit the job's 300 minutes with the build"; exit 1; }
           [[ "$BASELINE" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] || { echo "bad baseline ref"; exit 1; }
           [ "${NUMBERS%% *}" != "$(cut -d' ' -f2 <<<"$NUMBERS")" ] || { echo "small_members and members must differ"; exit 1; }
 
