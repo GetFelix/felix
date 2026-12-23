@@ -244,7 +244,7 @@ the variable set again, 0.7 carries on from those manifests.
 A 0.7.3 client held one connection to each broker it used. A 0.8 client that
 publishes to many shards or streams opens up to one per listener of the broker
 (`FELIX_QUIC_LISTENERS`), so four on a broker with four listeners. A standalone
-broker has four by default from 8 cores and two from 4. The Helm chart sets one,
+broker has four by default from 8 CPUs and two from 4. The Helm chart sets one,
 and there nothing changes. A client that only subscribes keeps one connection.
 
 A broker takes 512 connections from one source address
@@ -271,3 +271,8 @@ Failover never needs the control plane, and there is nothing to turn on: when a
 shard's leader dies, its Raft group elects a new one among the copies that are
 left. In-memory streams still have one owner that the control plane places, and
 wait for it as before.
+
+This changes what a `Leader` stream, the default, can lose. When a leader's machine
+crashes, records that only it held are lost, even if it comes back. 0.7.3 kept them
+when no follower was ahead of the old leader. Use `Quorum` where that matters
+([#3103](https://github.com/GetFelix/felix/issues/3103)).

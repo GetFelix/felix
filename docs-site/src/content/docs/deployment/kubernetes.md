@@ -453,9 +453,12 @@ volume and restarts in a loop while the others keep the group. Follow
 [Control plane metadata in 0.8](/deployment/upgrades/#control-plane-metadata-in-08)
 instead: scale everything to zero, start on new volumes.
 
-The 0.7 release leaves the `<release>-felix-controlplane-raft-formed` ConfigMap
-behind, and while it exists every control-plane member starts with `existing`,
-so empty members never form a group. Delete it before the upgrade.
+What you delete depends on the control-plane backend of your 0.7 release
+(`controlplane.storage.backend`). `postgres` is the 0.7.3 default. It runs the
+control plane as a Deployment with no volumes. `raft` runs a StatefulSet with one
+volume per member, and leaves the `<release>-felix-controlplane-raft-formed`
+ConfigMap behind. While that ConfigMap exists every control-plane member starts
+with `existing`, so empty members never form a group.
 
 :::danger
 These commands destroy all of the cluster's data. Run them only when moving from
@@ -466,7 +469,18 @@ deletes its volume under the default reclaim policy, so snapshot the volumes if
 you may go back to 0.7.
 :::
 
-For a release named `felix` with three members and three brokers:
+For a release named `felix` with three brokers that used the `postgres` backend,
+the default. 0.8 does not read the database:
+
+```bash
+kubectl -n felix scale statefulset felix-broker --replicas=0
+kubectl -n felix scale deployment felix-controlplane --replicas=0
+kubectl -n felix delete pvc \
+  data-felix-broker-0 data-felix-broker-1 data-felix-broker-2
+```
+
+For a release named `felix` that used the `raft` backend, with three members and
+three brokers:
 
 ```bash
 kubectl -n felix scale statefulset felix-broker felix-controlplane --replicas=0
@@ -476,7 +490,7 @@ kubectl -n felix delete pvc \
 kubectl -n felix delete configmap felix-controlplane-raft-formed
 ```
 
-Instead of deleting the ConfigMap you can set
+With the `raft` backend, instead of deleting the ConfigMap you can set
 `controlplane.storage.raft.initialClusterState=new` for this one upgrade, and
 set it back to `""` afterwards.
 
