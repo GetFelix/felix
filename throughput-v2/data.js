@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798000376316,
+  "lastUpdate": 1798002066770,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89284,6 +89284,58 @@ window.BENCHMARK_DATA = {
             "range": "73847.53",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 828566.08\nmean: 784060.85\nstdev: 73847.53\ncv: 9.42%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "401fc3686eeea546c001906f05994af7504fa0ca",
+          "message": "storage, broker: one answer to which key may wrap a keyring (#4070) (#4075)\n\nStorage worked out which key a keyring may be wrapped to in four places, each\nfrom its own separate reads. It now asks one question, and the broker answers\nit under one lock. A rotation in the middle of a rewrap pass can no longer\nmove keyrings to a key the local copy does not hold yet.\n\nCloses #4070. Part of #4067.\n\nSpec-Unaffected: FelixTenantKeyRetire keeps memory and the key copy in one variable, so it cannot show a failed or late copy write; no step it models changes",
+          "timestamp": "2026-12-22T20:51:36-08:00",
+          "tree_id": "e4d3104db5ef91c42544dcd1bafabe91f87f7c8a",
+          "url": "https://github.com/GetFelix/felix/commit/401fc3686eeea546c001906f05994af7504fa0ca"
+        },
+        "date": 1798002066205,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 515946.12,
+            "range": "44811.64",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 515946.12\nmean: 490009.74\nstdev: 44811.64\ncv: 9.15%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 515946.12,
+            "range": "44811.64",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 515946.12\nmean: 490009.74\nstdev: 44811.64\ncv: 9.15%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 114675.07,
+            "range": "1476.10",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 114675.07\nmean: 115368.80\nstdev: 1476.10\ncv: 1.28%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1146750.75,
+            "range": "14761.03",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1146750.75\nmean: 1153688.04\nstdev: 14761.03\ncv: 1.28%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
