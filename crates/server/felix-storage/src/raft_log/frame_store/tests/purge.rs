@@ -120,19 +120,12 @@ async fn a_segment_a_crash_left_behind_a_purge_is_never_read() {
 async fn a_purge_drops_the_keys_of_the_segments_it_removed() {
     use std::sync::Arc;
 
-    use felix_keys::{HybridPrivateKey, KeyId};
+    use felix_keys::HybridPrivateKey;
 
-    struct OneKey(Arc<HybridPrivateKey>);
-    impl crate::encryption::TenantKeys for OneKey {
-        fn current(&self, _: &str) -> Option<Arc<HybridPrivateKey>> {
-            Some(Arc::clone(&self.0))
-        }
-        fn by_id(&self, _: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
-            (self.0.public_key().id() == id).then(|| Arc::clone(&self.0))
-        }
-    }
+    use crate::encryption::test_keys::TestKeys;
+
     let tenant = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
-    let source = crate::encryption::KeyringSource::new("cluster", Arc::new(OneKey(tenant)))
+    let source = crate::encryption::KeyringSource::new("cluster", TestKeys::one("t", tenant))
         .with_rotation(crate::encryption::RotationPolicy {
             max_age: Duration::from_secs(1 << 40),
             max_bytes: 1,
