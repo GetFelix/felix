@@ -1353,8 +1353,9 @@ can be elected, which is the job of the leader lease.
 only for `Quorum` streams and for shards bounded at every level
 (`crates/server/felix-broker/src/stream/committed.rs:15-18` `ReadBounds`).
 On a Raft shard `StreamEngine::read_bound` returns the commit offset for every
-consistency level. Each read
-path takes its bound from it:
+consistency level. Once the shard's group has closed there is no commit offset
+to ask for, so a read is refused at every level until the shard is served again.
+Each read path takes its bound from it:
 
 - QUIC subscribe fanout and cursor replay, through the broker's commit hold
   (`crates/server/felix-broker/src/stream/committed.rs`).
