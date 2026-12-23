@@ -20,7 +20,8 @@ leaving handles for [later](#handles-later), which is [to decide](#to-decide).
 - Every request carries its names. The broker keeps nothing between requests.
 - A settle (ack, nack, extend, dead letter) and a versioned cache write may name
   the identity of the group or cache it expects. A broker that serves another
-  one does nothing and says so.
+  one does nothing and says so. A client that cannot send the identity does not
+  send the request.
 - Frames between brokers do not change.
 - Rare group administration, opening a watch and every other request stay JSON.
 - The Rust client has to keep its group streams open for the group half to pay.
@@ -112,8 +113,9 @@ A 0.7 peer is refused at `auth`, so only 0.8 and 0.9 can meet.
 
 A broker rolled back to 0.8 needs nothing special. Its connections drop, the
 client authenticates again, and the bit is not in the answer, so the client goes
-on in JSON. A JSON request cannot carry an expected identity, so on that stream
-settles and versioned writes are checked as they are today.
+on in JSON. A JSON request cannot carry an expected identity, so on a JSON
+stream the client [does not send](#when-the-identity-cannot-be-sent) a write or
+settle that has one.
 
 The third row's changed number is how any bit is offered. The 0.8 broker ignores
 a bit it does not know in an offer. The conformance suite pins the frames of the
@@ -355,8 +357,8 @@ A counter add is applied again if it is retried, and an ack or nack is safe to
 repeat for the reasons it is today. The binary form changes none of that. Adding
 a dedup identity to a counter add is a separate feature.
 
-A poll already returns a batch. Settles stay one offset to a frame, at 36 bytes
-each. Acks waiting on different streams already share a proposal
+A poll already returns a batch. Settles stay one offset to a frame: with the
+names above, an ack is 68 bytes, or 94 with an identity. Acks waiting on different streams already share a proposal
 (`queue/raft.rs:738` `write_acks`), and the client keeps that by sending
 concurrent settles on separate streams (see "The client").
 
@@ -372,8 +374,10 @@ number needs its own negotiated bit, since a broker that has only
 
 ## Expected identity
 
-A cache or group can be deleted and created again under the same name. Two
-requests must not reach the new one by accident:
+A cache or group can be deleted and created again under the same name. A
+request that carries an identity is applied only to the cache or group the
+identity names. One without an identity is checked as it is today. Two requests
+need the check:
 
 - A versioned write. A durable cache's versions are its log indexes
   (`handlers/cache_watch.rs:692` `raft_never_reaches`), and a new cache starts a
@@ -390,8 +394,13 @@ client sends it back.
 
 A client keeps identities and does not read them. Because the identity arrives
 with the value, it does not matter which pooled stream or which broker carries
-the write. A read in JSON returns none, and so does a cache at incarnation 0. A
-group with no token yet matches no identity.
+the write. A group with no token yet matches no identity.
+
+A read returns no identity when it is answered in JSON or the cache is at
+incarnation 0. With a pooled client, one read may have an identity and the next
+none. No identity means that read gives no check. It does not mean the cache is
+the one an earlier read saw, so an application must not put an earlier identity
+beside a later version.
 
 The Rust client puts the identity beside the version in what
 `cache_get_versioned`, `cache_put_if` and `cache_delete_if` return, and the two
@@ -403,7 +412,7 @@ check.
 The order is the same for every request: authorize, check the cache exists,
 find who serves the shard, compare the identity, apply.
 
-**Only the broker that serves the shard compares.** For a group request, any
+**For a group request, only the broker that serves the shard compares.** Any
 other broker answers `not_leader`, or `shard_unavailable` while the shard moves,
 and does not look at the identity (`control/group.rs:880` `group_admit`). A
 stale broker therefore cannot reject a claim that the leader would accept.
@@ -424,14 +433,20 @@ lookup:
   the group's tracker (`queue/raft.rs:1750` `current_with`), so a seek or delete
   cannot come between the check and the operation.
 
-A forwarded versioned write names the client's expected incarnation instead of
-the route's (`serving/forward.rs:382` `named_incarnation`). For a read, the
-identity returned is the incarnation named on the attempt that was answered.
+For a cache, the broker holding the request also compares the expected
+incarnation with the one its own route gives, before each attempt:
 
-A broker can be behind. Incarnations only grow, so on a mismatch it looks at its
-registry: if the expected incarnation is higher than the one there, or equal to
-it while the owner refused, it answers `shard_unavailable` with retry class
-`retry`. Otherwise it answers `stale_identity`.
+| Expected | The broker |
+| --- | --- |
+| below the route's | answers `stale_identity` and does not forward |
+| above the route's | is behind: answers `shard_unavailable`, retry class `retry`, and does not forward |
+| the same | applies it here, or forwards it naming that incarnation (`serving/forward.rs:382` `named_incarnation`) |
+
+If the group or owner then serves another incarnation, the answer is also
+`shard_unavailable` with `retry`: one of the two is behind, and a retry after it
+catches up applies the write or gets `stale_identity`. A delete that neither
+broker has heard of is not seen, as for any write today. For a read, the
+identity returned is the incarnation named on the attempt that was answered.
 
 Acks need one more step. The ack that takes the lock writes every ack queued for
 the group, and a queued ack holds only its offset
@@ -449,8 +464,22 @@ The client never sends a refused request again. A settle returns the stale claim
 error the caller already handles. A versioned write returns `stale_identity`:
 the version came from a cache that is gone.
 
+#### When the identity cannot be sent
+
+A stream speaks JSON when its broker is 0.8 or the client option is off. A write
+or settle that carries an identity then fails before anything is sent, with a
+client error saying that the connection cannot carry it. It is never sent
+without the identity.
+
+- A versioned write was not made. The application can try again once the broker
+  serving it is upgraded, or pass the version alone and accept that it may reach
+  a cache created again.
+- A settle was not made. The record is delivered again when its claim lapses,
+  which counts as another attempt.
+
 The client attaches the identity from its latest poll of the group to each
-settle. A client that never polled the group, and settles a record another
+settle. A poll that returns none clears it, so settles after that poll carry no
+identity and are sent unchecked. A client that never polled the group, and settles a record another
 process took, sends none.
 
 ## Authorization
@@ -602,8 +631,10 @@ Scenarios for the suite, which today sends raw JSON cache requests
   each row of the field table
 - an operation frame on a uni stream ends it
 - a cache deleted and created again: a versioned put and delete with the old
-  identity are refused and the new cache is unchanged, on a local and a
-  forwarded shard
+  identity are refused and the new cache is unchanged, on a local shard and,
+  for a replicated cache, a forwarded one
+- a write or settle that carries an identity, on a stream without the bit, fails
+  in the client and sends nothing
 - a group likewise, for each kind of settle
 - a settle sent to a broker that is not the leader is answered not leader,
   whatever identity it carries (cluster suite)
@@ -658,16 +689,16 @@ until slice 5, so nothing before that changes a client frame.
    accepted extension bits, vectors, the fuzz target, and the layout in
    `docs/protocol.md` marked as not yet served.
 3. Caches and counters on the broker. The identity in answers, the check on
-   local, forwarded and in-memory writes, and, if decided, the capability in the
+   local writes (replicated and in memory) and forwarded replicated writes, and, if decided, the capability in the
    0.9 baseline. Tests: delete and re-create, then a versioned put, on each of
-   those paths.
+   those paths, and a holder that has seen the re-creation before the owner.
 4. Group operations on the broker. The identity bytes, the token check under the
    tracker lock and for each queued ack, not leader. Tests: a stale and a
    current ack queued together, where only the current one is written.
 5. Cache changes, and advertise the bit. The conformance scenarios, the pairing
    tests, and the protocol page's status.
 6. The client: caches, counters and watches. The offer, the identity beside the
-   version, and the option.
+   version, the error when it cannot be sent, and the option.
 7. The client: groups, on slice 1's streams, with the identity on settles.
 8. Measure and finish. The load generator option, the small-value gate cell, the
    paired runs, each binding, the user documentation, and the changelog.
@@ -722,10 +753,9 @@ The other way is to check per request: for an owner without the bit, leave the
 identity out of reads and refuse a write that expects one. Previews could then
 roll straight to 0.9, at the price of a second path to build and test.
 
-An in-memory cache on a 0.8.0 owner is compared with its routes and not on the
-group itself. That leaves no hole for versioned writes, because in-memory
-versions start from the clock and are not reused
-(`felix-replication/src/raft/memory_group/cache.rs:51` `base`).
+In-memory caches do not depend on this. A broker refuses a forwarded cache
+operation when it has no Raft member for the shard, which is always so for a
+cache in memory (`forward/owner.rs:584` `runs_raft`).
 
 ## What stays open
 
@@ -734,7 +764,8 @@ versions start from the clock and are not reused
   ack for an old record carries the new identity. It is refused only if the new
   group has not handed out that offset, which is today's behavior. Closing this
   needs settle calls that take the delivered record, a change to every client's
-  interface.
+  interface. The same applies when the later poll was in JSON and the ack is
+  sent with no identity.
 - Incarnation 0 means a cache or stream from before incarnations, or one on a
   standalone broker. Such a cache returns no identity, so a versioned write can
   still reach one created again. Such a group's identity rests on its token
