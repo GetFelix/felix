@@ -31,17 +31,19 @@ pub(crate) const DEFAULT_PUB_STREAMS_PER_CONN: usize = 2;
 ///
 /// Four dedicated streams per broker, first come first served across every
 /// stream the client publishes to: the first four shards seen each get their
-/// own stream, every later shard uses the shared pool for good. Isolation
+/// own stream, every later shard uses the shared pool for good (one of its
+/// streams per listener of the broker). Isolation
 /// matters when a shard can stall on its own (quorum waits, a dead follower),
 /// but on wide streams any cap protects only the first N shards seen, and
 /// each extra stream costs throughput when keys spread over many shards
 /// (Azure, 48 shards, 256 B acked: 16 about 97 MB/s, 4 about 125, 0 about
-/// 162). Four fully isolates streams of up to four shards.
+/// 162, when the pool used one stream for all of them). Four fully isolates streams of up to four shards.
 pub(crate) const DEFAULT_PUB_SHARD_STREAMS: usize = 4;
 pub(crate) const DEFAULT_EVENT_CONN_POOL: usize = 8;
 pub(crate) const DEFAULT_CACHE_CONN_POOL: usize = 8;
 /// A cluster client's ceiling per broker. It starts at one connection; this
-/// only bounds how far saturation can grow it.
+/// only bounds how far saturation and the broker's listeners can grow it.
+/// Twice the most listeners a broker binds by default.
 pub(crate) const DEFAULT_CLUSTER_CONN_POOL: usize = 8;
 /// Matches the transport's default stream limit, so by default the broker's
 /// stream credit is what triggers a second connection.

@@ -85,8 +85,8 @@ subscriber, about 100 default subscribers fit behind one address; at 20, about 2
 Clients sharing a host or a NAT address can lower `publish_conn_pool` (a
 subscriber publishing little loses nothing with `1`) or use one `Connection`
 with several subscriptions instead of many connections. A `Client` holds one
-connection per broker, more only under heavy stream load (see "Cluster Client
-Connections").
+connection per broker, plus one per further listener once it publishes, and more
+only under heavy stream load (see "Cluster Client Connections").
 
 ### Publish Parallelism
 
@@ -145,7 +145,9 @@ Connections").
     broker uses up only its own publish window, and one stream's shards spread over the
     client's connections and listeners. Opened on the shard's first publish,
     on the least-loaded connection, and kept. Shards past the cap use the
-    pool. Only with `hash_stream`. A plain `Connection` learns a stream's width
+    pool: one pooled stream for all of them when the broker has one listener,
+    or one per listener when it has several, with the shards taking turns over
+    those. Only with `hash_stream`. A plain `Connection` learns a stream's width
     from the broker on its first keyed publish to it; a `Client`
     already knows it. The
     width is declared ahead of keyed batches and checked by the broker, and
@@ -199,11 +201,31 @@ stream on it, so the `*_conn_pool` sizes above do not decide how many
 connections it opens. They still decide how many publish and cache *streams*
 it runs: `publish_conn_pool * publish_streams_per_conn` publish writers and
 `cache_conn_pool * cache_streams_per_conn` cache workers, all placed on the
-shared connection. See `docs/multi-node-client.md` ("Connections").
+shared connection.
+
+A broker with several listeners (`FELIX_QUIC_LISTENERS`) is the exception. The
+client opens each publish stream when a publish first needs it, on the listener
+carrying the fewest of its publish streams, and connects to that listener if it
+has not yet. What a client holds per broker:
+
+| Client | Broker with 1 listener | Broker with 4 listeners |
+| --- | --- | --- |
+| Subscribes, or uses the cache or groups | 1 | 1 |
+| Publishes to one shard | 1 | 1 or 2 |
+| Publishes to many shards or streams | 1 | up to 4 |
+
+Many publishers behind one address (a NAT gateway, or many processes on a host)
+count together against the broker's `FELIX_MAX_CONNECTIONS_PER_IP`, 512 by
+default. At four connections each, 128 such clients reach it. Raise the cap, or
+set `cluster_conn_pool` to `1`.
+
+See `docs/multi-node-client.md` ("Connections").
 
 - `cluster_conn_pool` (env: `FELIX_CLUSTER_CONN_POOL`)
   - The most connections a cluster client opens to one broker. It starts with
-    one and adds another only when the existing ones are saturated. Default: `8`.
+    one. It adds one for each further listener its publishes use, and otherwise
+    only when the existing ones are saturated. `1` keeps every client on one
+    connection and one listener. Default: `8`.
 - `cluster_streams_per_conn` (env: `FELIX_CLUSTER_STREAMS_PER_CONN`)
   - Streams one of those connections carries before another is opened beside
     it. The broker's QUIC stream credit is the other trigger, whichever comes
@@ -246,4 +268,6 @@ bench_embed_ts: false
 - Client throughput is gated by publish parallelism. A single connection with one stream will bottleneck regardless of broker tuning.
 - The shared in-flight byte budget prevents additional publish streams from multiplying hidden backlog.
 - `publish_sharding=hash_stream` preserves per-stream ordering while spreading across workers; `rr` is best for uniform, high-concurrency loads.
-- The `hash_stream` seed is per client, so separate clients publishing the same stream land on different publish connections, and so on different broker listeners when the broker binds several (`FELIX_QUIC_LISTENERS`). Within one client a stream always uses one connection.
+- When the broker binds several listeners (`FELIX_QUIC_LISTENERS`), one client's publishes to a wide stream spread over all of them. Each listener gets about the same number of the client's shards: 12 each for a client publishing to 48 shards of a stream on a broker with four. A shard always uses one connection within a client. Which listener a client picks first is random, and so is a `Connection`'s `hash_stream` seed, so separate clients publishing the same stream land on different listeners.
+- A listener port the client cannot reach is skipped. Publishes that would use it wait for at most the first 250 ms of the dial, then go over a connection that is already up. After a minute the client may try the port again, but only when it opens another publish stream. Shards that already have a stream do not move.
+- If connecting to a listener takes more than 250 ms, the first burst of shards stays on the first connection. Connections to further listeners are not closed when idle.

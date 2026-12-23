@@ -186,7 +186,7 @@ async fn locate(
     let tenant_id = principal.tenant_id();
     let metadata = shared
         .broker
-        .stream_metadata(tenant_id, &stream.namespace, &stream.stream)
+        .listed_stream(tenant_id, &stream.namespace, &stream.stream)
         .await
         .filter(|metadata| metadata.durable)
         .ok_or(ResponseError::UnknownTopicOrPartition)?;

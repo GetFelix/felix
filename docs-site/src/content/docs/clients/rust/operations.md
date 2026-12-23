@@ -17,7 +17,9 @@ It holds one connection per broker, shared by every role that broker plays
 (entry, shard owner, redirect target, producer leader), with every stream
 multiplexed on it. A second connection opens only when the first is saturated
 (`cluster_streams_per_conn` streams, or the broker's QUIC stream credit), up to
-`cluster_conn_pool`. A connection that dies fails only its own streams and is
+`cluster_conn_pool`. When the broker has several listeners, publishes to
+different shards spread over them, at one connection per listener. A client that
+does not publish keeps one. A connection that dies fails only its own streams and is
 replaced when a stream next needs the room; `connections_per_node()` reports
 the count per broker.
 

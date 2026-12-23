@@ -24,6 +24,7 @@ use crate::api::types::{
     CacheChangesResponse, CacheCreateRequest, CacheListResponse, CacheSnapshotResponse,
 };
 use crate::auth::bearer::{require_cluster_action, require_tenant_action, tenant_scopes_for};
+use crate::auth::encryption_keys::encrypting_tenants;
 use crate::auth::rbac::authorize::{
     ACTION_CACHE_MANAGE, ACTION_NODE_VIEW, ParsedObject, Segment, object_within_scope,
 };
@@ -344,7 +345,13 @@ pub(crate) async fn cache_snapshot(
         .cache_tombstones()
         .await
         .map_err(|err| api_internal("failed to load cache tombstones", &err))?;
+    let encrypting_tenants = encrypting_tenants(
+        &state,
+        snapshot.items.iter().map(|cache| cache.tenant_id.as_str()),
+    )
+    .await?;
     Ok(Json(CacheSnapshotResponse {
+        encrypting_tenants,
         items: snapshot.items,
         next_seq: snapshot.next_seq,
         tombstones,
@@ -378,7 +385,16 @@ pub(crate) async fn cache_changes(
         .cache_changes(since)
         .await
         .map_err(|err| api_internal("failed to load cache changes", &err))?;
+    let encrypting_tenants = encrypting_tenants(
+        &state,
+        changes
+            .items
+            .iter()
+            .map(|change| change.key.tenant_id.as_str()),
+    )
+    .await?;
     Ok(Json(CacheChangesResponse {
+        encrypting_tenants,
         items: changes.items,
         next_seq: changes.next_seq,
         group_id: crate::api::identity::group_id(&state).await?,

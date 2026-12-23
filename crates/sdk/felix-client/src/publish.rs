@@ -12,6 +12,7 @@ mod ack;
 mod admission;
 mod headers;
 mod idempotent;
+mod lanes;
 mod routing;
 mod send;
 mod shard_streams;
@@ -23,7 +24,8 @@ pub use routing::PublishSharding;
 
 pub(crate) use admission::PublishAdmission;
 pub(crate) use headers::{Blocks, split_records};
-pub(crate) use routing::width_went_stale;
+pub(crate) use lanes::PoolLanes;
+pub(crate) use routing::{is_stale_width, width_went_stale};
 pub(crate) use shard_streams::{OpenWorker, ShardStreams};
 #[cfg(test)]
 pub(crate) use widths::REVALIDATE_TIMEOUT;
@@ -644,12 +646,11 @@ impl Publisher {
         &self,
         handles: &mut Vec<tokio::task::JoinHandle<Result<()>>>,
     ) -> Result<()> {
-        let own = self
-            .inner
-            .shard_streams
-            .as_ref()
-            .map(|streams| streams.close())
-            .unwrap_or_default();
+        let own: Vec<_> = [&self.inner.shard_streams, &self.inner.pool_streams]
+            .into_iter()
+            .flatten()
+            .flat_map(|streams| streams.close())
+            .collect();
         for worker in self
             .inner
             .workers
@@ -792,6 +793,12 @@ impl Publisher {
 
 pub(crate) struct PublisherInner {
     pub(crate) workers: Arc<Vec<PublishWorker>>,
+    /// The rest of the pool, when only its first streams, in `workers`, were
+    /// opened at connect. `None` when `workers` is the whole pool.
+    pub(crate) pool_streams: Option<Arc<ShardStreams>>,
+    /// Spreads the shards the pool carries over the broker's listeners.
+    /// `None` keeps each stream's on one pooled writer.
+    pub(crate) lanes: Option<Arc<PoolLanes>>,
     pub(crate) sharding: PublishSharding,
     pub(crate) rr: AtomicUsize,
     admission: Arc<PublishAdmission>,
@@ -839,6 +846,8 @@ impl PublisherInner {
             .fold(u16::MAX, |acc, flags| acc & flags);
         Self {
             workers,
+            pool_streams: None,
+            lanes: None,
             sharding,
             rr: AtomicUsize::new(0),
             admission,

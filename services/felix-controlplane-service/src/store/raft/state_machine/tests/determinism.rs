@@ -284,6 +284,63 @@ async fn a_level_10_field_raises_the_mark_and_survives_a_snapshot() {
     assert_eq!(restored.join_floor(), 0, "a restore replaces the floor");
 }
 
+fn key_add(count: bool) -> MetaCommand {
+    MetaCommand::AddTenantEncryptionKey {
+        tenant_id: "acme".to_string(),
+        key: crate::model::TenantEncryptionKey {
+            kid: "0123456789abcdef0123456789abcdef".to_string(),
+            sealed: "c2VhbGVk".to_string(),
+            created_at_secs: 1,
+            superseded_seq: 0,
+        },
+        count,
+    }
+}
+
+/// A snapshot of a machine holding a tenant key, with the level it records
+/// moved from `level` to the one below, as a build from before the tenant
+/// key levels moved up recorded it.
+async fn snapshot_numbered_one_lower(count: bool, level: u16) -> Vec<u8> {
+    use crate::raft::AppStateMachine;
+    let original = machine();
+    for command in [
+        MetaCommand::CreateTenant {
+            tenant: tenant("acme"),
+        },
+        key_add(count),
+    ] {
+        let answer = original.apply(&encode_command(&command)).await;
+        crate::store::raft::command::decode_result(&answer)
+            .expect("decoded")
+            .expect("applied");
+    }
+    assert_eq!(original.levels_used(), level);
+    let snapshot = original.snapshot().await;
+    machine().restore(&snapshot).await;
+    let mut value: serde_json::Value = serde_json::from_slice(&snapshot).expect("json");
+    value["levels_used"] = (level - 1).into();
+    serde_json::to_vec(&value).expect("json")
+}
+
+/// Keys added before the key counter, recorded at 64, which now means the
+/// re-form target.
+#[tokio::test]
+#[should_panic(expected = "Create this cluster's control-plane metadata again")]
+async fn a_snapshot_with_tenant_keys_at_level_64_is_refused() {
+    let snapshot =
+        snapshot_numbered_one_lower(false, crate::store::raft::TENANT_ENCRYPTION_KEYS_LEVEL).await;
+    crate::raft::AppStateMachine::restore(&machine(), &snapshot).await;
+}
+
+/// The key counter recorded at 66.
+#[tokio::test]
+#[should_panic(expected = "Create this cluster's control-plane metadata again")]
+async fn a_snapshot_with_the_key_counter_at_level_66_is_refused() {
+    let snapshot =
+        snapshot_numbered_one_lower(true, crate::store::raft::TENANT_KEY_REPORTS_LEVEL).await;
+    crate::raft::AppStateMachine::restore(&machine(), &snapshot).await;
+}
+
 /// The join floor is cached for the replication path; it follows a
 /// finalized feature on apply and the restored state on restore.
 #[tokio::test]

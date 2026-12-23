@@ -238,3 +238,11 @@ async fn earliest_is_a_trims_floor() {
         "the last client record, not the trim"
     );
 }
+
+#[tokio::test]
+async fn a_parked_stream_answers_not_leader() {
+    let fixture = Fixture::anonymous().await;
+    fixture.parked("orders", "created", 1).await;
+    let mut client = fixture.connect();
+    assert_eq!(answer(&mut client, 0, -1, 1).await.0, 6);
+}

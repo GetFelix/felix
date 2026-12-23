@@ -120,9 +120,9 @@ the client's and the forwarding broker's error codes. Any other shard, in
 memory or on a standalone broker without durable storage, has no follower to
 wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
-- QUIC publish: `serving/quic/handlers/publish/worker.rs:807` `check_acknowledgeable`
+- QUIC publish: `serving/quic/handlers/publish/worker.rs:835` `check_acknowledgeable`
 - MQTT: `serving/mqtt/writes.rs:518` `check_acknowledgeable`
-- Kafka: `serving/kafka.rs:323` `check_acknowledgeable`
+- Kafka: `serving/kafka.rs:334` `check_acknowledgeable`
 - Forwarded writes: `serving/forward/owner.rs:303` `check_acknowledgeable`
 
 A `Leader` write is acknowledged on its own log once
@@ -173,7 +173,7 @@ reader of a Raft shard's state confirms the broker still leads with one
 read-index round (`RaftShard::confirm_read`, `raft/engine.rs:322`
 `confirm_read`, `raft/read_rounds.rs`). `StreamEngine::confirm_read` checks the
 lease and has no caller left: an in-memory shard's group reads go through its
-memory group. Callers: `serving/kafka.rs:339` `read_bound`,
+memory group. Callers: `serving/kafka.rs:350` `read_bound`,
 `serving/quic/handlers/cache_watch.rs:703` `confirm_read`.
 
 ## The interface
@@ -1353,12 +1353,13 @@ can be elected, which is the job of the leader lease.
 only for `Quorum` streams and for shards bounded at every level
 (`crates/server/felix-broker/src/stream/committed.rs:15-18` `ReadBounds`).
 On a Raft shard `StreamEngine::read_bound` returns the commit offset for every
-consistency level. Each read
-path takes its bound from it:
+consistency level. Once the shard's group has closed there is no commit offset
+to ask for, so a read is refused at every level until the shard is served again.
+Each read path takes its bound from it:
 
 - QUIC subscribe fanout and cursor replay, through the broker's commit hold
   (`crates/server/felix-broker/src/stream/committed.rs`).
-- Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:339` `read_bound`).
+- Kafka fetch and list-offsets (`services/felix-broker-service/src/serving/kafka.rs:350` `read_bound`).
 - Cache watch (`services/felix-broker-service/src/serving/quic/handlers/cache_watch.rs:703` `confirm_read`).
 - Group reads and atomic-commit state reads take a read-index round on a
   Raft shard (`serving/group_ops/raft.rs` `confirmed_end`,

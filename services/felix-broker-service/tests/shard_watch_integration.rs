@@ -252,6 +252,7 @@ impl Cluster {
             Duration::from_millis(10),
             None,
             false,
+            None,
             shutdown,
         ))
     }
@@ -277,6 +278,7 @@ impl Cluster {
             interval,
             None,
             false,
+            None,
             shutdown,
         ))
     }
@@ -582,6 +584,7 @@ async fn a_control_plane_without_long_poll_is_polled_on_the_interval() {
         Duration::from_millis(100),
         None,
         false,
+        None,
         shutdown.clone(),
     ));
 

@@ -39,7 +39,7 @@ impl ConsistencyLevel {
 }
 
 /// What the broker records about a registered stream.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamMetadata {
     /// When true, every publish is written to disk before it is fanned out or
     /// acknowledged. Requires the broker to have been built with

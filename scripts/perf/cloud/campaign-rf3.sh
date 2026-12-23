@@ -38,6 +38,10 @@
 # rf3-baseline.sh does the switching and the checks; see README "Paired baseline". Unset, none of
 # this applies.
 #
+# A v0.6.2 generator uses the first of a broker's two listeners only. That is how its client works,
+# so with a v0.6 baseline LISTENER_REPORT_ONLY names its arm: the cells stand, marked in the summary
+# (README, "Clients").
+#
 # PAGE_ONLY=1 keeps what the website shows, the batch-64 shapes, and durable latency at 256 B.
 #
 # Forwarding (publish through an entry broker) is not measured: the cluster client is
@@ -93,6 +97,11 @@ fi
 # The loadgen builds from BUILD_SHA unless overridden; it needs owner-aware batch
 # publishing and reconnect on broker loss (#1424).
 : "${LOADGEN_SHA:=${BUILD_SHA}}"
+# shellcheck source=build-check.sh
+source "${here}/build-check.sh"
+for sha in "${BUILD_SHA}" "${LOADGEN_SHA}"; do
+  [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]] || spreads_or_refuse "${sha}" || exit 2
+done
 # The baseline arm. Its loadgen builds from the same ref: no build speaks to both sides of 0.8.
 : "${BASELINE_REF:=}"
 : "${PAGE_ONLY:=0}"
@@ -198,7 +207,7 @@ SESSION=${SESSION} LOCATION=${LOCATION} TIER=t2 \\
   BROKER_COUNT=3 BROKER_VM_SIZE=Standard_L4as_v4 USE_LOCAL_NVME=true \\
   LOADGEN_COUNT=4 LOADGEN_VM_SIZE=Standard_D4as_v5 CONTROLPLANE_VM_SIZE=Standard_D2as_v5 \\
   REPLICATION_FACTOR=3 SHARDS=${SHARDS} BROKER_LISTENERS=2 \\
-  BROKER_REFS=${BROKER_REFS_ARG} LOADGEN_REF=${LOADGEN_SHA} TEARDOWN_AFTER_H=3 \\
+  BUILD_SHA=${BUILD_SHA} BROKER_REFS=${BROKER_REFS_ARG} LOADGEN_REF=${LOADGEN_SHA} TEARDOWN_AFTER_H=3 \\
   ${here}/session.sh
 # BROKER_REFS builds the SHA on generator 0 and installs it on the three brokers and
 # the control plane; LOADGEN_REF builds the instrument on every generator (set
@@ -224,6 +233,8 @@ stream_of() { [ "$1" = dur ] && echo perf-durable-quorum || echo perf-quorum; }
 source "${here}/campaign-lib.sh"
 # shellcheck source=rf3-baseline.sh
 source "${here}/rf3-baseline.sh"
+case "${BASE_ARM}" in v06*) : "${LISTENER_REPORT_ONLY:=${BASE_ARM}}" ;; esac
+export LISTENER_REPORT_ONLY="${LISTENER_REPORT_ONLY:-}"
 RF3=rf3
 [ -z "${BASELINE_SHA}" ] || RF3="${NEW_ARM}-rf3"   # every cell of a comparison names its version
 TRIM=0
@@ -426,6 +437,8 @@ if [ "${dry}" = 1 ]; then
     echo "baseline arm ${BASE_ARM}: ${BASELINE_REF} ${BASELINE_SHA} (brokers and control plane); loadgen ${BASELINE_LOADGEN_SHA}; ${NEW_ARM} is BUILD_SHA"
     echo "arm order: smoke ${NEW_ARM} ${BASE_ARM}, then by block of every m and lat cell: ${BASE_ARM} ${NEW_ARM}, ${NEW_ARM} ${BASE_ARM}, ..."
     echo "baseline fleet features: ${BASELINE_FEATURES}"
+    echo "clients: cluster (one per generator) in both arms; listeners reported but not judged for: ${LISTENER_REPORT_ONLY:-none}"
+    [ -z "${LISTENER_REPORT_ONLY}" ] || echo "note: a v0.6 cluster client uses one of a broker's two listeners; its cells are marked in the summary"
   fi
   echo "topology: ${NBROKERS} x Standard_L4as_v4 (local NVMe RAID0, zones 1/2/3), ${NGEN} x Standard_D4as_v5, 1 x Standard_D2as_v5; RF=3, ${SHARDS} shards"
   echo "broker env: ${BASE_B} (+ lib.sh base: STORAGE_IO_URING=1 IO_RUNTIME_THREADS=0 UDP buffers 24 MiB, MTU_UPPER_BOUND=3872)"
@@ -815,6 +828,7 @@ collect_facts() {
       echo "${BASE_ARM}: baseline ${BASELINE_REF} ${BASELINE_SHA}; ${NEW_ARM}: ${BUILD_SHA}"
       echo "baseline loadgen ${BASELINE_LOADGEN_SHA}; each arm runs its own brokers, control plane and loadgen on wiped data"
       echo "baseline features finalized: ${BASELINE_FEATURES}"
+      echo "listeners reported but not judged for: ${LISTENER_REPORT_ONLY:-none}"
       echo "latency cells: shard 0 led by ${BROKER_VMS[${LAT_LEADER}]} in both arms"
       echo "durable Quorum ack, on_commit: ${BASELINE_REF} answers after the leader and one follower fsynced; BUILD_SHA after any two of three did (Raft commit). In memory: one copy on the owner in both, no fsync"
     fi
@@ -1395,7 +1409,7 @@ for ((i = 0; i < M; i++)); do
     if [ "${step}" = smoke ]; then
       plog "retry ${name}"
       run_entry "${PSPEC[i]}"
-      is_done "${name}" || die "smoke cell ${name} failed twice (see ${OUT}/cells/${name}); not starting the measured cells"
+      is_done "${name}" || smoke_died "${name}"
       continue
     fi
     consec=$((consec + 1)); failed="${failed} ${name}"

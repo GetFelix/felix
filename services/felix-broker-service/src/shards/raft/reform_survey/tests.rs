@@ -77,6 +77,33 @@ async fn answers_carry_the_plan_and_round_they_were_read_for() {
     );
 }
 
+/// Answers the control plane refuses count for nothing, so the tick says
+/// so and the loop can warn. Taken answers and an idle tick say nothing.
+#[tokio::test]
+async fn a_refused_report_is_returned() {
+    let surveys = serde_json::json!({ "surveys": [survey_json("held", 2)] });
+    let read: Read = Arc::new(|_: &Survey| Some(report()));
+    let refusing = FakeLink::default()
+        .reply("reform_surveys", surveys.clone())
+        .status("reform_reports", StatusCode::CONFLICT);
+    let refused = tick(
+        &refusing,
+        "b1",
+        None,
+        &features(),
+        Arc::clone(&read),
+        no_stop(),
+    )
+    .await;
+    assert_eq!(refused, Some(StatusCode::CONFLICT));
+    let taking = FakeLink::default()
+        .reply("reform_surveys", surveys)
+        .status("reform_reports", StatusCode::OK);
+    let refused = tick(&taking, "b1", None, &features(), read, no_stop()).await;
+    assert_eq!(refused, None);
+    assert_eq!(taking.reform_reports().len(), 1);
+}
+
 /// A control plane without surveys, or with none for this broker, is sent
 /// nothing.
 #[tokio::test]

@@ -315,7 +315,7 @@ and each trial starts from an empty data directory. A trial is 30 seconds.
 | 7 | Failover time, control plane up | 300 RF 3 streams led by the killed broker. Six rounds at least | 0.95 | 0.95, against the hybrid |
 | 8 | Failover time, control plane down | The same | Reported. v0.7 does not fail over this way by default | 0.95, against the hybrid with its election on |
 | 9 | RF 3 promotion burst | 1 KiB and 64 KiB | Reported and explained | Reported and explained |
-| 10 | Groups per broker | Three brokers, RF 3. 1,500 shards, the size v0.7 is tested at, and 5,000 | At 1,500, per broker, idle: resident memory at most 250 MB over the v0.7 release on the same shards, and idle CPU under 2% of one core. Total memory reported at 5,000 | At 5,000: Raft adds under 1 GB with one broker killed under load, idle CPU under 5% of one core, with due groups ticked and idle heartbeats sent |
+| 10 | Groups per broker | Three brokers, RF 3. 1,500 shards, the size v0.7 is tested at, and 5,000 | At 1,500, per broker, idle: resident memory at most 250 MB over the v0.7 release on the same shards, and idle CPU under 2% of one core at the shipped 2000 ms sync interval. Total memory reported at 5,000 | At 5,000: Raft adds under 1 GB with one broker killed under load, idle CPU under 5% of one core at the same interval, with due groups ticked and idle heartbeats sent |
 | 11 | The exact log mark | Cells 1 and 2 at batch 1, mark exact against the trailing floor, same commit | Not a release cell | 0.97, p99 1.10, and no more synced writes per group commit, counted. If so the exact mark ships. If not, the trailing floor ships (row 6) |
 | 12 | Move under load, write pause | One RF 3 stream moved 20 times per round while publishers write at a fixed rate. Six rounds at least | 0.95 on the longest gap between acknowledgements. No write fails for good | The same, against the hybrid |
 | 13 | First write after sleep. Deferred (#2167) | Not run | Not run | Not run |
@@ -362,6 +362,17 @@ limit for 2,000 members, under 2% of one core. A ratio would not work for
 either: v0.7's idle CPU is close to zero, and a small base makes a ratio
 of memory swing.
 
+**Cell 10's sync interval.** Idle CPU is judged with the brokers' control-plane
+sync interval (`FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`) at the shipped 2000 ms
+(issue #4065). `felix-cluster up` sets 200 ms, at which the routing feed walks
+every shard ten times as often. Each side and size therefore runs twice, on a
+fresh cluster each time, v0.7 and the candidate at the same interval. The
+2000 ms run gives the idle CPU verdict. The 200 ms run gives every other check,
+and its idle CPU is reported without a verdict, so it can be set beside runs
+before this change, which had only that interval. The trial script reads the
+interval back from each broker's `/proc/<pid>/environ` and fails if it is not
+the one asked for.
+
 `gate-groups.yml` measures it: the v0.7 release and the candidate each start
 three brokers with one RF 3 stream of N shards, one after the other in the
 same job. To pair a Raft change against another Raft ref such as main, set
@@ -381,11 +392,13 @@ census that reached no broker, fails. The job then
 settles until the busiest broker's CPU holds within 10% across two 30 s
 windows (ten minutes at most) and reads every broker's resident memory and CPU
 from `/proc` over a 60 s idle window. A side that did not settle in time
-decides nothing: its memory and CPU checks are `unavailable`. At 5,000
-shards the candidate then takes ingest load, one broker is killed ten
+decides nothing: the checks that read that run are `unavailable`. At 5,000
+shards, in the 200 ms run, the candidate then takes ingest load, one broker is killed ten
 seconds in, and the survivors' peak memory minus v0.7's idle mean is the
 figure held under 1 GB. If availability is reached and balance is not, the
-memory and CPU figures are still read, and the part fails on balance. A
+memory and CPU figures are still read, and the part fails on balance, in either
+of the candidate's runs. A v0.7 run that never balanced is not compared against:
+a check that needs its figure is `unavailable`. A
 candidate in which some group is served by nobody after ten minutes fails.
 
 The memory limits are absolute. Availability is judged against v0.7 measured

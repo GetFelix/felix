@@ -33,6 +33,7 @@ import json
 import re
 import statistics as st
 import sys
+import textwrap
 from pathlib import Path
 
 import matplotlib
@@ -111,6 +112,7 @@ def load(root):
             "stored": r.get("ss_payload_mb_s"),
             "append": r.get("ss_append_mb_s"),
             "no_append": r.get("append_counter") == "missing",
+            "one_listener": bool(r.get("listener_note")),
             "cores": r.get("ss_cores"),
             "shed": shed_pct(d),
             "ack": ack,
@@ -121,9 +123,15 @@ def load(root):
     return groups
 
 
+# The cells read for the chart being drawn whose rate is what one listener took. save() names them.
+ONE_LISTENER = set()
+
+
 def vals(groups, group, key, sub=None):
     out = []
     for t in groups.get(group, []):
+        if t.get("one_listener") and key in ("payload", "stored", "append"):
+            ONE_LISTENER.add(group)
         v = t.get(key)
         if sub is not None:
             v = v.get(sub) if v else None
@@ -175,7 +183,12 @@ PREVIEW = None
 
 
 def save(fig, out, name, done):
-    fig.tight_layout()
+    text = f"One of a broker's listeners took most of the packets in {', '.join(sorted(ONE_LISTENER))}."
+    note = textwrap.wrap(text, 130) if ONE_LISTENER else []
+    ONE_LISTENER.clear()
+    fig.tight_layout(rect=(0, 0.04 * len(note), 1, 1))
+    if note:
+        fig.text(0.01, 0.01, "\n".join(note), fontsize=7.5, va="bottom")
     path = out / f"{name}.svg"
     fig.savefig(path, metadata={"Date": None})
     if PREVIEW:
@@ -186,6 +199,7 @@ def save(fig, out, name, done):
 
 
 def skip(name, why):
+    ONE_LISTENER.clear()
     print(f"skipped {name}: {why}", file=sys.stderr)
 
 

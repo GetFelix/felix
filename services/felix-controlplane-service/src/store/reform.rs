@@ -586,6 +586,35 @@ impl ShardSurvey {
             && (self.batches_finalized || reports.values().any(BrokerReport::holds_batch_entries))
     }
 
+    /// Why the plan cannot be in offsets: the asked brokers that did not
+    /// answer, and those whose answer lacks `raft_reform_offsets`.
+    fn not_in_offsets(&self) -> String {
+        let (answered, silent): (Vec<&str>, Vec<&str>) = self
+            .asked_brokers
+            .iter()
+            .map(String::as_str)
+            .partition(|broker| self.reports.contains_key(*broker));
+        let without: Vec<&str> = answered
+            .into_iter()
+            .filter(|broker| !self.offsets_from.contains(*broker))
+            .collect();
+        let mut why = Vec::new();
+        if !silent.is_empty() {
+            why.push(format!(
+                "{} did not answer the survey within {} s",
+                silent.join(", "),
+                ROUND_TIMEOUT.as_secs()
+            ));
+        }
+        if !without.is_empty() {
+            why.push(format!("{} answered without {OFFSETS}", without.join(", ")));
+        }
+        if why.is_empty() {
+            why.push(format!("the fleet has not finalized {OFFSETS}"));
+        }
+        why.join(", and ")
+    }
+
     /// Plan once every asked broker answered, or the round timed out.
     fn settle(&mut self, now: Instant) {
         if self.apply.is_some() {
@@ -603,12 +632,11 @@ impl ShardSurvey {
             return;
         }
         if self.index_plan_refused(&self.offsets_from, &self.reports) {
-            self.outcome = Some(SurveyStep::Blocked(
-                "batch entries may exist (raft_batch_entries is finalized, or a copy holds \
-                 offsets past its indexes), and a broker asked did not answer that it plans \
-                 re-forms in offsets, so no first offset is safe to plan"
-                    .to_string(),
-            ));
+            self.outcome = Some(SurveyStep::Blocked(format!(
+                "{}; batch entries may exist (raft_batch_entries is finalized, or a copy holds \
+                 offsets past its indexes), so no first offset is safe to plan",
+                self.not_in_offsets()
+            )));
             return;
         }
         let Some(record) = self.planned_record(&self.offsets_from, &self.reports) else {
@@ -758,7 +786,10 @@ pub(crate) async fn answer(
         ReformRequest::Apply {
             plan_id,
             accept_loss,
-        } => match plans.apply(&plan_id, &accept_loss, now) {
+        } => match apply::Ready::read(store, port)
+            .await?
+            .and_then(|ready| plans.apply_when(&ready, &plan_id, &accept_loss, now))
+        {
             Ok(applying) => ReformReply::Applied { applying },
             Err(reason) => ReformReply::NotApplied { reason },
         },

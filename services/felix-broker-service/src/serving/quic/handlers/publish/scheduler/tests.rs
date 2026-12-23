@@ -519,7 +519,7 @@ async fn a_batch_taken_from_a_lane_admits_waiters_and_wakes_executors() {
     assert!(waiters.iter().all(|(h, _)| !h.is_finished()));
 
     // Three jobs leave the lane at once: three slots, three waiters.
-    let taken = guard.take_more(3, |_, _| true);
+    let taken = guard.take_more(0, 3, |_, _| true);
     assert_eq!(taken.len(), 3);
     settle().await;
     assert_eq!(admit_wakes(&scheduler), 3);

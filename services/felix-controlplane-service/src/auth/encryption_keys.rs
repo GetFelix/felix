@@ -62,6 +62,29 @@ pub async fn list_encryption_keys(
     answer(state.store.get_tenant_encryption_keys(&tenant_id).await)
 }
 
+/// Which of `tenants` have an encryption key, sorted: what the stream, cache
+/// and assignment feeds tell a broker beside the items it opens shards for.
+/// A broker that asked about a tenant before its first key holds a "no key"
+/// answer until its next refresh, and must not open by it the shards of what
+/// was made after the key.
+///
+/// Called after the items are read. The key and the items are in one log, so
+/// a member that shows an item made after a key also shows the key.
+pub(crate) async fn encrypting_tenants(
+    state: &AppState,
+    tenants: impl Iterator<Item = &str>,
+) -> Result<Vec<String>, ApiError> {
+    let named: std::collections::BTreeSet<&str> = tenants.collect();
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    state
+        .store
+        .encrypting_tenants(&named)
+        .await
+        .map_err(|err| api_internal("failed to read encryption keys", &err))
+}
+
 /// Every tenant's sealed encryption keys: what a broker reads at start, and
 /// again on each refresh, so it holds them before it opens a shard.
 #[utoipa::path(

@@ -88,7 +88,11 @@ async fn every_topic(
         return Vec::new();
     };
     let mut topics = Vec::new();
-    for (namespace, stream, metadata) in shared.broker.tenant_streams(principal.tenant_id()).await {
+    for (namespace, stream, metadata) in shared
+        .broker
+        .tenant_listed_streams(principal.tenant_id())
+        .await
+    {
         if !metadata.durable || !principal.may_read(&namespace, &stream) {
             continue;
         }
@@ -130,7 +134,7 @@ async fn named_topic(
     }
     let Some(metadata) = shared
         .broker
-        .stream_metadata(principal.tenant_id(), &namespace, &stream)
+        .listed_stream(principal.tenant_id(), &namespace, &stream)
         .await
         .filter(|metadata| metadata.durable)
     else {

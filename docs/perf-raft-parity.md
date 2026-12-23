@@ -332,7 +332,8 @@ delivery-path regression: this run's `rf3-fanout` was unpaced and overloaded bot
 below saturation Raft's delivery p99 is lower than v0.7.3's (`docs/perf-investigation-fanout-p99.md`,
 #3688). The cell is now paced, and the unpaced run is `rf3-fanout-tput`.
 
-Groups per broker, Raft against v0.7.3, three brokers, RF 3 (one trial per size):
+Groups per broker, Raft against v0.7.3, three brokers, RF 3 (one trial per size). Both sides
+ran at the test harness's 200 ms control-plane sync interval, not the shipped 2000 ms:
 
 | members per broker | Raft RSS MB | Raft idle CPU | v0.7.3 RSS MB | v0.7.3 idle CPU |
 |---|---|---|---|---|

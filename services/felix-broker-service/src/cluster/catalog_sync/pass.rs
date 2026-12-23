@@ -156,6 +156,7 @@ pub(super) async fn sync_into(
         match fetch_cache_snapshot(source, bearer).await {
             Ok(snapshot) => {
                 admit_group(state, snapshot.group_id.as_deref(), "cache snapshot")?;
+                note_encrypting(broker, &snapshot.encrypting_tenants);
                 // Deletes first, as for streams.
                 let tombstones: Vec<_> = snapshot
                     .tombstones
@@ -231,6 +232,7 @@ pub(super) async fn sync_into(
         match fetch_snapshot(source, bearer).await {
             Ok(snapshot) => {
                 admit_group(state, snapshot.group_id.as_deref(), "stream snapshot")?;
+                note_encrypting(broker, &snapshot.encrypting_tenants);
                 // Deletes first: the data of every incarnation a tombstone
                 // covers goes, whether or not this broker heard of it.
                 let tombstones: Vec<_> = snapshot
@@ -278,13 +280,21 @@ pub(super) async fn sync_into(
                     );
                 }
                 // The snapshot is the whole catalog: what was parked and is
-                // not in it is gone.
-                state.parked.clear();
+                // not in it is gone. The rest stay parked while it applies,
+                // so none of them reads as unknown meanwhile.
+                broker
+                    .retain_parked_streams(|tenant_id, namespace, stream| {
+                        named.contains(&(
+                            tenant_id.to_owned(),
+                            namespace.to_owned(),
+                            stream.to_owned(),
+                        ))
+                    })
+                    .await;
                 for stream in snapshot.items {
                     let metadata = stream.metadata()?;
                     apply_or_park(
                         broker,
-                        state,
                         stream.tenant_id,
                         stream.namespace,
                         stream.stream,
@@ -333,7 +343,11 @@ pub(super) async fn sync_into(
                         }
                         TenantChangeOp::Deleted => {
                             let _ = broker.remove_tenant(&change.tenant_id).await?;
-                            state.parked.retain(|key, _| key.0 != change.tenant_id);
+                            broker
+                                .retain_parked_streams(|tenant_id, _, _| {
+                                    tenant_id != change.tenant_id
+                                })
+                                .await;
                         }
                     }
                     if let Some(seq) = applied {
@@ -386,9 +400,12 @@ pub(super) async fn sync_into(
                             }
                         }
                         NamespaceChangeOp::Deleted => {
-                            state.parked.retain(|key, _| {
-                                !(key.0 == change.key.tenant_id && key.1 == change.key.namespace)
-                            });
+                            broker
+                                .retain_parked_streams(|tenant_id, namespace, _| {
+                                    (tenant_id, namespace)
+                                        != (&change.key.tenant_id, &change.key.namespace)
+                                })
+                                .await;
                             match broker
                                 .remove_namespace(&change.key.tenant_id, &change.key.namespace)
                                 .await
@@ -436,6 +453,7 @@ pub(super) async fn sync_into(
                 }
                 // Follow until a page comes back empty: a full page stops short of the tail.
                 let more = !changes.items.is_empty() && changes.next_seq > state.next_cache_seq;
+                note_encrypting(broker, &changes.encrypting_tenants);
                 for change in changes.items {
                     let applied = change.seq;
                     match change.op {
@@ -499,7 +517,7 @@ pub(super) async fn sync_into(
     // 4. Apply stream changes last so existence checks have up-to-date scopes.
     // Not in the pass that just parked them.
     if !reseeded {
-        retry_parked(broker, state).await?;
+        retry_parked(broker).await?;
     }
     for _ in 0..MAX_PAGES_PER_FEED {
         match fetch_changes(source, bearer, state.next_stream_seq).await {
@@ -516,6 +534,7 @@ pub(super) async fn sync_into(
                 }
                 // Follow until a page comes back empty: a full page stops short of the tail.
                 let more = !changes.items.is_empty() && changes.next_seq > state.next_stream_seq;
+                note_encrypting(broker, &changes.encrypting_tenants);
                 for change in changes.items {
                     let applied = change.seq;
                     match change.op {
@@ -524,7 +543,6 @@ pub(super) async fn sync_into(
                                 let metadata = stream.metadata()?;
                                 apply_or_park(
                                     broker,
-                                    state,
                                     stream.tenant_id,
                                     stream.namespace,
                                     stream.stream,
@@ -544,11 +562,13 @@ pub(super) async fn sync_into(
                                 .as_ref()
                                 .map(|stream| stream.incarnation)
                                 .filter(|incarnation| *incarnation != 0));
-                            state.parked.remove(&(
-                                change.key.tenant_id.clone(),
-                                change.key.namespace.clone(),
-                                change.key.stream.clone(),
-                            ));
+                            broker
+                                .unpark_stream(
+                                    &change.key.tenant_id,
+                                    &change.key.namespace,
+                                    &change.key.stream,
+                                )
+                                .await;
                             match broker
                                 .remove_stream_from_catalog(
                                     &change.key.tenant_id,
@@ -585,6 +605,15 @@ pub(super) async fn sync_into(
         }
     }
     Ok(())
+}
+
+/// Tell the broker which tenants an answer names as encrypting, before any
+/// of what it lists is registered: a shard opened by a "no key" answer from
+/// before the tenant's first key would be written in the clear.
+fn note_encrypting(broker: &Broker, tenants: &[String]) {
+    for tenant in tenants {
+        broker.tenant_encrypts(tenant);
+    }
 }
 
 /// Check an answer's group before any of it is applied. Another group, or

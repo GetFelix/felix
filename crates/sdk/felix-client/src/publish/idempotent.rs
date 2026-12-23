@@ -44,7 +44,9 @@ use super::routing::{StreamKey as RoutingStreamKey, StreamKeyRef as RoutingStrea
 use super::{StreamWidths, Width};
 use crate::answer::{self, Answer, Reply};
 use crate::client::Connection;
-use crate::cluster::{Attempt, Client, Doubt, Doubts, Next, Retrying, Unsettled, last_attempt};
+use crate::cluster::{
+    Attempt, Client, Doubt, Doubts, Next, Retrying, Unsettled, last_attempt, lost_only_a_listener,
+};
 use crate::{PublishRefusalReason, PublishRefused};
 
 /// Publishes that can wait for the driver before a caller waits to submit.
@@ -751,8 +753,13 @@ impl Driver {
                         // The leader this producer remembered may be the
                         // broker that just failed; forget it and let the
                         // next refusal name the new one.
-                        self.leaders.lock().await.remove(key);
-                        if let Err(err) = cluster.reconnect(&client).await {
+                        let leader = self.leaders.lock().await.remove(key);
+                        let used = leader.as_ref().unwrap_or(&client);
+                        let keep = match &last {
+                            Some(err) => lost_only_a_listener(used, err).await,
+                            None => false,
+                        };
+                        if !keep && let Err(err) = cluster.reconnect(&client).await {
                             last = Some(doubts.failed(err.context("no broker answered")));
                             continue;
                         }
@@ -774,7 +781,7 @@ impl Driver {
                     };
                     // Retrying under the width the batch is numbered by
                     // cannot help: the next call learns the stream's width.
-                    if is_stale_width(&err) {
+                    if super::routing::is_stale_width(&err) {
                         return (
                             acked,
                             Err(refused_unapplied(doubts.settle(err), !ambiguous)),
@@ -1064,10 +1071,9 @@ impl Driver {
     /// The shard a batch's sequence belongs to: 0 without a key, else the one
     /// the broker would route the key to.
     ///
-    /// Unlike a plain keyed publish, which falls back to shard 0 when the
-    /// width is unknown and lets the broker route, a guess here would number
-    /// the batch against the wrong shard's sequence. So an unknown width is
-    /// an error.
+    /// A plain keyed publish takes an unknown width as one shard, and the
+    /// broker refuses it if that is wrong. A guess here would number the batch
+    /// against the wrong shard's sequence, so an unknown width is an error.
     async fn shard_for(
         &self,
         tenant_id: &str,
@@ -1158,11 +1164,6 @@ impl std::fmt::Display for NotApplied {
     }
 }
 
-fn is_stale_width(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<crate::BrokerError>()
-        .is_some_and(|err| err.code == felix_wire::ErrorCode::StaleWidth)
-}
-
 /// Whether a failed attempt's answer says nothing it carried was written.
 fn applied_nothing(err: &anyhow::Error) -> bool {
     err.downcast_ref::<PublishRefused>().is_some()
@@ -1174,7 +1175,7 @@ fn applied_nothing(err: &anyhow::Error) -> bool {
 /// Mark a `stale_width` refusal as unapplied, when no earlier attempt of the
 /// same run may have landed.
 fn refused_unapplied(err: anyhow::Error, only_attempt_answered: bool) -> anyhow::Error {
-    if only_attempt_answered && is_stale_width(&err) {
+    if only_attempt_answered && super::routing::is_stale_width(&err) {
         err.context(NotApplied)
     } else {
         err

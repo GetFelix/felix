@@ -199,3 +199,44 @@ fn a_copys_next_offsets_are_carried_and_optional() {
     let back: WireCopy = serde_json::from_value(with).expect("report");
     assert_eq!(CopyRead::from(back), read);
 }
+
+/// **A report inside an internally tagged enum decodes with its probed
+/// indexes.** The control plane forwards reports to its metadata leader that
+/// way, and serde decodes such an enum from a buffer that gives map keys
+/// back as strings.
+#[test]
+fn a_report_in_a_tagged_enum_keeps_its_probed_indexes() {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    enum Forwarded {
+        Reports { report: WireReport },
+    }
+
+    let mut read = copy("/data/a", None, None);
+    read.terms = BTreeMap::from([(40, Some(2)), (u64::MAX, None)]);
+    read.ends = BTreeMap::from([(40, 38)]);
+    let wire = WireReport {
+        current: WireCopy::from(&read),
+        ..WireReport::from(&report())
+    };
+    let direct = serde_json::to_vec(&wire).expect("json");
+    let bytes = serde_json::to_vec(&Forwarded::Reports {
+        report: wire.clone(),
+    })
+    .expect("json");
+    let Forwarded::Reports { report: back } = serde_json::from_slice(&bytes).expect("forwarded");
+    assert_eq!(back, wire);
+    // The bytes are the ones a report had before.
+    assert_eq!(serde_json::to_vec(&back).expect("json"), direct);
+    assert!(String::from_utf8_lossy(&direct).contains(r#""terms":{"40":2,"#));
+
+    // Only an index is a key.
+    for key in ["+40", "-1", "4 0", "", "18446744073709551616"] {
+        let mut value = serde_json::to_value(&wire).expect("json");
+        value["current"]["terms"] = serde_json::json!({ key: 2 });
+        assert!(
+            serde_json::from_value::<WireReport>(value).is_err(),
+            "{key:?} was read as an index"
+        );
+    }
+}

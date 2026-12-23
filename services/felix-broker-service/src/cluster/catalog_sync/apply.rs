@@ -160,12 +160,11 @@ pub(super) async fn apply_stream_upsert(
 }
 
 /// [`apply_stream_upsert`], except that a stream whose tenant's key is
-/// unavailable is parked in `state` and retried by [`retry_parked`], not
+/// unavailable is parked on the broker and retried by [`retry_parked`], not
 /// failed. One tenant whose key never resolves would otherwise hold the
 /// cursor, and with it every later change and readiness, for all tenants.
 pub(super) async fn apply_or_park(
     broker: &Arc<Broker>,
-    state: &mut super::SyncState,
     tenant_id: String,
     namespace: String,
     stream: String,
@@ -174,11 +173,11 @@ pub(super) async fn apply_or_park(
     let key = (tenant_id.clone(), namespace.clone(), stream.clone());
     match apply_stream_upsert(broker, tenant_id, namespace, stream, metadata.clone()).await {
         Ok(()) => {
-            state.parked.remove(&key);
+            broker.unpark_stream(&key.0, &key.1, &key.2).await;
             Ok(())
         }
         Err(err) if crate::shards::lifecycle::key_unavailable(&err) => {
-            if state.parked.insert(key.clone(), metadata).is_none() {
+            if broker.park_stream(&key.0, &key.1, &key.2, metadata).await {
                 tracing::warn!(
                     tenant_id = %key.0,
                     namespace = %key.1,
@@ -195,14 +194,9 @@ pub(super) async fn apply_or_park(
 
 /// Apply again the streams [`apply_or_park`] parked, which succeed once
 /// their tenant's key has arrived.
-pub(super) async fn retry_parked(broker: &Arc<Broker>, state: &mut super::SyncState) -> Result<()> {
-    let parked: Vec<_> = state
-        .parked
-        .iter()
-        .map(|(key, metadata)| (key.clone(), metadata.clone()))
-        .collect();
-    for ((tenant_id, namespace, stream), metadata) in parked {
-        apply_or_park(broker, state, tenant_id, namespace, stream, metadata).await?;
+pub(super) async fn retry_parked(broker: &Arc<Broker>) -> Result<()> {
+    for (tenant_id, namespace, stream, metadata) in broker.parked_streams() {
+        apply_or_park(broker, tenant_id, namespace, stream, metadata).await?;
     }
     Ok(())
 }
