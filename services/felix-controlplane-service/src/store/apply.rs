@@ -87,6 +87,12 @@ fn keeps_native_floor(floor: u16, carried: bool) -> bool {
     carried || floor >= crate::store::raft::RAFT_NATIVE_FLOOR_LEVEL
 }
 
+/// Whether a re-form's epoch start writes the epoch's first target: carried
+/// by the entry, or the join floor is at the level that knows it.
+fn settles_target(floor: u16, carried: bool) -> bool {
+    carried || floor >= crate::store::raft::REFORM_TARGET_LEVEL
+}
+
 /// The set holds an entry applies: the unformed hold as
 /// [`holds_unformed`] decides, and the formed group's hold (#2905)
 /// once the join floor is at the level that knows it. The target counter
@@ -444,8 +450,16 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             store.apply_record_audit(entries).await;
             Ok(MetaResponse::Unit)
         }
-        MetaCommand::StartReformedEpoch { key, start } => store
-            .apply_start_reformed_epoch(&key, &start)
+        MetaCommand::StartReformedEpoch {
+            key,
+            start,
+            settle_target,
+        } => store
+            .apply_start_reformed_epoch(
+                &key,
+                &start,
+                settles_target(hooks.join_floor(), settle_target),
+            )
             .await
             .map(|assignment| MetaResponse::Assignment { assignment })
             .map_err(Into::into),
@@ -453,8 +467,14 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             key,
             node_id,
             start,
+            settle_target,
         } => store
-            .apply_start_alone_epoch(&key, &node_id, &start)
+            .apply_start_alone_epoch(
+                &key,
+                &node_id,
+                &start,
+                settles_target(hooks.join_floor(), settle_target),
+            )
             .await
             .map(|assignment| MetaResponse::Assignment { assignment })
             .map_err(Into::into),

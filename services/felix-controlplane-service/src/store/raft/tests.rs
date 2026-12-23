@@ -4309,6 +4309,34 @@ async fn a_reform_base_keeps_its_offsets_only_at_level_61() {
     }
 }
 
+/// A re-form's start writes its epoch's target only from level 64. Below it
+/// a member would start the epoch and leave the target, so no member does.
+#[tokio::test]
+async fn a_reform_writes_its_epochs_target_only_at_level_64() {
+    for (level, settled) in [
+        (REFORM_TARGET_LEVEL - 1, false),
+        (REFORM_TARGET_LEVEL, true),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (store, _version) = raft_store_with_member_at(dir.path(), level).await;
+        let shared: &MetadataStore = store.as_ref();
+        crate::store::contract::shards::on_streams_of_its_own(shared, async {
+            let (held, plan) =
+                crate::store::contract::reform_epochs::reopened_under_new_copy_ids(shared).await;
+            let written = shared
+                .start_reformed_epoch(&held.key, plan)
+                .await
+                .expect("epoch 1");
+            let named = written
+                .raft
+                .target()
+                .and_then(|target| target.members.get("broker-x").copied());
+            assert_eq!(named, Some(if settled { 51 } else { 41 }), "at {level}");
+        })
+        .await;
+    }
+}
+
 /// On a store of its own: other node contracts enable fleet features.
 #[tokio::test]
 async fn satisfies_the_declared_dead_contract() {

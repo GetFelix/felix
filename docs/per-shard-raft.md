@@ -6519,6 +6519,27 @@ target counter (metadata level 36):
   forms nothing. A placement write that
   keeps the set, a leader report and a doomed-set write leave it alone. So
   within one incarnation a version names exactly one member set.
+- **A re-form writes the new epoch's target.** The stored target was the
+  old group's. While that group stood formed, a copy id its reported voters
+  did not keep half of was recorded but held out of the target
+  ("Changing a formed group's set"). That is every broker but the first
+  after a restore from a backup point, where all of them reopen under new
+  copy ids, and the second wiped copy of three. A copy keeps its id across
+  the epoch's start, so its broker's next report changes nothing and would
+  never settle the target. So the write that starts the epoch
+  (`StartReformedEpoch`, `StartAloneEpoch`) also writes the target from the
+  recorded copy ids at the next counter value, and puts it first on the
+  epoch's list (`ShardAssignment::settle_epoch_target`, metadata level 64,
+  #4113). It writes one only if every placed broker has a recorded copy id,
+  every registered broker has acknowledged the placement incarnation, and
+  the target would name at least one of the plan's voters under the copy
+  the plan read: those copies hold the base, and a target of blank copies
+  alone could form the epoch's group without it. Otherwise the old target
+  stays, and a copy id report settles it while no leader of the epoch has
+  reported. Below level 64 the old target always stays, and the new leader
+  is told to add copies that no longer exist. Each refuses
+  (`is not on this broker, which holds copy ...`), and the group stays on
+  the plan's voters.
 - **It counts within one stream incarnation.** A stream deleted and
   created again gets a new shard record under the same key, and its counter
   starts at 1 again. The feed sends the stream incarnation beside the
@@ -6873,7 +6894,9 @@ plane keeps them all on the shard's record as `raft_ordered`: the stream
   no switch: its list starts in the write that stores its first copy id, if
   its record of placed brokers is complete (`start_native_raft_ordered`). A re-form starts the next epoch
   where it writes `PlacedInEpoch::next_epoch` and must start a new list in the
-  same write. A recreated stream is a new incarnation and a new group; a
+  same write. From metadata level 64 that write also stores the epoch's
+  first target when the copy ids name another set than the old target, and
+  the list starts with it ("Where a target comes from"). A recreated stream is a new incarnation and a new group; a
   placement write drops a list from another incarnation.
 - **Listed before a leader hears of it.** A new target is added in the same
   write that stores it (`record_raft_copy_id`). Brokers read a target only from
@@ -7050,7 +7073,9 @@ From level 51 the re-form's write is its own command,
 `StartReformedEpoch`, which carries the plan's incarnation, epoch, floor,
 base, voters and dead set and applies `ShardAssignment::start_reform`. Every
 member decides it from the record and the command alone, and the command
-is refused below level 51.
+is refused below level 51. From level 64 it carries `settle_target`, and
+the same apply writes the new epoch's target ("Where a target comes
+from"); `StartAloneEpoch` carries it too.
 
 From level 55 a group of one has a command of its own,
 `StartAloneEpoch { key, node_id, start }`, for the broker that holds its only

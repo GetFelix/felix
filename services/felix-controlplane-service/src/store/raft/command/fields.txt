@@ -2109,6 +2109,8 @@
 61 start_reformed_epoch.start.base.first_offset
 61 start_reformed_epoch.start.base.lost_end
 62 record_raft_floors.native_floor
+64 start_alone_epoch.settle_target
+64 start_reformed_epoch.settle_target
 65 add_tenant_encryption_key
 65 add_tenant_encryption_key.key
 65 add_tenant_encryption_key.key.created_at_secs

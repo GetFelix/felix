@@ -165,6 +165,11 @@ pub(crate) const RAFT_NATIVE_FLOOR_LEVEL: u16 = 62;
 /// that finalize needs.
 pub(crate) const RAFT_BATCH_ENTRIES_LEVEL: u16 = 63;
 
+/// The metadata level whose members write a re-formed epoch's first target
+/// in the write that starts the epoch
+/// (`MetaCommand::StartReformedEpoch::settle_target`).
+pub(crate) const REFORM_TARGET_LEVEL: u16 = 64;
+
 /// The metadata level whose members keep each tenant's sealed encryption
 /// keys (`MetaCommand::AddTenantEncryptionKey`).
 pub(crate) const TENANT_ENCRYPTION_KEYS_LEVEL: u16 = 65;

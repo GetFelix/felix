@@ -86,6 +86,7 @@ fn facts() -> AloneFacts {
         replication_factor: Some(1),
         declared_dead: false,
         offsets: false,
+        settle_target: false,
     }
 }
 

@@ -656,6 +656,10 @@ pub enum MetaCommand {
     StartReformedEpoch {
         key: ShardKey,
         start: crate::model::ReformEpochStart,
+        /// Level 64: the start also writes the epoch's first target from
+        /// the copy ids held now (`ShardAssignment::settle_epoch_target`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settle_target: bool,
     },
     /// Start the next epoch of a group of one on its broker's word, after
     /// the apply checks the group is alone on `node_id`
@@ -664,6 +668,9 @@ pub enum MetaCommand {
         key: ShardKey,
         node_id: String,
         start: crate::model::ReformEpochStart,
+        /// Level 64: as [`Self::StartReformedEpoch`]'s.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settle_target: bool,
     },
     /// A broker's word that it holds no member of `incarnation` of `key`, a
     /// stream or cache, and

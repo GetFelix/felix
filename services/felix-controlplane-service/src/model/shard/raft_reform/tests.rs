@@ -486,7 +486,7 @@ fn a_plan_for_another_incarnation_is_refused() {
     };
     let before = a.clone();
     assert_eq!(
-        a.start_reform(&start, false),
+        a.start_reform(&start, false, false),
         Err(ReformWriteError::OtherIncarnation {
             planned: 2,
             current: 3
@@ -499,9 +499,108 @@ fn a_plan_for_another_incarnation_is_refused() {
             ..start
         },
         false,
+        false,
     )
     .expect("this incarnation");
     assert_eq!(a.group_epoch(), 1);
+}
+
+/// The group of [`assignment`], formed and reported, whose three brokers
+/// then reopened under new copy ids: b's first, then d's and a's. Only b's
+/// is in the target; the other two are held out of it (#2905).
+fn reopened() -> (ShardAssignment, ReformEpochStart) {
+    let mut a = assignment();
+    a.raft.formed = Some(crate::model::RaftFormed {
+        incarnation: 3,
+        epoch: 0,
+    });
+    a.raft.voters = Some(crate::model::RaftVoters {
+        incarnation: 3,
+        epoch: 0,
+        index: 40,
+        members: copies(&[("a", 11), ("b", 12), ("d", 14)]),
+    });
+    for (node, id, moved) in [("b", 22, true), ("d", 24, false), ("a", 21, false)] {
+        a.record_raft_copy_id(node, id);
+        assert_eq!(a.settle_raft_target(true), Ok(moved), "{node}");
+    }
+    assert_eq!(
+        a.raft.target,
+        Some(target(3, &[("a", 11), ("b", 22), ("d", 14)]))
+    );
+    let start = ReformEpochStart {
+        incarnation: 3,
+        expected_epoch: 0,
+        planned_floor: Some(40),
+        base: base(Some((40, 0, 5)), 45),
+        voters: copies(&[("a", 21)]),
+        dead: set(&["c"]),
+        starts: BTreeMap::new(),
+    };
+    (a, start)
+}
+
+/// **A re-formed epoch's target names the copies its brokers hold now.**
+/// Copy ids the old group's hold kept out of the target stay recorded, and
+/// a copy keeps its id across the epoch's start, so no report settles them
+/// later. The start writes the target itself, at the next counter and as
+/// the first on the epoch's list (#4113).
+#[test]
+fn a_re_form_writes_its_target_from_the_copies_held_now() {
+    let (mut a, start) = reopened();
+    a.start_reform(&start, false, true).expect("epoch 1");
+    let now = target(4, &[("a", 21), ("b", 22), ("d", 24)]);
+    assert_eq!(a.raft.target, Some(now.clone()));
+    assert_eq!(
+        a.ordered_voter_sets(),
+        Some(vec![now.members.into_iter().collect()])
+    );
+    assert!(
+        a.holds_unformed_set(),
+        "no leader of the epoch reported yet"
+    );
+}
+
+/// Below the level that writes it the old group's target stays.
+#[test]
+fn a_re_form_below_the_target_level_leaves_the_target() {
+    let (mut a, start) = reopened();
+    let before = a.raft.target.clone();
+    a.start_reform(&start, false, false).expect("epoch 1");
+    assert_eq!(a.raft.target, before);
+    assert_eq!(a.ordered_voter_sets(), Some(Vec::new()));
+}
+
+/// A target is written only if it names a copy that holds the base. When
+/// the base's broker has since reported another copy, every copy the target
+/// would name may be blank, and blank copies could form the epoch's group
+/// without the base.
+#[test]
+fn a_re_form_writes_no_target_without_a_copy_of_its_base() {
+    let (mut a, start) = reopened();
+    a.record_raft_copy_id("a", 31);
+    assert_eq!(a.settle_raft_target(true), Ok(false), "held like the rest");
+    let before = a.raft.target.clone();
+    a.start_reform(&start, false, true).expect("epoch 1");
+    assert_eq!(a.raft.target, before);
+    assert_eq!(a.ordered_voter_sets(), Some(Vec::new()));
+}
+
+/// A target that already names every copy held is left at its counter.
+#[test]
+fn a_re_form_leaves_a_target_that_names_the_copies_held() {
+    let mut a = assignment();
+    let before = a.raft.target.clone();
+    a.start_reformed_epoch(
+        0,
+        &set(&["c"]),
+        Some(40),
+        base(Some((40, 0, 5)), 45),
+        copies(&[("a", 11)]),
+    )
+    .expect("epoch 1");
+    assert_eq!(a.settle_epoch_target(&copies(&[("a", 11)])), Ok(false));
+    assert_eq!(a.raft.target, before);
 }
 
 /// A lost range may end below the base's end index: an entry without a
@@ -556,19 +655,20 @@ fn offsets_below_the_first_index_need_the_fleet_gate() {
     let (mut a, start) = offset_start(42, Some(41));
     let before = a.clone();
     assert_eq!(
-        a.start_reform(&start, false),
+        a.start_reform(&start, false, false),
         Err(ReformWriteError::OffsetsNotFinalized {
             first_index: 45,
             first_offset: 42
         })
     );
     assert_eq!(a, before);
-    a.start_reform(&start, true).expect("finalized");
+    a.start_reform(&start, true, false).expect("finalized");
     assert_eq!(a.group_epoch(), 1);
 
     // At the first index it needs no gate.
     let (mut a, start) = offset_start(45, Some(41));
-    a.start_reform(&start, false).expect("at the first index");
+    a.start_reform(&start, false, false)
+        .expect("at the first index");
 }
 
 /// A first offset below the floor's committed next offset would give out a
@@ -577,7 +677,7 @@ fn offsets_below_the_first_index_need_the_fleet_gate() {
 fn a_first_offset_below_the_floors_next_offset_is_refused() {
     let (mut a, start) = offset_start(42, Some(43));
     assert_eq!(
-        a.start_reform(&start, true),
+        a.start_reform(&start, true, false),
         Err(ReformWriteError::OffsetBehind {
             first_offset: 42,
             bound: 43,
@@ -587,7 +687,7 @@ fn a_first_offset_below_the_floors_next_offset_is_refused() {
     // Without a reported next offset the offset floor plus one stands in.
     let (mut a, start) = offset_start(40, None);
     assert!(matches!(
-        a.start_reform(&start, true),
+        a.start_reform(&start, true, false),
         Err(ReformWriteError::OffsetBehind { bound: 41, .. })
     ));
 }

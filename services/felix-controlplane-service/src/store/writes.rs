@@ -22,8 +22,9 @@ use crate::store::raft::{
     DELETED_NAMES_LEVEL, FIRST_FORM_LEVEL, FORMED_SET_LEVEL, PATCH_FENCE_LEVEL, PLACED_LEVEL,
     PREVIOUS_GENERATION_LEVEL, RAFT_EPOCH_OFFSETS_LEVEL, RAFT_FLOOR_LEVEL, RAFT_LEADER_LEVEL,
     RAFT_NATIVE_FLOOR_LEVEL, RAFT_NATIVE_LEVEL, RAFT_OFFSET_FLOOR_LEVEL, RAFT_TARGET_LEVEL,
-    REFORM_ALONE_LEVEL, REFORM_EPOCH_LEVEL, REFORM_RECORD_LEVEL, SHARD_RENEWAL_LEVEL,
-    STORAGE_IDENTITY_LEVEL, SWITCH_LEVEL, TARGET_COUNTER_LEVEL, VOUCHED_VOTERS_LEVEL,
+    REFORM_ALONE_LEVEL, REFORM_EPOCH_LEVEL, REFORM_RECORD_LEVEL, REFORM_TARGET_LEVEL,
+    SHARD_RENEWAL_LEVEL, STORAGE_IDENTITY_LEVEL, SWITCH_LEVEL, TARGET_COUNTER_LEVEL,
+    VOUCHED_VOTERS_LEVEL,
 };
 use crate::store::{
     AssignmentWrite, AuthChange, Revocation, StoreError, StoreResult, TenantAuthSeed,
@@ -386,6 +387,7 @@ pub(crate) async fn start_reformed_epoch(
         MetaCommand::StartReformedEpoch {
             key: key.clone(),
             start,
+            settle_target: settles_target_at_level(port).await,
         },
     )
     .await
@@ -405,9 +407,18 @@ pub(crate) async fn start_alone_epoch(
             key: key.clone(),
             node_id: node_id.to_string(),
             start,
+            settle_target: settles_target_at_level(port).await,
         },
     )
     .await
+}
+
+/// Whether every member writes a re-formed epoch's first target with its
+/// start. A member below the level would refuse the entry.
+async fn settles_target_at_level(port: &dyn Propose) -> bool {
+    port.cluster_version_if_known()
+        .await
+        .is_some_and(|level| level >= REFORM_TARGET_LEVEL)
 }
 
 /// `start` with its base's offsets left out below the level that keeps
