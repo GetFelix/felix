@@ -5,9 +5,9 @@
 pub const QUIET_TEST_LOG: &str = "warn,openraft=error";
 
 /// Filter for a running service without `RUST_LOG`. openraft logs every
-/// heartbeat of every shard at `info`; only its leader changes are kept.
-pub const DEFAULT_LOG: &str =
-    "info,openraft=warn,openraft::engine::handler::server_state_handler=info";
+/// heartbeat of every shard at `info`. Its leader changes are kept, and the
+/// recovery line that follows a heartbeat warning.
+pub const DEFAULT_LOG: &str = "info,openraft=warn,openraft::engine::handler::server_state_handler=info,openraft::core::heartbeat::failure_log=info";
 
 /// The filter for an unset `RUST_LOG`. Callers pass `cfg!(test)`, which this
 /// crate cannot see for them.
@@ -47,6 +47,9 @@ mod tests {
                 target: "openraft::engine::handler::server_state_handler",
                 Level::INFO
             ));
+            assert!(
+                tracing::enabled!(target: "openraft::core::heartbeat::failure_log", Level::INFO)
+            );
             assert!(tracing::enabled!(target: "felix_broker_service", Level::INFO));
         });
     }

@@ -181,7 +181,8 @@ controlplane:
     topologyKey: topology.kubernetes.io/zone
     maxSkew: 1
     whenUnsatisfiable: ScheduleAnyway
-  logLevel: info
+  # RUST_LOG. Empty keeps the default: info, without per-shard Raft heartbeats.
+  logLevel: ""
   extraEnv: []
   nodeSelector: {}
   tolerations: []
@@ -348,7 +349,8 @@ broker:
   # broker's YAML settings; values here override the environment, so leave
   # bind addresses to the chart.
   config: {}
-  logLevel: info
+  # RUST_LOG. Empty keeps the default: info, without per-shard Raft heartbeats.
+  logLevel: ""
   extraEnv: []
   nodeSelector: {}
   tolerations: []

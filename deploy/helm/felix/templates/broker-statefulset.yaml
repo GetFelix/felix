@@ -201,8 +201,10 @@ spec:
               value: {{ $b.shutdown.handoffTimeoutMs | quote }}
             - name: FELIX_SHUTDOWN_DRAIN_TIMEOUT_MS
               value: {{ $b.shutdown.drainTimeoutMs | quote }}
+            {{- with $b.logLevel }}
             - name: RUST_LOG
-              value: {{ $b.logLevel | quote }}
+              value: {{ . | quote }}
+            {{- end }}
             {{- with $b.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
