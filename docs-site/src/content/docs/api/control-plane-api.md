@@ -893,9 +893,9 @@ has committed it. On Raft, the instance that receives a read answers it, so a
 follower can be a moment behind the leader.
 Brokers see changes later still, by up to the poll interval above.
 
-Audit records cover bootstrap only: every initialization attempt, accepted or
-rejected, is logged with the tenant and the outcome. Other operations are
-traced but not audit-logged.
+The [audit log](/security/audit-log/) records every request that changes
+something, bootstrap included, and every request refused for its credential.
+The reports brokers send every few seconds are recorded only when refused.
 
 ## Running it well
 

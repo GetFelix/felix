@@ -424,6 +424,31 @@ volume and restarts in a loop while the others keep the group. Follow
 [Control plane metadata in 0.8](/deployment/upgrades/#control-plane-metadata-in-08)
 instead: scale everything to zero, start on new volumes.
 
+The 0.7 release leaves the `<release>-felix-controlplane-raft-formed` ConfigMap
+behind, and while it exists every control-plane member starts with `existing`,
+so empty members never form a group. Delete it before the upgrade. Deleting a
+claim deletes its volume under the default reclaim policy, so snapshot first if
+you may go back to 0.7. For a release named `felix` with three members and
+three brokers:
+
+```bash
+kubectl -n felix scale statefulset felix-broker felix-controlplane --replicas=0
+kubectl -n felix delete pvc \
+  raft-felix-controlplane-0 raft-felix-controlplane-1 raft-felix-controlplane-2 \
+  data-felix-broker-0 data-felix-broker-1 data-felix-broker-2
+kubectl -n felix delete configmap felix-controlplane-raft-formed
+```
+
+Instead of deleting the ConfigMap you can set
+`controlplane.storage.raft.initialClusterState=new` for this one upgrade, and
+set it back to `""` afterwards.
+
+Then go through [Install](#install) again, running `helm upgrade` where it says
+`helm install`: the control plane with bootstrap on and brokers off, the day-0
+tenant and a new broker credential (the 0.7 one no longer works), then brokers
+on. Pass your usual chart values again. The peer and bootstrap Secrets can stay,
+and `felix-broker-credential` has to be replaced.
+
 ### Scaling out
 
 ```bash
@@ -498,8 +523,9 @@ Broker volumes hold the streams themselves. Volume snapshots are not a
 consistent backup: nothing coordinates them with each other or with the
 metadata, and a leader's copy can hold records no majority acknowledged. Take a
 backup point with `felixctl backup-point`, copy each leader's
-shard directories against it, and cut them back with `felix-broker
-restore-point` on restore. See [Backup and restore](/deployment/backup-and-restore/).
+shard directories and `controlplane_group` file against it, and cut the
+shards back with `felix-broker restore-point` on restore. See
+[Backup and restore](/deployment/backup-and-restore/).
 
 ## Open files
 

@@ -20,12 +20,26 @@ caches, RBAC policies, consumer checkpoints, signing keys and shard
 assignments. Every token issued by 0.7 stops working. Write down what you
 will recreate while 0.7 is still running:
 
+Apart from `tenant ls`, each of these commands covers one tenant or one
+namespace. Run `namespace ls` and the two `rbac` commands for every tenant, and
+`stream ls` and `cache ls` for every namespace of every tenant, with a
+control-plane token allowed to read it:
+
 ```bash
 felixctl tenant ls --json > tenants.json
-felixctl namespace ls --json > namespaces.json
-felixctl stream ls --json > streams.json
-felixctl cache ls --json > caches.json
+
+# For each tenant:
+felixctl namespace ls --tenant acme --json > acme-namespaces.json
+felixctl rbac policy ls --tenant acme --json > acme-policies.json
+felixctl rbac grouping ls --tenant acme --json > acme-groupings.json
+
+# For each namespace of each tenant:
+felixctl stream ls --tenant acme -n payments --json > acme-payments-streams.json
+felixctl cache ls --tenant acme -n payments --json > acme-payments-caches.json
 ```
+
+There is no command that lists a tenant's identity provider issuers, so take
+those from your own configuration.
 
 Records do not carry over either. If you need some of them in 0.8, read them
 from the 0.7 cluster with a client before you stop it, and publish them to
@@ -46,24 +60,31 @@ Keep the old data directories if you may want to go back to 0.7.
    mv /var/lib/felix/controlplane /var/lib/felix/controlplane-0.7
    ```
 
-3. Start every control-plane member on 0.8 with an empty
+3. Remove retired variables from your configuration (see
+   [Retired settings](#retired-settings)). `FELIX_DURABLE_OFFLOAD_DIR` and
+   `FELIX_SHARD_ENGINE=hybrid` have to go now, since 0.8
+   [refuses to start](#felix_durable_offload_dir-is-refused) with them set.
+4. Start every control-plane member on 0.8 with an empty
    `FELIX_RAFT_DATA_DIR` and `FELIX_RAFT_INITIAL_CLUSTER_STATE=new`, as for a
-   new cluster.
-4. Start every broker on 0.8 with an empty `FELIX_DURABLE_STORAGE_DIR`.
-5. Recreate tenants, namespaces, streams and caches, set up RBAC again, and
-   issue new tokens. For example:
+   new cluster, with
+   [bootstrap mode](/security/authentication/#bootstrap-mode-day-0) enabled.
+5. Bootstrap an operator tenant and mint a new credential for each broker (the
+   [Kubernetes day 0](/deployment/kubernetes/#2-day-0-an-operator-tenant-and-the-broker-credential)
+   steps show the policies both need). Replace the brokers' old token files.
+   Every 0.7 token is refused, and a broker holding one keeps asking the
+   control plane for its identity and never starts serving.
+6. Start every broker on 0.8 with an empty `FELIX_DURABLE_STORAGE_DIR` and its
+   new credential.
+7. Recreate tenants, namespaces, streams and caches, set up RBAC again, and
+   issue new client tokens. For example:
 
    ```bash
    felixctl tenant create acme
-   felixctl namespace create payments
-   felixctl stream create orders --shards 4 --replication 3 --consistency quorum
+   felixctl namespace create payments --tenant acme
+   felixctl stream create orders --tenant acme -n payments --shards 4 --replication 3 --consistency quorum
    ```
 
-6. Publish any records you kept from 0.7.
-7. Remove retired variables from your configuration (see
-   [Retired settings](#retired-settings)). `FELIX_DURABLE_OFFLOAD_DIR` has to
-   go before step 4, since a 0.8 broker
-   [refuses to start with it set](#felix_durable_offload_dir-is-refused).
+8. Publish any records you kept from 0.7.
 
 To go back, stop everything and start 0.7 on the directories you moved aside.
 Do not start 0.7 on a directory 0.8 wrote.

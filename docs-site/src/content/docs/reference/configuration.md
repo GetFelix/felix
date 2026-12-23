@@ -55,7 +55,7 @@ pub_inflight_bytes: 67108864
 pub_conn_inflight_bytes: 16777216
 pub_conn_total_inflight_bytes: 67108864
 pub_conn_recv_window: 16777216
-pub_stream_recv_window: 16777216
+pub_stream_recv_window: 4194304
 subscriber_queue_capacity: 512
 max_subscriptions_per_conn: 4096
 max_subscriptions_per_conn_total: 16384
@@ -925,21 +925,22 @@ pub_conn_recv_window: 16777216
 
 ### `pub_stream_recv_window`
 
-**Description**: The QUIC per-stream receive window of the client listeners.
+**Description**: The QUIC per-stream receive window of the client listeners: how much one stream the broker has stopped reading can hold of its connection's credit.
 
 **Type**: `u64` (bytes)
 
-**Default**: the smaller of `pub_conn_recv_window` and `pub_conn_inflight_bytes` (16 MiB), and never below `max_frame_bytes`
+**Default**: a quarter of the connection window (4 MiB), at most `pub_conn_inflight_bytes` and at least 1 MiB, or the connection window if that is smaller
 
 **Environment**: `FELIX_BROKER_PUB_STREAM_RECV_WINDOW`
 
 **Example**:
 ```yaml
-pub_stream_recv_window: 16777216
+pub_stream_recv_window: 4194304
 ```
 
 **Tuning**:
-- Must be at least `max_frame_bytes`, so one full-size frame fits in a stream's window, and no larger than `pub_conn_recv_window`. Startup refuses anything else.
+- May be smaller than `max_frame_bytes`, since the broker reads a frame as it arrives. Startup refuses one larger than `pub_conn_recv_window`.
+- One stream moves at most this much per round trip.
 
 ### `publish_window`
 

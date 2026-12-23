@@ -142,7 +142,7 @@ The 0.8 numbers come from the release gate
 - Tiered storage: copying sealed segments to a directory or an object store, and reading them
   back. A broker refuses to start with `FELIX_DURABLE_OFFLOAD_DIR` set
 - Cross-region bridges beyond keeping a stream's replicas in its region
-- Encryption at rest and audit logging
+- Encryption at rest, and audit logging of data access (control-plane changes are audited)
 - MQTT QoS 2, retained messages and persistent sessions
 - Go and mobile clients
 
