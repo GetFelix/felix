@@ -137,26 +137,8 @@ impl Client {
         key: bytes::Bytes,
         ack: AckMode,
     ) -> Result<Option<u64>> {
-        // The key decides the shard, and the shard decides the owner. Computed
-        // with the same function the broker routes with, so the cache is
-        // bounded by shard count rather than by distinct keys. The width goes
-        // with the batch, so the broker that takes it checks the width that
-        // chose it.
-        let (shard, width) = self
-            .widths
-            .shard_of(tenant_id, namespace, stream, key.as_ref())
-            .await;
-        let shard: ShardKey = (
-            tenant_id.to_string(),
-            namespace.to_string(),
-            stream.to_string(),
-            shard,
-        );
-        let outcome = self
-            .publish_to_shard(shard, vec![payload], Routing::Keyed(key), ack, Some(width))
-            .await;
-        self.forget_width_if_stale(tenant_id, namespace, stream, &outcome);
-        outcome
+        self.publish_batch_keyed(tenant_id, namespace, stream, key, vec![payload], ack)
+            .await
     }
 
     /// Publish to `shard` of the stream, rather than the shard a key would

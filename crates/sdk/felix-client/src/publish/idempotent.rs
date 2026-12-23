@@ -783,7 +783,7 @@ impl Driver {
                     };
                     // Retrying under the width the batch is numbered by
                     // cannot help: the next call learns the stream's width.
-                    if is_stale_width(&err) {
+                    if super::routing::is_stale_width(&err) {
                         return (acked, Err(refused_unapplied(err, !ambiguous)));
                     }
                     ambiguous |= !applied_nothing(&err);
@@ -1163,11 +1163,6 @@ impl std::fmt::Display for NotApplied {
     }
 }
 
-fn is_stale_width(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<crate::BrokerError>()
-        .is_some_and(|err| err.code == felix_wire::ErrorCode::StaleWidth)
-}
-
 /// Whether a failed attempt's answer says nothing it carried was written.
 fn applied_nothing(err: &anyhow::Error) -> bool {
     err.downcast_ref::<PublishRefused>().is_some()
@@ -1179,7 +1174,7 @@ fn applied_nothing(err: &anyhow::Error) -> bool {
 /// Mark a `stale_width` refusal as unapplied, when no earlier attempt of the
 /// same run may have landed.
 fn refused_unapplied(err: anyhow::Error, only_attempt_answered: bool) -> anyhow::Error {
-    if only_attempt_answered && is_stale_width(&err) {
+    if only_attempt_answered && super::routing::is_stale_width(&err) {
         err.context(NotApplied)
     } else {
         err

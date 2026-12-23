@@ -1405,8 +1405,11 @@ broker with no cluster, where every stream is one shard.
 
 A client sends one ahead of a keyed batch whenever the width differs from the
 last one that control stream carried, so a stream with one shard's publishes
-on it sends one once. It does not send one for a width it could not learn: it
-then keeps the stream on one writer, which needs no check. Because a
+on it sends one once. If it could not learn the width (the ask failed, or the
+broker answered 0 because it does not know the stream yet), it declares one
+shard and asks again every 200 ms while it publishes. A stream with more shards
+refuses those batches, since the client could not tell which writer they belong
+on. A batch that names its shard needs no width. Because a
 fire-and-forget publish hears no refusal, the Rust client also asks
 `stream_shards` again every 5 seconds (plus up to a second of jitter) while it
 publishes to a stream, pipelined over one long-lived control stream per
@@ -1908,9 +1911,9 @@ keeps for the stream, asked for (`StreamShards`) on its first keyed publish
 to it, never from a caller's own idea of the shard, so every path through
 one client (plain publishes, a `Client`, an idempotent producer) puts
 a key on one writer. The width is kept until a publish is refused with
-`not_found`, since only a deleted stream can come back with another width;
-if it cannot be learned, every keyed publish to that stream goes on shard 0's
-stream. Each shard stream is placed on the least-loaded connection, so
+`not_found` or `stale_width`, or a later ask answers another. Until one is
+learned, a keyed publish goes on shard 0's stream and declares one shard, so
+the broker takes it only if shard 0 is where it belongs. Each shard stream is placed on the least-loaded connection, so
 one hot stream's shards spread over the client's connections and the
 broker's listeners. A client keeps at most `publish_shard_streams` such
 streams per broker (4 by default). Shards past that share the pool's streams:

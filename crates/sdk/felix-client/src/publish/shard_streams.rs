@@ -113,26 +113,6 @@ impl ShardStreams {
         Ok(Some(Arc::clone(worker)))
     }
 
-    /// The writer of the shard's own stream, if it has one that is running.
-    pub(crate) fn running(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        shard: u32,
-    ) -> Option<Arc<PublishWorker>> {
-        let key = ShardStreamKeyRef {
-            tenant_id,
-            namespace,
-            stream,
-            shard,
-        };
-        match self.lookup(&key) {
-            Lookup::Live(worker) => Some(worker),
-            _ => None,
-        }
-    }
-
     /// The writer in slot `index` of a publish pool whose streams open on
     /// first use. Such a pool is a `ShardStreams` of its own, with one slot
     /// per stream of the pool. `None` after [`Self::close`].

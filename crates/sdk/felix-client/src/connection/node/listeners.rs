@@ -429,15 +429,23 @@ impl StreamLease {
     }
 }
 
-/// Whether the peer answers on a connection now.
+/// Whether the peer answers on a connection now. Taken to be so if the
+/// connection has no stream left to ask with.
 ///
 /// An empty stream, which the broker takes for one that was opened and closed
 /// again, is enough to make it acknowledge something.
-async fn answers(connection: &QuicConnection) -> bool {
+pub(super) async fn answers(connection: &QuicConnection) -> bool {
     let received = || connection.stats().udp_rx.datagrams;
     let before = received();
-    if let Probe::Opened((mut send, _recv)) = try_open_bi(connection) {
-        let _ = send.finish();
+    match try_open_bi(connection) {
+        Probe::Opened((mut send, _recv)) => {
+            let _ = send.finish();
+        }
+        // Nothing can be sent for it to answer, so silence says nothing.
+        // Better to keep a dead connection until it times out than to close a
+        // live one with its subscriptions.
+        Probe::Saturated => return true,
+        Probe::Closed => return false,
     }
     let wait = FIRST_ANSWER.max(connection.stats().path.rtt * 3);
     tokio::time::timeout(wait, async {

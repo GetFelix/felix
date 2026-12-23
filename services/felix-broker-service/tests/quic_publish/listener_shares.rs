@@ -89,37 +89,33 @@ async fn a_wide_streams_publishes_reach_every_listener_evenly() -> Result<()> {
     let config = build_client_config(cert, &auth)?;
     let seeds = [broker_config.quic_bind];
 
-    // Until every shard is open, with a client of its own that is not counted.
+    // Until every shard is open, with a client of its own.
     let opening = Client::connect(&seeds, "localhost", config.clone()).await?;
     for shard in 0..SHARDS {
         standalone::until("the shard", Duration::from_secs(30), || {
-            let ack = AckMode::PerMessage;
-            opening.publish_on_shard("t1", "default", "orders", shard, b"x".to_vec(), ack)
+            publish_once(&opening, shard, 1)
         })
         .await?;
     }
     drop(opening);
+
+    // Each client publishes to every shard once, which settles where they go,
+    // before anything is counted.
+    let mut clients = Vec::new();
+    for _ in 0..CLIENTS {
+        clients.push(settled_client(&seeds, &config).await?);
+    }
     for count in &received {
         count.store(0, Ordering::Relaxed);
     }
 
     let mut publishing = tokio::task::JoinSet::new();
-    for _ in 0..CLIENTS {
-        let client = Arc::new(Client::connect(&seeds, "localhost", config.clone()).await?);
+    for client in &clients {
         for shard in 0..SHARDS {
-            let client = Arc::clone(&client);
+            let client = Arc::clone(client);
             publishing.spawn(async move {
                 for _ in 0..PUBLISHES {
-                    client
-                        .publish_on_shard(
-                            "t1",
-                            "default",
-                            "orders",
-                            shard,
-                            vec![0; PAYLOAD],
-                            AckMode::PerMessage,
-                        )
-                        .await?;
+                    publish_once(&client, shard, PAYLOAD).await?;
                 }
                 anyhow::Ok(())
             });
@@ -144,6 +140,40 @@ async fn a_wide_streams_publishes_reach_every_listener_evenly() -> Result<()> {
         "uneven: {shares:.1?}"
     );
     Ok(())
+}
+
+/// A client that has published to every shard, and reached every listener in
+/// time.
+///
+/// A client gives a listener 250 ms to answer its first connection and then
+/// places the stream elsewhere for good, which a busy machine can cause. A
+/// publish waits that long when it happens, so a client none of whose
+/// publishes took as long has not given up on any listener. Any other is
+/// replaced, however its shards fell.
+async fn settled_client(seeds: &[SocketAddr], config: &ClientConfig) -> Result<Arc<Client>> {
+    const LISTENER_WAIT: Duration = Duration::from_millis(250);
+    for _ in 0..20 {
+        let client = Client::connect(seeds, "localhost", config.clone()).await?;
+        let mut slowest = Duration::ZERO;
+        for shard in 0..SHARDS {
+            let started = std::time::Instant::now();
+            publish_once(&client, shard, 1).await?;
+            slowest = slowest.max(started.elapsed());
+        }
+        if slowest < LISTENER_WAIT {
+            return Ok(Arc::new(client));
+        }
+        println!("a publish took {slowest:?}; trying another client");
+    }
+    anyhow::bail!("this machine is too slow to connect to a listener in {LISTENER_WAIT:?}")
+}
+
+async fn publish_once(client: &Client, shard: u32, bytes: usize) -> Result<()> {
+    let (payload, ack) = (vec![0; bytes], AckMode::PerMessage);
+    client
+        .publish_on_shard("t1", "default", "orders", shard, payload, ack)
+        .await
+        .map(drop)
 }
 
 /// Sockets on [`LISTENERS`] ports in a row, as a broker binds its listeners.

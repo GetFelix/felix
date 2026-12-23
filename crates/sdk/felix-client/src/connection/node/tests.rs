@@ -216,6 +216,25 @@ async fn grows_to_the_ceiling_when_stream_credit_runs_out() -> Result<()> {
     Ok(())
 }
 
+/// **A quiet connection with no stream credit left is not taken for a dead
+/// one.** There is no stream to ask it with, so it cannot be heard to answer.
+#[tokio::test]
+async fn a_connection_out_of_stream_credit_is_not_dead() -> Result<()> {
+    let (broker, endpoint) = EchoBroker::start(2)?;
+    let node = node(&broker, endpoint, limits(1, 1024));
+    let mut streams = open_concurrently(&node, 2).await;
+    for stream in &mut streams {
+        round_trip(stream).await?;
+    }
+    // Past the last acknowledgement, so nothing more arrives by itself.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let link = Arc::clone(&node.state.lock().unwrap().links[0]);
+    assert!(super::listeners::answers(&link.connection).await);
+    link.connection.close(0u32.into(), b"test");
+    assert!(!super::listeners::answers(&link.connection).await);
+    Ok(())
+}
+
 /// A spreading set opens a connection per stream until the ceiling, and no
 /// sooner: one stream holds one connection. Later streams then go to the
 /// least-loaded connection, so a stream's per-shard publish streams land on

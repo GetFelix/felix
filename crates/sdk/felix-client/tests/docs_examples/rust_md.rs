@@ -1388,7 +1388,7 @@ mod publisher_sharding_1 {
     }
 }
 
-/// rust/publishing.md line 434: "Errors you can act on", block 1.
+/// rust/publishing.md line 441: "Errors you can act on", block 1.
 mod errors_you_can_act_on_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1414,7 +1414,7 @@ mod errors_you_can_act_on_1 {
     }
 }
 
-/// rust/publishing.md line 505: "Errors you can act on", block 2.
+/// rust/publishing.md line 512: "Errors you can act on", block 2.
 mod errors_you_can_act_on_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1433,7 +1433,7 @@ mod errors_you_can_act_on_2 {
     }
 }
 
-/// rust/publishing.md line 536: "Idempotent producers", block 1.
+/// rust/publishing.md line 543: "Idempotent producers", block 1.
 mod idempotent_producers_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1450,7 +1450,7 @@ mod idempotent_producers_1 {
     }
 }
 
-/// rust/publishing.md line 555: "Idempotent producers", block 2.
+/// rust/publishing.md line 562: "Idempotent producers", block 2.
 mod idempotent_producers_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1465,7 +1465,7 @@ mod idempotent_producers_2 {
     }
 }
 
-/// rust/publishing.md line 567: "Idempotent producers", block 3.
+/// rust/publishing.md line 574: "Idempotent producers", block 3.
 mod idempotent_producers_3 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1480,7 +1480,7 @@ mod idempotent_producers_3 {
     }
 }
 
-/// rust/publishing.md line 586: "Idempotent producers", block 4.
+/// rust/publishing.md line 593: "Idempotent producers", block 4.
 mod idempotent_producers_4 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;

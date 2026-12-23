@@ -15,9 +15,18 @@
 - A plain `Connection` shares out a wide stream's shards the same way. It had a
   connection to every listener, but all of a stream's shards after the first
   four went over one of them.
-- With several listeners, the first publish that names a shard of a stream asks
-  the broker for the stream's width, which costs one round trip. If the width
-  cannot be learned, all of the stream's publishes stay on one publish stream.
+- Against a broker with several listeners, small records published one at a time
+  over many shards may be sent in smaller groups, because they now go over one
+  publish stream per listener where they shared one. Batching them in the
+  application (`publish_records`) avoids that.
+- A client that asked for a stream's shard count before the broker knew the
+  stream kept all of its keyed publishes on one publish stream until it
+  reconnected. It now asks again. Until it has the answer, the broker refuses
+  its keyed publishes to a stream of several shards with `stale_width`, or
+  drops them if they ask for no acknowledgement. `Client` retries a refused
+  one; with a plain `Connection` the application does. This also stops
+  `publish_records` from putting records with different keys on one shard in
+  that window.
 - A publish stream that breaks while its connection stays up no longer keeps
   failing the publishes sent to it. Its queue stayed open after the failure, so
   the client went on using it.

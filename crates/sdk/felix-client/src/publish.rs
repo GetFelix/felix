@@ -25,7 +25,7 @@ pub use routing::PublishSharding;
 pub(crate) use admission::PublishAdmission;
 pub(crate) use headers::{Blocks, split_records};
 pub(crate) use lanes::PoolLanes;
-pub(crate) use routing::width_went_stale;
+pub(crate) use routing::{is_stale_width, width_went_stale};
 pub(crate) use shard_streams::{OpenWorker, ShardStreams};
 #[cfg(test)]
 pub(crate) use widths::REVALIDATE_TIMEOUT;

@@ -377,17 +377,24 @@ shard can stall on its own, as with quorum waits or a dead follower on a
 replicated stream. On a wide stream any cap protects only the first N shards
 seen, so a high cap gives partial protection at a throughput cost: on
 an 8 vCPU broker with a 48-shard stream and 256 B acked publishes, 16 streams
-measured about 97 MB/s, 4 about 125 MB/s and 0 (everything on the pool) about
-162 MB/s. For wide replicated streams that need isolation, raise
-`FELIX_PUB_SHARD_STREAMS` to the total number of shards the client publishes
+measured about 97 MB/s, 4 about 125 MB/s and 0 about 162 MB/s. That was when
+0 put a whole stream on one publish stream. Against a broker with several
+listeners it now uses one per listener, which has not been measured. For wide
+replicated streams that need isolation, raise `FELIX_PUB_SHARD_STREAMS` to the total number of shards the client publishes
 to on a broker.
 
 Each broker connection asks for a stream's width on its first keyed publish
 to it (one more round trip) and picks a key's stream from that answer alone,
 whoever publishes: a plain publisher, a `Client` or an idempotent
-producer. So they never put one key on two writers. If the width
-cannot be learned, every keyed publish to that stream goes on shard 0's
-stream, as one writer.
+producer. So they never put one key on two writers. A publish that names its
+shard does not need the width.
+
+If the broker does not know the stream yet, as just after it is created, or the
+question fails, the client asks again every 200 ms while it publishes. Until it
+has the answer, a stream with several shards refuses its keyed publishes with
+`stale_width`. A `Client` retries them. A plain `Connection` returns the error,
+and publishing again is safe because nothing was written. With `AckMode::None`
+the broker drops them.
 
 If a stream is deleted and created again at another width, the kept width
 goes stale, and two keys that now share a shard could go out on two writers. A

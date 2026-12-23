@@ -16,7 +16,7 @@ use felix_wire::routing::shard_for;
 use super::listeners::{connect, listeners};
 use super::stub_broker::{Arrival, Arrivals, StubBroker};
 use crate::cluster::Client;
-use crate::{ClientConfig, Connection};
+use crate::{ClientConfig, Connection, ReconnectPolicy};
 
 const SHARDS: u32 = 48;
 
@@ -60,7 +60,9 @@ async fn publish_to(client: &Arc<Client>, shards: &[u32], rounds: usize) -> Resu
 
 fn shard_of(arrival: &Arrival) -> u32 {
     let key = arrival.key.as_deref();
-    arrival.shard.unwrap_or_else(|| shard_for(SHARDS, key))
+    arrival
+        .shard
+        .unwrap_or_else(|| shard_for(arrival.width, key))
 }
 
 /// How many shards each listener carries, most first, having checked that
@@ -225,6 +227,184 @@ async fn a_shard_has_one_writer_however_it_is_named() -> Result<()> {
     let shards: Vec<u32> = (0..SHARDS).collect();
     publish_to(&client, &shards, 1).await?;
     assert_eq!(shares(&arrivals), [12, 12, 12, 12]);
+    Ok(())
+}
+
+/// A client that retries for as long as a width takes to be asked again.
+async fn patient(stubs: &[StubBroker], config: ClientConfig) -> Result<Arc<Client>> {
+    let policy = ReconnectPolicy {
+        attempts: 20,
+        backoff: std::time::Duration::from_millis(50),
+        max_backoff: std::time::Duration::from_millis(50),
+        deadline: None,
+    };
+    Client::connect_with_policy(&[stubs[0].addr], "localhost", config, policy)
+        .await
+        .map(Arc::new)
+}
+
+async fn publish_keyed(client: &Client, key: &Bytes) -> Result<()> {
+    let payload = key.to_vec();
+    let ack = AckMode::PerMessage;
+    client
+        .publish_keyed("t1", "default", "orders", payload, key.clone(), ack)
+        .await
+        .map(drop)
+}
+
+/// **A stream first published to before the broker knows it is spread once it
+/// does.** The broker answers 0 shards, which must not stand for the width for
+/// good.
+#[tokio::test]
+async fn a_stream_created_after_the_first_publish_is_spread() -> Result<()> {
+    let (stubs, config, arrivals) = wide(4)?;
+    for stub in &stubs {
+        stub.check_widths();
+        stub.hide_width(true);
+        stub.set_width(0);
+    }
+    let client = patient(&stubs, config).await?;
+    let shards: Vec<u32> = (0..SHARDS).collect();
+    publish_to(&client, &shards[..8], 1)
+        .await
+        .expect_err("the broker does not know the stream");
+    let key = Bytes::from("k");
+    publish_keyed(&client, &key)
+        .await
+        .expect_err("nor for a key");
+    for stub in &stubs {
+        stub.hide_width(false);
+        stub.set_width(SHARDS);
+    }
+    publish_to(&client, &shards, 2).await?;
+    for n in 0..200 {
+        publish_keyed(&client, &Bytes::from(format!("k{n}"))).await?;
+    }
+    assert_eq!(shares(&arrivals), [12, 12, 12, 12]);
+    Ok(())
+}
+
+/// **A client that cannot learn the width does not put a key on the wrong
+/// writer, nor in the wrong shard.** Its keyed publishes wait for the width,
+/// and records with several keys are not sent as one batch.
+#[tokio::test]
+async fn keyed_publishes_go_through_once_the_width_is_learned() -> Result<()> {
+    let (stubs, config, arrivals) = wide(4)?;
+    for stub in &stubs {
+        stub.check_widths();
+        stub.hide_width(true);
+    }
+    let client = patient(&stubs, config).await?;
+    let shards: Vec<u32> = (0..SHARDS).collect();
+    // The caller named the shard, so nothing has to be learned.
+    publish_to(&client, &shards, 1).await?;
+    assert_eq!(shares(&arrivals), [12, 12, 12, 12]);
+
+    let before = arrivals.lock().unwrap().len();
+    let keys: Vec<Bytes> = (0..32).map(|n| Bytes::from(format!("k{n}"))).collect();
+    let records = keys.iter().map(|key| (key.clone(), key.to_vec())).collect();
+    let several = client.publish_records("t1", "default", "orders", records, AckMode::PerBatch);
+    let reveal = async {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(arrivals.lock().unwrap().len(), before, "sent by a guess");
+        stubs.iter().for_each(|stub| stub.hide_width(false));
+    };
+    let (one, several, ()) = tokio::join!(publish_keyed(&client, &keys[7]), several, reveal);
+    one?;
+    for piece in several.shards {
+        piece.outcome?;
+    }
+    for (key, payloads) in stubs.iter().flat_map(StubBroker::batches) {
+        let shard = shard_for(SHARDS, key.as_deref());
+        for payload in payloads {
+            assert_eq!(shard_for(SHARDS, Some(&payload)), shard, "in another shard");
+        }
+    }
+    assert_eq!(shares(&arrivals), [12, 12, 12, 12]);
+    Ok(())
+}
+
+/// **A shard keeps one writer while its stream's width comes and goes.** On
+/// several threads, some tasks name a shard and some only a key, and the
+/// stream is deleted, created again at another width, and hidden from those
+/// who ask, all while they publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shard_has_one_writer_while_its_width_changes() -> Result<()> {
+    let (stubs, config, arrivals) = wide(4)?;
+    stubs.iter().for_each(StubBroker::check_widths);
+    let client = connect(&stubs, config).await?;
+    let over = Arc::new(AtomicBool::new(false));
+    let mut publishing = tokio::task::JoinSet::new();
+    for task in 0..64u32 {
+        let (client, over) = (Arc::clone(&client), Arc::clone(&over));
+        publishing.spawn(async move {
+            let (t, ns, stream, ack) = ("t1", "default", "orders", AckMode::PerMessage);
+            for n in 0u32.. {
+                if over.load(Ordering::SeqCst) {
+                    break;
+                }
+                let payload = [task.to_be_bytes(), n.to_be_bytes()].concat();
+                // Shards 0 to 23, which the stream has at either width.
+                let _ = if task % 2 == 0 {
+                    let shard = task / 2 % 24;
+                    let publish = client.publish_on_shard(t, ns, stream, shard, payload, ack);
+                    publish.await
+                } else {
+                    let key = Bytes::from(format!("k{task}"));
+                    client.publish_keyed(t, ns, stream, payload, key, ack).await
+                };
+            }
+        });
+    }
+    let progress = async {
+        for (width, hidden) in [
+            (SHARDS, false),
+            (0, false),
+            (SHARDS, true),
+            (SHARDS, false),
+            (24, false),
+            (0, true),
+            (24, true),
+            (SHARDS, true),
+            (SHARDS, false),
+        ] {
+            for stub in &stubs {
+                stub.hide_width(hidden);
+                stub.set_width(width);
+            }
+            if width == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+            // Until both kinds get through, or only those that name a shard
+            // while nobody can learn the width.
+            let start = arrivals.lock().unwrap().len();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                let arrivals = arrivals.lock().unwrap();
+                let new = &arrivals[start..];
+                let keyed = new.iter().filter(|new| new.key.is_some()).count();
+                if new.len() - keyed >= 1000 && (hidden || keyed >= 1000) {
+                    break;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), progress).await?;
+    over.store(true, Ordering::SeqCst);
+    while let Some(done) = publishing.join_next().await {
+        done?;
+    }
+
+    // Which also checks that no shard has two writers.
+    assert_eq!(shares(&arrivals).len(), 4);
+    let mut last: HashMap<Bytes, u32> = HashMap::new();
+    for arrival in arrivals.lock().unwrap().iter() {
+        let n = u32::from_be_bytes(arrival.payload[4..].try_into()?);
+        if let Some(last) = last.insert(arrival.payload.slice(..4), n) {
+            assert!(last < n, "{n} arrived after {last}");
+        }
+    }
     Ok(())
 }
 

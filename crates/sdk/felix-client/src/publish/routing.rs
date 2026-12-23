@@ -10,10 +10,13 @@
 //! the writer the hash picks. With several listeners they take turns over one
 //! pooled writer per listener (`lanes`).
 //!
-//! Whichever it is, a shard has one writer. A publish that names its shard and
-//! one that only has a key are sent the same way. If the client could not learn
-//! the stream's width, and so cannot tell the key's shard, a split pool sends
-//! both to shard 0's writer.
+//! Whichever it is, a shard has one writer, which depends on the stream and
+//! the shard and nothing else. A publish that names its shard goes there
+//! without asking anything. A key's shard depends on the stream's width, so a
+//! keyed publish declares the width it was routed by, and the broker refuses it
+//! if that is wrong. A key can therefore be sent to a wrong writer, by an old
+//! width or by the one shard taken for a width that could not be learned
+//! (`widths`), but nothing lands from there.
 //!
 //! The hash is seeded per client. Each worker's connection sits on one broker
 //! listener, so a seed shared by every client in a process would send all of
@@ -133,31 +136,28 @@ impl Publisher {
         given: Option<Arc<Width>>,
     ) -> Result<Routed<'_>> {
         // A caller's width only routes when this client declares widths: the
-        // broker refuses a stale one.
+        // broker refuses a wrong one. That goes for a guess too. The caller may
+        // have put keys of several shards in the batch by it.
         let given = given.filter(|width| {
             width.declaration.is_some()
                 && self.inner.sharding == PublishSharding::HashStream
                 && self.inner.widths.is_some()
         });
-        let (shard, width, given) = match (key, given) {
+        let (shard, width) = match (key, given) {
             (Some(key), Some(width)) => {
                 let shard =
                     felix_wire::routing::shard_for_routing(width.routing, width.shards, Some(key));
-                (Some(shard), Some(Arc::clone(&width)), Some(width))
+                (Some(shard), Some(width))
             }
             _ => {
-                let (shard, width) = self
-                    .shard_of(tenant_id, namespace, stream, key, shard)
-                    .await;
-                (shard, width, None)
+                self.shard_of(tenant_id, namespace, stream, key, shard)
+                    .await
             }
         };
         let stream = StreamKeyRef::new(tenant_id, namespace, stream);
         let worker = match shard {
             Some(shard) if self.inner.sharding == PublishSharding::HashStream => {
-                let settled = given.is_none();
-                self.shard_writer(stream, shard, settled, given.as_ref())
-                    .await?
+                self.shard_writer(stream, shard).await?
             }
             _ => self.select_worker(stream).await?,
         };
@@ -184,7 +184,7 @@ impl Publisher {
     ) -> Result<Routed<'_>> {
         let stream = StreamKeyRef::new(tenant_id, namespace, stream);
         let worker = if self.inner.sharding == PublishSharding::HashStream {
-            self.shard_writer(stream, shard, false, None).await?
+            self.shard_writer(stream, shard).await?
         } else {
             self.select_worker(stream).await?
         };
@@ -206,45 +206,24 @@ impl Publisher {
 
     /// The one writer of a shard: its own stream's, or past the cap on those
     /// the pooled one it was given (`lanes`), or its stream's pooled one.
-    ///
-    /// `settled` says the shard came from the width this client keeps. If it
-    /// did not, a client that could not learn the width sends the stream's
-    /// keyed publishes to shard 0's writer without knowing their shards, and
-    /// with the pool split this publish has to go there with them.
-    async fn shard_writer(
-        &self,
-        stream: StreamKeyRef<'_>,
-        mut shard: u32,
-        settled: bool,
-        given: Option<&Arc<Width>>,
-    ) -> Result<Selected<'_>> {
-        let StreamKeyRef {
-            tenant_id,
-            namespace,
-            stream: name,
-        } = stream;
-        let own = self.inner.shard_streams.as_ref();
+    async fn shard_writer(&self, stream: StreamKeyRef<'_>, shard: u32) -> Result<Selected<'_>> {
         // Not without widths: such a publisher may not know a key's shard.
-        let lanes = self.inner.widths.as_ref().zip(self.inner.lanes.as_ref());
-        if let Some((widths, lanes)) = lanes {
-            if let Some(slot) = lanes.get(stream, shard) {
-                return self.pooled(slot).await;
-            }
-            if let Some(worker) = own.and_then(|own| own.running(tenant_id, namespace, name, shard))
-            {
-                return Ok(Selected::Shard(worker));
-            }
-            if !settled && shard != 0 && !widths.is_learned(stream, given).await {
-                shard = 0;
-            }
+        let lanes = self.inner.lanes.as_ref();
+        let lanes = lanes.filter(|_| self.inner.widths.is_some());
+        // First, so a shard that is past the cap does not look for room of
+        // its own on every publish. It never gets any: slots are not reused.
+        if let Some(slot) = lanes.and_then(|lanes| lanes.get(stream, shard)) {
+            return self.pooled(slot).await;
         }
-        if let Some(own) = own
-            && let Some(worker) = own.worker(tenant_id, namespace, name, shard).await?
+        if let Some(own) = &self.inner.shard_streams
+            && let Some(worker) = own
+                .worker(stream.tenant_id, stream.namespace, stream.stream, shard)
+                .await?
         {
             return Ok(Selected::Shard(worker));
         }
         match lanes {
-            Some((_, lanes)) => self.pooled(lanes.assign(stream, shard)).await,
+            Some(lanes) => self.pooled(lanes.assign(stream, shard)).await,
             None => self.select_worker(stream).await,
         }
     }
@@ -293,21 +272,8 @@ impl Publisher {
         key: Option<&[u8]>,
         outcome: &Result<T>,
     ) {
-        if key.is_some() {
-            self.forget_width_if_stream_gone(tenant_id, namespace, stream, outcome);
-        }
-    }
-
-    /// [`Self::forget_width_if_gone`] for a publish that named its shard, whose
-    /// writer depends on whether the width could be learned.
-    pub(super) fn forget_width_if_stream_gone<T>(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        outcome: &Result<T>,
-    ) {
-        if let (Some(widths), Err(err)) = (&self.inner.widths, outcome)
+        if key.is_some()
+            && let (Some(widths), Err(err)) = (&self.inner.widths, outcome)
             && width_went_stale(err)
         {
             widths.forget(tenant_id, namespace, stream);
@@ -393,6 +359,12 @@ pub(crate) fn width_went_stale(err: &anyhow::Error) -> bool {
             felix_wire::ErrorCode::NotFound | felix_wire::ErrorCode::StaleWidth
         )
     })
+}
+
+/// Whether the broker refused a publish for the width it was routed by.
+pub(crate) fn is_stale_width(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<crate::BrokerError>()
+        .is_some_and(|err| err.code == felix_wire::ErrorCode::StaleWidth)
 }
 
 /// The first worker at or after `index` whose writer is still running.
