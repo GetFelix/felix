@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798000371877,
+  "lastUpdate": 1798002063218,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -113388,6 +113388,72 @@ window.BENCHMARK_DATA = {
             "range": "635.35",
             "unit": "us",
             "extra": "trials: 5\nmedian: 535.00\nmean: 899.40\nstdev: 635.35\ncv: 70.64%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "401fc3686eeea546c001906f05994af7504fa0ca",
+          "message": "storage, broker: one answer to which key may wrap a keyring (#4070) (#4075)\n\nStorage worked out which key a keyring may be wrapped to in four places, each\nfrom its own separate reads. It now asks one question, and the broker answers\nit under one lock. A rotation in the middle of a rewrap pass can no longer\nmove keyrings to a key the local copy does not hold yet.\n\nCloses #4070. Part of #4067.\n\nSpec-Unaffected: FelixTenantKeyRetire keeps memory and the key copy in one variable, so it cannot show a failed or late copy write; no step it models changes",
+          "timestamp": "2026-12-22T20:51:36-08:00",
+          "tree_id": "e4d3104db5ef91c42544dcd1bafabe91f87f7c8a",
+          "url": "https://github.com/GetFelix/felix/commit/401fc3686eeea546c001906f05994af7504fa0ca"
+        },
+        "date": 1798002020018,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 98,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 98.00\nmean: 97.60\nstdev: 1.14\ncv: 1.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 139,
+            "range": "2.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 139.00\nmean: 138.20\nstdev: 2.77\ncv: 2.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 197,
+            "range": "100.20",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 197.00\nmean: 239.80\nstdev: 100.20\ncv: 41.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 133,
+            "range": "8.04",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 133.00\nmean: 135.80\nstdev: 8.04\ncv: 5.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 270,
+            "range": "370.23",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 270.00\nmean: 434.80\nstdev: 370.23\ncv: 85.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 477,
+            "range": "1317.16",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 477.00\nmean: 1366.00\nstdev: 1317.16\ncv: 96.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
