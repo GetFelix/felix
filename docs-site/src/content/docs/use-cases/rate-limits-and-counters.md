@@ -75,10 +75,9 @@ owner, and many keys spread over the cache's shards.
 The sum is durable. It survives a restart (rebuilt by folding the log),
 compaction (deltas collapse into a checkpoint) and leader failover (the
 counter log replicates with its cache shard, and the promoted replica keeps
-counting from the true sum). The cache's `Leader` or `Quorum` level applies
-to counter adds as to puts: on `Quorum` an add is acknowledged once a majority
-of the shard's replicas hold it, and a counter get waits for a majority and
-for the owner to confirm it still leads with a round of confirmations. Counters need a durable broker
+counting from the true sum). An add is acknowledged once a majority of the
+shard's copies hold it, and a counter get waits for the owner to confirm it
+still leads with a round of confirmations. Counters need a durable broker
 (`FELIX_DURABLE_STORAGE_DIR`).
 
 A window is a key. A fixed-window limiter uses one counter per principal per

@@ -83,9 +83,9 @@ value only if the key is absent or still at the version you read, and the check
 and the write are one step on the key's owner. Two operators editing the same
 routing table cannot overwrite each other.
 
-Declare the cache with `Quorum` consistency and a write is acknowledged once a
+A cache write is acknowledged once a
 majority of the shard's replicas hold it, so a leader failover cannot take back
-a value a writer was told was stored. A watch on such a cache sees only committed changes.
+a value a writer was told was stored. A watch sees only committed changes.
 
 ```mermaid
 sequenceDiagram

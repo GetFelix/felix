@@ -681,11 +681,10 @@ acknowledgement double-counts, since deltas carry no dedupe identity, and
 > `crates/server/felix-storage/src/counter_log/tests.rs::compaction_moves_neither_the_sum_nor_the_offsets`;
 > `crates/testing/felix-cluster/tests/caches/cache_failover.rs::a_counter_survives_the_loss_of_its_owner`.
 
-A cache declares a consistency level, as a stream does, and it defaults to
-`Leader`: a write is acknowledged once durable on the leader and replication
-follows, so losing the leader between the acknowledgement and the ship loses
-the write. Under `Quorum` a put or delete is acknowledged only once a majority
-of the shard's replicas hold it, and survives the loss of its leader.
+A cache declares a consistency level, `Quorum` unless named, and it does not
+change when a write is acknowledged: at either level a put, delete or counter add
+is acknowledged once a majority of the shard's copies has committed it, and
+survives the loss of its leader.
 
 > `crates/testing/felix-cluster/tests/caches/cache_failover.rs::a_quorum_acknowledged_cache_write_survives_its_leader`
 > and `a_quorum_cache_write_without_a_majority_is_refused`.

@@ -48,6 +48,10 @@ from the 0.7 cluster with a client before you stop it, and publish them to
 the 0.8 cluster once its streams exist. Felix has no tool that does this for
 you.
 
+A 0.8 `felixctl` sends no consistency unless you pass `--consistency`. Against a
+0.7.3 control plane, `stream create` without the flag is refused, and a cache
+created without it is `Leader`.
+
 Keep the old data directories if you may want to go back to 0.7.
 
 ## Moving to 0.8
@@ -273,11 +277,37 @@ shard's leader dies, its Raft group elects a new one among the copies that are
 left. In-memory streams still have one owner that the control plane places, and
 wait for it as before.
 
-This changes what a `Leader` stream, the default, can lose. It loses the records
-that only its leader held when the leader's broker crashes, the process or the
-machine, and the others elect a new leader, which takes 1 to 2 seconds. The
-records are lost even if the broker restarts. 0.7.3 could keep them if the
-broker was back before it was replaced, about 15 seconds by default: all of them
-after a process crash on Linux, and after a machine crash those already on disk,
-if every follower was behind that point. Use `Quorum` where that matters
-([#3103](https://github.com/GetFelix/felix/issues/3103)).
+A durable stream set to `Leader` with several copies loses the records that only
+its leader held when the leader's broker crashes, the process or the machine, and
+the others elect a new leader, which takes 1 to 2 seconds. The records are lost
+even if the broker restarts. 0.7.3 could keep them if the broker was back before
+it was replaced, about 15 seconds by default: all of them after a process crash
+on Linux, and after a machine crash those already on disk, if every follower was
+behind that point ([#3103](https://github.com/GetFelix/felix/issues/3103)).
+
+## Streams on `Leader`
+
+In 0.8 a create that names no consistency gets `Quorum` for a durable stream and
+for a cache, and `Leader` for an in-memory stream. A stream keeps the level it was
+created with. If you recreate your 0.7 streams with the levels you saved, the ones
+that were `Leader` stay `Leader`. To find them, look at the `CONSISTENCY` column
+for every namespace:
+
+```bash
+felixctl stream ls --tenant acme -n payments
+```
+
+To switch one:
+
+```bash
+felixctl stream set orders --tenant acme -n payments --consistency quorum
+```
+
+The stream is not recreated and keeps its records. Once the brokers have picked up
+the change, a publish waits for a majority of the copies, so it takes longer and
+can fail with `quorum_timeout` when there is no majority. Records acknowledged
+before that keep the `Leader` promise. `Quorum` survives a lost broker only with at
+least 3 copies. With 2, writes stop while either broker is down, at either level.
+
+A cache's level does not change when its writes are acknowledged, so there is
+nothing to switch.

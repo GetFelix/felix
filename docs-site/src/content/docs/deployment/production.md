@@ -236,7 +236,7 @@ the machine still up, keeps the id. On macOS it does not.
 
 ### Leader or Quorum
 
-| | `Leader` (default) | `Quorum` |
+| | `Leader` | `Quorum` (default for durable streams) |
 | --- | --- | --- |
 | Acknowledged once | The leader has it | A majority of the shard's replicas, the leader included, has it |
 | Leader dies | The other copies elect a new leader in 1 to 2 seconds. Records only the old leader held are lost, even if it restarts. Without a majority of the copies, the shard waits. | The other copies elect a new leader in 1 to 2 seconds, and it holds every acknowledged record. Without a majority of the copies, the shard waits. |

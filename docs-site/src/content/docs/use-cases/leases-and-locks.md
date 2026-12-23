@@ -109,25 +109,17 @@ nothing. That is a fence on the data itself and needs no separate lease.
 
 ### What consistency level gives what
 
-A cache and a stream each declare `Leader` (the default) or `Quorum` when
-they are created.
+A cache and a stream each declare `Quorum` or `Leader` when they are created.
+A cache and a durable stream default to `Quorum`.
 
-On `Leader`, the key's owner applies the write and answers, and replicas
-catch up afterwards. The owner serves only while it holds its lease from the
-control plane, so a partitioned owner stops serving, but an acknowledged
-claim can be lost if the owner fails before a replica has it, and a second
-worker can then take the same lease. On `Quorum`, a put, delete or counter
-add is acknowledged once a majority of the shard's replicas hold it, so an
-acknowledged claim survives losing the leader. A `Quorum` write that cannot
-reach a majority fails with `quorum_timeout`, and one whose owner loses the
-shard fails with `leadership_lost`. Both mean the outcome is unknown. Read
-the key before deciding.
-
-For leases, use a `Quorum` cache. Reads (`cache_get`, `cache_get_versioned`)
-on a `Quorum` cache wait for a majority to hold everything the value reflects
-and confirm the owner still leads with a read-index round answered by a
-majority, so the read is linearizable without trusting clocks.
-Writes use the owner's lease in every mode.
+For a cache the level changes nothing. A put, delete or counter add is
+acknowledged once a majority of the shard's copies hold it, so with 3 copies an
+acknowledged claim survives losing the leader. A write that cannot reach a
+majority fails with `quorum_timeout`, and one whose leader loses the shard fails
+with `leadership_lost`. Both mean the outcome is unknown. Read the key before
+deciding. Reads (`cache_get`, `cache_get_versioned`) confirm the leader with a
+read-index round answered by a majority, so they are linearizable without
+trusting clocks.
 
 The conditional publish has the same split. On a `Leader` stream the fence is
 only as strong as the leader's lease. After a failover the expected offset is
@@ -339,8 +331,8 @@ second, so choose a TTL with that granularity in mind. Renew before it lapses.
 and its versions come from a clock-seeded counter. Set
 `FELIX_DURABLE_STORAGE_DIR` for leases.
 
-**`Leader` consistency can lose an acknowledged claim on failover.** Declare the
-cache `Quorum` for leases that must not be lost.
+**One copy can lose a claim.** Create the cache with `--replication 3` for leases
+that must survive a lost broker.
 
 **The fence only helps if the protected resource checks it.** Pass the version
 along with the work and have the resource refuse a lower one.

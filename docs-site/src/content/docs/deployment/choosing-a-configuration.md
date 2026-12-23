@@ -160,8 +160,8 @@ felixctl cache create sessions --shards 4 --replication 3 --consistency quorum
 `lease_free_reads` change nothing on a Raft shard.
 
 **Trade-off.** Every read costs a round trip to the nearest majority, shared
-by concurrent reads of the shard. A `Leader` cache is faster
-and can lose its newest writes on a failover.
+by concurrent reads of the shard. A `Leader` cache costs the
+same: a cache's level does not change how it behaves.
 
 Depth: [Cache](/features/cache/#6-consistency-levels),
 [Cache semantics](/architecture/semantics/#cache-semantics).
@@ -221,8 +221,8 @@ record, so it costs one round trip where `Quorum` costs two. Readers and live
 subscribers see a record as soon as the leader has it, without waiting for the
 quorum mark.
 
-**Settings.** The same broker settings as the production default. `Leader` is
-what `felixctl` uses when you pass no `--consistency`, so name it anyway:
+**Settings.** The same broker settings as the production default. A durable
+stream is `Quorum` unless you say otherwise, so name `leader`:
 
 ```bash
 felixctl stream create feed --shards 4 --replication 2 --consistency leader
