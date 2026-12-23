@@ -235,9 +235,16 @@ async fn reform_and_verify(backup: &Backup) {
                 .map(|r| (r.payload.as_str(), r.offset))
                 .collect();
             let mut here = HashSet::new();
+            let mut probes = 0;
             for (at, payload) in &held {
-                // Written since the restore, or the harness's startup probe.
-                if *at >= end + OFFSET_GAP || payload == "harness-probe" {
+                // The harness's startup record: once, and below the point.
+                if payload == "harness-probe" && *at < end {
+                    probes += 1;
+                    assert!(probes <= 1, "{stream}/{shard}: {payload} is held twice");
+                    continue;
+                }
+                // Written since the restore.
+                if *at >= end + OFFSET_GAP && payload != "harness-probe" {
                     continue;
                 }
                 assert!(*at < end, "{stream}/{shard}: {payload} at {at}, past {end}");
