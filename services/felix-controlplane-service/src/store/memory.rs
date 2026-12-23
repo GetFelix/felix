@@ -199,6 +199,12 @@ struct PlacementIncarnation {
 /// `placement_acked_by` over every registered broker, from guards already
 /// held.
 fn all_registered_acked(nodes: &NodeState, placement: &PlacementIncarnation) -> bool {
+    unacked_brokers(nodes, placement).is_empty()
+}
+
+/// The registered brokers that have not acknowledged the placement
+/// incarnation, in order.
+fn unacked_brokers(nodes: &NodeState, placement: &PlacementIncarnation) -> Vec<String> {
     let acked = placement
         .acks
         .iter()
@@ -210,10 +216,33 @@ fn all_registered_acked(nodes: &NodeState, placement: &PlacementIncarnation) -> 
         })
         .map(|(node, ack)| (node.clone(), ack.incarnation))
         .collect();
-    felix_storage::raft_copy::all_acked_placement_incarnation(
-        placement.current,
-        nodes.records.keys(),
-        &acked,
+    let mut unacked: Vec<String> = nodes
+        .records
+        .keys()
+        .filter(|node| {
+            !felix_storage::raft_copy::all_acked_placement_incarnation(
+                placement.current,
+                [*node],
+                &acked,
+            )
+        })
+        .cloned()
+        .collect();
+    unacked.sort();
+    unacked
+}
+
+/// Why a re-form's epoch start waits for `unacked`, and what to do about it.
+pub(crate) fn epoch_target_waits(unacked: &[String]) -> String {
+    format!(
+        "{} not acknowledged the placement incarnation, and the epoch's Raft target waits for \
+         every registered broker; a running broker does so once it reaches the control plane, \
+         so try again. If one is gone for good, delete its node, or if a shard still names it, \
+         start a broker under its node id on an empty data directory",
+        match unacked {
+            [one] => format!("{one} has"),
+            many => format!("{} have", many.join(", ")),
+        }
     )
 }
 
@@ -1051,6 +1080,13 @@ impl InMemoryStore {
         let nodes = self.nodes.read().await;
         let placement = self.placement.read().await;
         Ok(all_registered_acked(&nodes, &placement))
+    }
+
+    /// The registered brokers [`Self::placement_acked_by_all`] waits for.
+    pub(crate) async fn placement_unacked(&self) -> Vec<String> {
+        let nodes = self.nodes.read().await;
+        let placement = self.placement.read().await;
+        unacked_brokers(&nodes, &placement)
     }
 
     pub(crate) async fn placement_acks(

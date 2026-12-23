@@ -435,13 +435,11 @@ pub(super) async fn start_reformed_epoch(
     let Some(existing) = state.records.get(key) else {
         return Err(StoreError::NotFound("shard assignment".into()));
     };
-    // A target is written only once every registered broker acknowledged
-    // the placement incarnation, as for a copy id.
-    let settle_target = settle_target && super::all_registered_acked(&nodes, &placement);
     let mut stored = existing.clone();
     stored
         .start_reform(start, reform_offsets_finalized(&nodes), settle_target)
         .map_err(|err| StoreError::Conflict(err.to_string()))?;
+    new_target_acked(existing, &stored, &nodes, &placement)?;
     // In place, like a copy id: the generation of a switched shard is the
     // base its voters started from.
     state.records.insert(key.clone(), stored.clone());
@@ -496,13 +494,14 @@ pub(super) async fn start_alone_epoch(
             .map(|(_, factor)| factor),
         declared_dead: nodes.dead.iter().any(|dead| dead.node_id == node_id),
         offsets: reform_offsets_finalized(&nodes),
-        settle_target: settle_target && super::all_registered_acked(&nodes, &placement),
+        settle_target,
     };
     let mut stored = existing.clone();
     let written = stored
         .start_alone(node_id, facts, start)
         .map_err(|err| StoreError::Conflict(err.to_string()))?;
     if written {
+        new_target_acked(existing, &stored, &nodes, &placement)?;
         state.records.insert(key.clone(), stored.clone());
         state.record(ShardAssignmentChangeOp::Updated, key, Some(stored.clone()));
     }
@@ -535,6 +534,26 @@ pub(super) async fn abandon_raft_epoch(
     state.records.insert(key.clone(), stored.clone());
     state.record(ShardAssignmentChangeOp::Updated, key, Some(stored.clone()));
     Ok(stored)
+}
+
+/// Refuses an epoch start whose write moves the target while a registered
+/// broker has not acknowledged the placement incarnation, as
+/// [`record_raft_copy_id`] refuses a report. Starting the epoch without the
+/// target would leave the old group's in place for good.
+fn new_target_acked(
+    existing: &crate::model::ShardAssignment,
+    stored: &crate::model::ShardAssignment,
+    nodes: &super::NodeState,
+    placement: &super::PlacementIncarnation,
+) -> StoreResult<()> {
+    if stored.raft.target() == existing.raft.target() {
+        return Ok(());
+    }
+    let unacked = super::unacked_brokers(nodes, placement);
+    if unacked.is_empty() {
+        return Ok(());
+    }
+    Err(StoreError::Conflict(super::epoch_target_waits(&unacked)))
 }
 
 /// Whether the fleet finalized `raft_reform_offsets`, from the node state

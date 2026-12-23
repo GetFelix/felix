@@ -786,7 +786,10 @@ pub(crate) async fn answer(
         ReformRequest::Apply {
             plan_id,
             accept_loss,
-        } => match plans.apply(&plan_id, &accept_loss, now) {
+        } => match apply::Ready::read(store, port)
+            .await?
+            .and_then(|ready| plans.apply_when(&ready, &plan_id, &accept_loss, now))
+        {
             Ok(applying) => ReformReply::Applied { applying },
             Err(reason) => ReformReply::NotApplied { reason },
         },

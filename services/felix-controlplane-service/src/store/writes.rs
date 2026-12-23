@@ -329,11 +329,15 @@ async fn require_members_at(port: &dyn Propose, needs: u16) -> StoreResult<()> {
         .await
         .is_none_or(|level| level < needs)
     {
-        return Err(StoreError::Conflict(format!(
-            "a control-plane member is below metadata version {needs}"
-        )));
+        return Err(below_level(needs));
     }
     Ok(())
+}
+
+fn below_level(needs: u16) -> StoreError {
+    StoreError::Conflict(format!(
+        "a control-plane member is below metadata version {needs}"
+    ))
 }
 
 pub(crate) async fn declare_node_dead(
@@ -362,22 +366,41 @@ async fn assignment_of(
     }
 }
 
+/// The metadata level a re-form's epoch start is built at, or why it cannot
+/// be built. Read once per start: a level that turned unknown between two
+/// reads would drop the target or the base's offsets without a word.
+pub(crate) async fn epoch_start_level(port: &dyn Propose, needs: u16) -> StoreResult<u16> {
+    let Some(level) = port.cluster_version_if_known().await else {
+        return Err(StoreError::Conflict(
+            "a control-plane member has not answered with its metadata version since this one \
+             started, so the re-form's epoch cannot be written; bring every member up, or \
+             remove one that is gone, and try again"
+                .into(),
+        ));
+    };
+    if level < needs {
+        return Err(below_level(needs));
+    }
+    Ok(level)
+}
+
 pub(crate) async fn start_reformed_epoch(
     port: &dyn Propose,
     key: &ShardKey,
     start: ReformEpochStart,
 ) -> StoreResult<crate::model::ShardAssignment> {
-    require_members_at(port, REFORM_EPOCH_LEVEL).await?;
-    let start = base_offsets_at_level(port, start).await;
-    assignment_of(
+    let level = epoch_start_level(port, REFORM_EPOCH_LEVEL).await?;
+    let written = assignment_of(
         port,
         MetaCommand::StartReformedEpoch {
             key: key.clone(),
-            start,
-            settle_target: settles_target_at_level(port).await,
+            start: base_offsets_at_level(level, start),
+            settle_target: level >= REFORM_TARGET_LEVEL,
         },
     )
-    .await
+    .await?;
+    warn_target_left(level, &written);
+    Ok(written)
 }
 
 pub(crate) async fn start_alone_epoch(
@@ -386,38 +409,51 @@ pub(crate) async fn start_alone_epoch(
     node_id: &str,
     start: ReformEpochStart,
 ) -> StoreResult<crate::model::ShardAssignment> {
-    require_members_at(port, REFORM_ALONE_LEVEL).await?;
-    let start = base_offsets_at_level(port, start).await;
-    assignment_of(
+    let level = epoch_start_level(port, REFORM_ALONE_LEVEL).await?;
+    let written = assignment_of(
         port,
         MetaCommand::StartAloneEpoch {
             key: key.clone(),
             node_id: node_id.to_string(),
-            start,
-            settle_target: settles_target_at_level(port).await,
+            start: base_offsets_at_level(level, start),
+            settle_target: level >= REFORM_TARGET_LEVEL,
         },
     )
-    .await
+    .await?;
+    warn_target_left(level, &written);
+    Ok(written)
 }
 
-/// Whether every member writes a re-formed epoch's first target with its
-/// start. A member below the level would refuse the entry.
-async fn settles_target_at_level(port: &dyn Propose) -> bool {
-    port.cluster_version_if_known()
-        .await
-        .is_some_and(|level| level >= REFORM_TARGET_LEVEL)
+/// Say so when an epoch started with a target that does not name the copies
+/// its brokers hold.
+fn warn_target_left(level: u16, written: &crate::model::ShardAssignment) {
+    if !written.target_outdated() {
+        return;
+    }
+    if level < REFORM_TARGET_LEVEL {
+        tracing::warn!(
+            shard = ?written.key,
+            level,
+            needs = REFORM_TARGET_LEVEL,
+            "a re-formed epoch started with the old group's Raft target, so the shard may stay \
+             on the copies it started with; finish upgrading every control-plane member before \
+             re-forming another shard"
+        );
+    } else {
+        tracing::info!(
+            shard = ?written.key,
+            "a re-formed epoch started before any of its voters reported the copy it starts \
+             from; the target is written when one does"
+        );
+    }
 }
 
 /// `start` with its base's offsets left out below the level that keeps
 /// them, where a member would refuse the entry. The base then reads as
 /// starting its offsets at its first index, which is what every re-form
 /// does until the bounds move to offsets.
-async fn base_offsets_at_level(port: &dyn Propose, start: ReformEpochStart) -> ReformEpochStart {
-    if port
-        .cluster_version_if_known()
-        .await
-        .is_none_or(|level| level < RAFT_EPOCH_OFFSETS_LEVEL)
-    {
+fn base_offsets_at_level(level: u16, start: ReformEpochStart) -> ReformEpochStart {
+    if level < RAFT_EPOCH_OFFSETS_LEVEL {
         return without_base_offsets(start);
     }
     start
