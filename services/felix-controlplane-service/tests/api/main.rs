@@ -4,6 +4,7 @@
 //! and none of them touches process-wide state.
 mod auth;
 mod common;
+mod consistency;
 mod coverage;
 mod node_admin;
 mod node_heartbeat;

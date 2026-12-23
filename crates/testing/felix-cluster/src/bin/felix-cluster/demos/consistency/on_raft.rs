@@ -68,7 +68,7 @@ pub(super) async fn consistency(pace: Duration) -> Result<()> {
         println!("  \x1b[1mthose acknowledged records went with the leader\x1b[0m.");
     }
     println!();
-    println!("  `Quorum` is the default for a new stream: with at least three copies");
+    println!("  `Quorum` is the default for a durable stream: with at least three copies");
     println!("  it keeps every acknowledged record across a failover. Set");
     println!("  `consistency: Leader` on a stream that would rather have one round");
     println!("  trip than two.");

@@ -163,8 +163,9 @@ pub(crate) struct CacheCreateArgs {
     /// Brokers holding a copy of each shard, the leader included
     #[arg(long, value_name = "N", default_value_t = 1)]
     pub(crate) replication: u32,
-    /// `quorum` acknowledges a write once a majority of the shard's copies
-    /// hold it, which survives a lost broker only with at least 3 copies
-    #[arg(long, value_enum, value_name = "LEVEL", default_value_t = ConsistencyArg::Quorum)]
-    pub(crate) consistency: ConsistencyArg,
+    /// The level recorded for the cache. A write is acknowledged once it is
+    /// committed at either level [default: quorum; the control plane
+    /// decides]
+    #[arg(long, value_enum, value_name = "LEVEL")]
+    pub(crate) consistency: Option<ConsistencyArg>,
 }

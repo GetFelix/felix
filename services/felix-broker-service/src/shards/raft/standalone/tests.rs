@@ -733,8 +733,7 @@ fn cache_writes_pack_only_with_both_features_finalized() {
     assert!(with(&["raft_batch_entries", "raft_cache_batch_entries"]));
 }
 
-/// **`Quorum`, which a stream gets when it names no consistency, is
-/// acknowledged by a standalone broker**: the one copy is the majority, for a
+/// **`Quorum` is acknowledged by a standalone broker**: the one copy is the majority, for a
 /// durable stream and for one kept in memory.
 #[tokio::test]
 async fn a_standalone_quorum_stream_is_acknowledged() {

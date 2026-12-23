@@ -27,7 +27,7 @@ use crate::auth::bearer::{require_cluster_action, require_tenant_action, tenant_
 use crate::auth::rbac::authorize::{
     ACTION_CACHE_MANAGE, ACTION_NODE_VIEW, ParsedObject, Segment, object_within_scope,
 };
-use crate::model::{Cache, CacheKey, CachePatchRequest, validate_identifier};
+use crate::model::{Cache, CacheKey, CachePatchRequest, ConsistencyLevel, validate_identifier};
 use crate::store::StoreError;
 
 #[utoipa::path(
@@ -100,6 +100,7 @@ pub(crate) async fn create_cache(
     require_cache_manage(&state, &tenant_id, &headers, &namespace, &body.cache).await?;
     validate_identifier("cache", &body.cache).map_err(|err| api_validation_error(&err))?;
     ensure_tenant_namespace(&state, &tenant_id, &namespace).await?;
+    let asked = body.consistency;
     let cache = cache_to_create(&state, tenant_id, namespace, body).await?;
     match state.store.create_cache(cache.clone()).await {
         Ok(created) => Ok((StatusCode::CREATED, Json(created))),
@@ -110,7 +111,9 @@ pub(crate) async fn create_cache(
             Err(crate::api::delete_fence::deleting(refusal))
         }
         Err(StoreError::Conflict(_)) => match state.store.get_cache(&cache_key(&cache)).await {
-            Ok(existing) if same_cache(&existing, &cache) => Ok((StatusCode::OK, Json(existing))),
+            Ok(existing) if same_cache(&existing, &cache, asked) => {
+                Ok((StatusCode::OK, Json(existing)))
+            }
             Ok(_) | Err(StoreError::NotFound(_)) => Err(api_conflict(
                 "conflict",
                 "cache already exists with a different configuration",
@@ -137,7 +140,7 @@ pub(crate) fn new_cache(
         display_name: body.display_name,
         shards: body.shards.max(1),
         replication_factor: body.replication_factor.max(1),
-        consistency: body.consistency,
+        consistency: crate::model::new_consistency(body.consistency, true),
         // A proposal, decided by the store as for a stream's.
         incarnation: if propose_incarnation {
             crate::model::proposed_incarnation()
@@ -159,12 +162,22 @@ pub(crate) async fn cache_to_create(
     Ok(new_cache(tenant_id, namespace, body, incarnation))
 }
 
-/// Whether creating `wanted` again would leave `existing` as it is. A retry
-/// proposes another incarnation; the cache it would create is the existing
-/// one all the same.
-pub(crate) fn same_cache(existing: &Cache, wanted: &Cache) -> bool {
+/// Whether creating `wanted` again would leave `existing` as it is.
+/// Consistency counts only when the caller asked for one. A retry proposes
+/// another incarnation; the cache it would create is the existing one all the
+/// same.
+pub(crate) fn same_cache(
+    existing: &Cache,
+    wanted: &Cache,
+    asked: Option<ConsistencyLevel>,
+) -> bool {
+    let consistency = match asked {
+        Some(_) => wanted.consistency,
+        None => existing.consistency,
+    };
     *existing
         == Cache {
+            consistency,
             incarnation: existing.incarnation,
             ..wanted.clone()
         }

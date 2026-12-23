@@ -64,7 +64,7 @@ pub(crate) fn default_cache_replication_factor() -> u32 {
 
 /// For a stored cache that has no consistency: it was created as `Leader`.
 /// Not the default for a new one, which is
-/// [`crate::model::default_new_consistency`].
+/// [`crate::model::new_consistency`].
 fn default_stored_cache_consistency() -> crate::model::ConsistencyLevel {
     crate::model::ConsistencyLevel::Leader
 }

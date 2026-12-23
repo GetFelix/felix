@@ -1,6 +1,6 @@
-//! `Quorum`, which a new stream or cache gets when it names no consistency,
-//! on the other settings left at their defaults or commonly changed alone:
-//! one copy, in memory, and two copies.
+//! The level a new stream or cache gets when it names none, `Quorum` with a
+//! log and `Leader` in memory, on the other settings left at their defaults
+//! or commonly changed alone: one copy, in memory, and two copies.
 //!
 //! Run with `cargo test -p felix-cluster --test routing default_shapes::`.
 use std::time::Duration;
@@ -24,15 +24,16 @@ async fn published(cluster: &Cluster, node: &str, stream: &str) -> bool {
     )
 }
 
-/// **A `Quorum` stream or cache with one copy, and a `Quorum` in-memory
-/// stream asking for one or three, take writes through any broker.**
+/// **A `Quorum` durable stream or cache with one copy, and a `Leader`
+/// in-memory stream asking for one or three, take writes through any
+/// broker.**
 #[serial]
 #[tokio::test]
-async fn quorum_writes_are_acknowledged_on_one_copy_and_in_memory() {
+async fn the_default_shapes_acknowledge_writes() {
     let streams = vec![
         StreamSpec::quorum("one-copy", 1, 1),
-        StreamSpec::quorum("in-memory", 1, 1).in_memory(),
-        StreamSpec::quorum("in-memory-wide", 1, 3).in_memory(),
+        StreamSpec::new("in-memory", 1).in_memory(),
+        StreamSpec::replicated("in-memory-wide", 1, 3).in_memory(),
     ];
     let cluster = Cluster::start(ClusterConfig {
         nodes: 3,

@@ -45,5 +45,5 @@ pub use stream::{
     ConsistencyLevel, DeliveryGuarantee, RetentionPolicy, Stream, StreamChange, StreamChangeOp,
     StreamKey, StreamKind, StreamPatchRequest, StreamRouting, StreamTombstone,
 };
-pub(crate) use stream::{default_new_consistency, default_replication_factor};
+pub(crate) use stream::{default_replication_factor, new_consistency};
 pub use tenant::{Tenant, TenantChange, TenantChangeOp};

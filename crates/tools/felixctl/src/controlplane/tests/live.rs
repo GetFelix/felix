@@ -608,3 +608,53 @@ async fn a_backup_point_with_nothing_placed_is_an_empty_manifest() {
     assert!(json_out.exists());
     h.control_plane.shutdown().await;
 }
+
+/// **`felixctl` leaves an unnamed consistency to the control plane**: a new
+/// durable stream and cache are `Quorum`, an in-memory stream `Leader`, and a
+/// create run again finds what is there at either level. Naming the other one
+/// is refused.
+#[tokio::test]
+async fn consistency_is_the_control_planes_unless_named() {
+    let h = Harness::start().await;
+    let ns = "/v1/tenants/t1/namespaces/levels";
+    h.run(&["namespace", "create", "levels"])
+        .await
+        .expect("namespace");
+    let durable: &[&str] = &["stream", "create"];
+    let memory: &[&str] = &["stream", "create", "--durable", "false"];
+    let cache: &[&str] = &["cache", "create"];
+    for (collection, command, name, default) in [
+        ("streams", durable, "durable", "Quorum"),
+        ("streams", memory, "memory", "Leader"),
+        ("caches", cache, "cache", "Quorum"),
+    ] {
+        let create = |name: &str, level: Option<&str>| {
+            let mut args = vec!["-n".to_string(), "levels".to_string()];
+            args.extend(command.iter().map(|arg| arg.to_string()));
+            args.push(name.to_string());
+            if let Some(level) = level {
+                args.extend(["--consistency".to_string(), level.to_string()]);
+            }
+            let h = &h;
+            async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                h.run(&args).await
+            }
+        };
+        create(name, None).await.expect("create");
+        let made = h.get(&format!("{ns}/{collection}/{name}")).await;
+        assert_eq!(made.expect("made")["consistency"], default, "{name}");
+
+        for (level, stored, other) in [
+            ("leader", "Leader", "quorum"),
+            ("quorum", "Quorum", "leader"),
+        ] {
+            let name = format!("{name}-{level}");
+            create(&name, Some(level)).await.expect("create");
+            create(&name, None).await.expect("found as it is");
+            assert_eq!(create(&name, Some(other)).await, Err(4), "{name}");
+            let kept = h.get(&format!("{ns}/{collection}/{name}")).await;
+            assert_eq!(kept.expect("kept")["consistency"], stored, "{name}");
+        }
+    }
+}
