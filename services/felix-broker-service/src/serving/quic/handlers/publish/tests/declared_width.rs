@@ -56,6 +56,29 @@ async fn a_declared_width_must_match_the_streams_own() {
     );
 }
 
+/// **One shard is one shard under any mapping.** A client that could not learn
+/// the width declares one shard by modulo, which is right for a one-shard
+/// stream whatever its mapping. Any other width is still refused there.
+#[tokio::test]
+async fn a_one_shard_stream_takes_one_shard_under_any_mapping() {
+    let mappings = [ShardRouting::Modulo, ShardRouting::JumpHash];
+    for own in mappings {
+        let (mut context, _rx, _tx) = make_publish_context(1);
+        context.ingress = Some(Arc::new(ingress_with_routing(1, own)));
+        let resolve = |declared: &DeclaredWidth| {
+            let key = Some(&b"customer-7"[..]);
+            resolve_declared_shard(&context, Some(declared), "t1", "ns", "stream", key, None)
+        };
+        for said in mappings {
+            let one = declared("stream", 1, said);
+            assert_eq!(resolve(&one).expect("one shard"), 0, "{said:?} on {own:?}");
+            let two = declared("stream", 2, said);
+            let refusal = resolve(&two).expect_err("another width");
+            assert_eq!(*refusal.code(), felix_wire::ErrorCode::StaleWidth);
+        }
+    }
+}
+
 /// A stream the routing snapshot does not know is left to the route, which
 /// says `not_found` for a deleted one.
 #[tokio::test]

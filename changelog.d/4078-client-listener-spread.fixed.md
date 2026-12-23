@@ -24,9 +24,11 @@
   reconnected. It now asks again. Until it has the answer, the broker refuses
   its keyed publishes to a stream of several shards with `stale_width`, or
   drops them if they ask for no acknowledgement. `Client` retries a refused
-  one; with a plain `Connection` the application does. This also stops
-  `publish_records` from putting records with different keys on one shard in
-  that window.
+  one; with a plain `Connection` the application does. In that window
+  `publish_records` could put records with different keys on one shard. It no
+  longer does with the default settings. It still can with round-robin
+  publishing, or with `publish_shard_streams` at 0 and one listener (or
+  `cluster_conn_pool` at 1).
 - A publish stream that breaks while its connection stays up no longer keeps
   failing the publishes sent to it. Its queue stayed open after the failure, so
   the client went on using it.

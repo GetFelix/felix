@@ -1071,10 +1071,9 @@ impl Driver {
     /// The shard a batch's sequence belongs to: 0 without a key, else the one
     /// the broker would route the key to.
     ///
-    /// Unlike a plain keyed publish, which falls back to shard 0 when the
-    /// width is unknown and lets the broker route, a guess here would number
-    /// the batch against the wrong shard's sequence. So an unknown width is
-    /// an error.
+    /// A plain keyed publish takes an unknown width as one shard, and the
+    /// broker refuses it if that is wrong. A guess here would number the batch
+    /// against the wrong shard's sequence, so an unknown width is an error.
     async fn shard_for(
         &self,
         tenant_id: &str,

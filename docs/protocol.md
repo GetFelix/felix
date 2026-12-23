@@ -1397,7 +1397,7 @@ go out on two writers, reaching the shard in either order. So the broker holds
 the last `publish_width` per control stream and checks every keyed batch to
 the stream it names (`publish_idempotent` and the binary batch
 frames) against its own routing snapshot. A batch whose declared width or
-mapping differs is not written: refused with `stale_width` when acknowledged,
+mapping differs (the mapping only counts past one shard) is not written: refused with `stale_width` when acknowledged,
 dropped when not. Unkeyed batches, single `publish` messages and batches to
 other streams are not checked, and neither is a stream the snapshot does not
 know (a deleted one is answered `not_found` as before) or any stream on a
