@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798011326356,
+  "lastUpdate": 1798020615442,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89388,6 +89388,58 @@ window.BENCHMARK_DATA = {
             "range": "24436.60",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1007807.14\nmean: 998406.44\nstdev: 24436.60\ncv: 2.45%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "92bc8931af81138587a2a69721af1976260aaa16",
+          "message": "broker: use a new tenant key only once the copy holds it (#4067) (#4079)\n\nCloses #4067 (item 3, the last one).\n\nA broker made a new tenant key current in memory before its own copy of the keys held it. A shard created in between was wrapped to that key, and if the copy was never written, the shard did not open after a restart with the control plane down.\n\nAn answer is now taken in this order: open the keys and hold them, write the copy, make the new keys current and count the answer, then note which versions are retired. A keyring can no longer be on a key the copy lacks, so the separate hold on rewraps and its gauge, which is in no tagged release, are gone.\n\nSpec-Unaffected: FelixTenantKeyRetire already changes the keys, the current one and the seq in one step, which this order matches; it cannot show a failed or late copy write",
+          "timestamp": "2026-12-23T09:49:59Z",
+          "tree_id": "84cb1024fe9ed1ba45d81bb9dcb7e86308553fe5",
+          "url": "https://github.com/GetFelix/felix/commit/92bc8931af81138587a2a69721af1976260aaa16"
+        },
+        "date": 1798020614719,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 519123.52,
+            "range": "31695.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 519123.52\nmean: 528617.54\nstdev: 31695.63\ncv: 6.00%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 519123.52,
+            "range": "31695.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 519123.52\nmean: 528617.54\nstdev: 31695.63\ncv: 6.00%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124589.23,
+            "range": "2245.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124589.23\nmean: 124505.17\nstdev: 2245.41\ncv: 1.80%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1245892.31,
+            "range": "22454.09",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1245892.31\nmean: 1245051.75\nstdev: 22454.09\ncv: 1.80%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
