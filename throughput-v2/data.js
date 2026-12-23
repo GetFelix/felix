@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798042662884,
+  "lastUpdate": 1798049796565,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89648,6 +89648,58 @@ window.BENCHMARK_DATA = {
             "range": "56018.42",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 782662.70\nmean: 766202.01\nstdev: 56018.42\ncv: 7.31%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dd8f1ccaff853648a4b6e112a8ee3c73830c4a93",
+          "message": "storage: a restore plan holds its base to the backup point in offsets (#4109) (#4114)\n\nA restore plan compared the base's next index with the backup point's record offset. The two part once the log holds entries with no record or several, so every stream shard of a restore was blocked. The plan now compares the offset after the base's last entry, and refuses a report that leaves it out.\n\nMain port of the second commit of #4104. Refs #4109.\n\nSpec-Unaffected: FelixRaftRestore already holds the cut copy to the point by its end offset; the code now does the same.",
+          "timestamp": "2026-12-23T18:07:46Z",
+          "tree_id": "8eaadf3428b07ebbc58199d5631d0b596f9363a6",
+          "url": "https://github.com/GetFelix/felix/commit/dd8f1ccaff853648a4b6e112a8ee3c73830c4a93"
+        },
+        "date": 1798049795849,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 481212.22,
+            "range": "26615.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 481212.22\nmean: 493316.86\nstdev: 26615.53\ncv: 5.40%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 481212.22,
+            "range": "26615.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 481212.22\nmean: 493316.86\nstdev: 26615.53\ncv: 5.40%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124253.36,
+            "range": "1565.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124253.36\nmean: 123892.68\nstdev: 1565.47\ncv: 1.26%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1242533.56,
+            "range": "15654.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1242533.56\nmean: 1238926.82\nstdev: 15654.70\ncv: 1.26%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
