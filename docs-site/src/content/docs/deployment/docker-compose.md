@@ -318,8 +318,11 @@ the control plane with `401`:
 curl -sS -X POST http://127.0.0.1:8443/v1/tenants/ops/token/exchange \
   -H "Authorization: Bearer $BROKER_IDP_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"audience": "felix-controlplane"}' | jq -r .felix_token > felix-node-token
+  -d '{"audience": "felix-controlplane"}' | jq -er .felix_token > felix-node-token
 ```
+
+If `jq` prints an error or `null`, the exchange was refused. Run `curl` without
+`jq` to see why.
 
 Development tokens do not work with this file: the control plane refuses to
 start with `FELIX_BOOTSTRAP_DEV_TOKENS` unless bootstrap listens on loopback.

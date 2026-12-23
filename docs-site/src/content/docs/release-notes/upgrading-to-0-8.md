@@ -115,7 +115,8 @@ Keep the old data directories if you may want to go back to 0.7.
 8. For each tenant,
    [exchange](/security/authentication/#token-exchange-oidc--felix) an admin's
    identity provider token, here in `$OIDC_TOKEN`, for a Felix token, and create
-   the tenant's namespaces, streams and caches with it:
+   the tenant's namespaces, streams and caches with it. Use your control plane's
+   own address. On Kubernetes, port-forward it and use `http://127.0.0.1:8443`:
 
    ```bash
    export FELIX_CONTROLPLANE_URL=http://felix-controlplane:8443
@@ -123,7 +124,7 @@ Keep the old data directories if you may want to go back to 0.7.
      "$FELIX_CONTROLPLANE_URL/v1/tenants/acme/token/exchange" \
      -H "Authorization: Bearer $OIDC_TOKEN" \
      -H 'Content-Type: application/json' \
-     -d '{"audience": "felix-controlplane"}' | jq -r .felix_token)
+     -d '{"audience": "felix-controlplane"}' | jq -er .felix_token)
    felixctl namespace create payments --tenant acme
    felixctl stream create orders --tenant acme -n payments --shards 4 --replication 3 --consistency quorum
    ```

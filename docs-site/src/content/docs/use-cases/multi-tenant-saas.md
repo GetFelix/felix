@@ -156,7 +156,7 @@ curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/acme/initializ
 
 Then [exchange](/security/authentication/#token-exchange-oidc--felix) the
 admin's IdP token, in `$OIDC_TOKEN`, for a `felix-controlplane` token of `acme`
-and use it:
+and use it. Put your control plane's own address in `FELIX_CONTROLPLANE_URL`:
 
 ```bash
 export FELIX_CONTROLPLANE_URL=http://felix-controlplane:8443
@@ -164,7 +164,7 @@ export FELIX_CONTROLPLANE_TOKEN=$(curl -sS -X POST \
   "$FELIX_CONTROLPLANE_URL/v1/tenants/acme/token/exchange" \
   -H "Authorization: Bearer $OIDC_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"audience": "felix-controlplane"}' | jq -r .felix_token)
+  -d '{"audience": "felix-controlplane"}' | jq -er .felix_token)
 export FELIX_AUTH_TENANT=acme FELIX_NAMESPACE=projects
 
 felixctl namespace create projects

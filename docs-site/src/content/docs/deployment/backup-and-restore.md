@@ -309,10 +309,11 @@ offset gap above). Run these in order.
    [Taking a backup](#taking-a-backup), and that broker's `controlplane_group`
    file, at the top of the data directory. If the backup lacks the file, take
    it from the broker's old data directory. Without it the broker refuses to
-   start in step 4: its directory holds data and names no metadata group. A
-   broker that led nothing in the point stays empty. These empty copies come
-   back as learners of the
-   re-formed group. A cache shard's learner catches up from the leader's
+   start in step 4. Its error says the data directory "holds data but records
+   no control-plane metadata group" and goes on to suggest wiping the
+   directory. Do not wipe it here: copy the file in and start the broker
+   again. A broker that led nothing in the point stays empty. These empty
+   copies come back as learners of the re-formed group. A cache shard's learner catches up from the leader's
    snapshot and becomes a voter again. A stream shard's learner first pulls
    the records below the re-form's gap from the leader's copy, then takes the
    snapshot and becomes a voter. Until then the shard serves and takes
@@ -349,7 +350,8 @@ offset gap above). Run these in order.
    re-form; nothing is lost by waiting.
 
 5. **Plan the re-form from the point.** This reads each broker and changes
-   nothing.
+   nothing. It needs `node.manage:cluster:*`. The `node.view` that the backup
+   used is not enough.
 
    ```bash
    felixctl raft reform plan --restore-point nightly-2026-09-27.backup-point.json
@@ -358,7 +360,7 @@ offset gap above). Run these in order.
    Illustrative output, not captured from a run:
 
    ```text
-   plan 3f2a9c (all): done; 1 to re-form, 0 blocked, 0 left alone
+   plan 3f2a9c (cluster): done; 1 to re-form, 0 blocked, 0 left alone
    restore from backup point nightly-2026-09-27: no offset below the point plus 1099511627776 is given out
    SHARD           EPOCH  STATE   SOURCE    VOTERS    NOTE
    t1/ns/orders/0  0      reform  broker-1  broker-1  MAY LOSE ACKNOWLEDGED RECORDS: ...

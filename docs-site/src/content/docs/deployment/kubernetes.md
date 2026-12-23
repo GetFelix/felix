@@ -240,11 +240,15 @@ the exchange mints a token for brokers, which the control plane refuses with
 
 ```bash
 kubectl -n felix port-forward svc/felix-controlplane 8443 &
+sleep 2
 curl -sS -X POST http://127.0.0.1:8443/v1/tenants/ops/token/exchange \
   -H "Authorization: Bearer $BROKER_IDP_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"audience": "felix-controlplane"}' | jq -r .felix_token > felix-node-token
+  -d '{"audience": "felix-controlplane"}' | jq -er .felix_token > felix-node-token
 ```
+
+If `jq` prints an error or `null`, the exchange was refused. Run `curl` without
+`jq` to see why.
 
 ```bash
 kubectl -n felix create secret generic felix-broker-credential \
@@ -299,7 +303,7 @@ kubectl -n felix port-forward svc/felix-controlplane 8443 &
 OPERATOR_TOKEN=$(curl -sS -X POST http://127.0.0.1:8443/v1/tenants/ops/token/exchange \
   -H "Authorization: Bearer $ALICE_IDP_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"audience": "felix-controlplane"}' | jq -r .felix_token)
+  -d '{"audience": "felix-controlplane"}' | jq -er .felix_token)
 curl -sS -H "Authorization: Bearer $OPERATOR_TOKEN" http://127.0.0.1:8443/v1/nodes
 ```
 
