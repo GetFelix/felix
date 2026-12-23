@@ -98,8 +98,13 @@ pub(crate) type Read = Arc<dyn Fn(&Survey) -> Option<WireReport> + Send + Sync>;
 pub(crate) type Stop =
     Arc<dyn Fn(Survey) -> Pin<Box<dyn Future<Output = Option<WireReport>> + Send>> + Send + Sync>;
 
+/// How often a refused report is logged as a warning.
+const REFUSAL_WARN_EVERY: Duration = Duration::from_secs(60);
+
 /// One tick: fetch the surveys owed and post every answer read, in one
-/// request each way. Each answer carries `features`.
+/// request each way. Each answer carries `features`. Returns the status the
+/// control plane refused the answers with, if it did: none of them counted,
+/// so each shard asked about blocks once its round times out.
 pub(crate) async fn tick<L: ControlPlaneLink>(
     link: &L,
     node_id: &str,
@@ -107,7 +112,7 @@ pub(crate) async fn tick<L: ControlPlaneLink>(
     features: &BTreeSet<String>,
     read: Read,
     stop: Stop,
-) {
+) -> Option<reqwest::StatusCode> {
     let asked =
         match tokio::time::timeout(REQUEST_TIMEOUT, link.reform_surveys(bearer, node_id)).await {
             // A control plane that predates surveys answers 404: nothing to do.
@@ -116,18 +121,18 @@ pub(crate) async fn tick<L: ControlPlaneLink>(
                     Ok(asked) => asked.surveys,
                     Err(err) => {
                         tracing::debug!(error = %err, "unreadable re-form surveys");
-                        return;
+                        return None;
                     }
                 }
             }
-            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => return None,
         };
     let (stops, reads): (Vec<Survey>, Vec<Survey>) = asked
         .into_iter()
         .filter(|survey| survey.kind != SurveyKind::Unknown)
         .partition(|survey| survey.kind == SurveyKind::Stop);
     if stops.is_empty() && reads.is_empty() {
-        return;
+        return None;
     }
     let mut answers = Vec::new();
     // One at a time: each stop closes a member and syncs a marker.
@@ -147,7 +152,7 @@ pub(crate) async fn tick<L: ControlPlaneLink>(
         answers.extend(read);
     }
     if answers.is_empty() {
-        return;
+        return None;
     }
     let reports: Vec<Answer<'_>> = answers
         .iter()
@@ -162,14 +167,17 @@ pub(crate) async fn tick<L: ControlPlaneLink>(
         .collect();
     let body = serde_json::json!({ "reports": reports });
     match tokio::time::timeout(REQUEST_TIMEOUT, link.reform_reports(bearer, node_id, &body)).await {
-        Ok(Ok(answer)) if answer.status == reqwest::StatusCode::OK => {}
+        Ok(Ok(answer)) if answer.status == reqwest::StatusCode::OK => None,
         // The survey is asked again on the next tick while its round lasts.
-        Ok(Ok(answer)) => tracing::debug!(
-            status = %answer.status,
-            "the control plane did not take the re-form reports"
-        ),
-        Ok(Err(err)) => tracing::debug!(error = %err, "could not send the re-form reports"),
-        Err(_) => tracing::debug!("the re-form report timed out"),
+        Ok(Ok(answer)) => Some(answer.status),
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "could not send the re-form reports");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("the re-form report timed out");
+            None
+        }
     }
 }
 
@@ -351,6 +359,7 @@ pub(crate) async fn run<L: ControlPlaneLink>(
     let features = crate::config::reported_features();
     let mut every = tokio::time::interval(INTERVAL);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut warned = None;
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
@@ -365,9 +374,20 @@ pub(crate) async fn run<L: ControlPlaneLink>(
             shards.reform_reader(),
             shards.reform_stopper(),
         );
-        tokio::select! {
+        let refused = tokio::select! {
             () = stop.cancelled() => return,
-            () = answer => {}
+            refused = answer => refused,
+        };
+        let Some(status) = refused else { continue };
+        if warned.is_none_or(|at: tokio::time::Instant| at.elapsed() >= REFUSAL_WARN_EVERY) {
+            warned = Some(tokio::time::Instant::now());
+            tracing::warn!(
+                %status,
+                "the control plane refused this broker's re-form reports, so a plan that asks \
+                 it will block"
+            );
+        } else {
+            tracing::debug!(%status, "the control plane refused the re-form reports");
         }
     }
 }

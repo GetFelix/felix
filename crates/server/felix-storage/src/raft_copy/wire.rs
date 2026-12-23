@@ -66,12 +66,66 @@ pub struct WireCopy {
     /// `"restore"`, or the copy id a power cut rotated into.
     pub rotated_by: Option<WireRotated>,
     /// The term at each probed index, `None` where the copy has no entry.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "by_index")]
     pub terms: BTreeMap<u64, Option<u64>>,
     /// The offset after the entry at each probed index the copy holds.
     /// Left out when empty, the same way as `next_offset`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "by_index"
+    )]
     pub ends: BTreeMap<u64, u64>,
+}
+
+/// A map keyed by index, whose keys JSON writes as strings. A report
+/// inside an internally tagged enum, as the metadata leader's requests
+/// are, is decoded from a buffer that hands the keys back as strings,
+/// which `u64` does not take. This takes both.
+fn by_index<'de, D, V>(deserializer: D) -> Result<BTreeMap<u64, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Key(u64);
+
+    impl<'de> Deserialize<'de> for Key {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl serde::de::Visitor<'_> for Visitor {
+                type Value = Key;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("an index")
+                }
+
+                fn visit_u64<E: serde::de::Error>(self, index: u64) -> Result<Key, E> {
+                    Ok(Key(index))
+                }
+
+                fn visit_str<E: serde::de::Error>(self, index: &str) -> Result<Key, E> {
+                    // `u64::from_str` also takes a leading `+`.
+                    let digits = index.bytes().all(|byte| byte.is_ascii_digit());
+                    let parsed = index.parse().ok().filter(|_| digits);
+                    parsed
+                        .map(Key)
+                        .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Str(index), &self))
+                }
+            }
+            deserializer.deserialize_any(Visitor)
+        }
+    }
+
+    // Only a self-describing format can say which form a key is in.
+    if !deserializer.is_human_readable() {
+        return BTreeMap::deserialize(deserializer);
+    }
+    let keyed = BTreeMap::<Key, V>::deserialize(deserializer)?;
+    Ok(keyed
+        .into_iter()
+        .map(|(key, value)| (key.0, value))
+        .collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
