@@ -27,7 +27,7 @@ compares the entry's base offset with `expected` plus the record's place
 its offset, the entry is stored as a blank instead of the record. Followers
 copy what the leader stored. Apply checks the same rule again in case a
 command ever reaches it unstored
-(`crates/server/felix-replication/src/raft/machine.rs:1388` `holds_record_at`).
+(`crates/server/felix-replication/src/raft/machine.rs:1403` `holds_record_at`).
 Nothing is checked at propose time: the propose task hands the batch to
 openraft with only `WriteOption::expect_leader`
 (`crates/server/felix-replication/src/raft/propose.rs:1170` `WriteOption::expect_leader`).
@@ -35,8 +35,8 @@ openraft with only `WriteOption::expect_leader`
 The broker learns the outcome from where the batch landed. Once it is
 committed, `finish` compares the first offset with `expected` and answers
 `offset_mismatch` with the offset after the blank
-(`crates/server/felix-broker/src/broker/publish/proposed.rs:794` `missed`,
-`:906` `mismatch`). A conditional answer always waits for the commit, at
+(`crates/server/felix-broker/src/broker/publish/proposed.rs:791` `missed`,
+`:891` `mismatch`). A conditional answer always waits for the commit, at
 every ack level
 (`crates/server/felix-broker/src/broker/publish/proposed.rs:260` `answer_early`).
 
@@ -126,7 +126,7 @@ By the previous section this is not an approximation: the precondition holds
 if and only if the write would land at `X`. It cannot refuse a write that
 would have landed at its offset, and it cannot admit one that would not.
 The term is always known: every served route admits a conditional write at a
-term (`services/felix-broker-service/src/shards/engine.rs:71` `raft_term`).
+term (`services/felix-broker-service/src/shards/engine.rs:70` `raft_term`).
 A write expecting `X = 0` has no `X - 1` to name, and a writable leader's
 log is never empty (it holds at least its blank), so it is refused without
 proposing, with the leader's tail.
@@ -178,12 +178,12 @@ change:
   An `OffsetMismatch` with no written end would fall to `unwritten` and be
   answered after its turn, behind earlier batches. It gets its own arm next
   to `NotAppended`, so it is answered before its turn
-  (`crates/server/felix-broker/src/broker/publish/proposed.rs:778` `refuse`).
+  (`crates/server/felix-broker/src/broker/publish/proposed.rs:817` `refuse`).
 - `finish` holds every failed batch as a gap
-  (`crates/server/felix-broker/src/broker/publish/proposed.rs:857` `gap`),
+  (`crates/server/felix-broker/src/broker/publish/proposed.rs:874` `gap`),
   and releasing a gap restarts the replay ring
   (`crates/server/felix-broker/src/broker/publish/completion.rs:745` `restart_ring`,
-  `crates/server/felix-broker/src/stream/state.rs:330` `clear`). A gap is
+  `crates/server/felix-broker/src/stream/state.rs:422` `clear`). A gap is
   for an unknown outcome. Today a mismatch is held as a blank, which keeps
   the ring
   (`crates/server/felix-broker/src/stream/committed.rs:460` `blank`). Held
@@ -325,7 +325,7 @@ step 4's PR, which already changes how a conditional is decided.
 **Can a `publish_ok` go out for a condition that did not hold?** No. A kept
 record still has to commit, and `finish` still compares the committed first
 offset with `expected` before it answers ok
-(`crates/server/felix-broker/src/broker/publish/proposed.rs:794` `missed`).
+(`crates/server/felix-broker/src/broker/publish/proposed.rs:791` `missed`).
 That check does not change. Behind it, the leader's append keeps `blank_at`,
 so even a precondition that matched wrongly would store a blank, not a
 record off its offset. Three independent checks would have to fail.
@@ -403,7 +403,7 @@ No wire change. A refusal is `publish_refused` with `offset_mismatch` and
 `tail`, the frame every client already handles, mapped from
 `CommitError::OffsetMismatch`
 (`crates/server/felix-replication/src/engine.rs:41` `OffsetMismatch`,
-`services/felix-broker-service/src/serving/commit_ops.rs:158` `OffsetMismatch`).
+`services/felix-broker-service/src/serving/commit_ops.rs:41` `OffsetMismatch`).
 No fleet setting is needed: the precondition is the leader's own business,
 and what reaches disk and followers is a plain record, as before.
 

@@ -55,6 +55,31 @@ tests:
         alertname: FelixAckedPublishesDropped
         exp_alerts: []
 
+  # A shard copy that cannot open, then opens once its files are repaired.
+  - interval: 1m
+    input_series:
+      - series: 'felix_broker_raft_shards_open_failed{instance="b1"}'
+        values: '0 1x9 0x5'
+      - series: 'felix_broker_raft_shards_open_failed{instance="b2"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FelixRaftShardOpenFailed
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: FelixRaftShardOpenFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: b1
+            exp_annotations:
+              summary: "Broker b1 cannot open 1 of its Raft shard copies"
+              description: "The copy is in no majority, and a shard with one copy is down. felixctl inspect shard shows the error; felixctl data inspect segments checks the files."
+              runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-broker-will-not-start-or-will-not-open-a-shard"
+      - eval_time: 11m
+        alertname: FelixRaftShardOpenFailed
+        exp_alerts: []
+
   # No control-plane instance exports the gauge at all.
   - interval: 1m
     input_series:
@@ -70,3 +95,50 @@ tests:
               summary: "No control-plane instance holds the placement lease"
               description: "Nothing places shards or restores copies. Check every control-plane instance and its store."
               runbook_url: "https://docs.getfelix.dev/deployment/control-plane-ha/"
+
+  # A Raft shard's leader that cannot trim. The counter appears at its first
+  # refusal, which must alert and clear once the window has passed.
+  - interval: 1m
+    input_series:
+      - series: 'felix_broker_raft_retention_trims_refused_total{instance="b1"}'
+        values: '_ _ _ 1x40'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: FelixRetentionFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: b1
+            exp_annotations:
+              summary: "Broker b1 retention passes cannot trim a shard it leads"
+              description: "The shard's log grows past its bounds until a pass succeeds. The broker log names the shard and the reason."
+              runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-brokers-disk-is-filling"
+      - eval_time: 36m
+        alertname: FelixRetentionFailing
+        exp_alerts: []
+
+  # A formed shard without a majority is critical although nothing is
+  # unplaceable. A broker back within the window does not page.
+  - interval: 1m
+    input_series:
+      - series: 'felix_shards_without_majority{instance="cp1"}'
+        values: '2 2 2 0 0 0 0 2x10'
+      - series: 'felix_shards_unplaceable{instance="cp1"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: FelixShardsWithoutMajority
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: FelixShardsWithoutMajority
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: cp1
+            exp_annotations:
+              summary: "2 durable shards have lost the majority of their voters"
+              description: "They take no writes until enough of their brokers are back or an operator re-forms the group. The control-plane log names them."
+              runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-shard-has-lost-its-majority"
+      - eval_time: 13m
+        alertname: FelixShardsUnplaceable
+        exp_alerts: []

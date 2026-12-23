@@ -3853,7 +3853,9 @@ counterexample, except four whose fence another one covers:
   rule does not read the census.
 
 Not modelled: metadata replicas (a control-plane step is one atomic read and
-write), the `tenant_key_retire` feature, `.deleted/` and `.discarded/`, a node
+write), a write of a broker's key copy that fails or lands late (`keys` stands
+for both the keys in memory and the copy on disk, so taking an answer changes
+the two in one step), the `tenant_key_retire` feature, `.deleted/` and `.discarded/`, a node
 with no storage id, a declare-dead of a running node, a backup restored without
 its key copy or after a root rotation, and keyring copies in the object store.
 

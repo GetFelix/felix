@@ -36,7 +36,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use felix_wire::AckMode;
-use tokio::sync::oneshot;
+
+use crate::answer::{self, Answer};
 
 #[cfg(feature = "telemetry")]
 use crate::telemetry::frame_counters;
@@ -44,7 +45,7 @@ use crate::telemetry::maybe_append_publish_ts_batch;
 #[cfg(feature = "telemetry")]
 use crate::timings;
 use routing::{Routed, STREAM_SHARD_CACHE_CAPACITY, StreamShardCache};
-use send::CancelledAfterEnqueue;
+use send::{CancelledAfterEnqueue, WRITER_STOPPED};
 #[cfg(test)]
 pub(crate) use writer::PublishRequest as TestPublishRequest;
 use writer::PublishRequest;
@@ -300,7 +301,7 @@ impl Publisher {
                 .fetch_add(stats.reallocs, Ordering::Relaxed);
         }
         let permit = self.inner.admission.acquire(bytes.len()).await?;
-        let (response_tx, response_rx) = oneshot::channel();
+        let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
         #[cfg(feature = "telemetry")]
         let enqueue_start = crate::telemetry::t_now_if(sample);
         worker
@@ -324,7 +325,7 @@ impl Publisher {
             t_histogram!("client_pub_enqueue_wait_ns").record(enqueue_ns as f64);
         }
         let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx.await.context("binary batch response dropped")?;
+        let answer = response_rx.await;
         cancelled.answered();
         answer.map(|_| ())
     }
@@ -433,9 +434,7 @@ impl Publisher {
                 )
                 .await?;
             let cancelled = CancelledAfterEnqueue::armed();
-            let answer = response_rx
-                .await
-                .context("idempotent binary batch response dropped")?;
+            let answer = response_rx.await;
             cancelled.answered();
             answer.map(|acked| acked.offset)
         }
@@ -541,16 +540,8 @@ impl Publisher {
                     Err(err) => {
                         while let Some(response_rx) = in_flight.pop_front() {
                             match response_rx.await {
-                                Ok(Ok(answer)) => acked.push(answer.offset),
-                                Ok(Err(first)) => return (acked, Err(first)),
-                                Err(_) => {
-                                    return (
-                                        acked,
-                                        Err(anyhow::anyhow!(
-                                            "idempotent binary batch response dropped"
-                                        )),
-                                    );
-                                }
+                                Ok(answer) => acked.push(answer.offset),
+                                Err(first) => return (acked, Err(first)),
                             }
                         }
                         return (acked, Err(err));
@@ -564,14 +555,8 @@ impl Publisher {
             let answer = response_rx.await;
             cancelled.answered();
             match answer {
-                Ok(Ok(answer)) => acked.push(answer.offset),
-                Ok(Err(err)) => return (acked, Err(err)),
-                Err(_) => {
-                    return (
-                        acked,
-                        Err(anyhow::anyhow!("idempotent binary batch response dropped")),
-                    );
-                }
+                Ok(answer) => acked.push(answer.offset),
+                Err(err) => return (acked, Err(err)),
             }
         }
     }
@@ -589,7 +574,7 @@ impl Publisher {
         payloads: Vec<Vec<u8>>,
         producer_id: u64,
         sequence: u64,
-    ) -> Result<oneshot::Receiver<AckOutcome>> {
+    ) -> Result<Answer<Acked>> {
         let payloads = maybe_append_publish_ts_batch(payloads, self.inner.bench_embed_ts);
         let request_id = worker.request_counter.fetch_add(1, Ordering::Relaxed);
         let bytes = felix_wire::binary::encode_idempotent_publish_batch_bytes(
@@ -605,7 +590,7 @@ impl Publisher {
             &payloads,
         )?;
         let permit = self.inner.admission.acquire(bytes.len()).await?;
-        let (response_tx, response_rx) = oneshot::channel();
+        let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
         worker
             .tx
             .send(PublishRequest::BinaryBytes {
@@ -678,7 +663,8 @@ impl Publisher {
             if let Some(handle) = handle {
                 // Kept before waiting, so a timeout can still abort it.
                 handles.push(handle);
-                let (response_tx, response_rx) = oneshot::channel();
+                let (response_tx, response_rx) =
+                    answer::for_read("the publish stream was stopped before it was finished");
                 if worker
                     .tx
                     .send(PublishRequest::Finish {
@@ -687,9 +673,7 @@ impl Publisher {
                     .await
                     .is_ok()
                 {
-                    response_rx
-                        .await
-                        .context("publisher finish response dropped")??;
+                    response_rx.await?;
                 }
             }
         }

@@ -193,3 +193,53 @@ async fn a_sealed_segment_with_its_index_gone_is_read_and_reindexed() {
         "a read segment's index is rewritten"
     );
 }
+
+/// **Large indexes are held to a megabyte a slot**, all slots together, and
+/// one is kept whatever its size.
+#[cfg(feature = "raft")]
+#[test]
+fn index_memory_is_bounded_by_the_slots() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use super::{INDEX_BYTES_PER_SLOT, SealedFiles};
+    use crate::log::Index;
+    use crate::segment::frame::FrameSegmentHeader;
+    use crate::segment::frame::index::{FrameIndex, FrameIndexEntry};
+
+    let index = |bytes: usize| {
+        let mut index = FrameIndex::new(&FrameSegmentHeader {
+            seal: None,
+            switched: false,
+            base_offset: 0,
+            first_index: Index::ZERO,
+            created_at_micros: 0,
+        });
+        for at in 0..(bytes / size_of::<FrameIndexEntry>()) as u64 {
+            index.push(FrameIndexEntry {
+                index: Index::new(at),
+                base_offset: at,
+                position: 4096 * (at + 1),
+            });
+        }
+        index.shrink();
+        Arc::new(index)
+    };
+    let live = AtomicBool::new(false);
+    let cache = SealedFiles::new(4);
+    for _ in 0..10 {
+        cache.insert_frames(
+            SealedFiles::next_key(),
+            &live,
+            index(INDEX_BYTES_PER_SLOT * 3 / 2),
+        );
+        assert!(cache.index_bytes() <= 4 * INDEX_BYTES_PER_SLOT);
+    }
+    assert_eq!(cache.len(), 2);
+    let huge = SealedFiles::next_key();
+    cache.insert_frames(huge, &live, index(5 * INDEX_BYTES_PER_SLOT));
+    assert_eq!(cache.len(), 1);
+    assert!(cache.get_frames(huge).is_some());
+    cache.forget_key(huge, &live);
+    assert_eq!((cache.len(), cache.index_bytes()), (0, 0));
+}

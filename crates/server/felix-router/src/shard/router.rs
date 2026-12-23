@@ -97,6 +97,19 @@ impl ShardRouter {
             .map(|node| node.advertise_addr)
     }
 
+    /// [`Self::node_addr`] with whether the cluster reports the node live,
+    /// without cloning the node, for the per-request paths.
+    pub fn node_at(&self, node_id: &str) -> Option<NodeAt> {
+        self.routes
+            .load()
+            .known_nodes
+            .get(node_id)
+            .map(|node| NodeAt {
+                addr: node.advertise_addr,
+                live: node.live,
+            })
+    }
+
     /// Whether this node may forward to `region`: its own, or one it has a
     /// bridge to. The same policy [`Self::resolve`] refuses a remote leader by.
     pub fn routes_to_region(&self, region: &str) -> bool {
@@ -207,6 +220,13 @@ impl ShardRouter {
             incarnation: route.incarnation,
         }
     }
+}
+
+/// Where a node is reached, and whether the cluster reports it live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeAt {
+    pub addr: SocketAddr,
+    pub live: bool,
 }
 
 /// What to do with a request for a shard.

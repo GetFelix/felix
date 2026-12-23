@@ -41,6 +41,8 @@ mod publish;
 mod read;
 mod sharded;
 mod status;
+#[cfg(test)]
+mod stub_broker;
 mod subscription;
 mod token;
 mod topology;
@@ -77,7 +79,8 @@ pub use cancel::{
 };
 pub use client::{
     FelixClient, FelixConnectCallback, FelixConnectOptions, FelixEndpointsCallback,
-    felix_client_connect, felix_client_connect_with, felix_client_endpoints, felix_client_free,
+    felix_client_connect, felix_client_connect_with, felix_client_endpoints, felix_client_flush,
+    felix_client_free,
 };
 pub use commit::{
     FELIX_COMMIT_DELETE, FELIX_COMMIT_ENQUEUE, FELIX_COMMIT_PUBLISH, FELIX_COMMIT_PUT,
@@ -87,8 +90,10 @@ pub use commit::{
     felix_client_publish_if_on_shard, felix_client_state_get, felix_client_state_get_on_shard,
 };
 pub use error::{
-    FELIX_CURSOR_IN_FUTURE, FELIX_CURSOR_TOO_OLD, FelixCursorError, felix_last_cursor_error,
-    felix_last_error_message,
+    FELIX_CURSOR_IN_FUTURE, FELIX_CURSOR_TOO_OLD, FELIX_RETRY_AFTER, FELIX_RETRY_FATAL,
+    FELIX_RETRY_NOW, FELIX_RETRY_OUTCOME_UNKNOWN, FELIX_RETRY_REDIRECT, FelixBrokerError,
+    FelixCursorError, FelixRetry, felix_last_broker_error, felix_last_cursor_error,
+    felix_last_error_message, felix_last_lag_error,
 };
 pub use event::{
     FELIX_SKIP_LOST_IN_REFORM, FELIX_SKIP_REMOVED, FELIX_SKIP_SKIPPED_BY_REFORM,
@@ -141,18 +146,19 @@ pub use sharded::{
 };
 pub use status::{
     FELIX_STATUS_AUTH, FELIX_STATUS_CANCELLED, FELIX_STATUS_CLOSED, FELIX_STATUS_CONNECTION,
-    FELIX_STATUS_CURSOR, FELIX_STATUS_ERROR, FELIX_STATUS_INVALID_ARGUMENT, FELIX_STATUS_NOT_FOUND,
-    FELIX_STATUS_OK, FELIX_STATUS_OUTCOME_UNKNOWN, FELIX_STATUS_OVERLOADED, FELIX_STATUS_PANIC,
-    FELIX_STATUS_SHARD_UNAVAILABLE, FELIX_STATUS_TIMEOUT, FELIX_STATUS_UNSUPPORTED, FelixStatus,
+    FELIX_STATUS_CURSOR, FELIX_STATUS_DROPPED, FELIX_STATUS_ERROR, FELIX_STATUS_INVALID_ARGUMENT,
+    FELIX_STATUS_LAGGED, FELIX_STATUS_NOT_FOUND, FELIX_STATUS_OK, FELIX_STATUS_OUTCOME_UNKNOWN,
+    FELIX_STATUS_OVERLOADED, FELIX_STATUS_PANIC, FELIX_STATUS_SHARD_UNAVAILABLE,
+    FELIX_STATUS_TIMEOUT, FELIX_STATUS_UNSUPPORTED, FelixStatus,
 };
 pub use subscription::{
-    FELIX_CLOSE_ENDED, FELIX_CLOSE_OPEN, FELIX_CLOSE_REACHED_END, FELIX_CLOSE_STREAM_DELETED,
-    FELIX_START_EARLIEST, FELIX_START_LATEST, FELIX_START_OFFSET, FelixCloseReason,
-    FelixEventCallback, FelixOffsetCallback, FelixStartKind, FelixSubscribeCallback,
-    FelixSubscription, felix_client_offset_for_time, felix_client_subscribe,
-    felix_client_subscribe_range, felix_subscription_close_reason, felix_subscription_free,
-    felix_subscription_live_offset, felix_subscription_moves, felix_subscription_next,
-    felix_subscription_queue_capacity, felix_subscription_reconnects,
+    FELIX_CLOSE_ENDED, FELIX_CLOSE_FAILED, FELIX_CLOSE_OPEN, FELIX_CLOSE_REACHED_END,
+    FELIX_CLOSE_STREAM_DELETED, FELIX_START_EARLIEST, FELIX_START_LATEST, FELIX_START_OFFSET,
+    FelixCloseReason, FelixEventCallback, FelixOffsetCallback, FelixStartKind,
+    FelixSubscribeCallback, FelixSubscription, felix_client_offset_for_time,
+    felix_client_subscribe, felix_client_subscribe_range, felix_subscription_close_reason,
+    felix_subscription_free, felix_subscription_live_offset, felix_subscription_moves,
+    felix_subscription_next, felix_subscription_queue_capacity, felix_subscription_reconnects,
     felix_subscription_start_offset, felix_subscription_stream_deleted,
 };
 pub use token::{

@@ -295,8 +295,8 @@ State is small, so snapshots are cheap: serialize the whole store at a log
 threshold, truncate the log behind it. An instance that lost its volume
 rejoins empty and is caught up by snapshot install plus log replay, without
 a vote until it has (see [Rejoining after a lost volume](#rejoining-after-a-lost-volume)).
-For disaster recovery beyond quorum loss, the snapshot format is what
-[Restoring beyond quorum loss](#restoring-beyond-quorum-loss) reads.
+The loss of a majority of volumes has no tested recovery
+([Restoring beyond quorum loss](#restoring-beyond-quorum-loss)).
 
 Each member keeps one snapshot on disk, and it only moves forward. Openraft
 builds snapshots in a background task, so a member can capture its state for a
@@ -491,8 +491,9 @@ What it costs:
   With one volume lost, the other two elect a leader and the member catches
   up. With two lost before any leader wrote an entry, the wiped members wait
   for a leader that the third cannot become alone. If the cluster never held
-  data, stop every member, empty every volume and start again; otherwise it
-  is quorum loss and the [restore](#restoring-beyond-quorum-loss) applies.
+  data, stop every member, empty every volume and start again. Otherwise
+  erase nothing and see
+  [Restoring beyond quorum loss](#restoring-beyond-quorum-loss).
 
 Still remove `new` once the cluster has started. The record makes a stale
 `new` safe in this window, and `existing` keeps it from mattering at all.
@@ -656,16 +657,22 @@ A block ends one of two ways:
    withheld member on a build that does not give `withheld_term` is waited
    on like a silent one, so the block is not reported and no waiver is
    taken until it upgrades or finishes catching up. A member resumed from an interrupted catch-up skips that wait, because its stored vote already refuses older leaders. Acknowledged writes only the lost
-   members held may be lost, and the
-   [restore](#restoring-beyond-quorum-loss) path is how to get them back.
+   members held may be lost.
    Each blocked member takes its own waiver.
 
 A waiver only lets a member follow a leader. It does not make it vote, and
-a withheld member never votes before it has caught up. So a waiver helps
-only while a member that kept its volume still leads. If the leader was
-one of the members that lost their volumes, no leader can be elected, and
-the waived member keeps reporting that it is catching up. Go straight to
-the restore path then. A leader that kept its volume but sits below the
+a withheld member never votes before it has caught up. So a waiver needs a
+leader that kept its volume. That leader must also commit the waived
+member's incarnation claim before the member answers it, which takes a
+majority that already answers the leader. A withheld member counts there once
+its own claim is committed. So a waiver can finish after a second wipe while
+the first member is still catching up. It cannot finish when a majority lost
+their volumes at once: the leader has only itself and the members that kept
+theirs, and the emptied members wait for ever
+([#4034](https://github.com/GetFelix/felix/issues/4034)). If
+the leader was one of the members that lost their volumes, no leader can be
+elected at all. In both cases see
+[Restoring beyond quorum loss](#restoring-beyond-quorum-loss). A leader that kept its volume but sits below the
 floor, deposed without knowing it, counts as lost here: the waived member
 does not serve it, and it cannot win a later term.
 
@@ -791,8 +798,9 @@ with them on it does not (`FelixRaftPlacementSameIdGhost.cfg`), from
 recorded or from empty slots (`FelixRaftPlacementSameIdGhostUnrecorded.cfg`). The
 `FelixRaftPlacementSameId*` floor configurations run with incarnations on.
 
-Losing a majority's volumes at once is quorum loss, and the snapshot
-restore path is the answer. What the member must not do is paper over it:
+Losing a majority's volumes at once is quorum loss, which has
+[no tested recovery](#restoring-beyond-quorum-loss). The member must not
+paper over it:
 two empty members of three that can reach each other but not the third
 used to form a new, empty group on their own, with new signing keys and
 every generation back to zero. Now they form one only under `new`, which
@@ -807,6 +815,13 @@ names another cluster, so a member whose peers map points at some other
 group's members never counts them as empty or as holding the group.
 
 ### Restoring beyond quorum loss
+
+There is no tested procedure once a majority of members have lost their
+volumes; [#4034](https://github.com/GetFelix/felix/issues/4034)
+tracks one. What to do at once is in
+`docs-site/src/content/docs/architecture/metadata-raft.md`, "Restoring beyond
+quorum loss". The import below has no source an operator can use: no command
+or route writes the state it takes.
 
 The state machine's snapshot format can be loaded into a group with the
 `ImportState` command. The peer listener's `propose` route refuses it; the
@@ -1360,14 +1375,14 @@ leader's snapshot as in
 | --- | --- |
 | One instance of three dies | Leader (if it was the leader) re-elected in one election timeout; writes pause for that long, reads keep serving; M7 signal holds |
 | Instance loses its volume | Rejoins without a vote. Once every other member has reported its term it follows a leader at or above the highest, catches up by log or snapshot, then votes again ([above](#which-leaders-a-wiped-member-answers)); no operator data surgery. Until then it counts toward nothing, so with one of three wiped, writes need both others |
-| A majority loses its volumes | The empty members wait rather than form a new, empty group. Under `FELIX_RAFT_INITIAL_CLUSTER_STATE=new` they still wait until every member answers and is empty, so a member that holds the log blocks them whether it is up or down; recovery is the snapshot restore |
-| A member's volume is lost after the group formed and before its first leader wrote an entry | Its peers recorded it before it first voted, so it does not form again, even under `new`. It waits for the others to elect a leader, catches up and votes again ([above](#forming-the-group)). If a majority's volumes go in that window, nobody can lead: empty every volume and start again if the cluster held no data, or restore |
+| A majority loses its volumes | The empty members wait rather than form a new, empty group. Under `FELIX_RAFT_INITIAL_CLUSTER_STATE=new` they still wait until every member answers and is empty, so a member that holds the log blocks them whether it is up or down. There is no tested recovery ([above](#restoring-beyond-quorum-loss)) |
+| A member's volume is lost after the group formed and before its first leader wrote an entry | Its peers recorded it before it first voted, so it does not form again, even under `new`. It waits for the others to elect a leader, catches up and votes again ([above](#forming-the-group)). If a majority's volumes go in that window, nobody can lead: empty every volume and start again if the cluster held no data; otherwise erase nothing ([above](#restoring-beyond-quorum-loss)) |
 | A first start with a member on a build without the `forming` route | Nobody forms: that member cannot record the others. The log names it. Start every member on the same release |
 | Two addresses in `FELIX_RAFT_PEERS` reach the same member | A first start does not form: the member's empty answer counts once, and the member behind the other id was never asked. The log names both ids. In a group that runs, the member refuses Raft requests meant for the other id, so it is never counted twice |
 | A member's machine is lost before the group first forms | The others wait for its answer. `felix-controlplane raft form-without` lets them form without it ([above](#forming-without-a-lost-machine)) |
 | Something other than a member reaches the peer port | Refused before any route runs: wrong cluster id 403, missing or wrong peer token 401, and under peer mTLS no TLS handshake without a certificate from the cluster CA |
 | Network partition, leader in minority | Old leader steps down (cannot commit), majority elects; minority instances fail readiness rather than serve writes that cannot commit |
-| Quorum lost (2 of 3 down) | Writes and readiness fail on survivors; brokers keep serving on catalogs and leases as during any control-plane outage; recovery = restore instances (see [Restoring beyond quorum loss](#restoring-beyond-quorum-loss)) |
+| Quorum lost (2 of 3 down) | Writes and readiness fail on survivors; brokers keep serving on catalogs and leases as during any control-plane outage; recovery = start the members again with their volumes. If a majority lost theirs, see [Restoring beyond quorum loss](#restoring-beyond-quorum-loss) |
 | Clock skew between instances | Irrelevant to Raft safety (term-based). Liveness expiry does not depend on it either: heartbeats are stamped and judged by one clock (the store's), so two instances comparing their own `SystemTime` is not a thing that can happen |
 | Disk full on one instance | That instance fails writes → falls out of quorum participation → fails readiness; group continues on the majority |
 
@@ -1952,8 +1967,8 @@ What a member does with damage:
 
 A member that refuses to start is recovered by wiping its directory and
 letting it rejoin without a vote, which is the path that already exists.
-Losing a majority is still quorum loss, and its answer is still the snapshot
-restore.
+Wipe one member at a time: losing a majority is still quorum loss, with
+[no tested recovery](#restoring-beyond-quorum-loss).
 
 ### Test plan
 

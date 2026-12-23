@@ -7,7 +7,7 @@
 //! [`felix_storage::encryption::KeyringSource`], which asks for them
 //! synchronously while a shard opens.
 //!
-//! The sealed form is also kept in the data directory ([`FILE_NAME`]), so a
+//! The sealed form is also kept in the data directory ([`answers`]), so a
 //! start while the control plane is down still opens encrypted shards: a
 //! sealed key is useless without the root key, so the copy needs no more care
 //! than the data beside it. Every key is checked when it is read, from either
@@ -36,11 +36,10 @@
 //! (The broker is not told when a tenant is deleted, so nothing drops a
 //! tenant's keys.)
 //!
-//! The same goes for a key version: a listed tenant keeps every version the
-//! copy holds that the answer lacks, sealed as stored, because a control
-//! plane restored from an older export lists fewer versions while shards
-//! may still be wrapped to the missing one. The answer wins for versions
-//! both have and for which is current.
+//! The same goes for a key version a listed tenant's entry leaves out.
+//! [`answers`] takes each answer: it merges it with the copy, opens the
+//! keys, writes the copy and only then lets keyrings move to a new current
+//! key. This file fetches, holds the opened keys and answers for them.
 //!
 //! A version leaves memory and the copy only once the control plane names
 //! it retired and a complete census of this process, started after that
@@ -77,10 +76,16 @@
 //! already on disk opens either way.
 //!
 //! The last census goes to the control plane ([`census_report`]).
+
+mod answers;
 pub(crate) mod census_report;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+pub(crate) use answers::write;
+pub(crate) use answers::{Answers, Sealed, Snapshot, Tenant, read};
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -88,23 +93,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use felix_keys::{HybridPrivateKey, KeyCustody, KeyId, SealedTenantKey};
-use felix_storage::encryption::{Census, KeyringSource, TenantKeys, TenantStatus};
+use felix_storage::encryption::{Census, KeyringSource, TenantKeys, TenantStatus, Wait, WrapKey};
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use self::answers::{Answer, Kept, Retired};
 use crate::cluster::credential::NodeCredential;
-
-/// The sealed keys' copy in the data directory.
-pub(crate) const FILE_NAME: &str = "tenant_keys";
 
 /// Refreshes that failed, for any reason, including a key that would not
 /// open.
 const REFRESH_ERRORS_TOTAL: &str = "felix_tenant_keys_refresh_errors_total";
-
-/// Held tenants an answer from the control plane left out.
-const TENANTS_DROPPED_TOTAL: &str = "felix_tenant_keys_dropped_by_snapshot_total";
 
 /// Keys of tenants the control plane no longer lists that did not open, so
 /// were left out: after a root rotation, a key under a root no longer held.
@@ -161,83 +161,8 @@ const CENSUS_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How often the census age gauge is brought up to date.
 const CENSUS_AGE_EVERY: Duration = Duration::from_secs(30);
 
-/// When each tenant that failed to resolve may be asked about again.
-#[derive(Default)]
-struct Backoff {
-    at: HashMap<String, Instant>,
-    /// The store's deletion count the entries were made under.
-    generation: u64,
-}
-
-/// How long a tenant whose keys would not resolve waits before it is asked
-/// about again.
-const TENANT_RETRY: Duration = Duration::from_secs(30);
-
 /// How often a refresh that keeps failing is warned about again.
 const WARN_EVERY: Duration = Duration::from_secs(60);
-
-/// What `GET /v1/encryption-keys` answers, and what [`FILE_NAME`] holds.
-/// Fields the broker does not use (a key's creation time) are dropped.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Snapshot {
-    #[serde(default)]
-    pub(crate) tenants: BTreeMap<String, Tenant>,
-}
-
-/// `GET /v1/encryption-keys` as answered: the keys, and the control plane's
-/// key counter when it has one. The counter is never kept in the copy: it
-/// says how fresh this process's view is, and a copy may come from a
-/// restored backup.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub(crate) struct Answer {
-    #[serde(flatten)]
-    pub(crate) snapshot: Snapshot,
-    #[serde(default)]
-    pub(crate) seq: Option<u64>,
-}
-
-impl Answer {
-    /// Take each tenant's `retired` out of the snapshot, so the copy never
-    /// holds them: a tombstone is news for this process only.
-    fn take_retired(&mut self) -> Retired {
-        self.snapshot
-            .tenants
-            .iter_mut()
-            .flat_map(|(tenant, entry)| {
-                std::mem::take(&mut entry.retired)
-                    .into_iter()
-                    .map(|gone| (tenant.clone(), gone.kid))
-            })
-            .collect()
-    }
-}
-
-/// `(tenant, kid)` of versions the control plane names retired.
-type Retired = HashSet<(String, String)>;
-
-/// One tenant's sealed keys, oldest first, and which is current.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Tenant {
-    pub(crate) current: String,
-    pub(crate) keys: Vec<Sealed>,
-    /// Versions the control plane retired, as an answer names them. Taken
-    /// out before anything is kept ([`Answer::take_retired`]).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) retired: Vec<RetiredKid>,
-}
-
-/// A retired version's id, as the control plane's tombstone names it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct RetiredKid {
-    pub(crate) kid: String,
-}
-
-/// One sealed key: its id and the base64 of [`SealedTenantKey::encode`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Sealed {
-    pub(crate) kid: String,
-    pub(crate) sealed: String,
-}
 
 /// Which answers this process applied, by the control plane's key counter.
 #[derive(Default)]
@@ -294,6 +219,12 @@ pub(crate) struct CensusReport {
 struct Held {
     current: Option<KeyId>,
     keys: HashMap<KeyId, Arc<HybridPrivateKey>>,
+}
+
+impl Held {
+    fn current_key(&self) -> Option<&Arc<HybridPrivateKey>> {
+        self.keys.get(&self.current?)
+    }
 }
 
 /// What an operator can read of the store: the tenants whose shards are being
@@ -605,7 +536,9 @@ impl TenantKeyStore {
     /// matter: one whose newest key did not open here still holds the one
     /// that did.
     pub(crate) fn written(&self, copy: &Snapshot) {
-        let holds_current = self.held.read().iter().all(|(tenant, held)| {
+        // Kept until the hold is lifted, so no key changes in between.
+        let held = self.held.read();
+        let holds_current = held.iter().all(|(tenant, held)| {
             held.current.is_none_or(|current| {
                 let kid = current.to_string();
                 copy.tenants
@@ -1203,16 +1136,27 @@ impl TenantKeyStore {
     }
 }
 
-impl TenantKeys for TenantKeyStore {
+impl TenantKeyStore {
+    /// `tenant`'s current key as held here, once sealing is allowed.
     fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>> {
         if !self.seals.get().is_some_and(|may| may()) {
             return None;
         }
-        let held = self.held.read();
-        let entry = held.get(tenant)?;
-        entry.keys.get(&entry.current?).cloned()
+        self.held.read().get(tenant)?.current_key().cloned()
     }
 
+    /// A shard of `tenant` was refused for want of a key: ask the control
+    /// plane about it now.
+    fn refused(&self, tenant: &str) {
+        let new = self.unresolved.lock().insert(tenant.to_owned());
+        self.status.refused(tenant);
+        if new {
+            self.wake.notify_one();
+        }
+    }
+}
+
+impl TenantKeys for TenantKeyStore {
     fn status(&self, tenant: &str) -> TenantStatus {
         // Not set yet: nothing is known about whether new data may be sealed,
         // so no shard without a keyring may open.
@@ -1225,8 +1169,8 @@ impl TenantKeys for TenantKeyStore {
         if !may() {
             return TenantStatus::Plaintext;
         }
-        if let Some(key) = self.current(tenant) {
-            return TenantStatus::Encrypts(key);
+        if self.current(tenant).is_some() {
+            return TenantStatus::Encrypts;
         }
         // Held without a usable current key: not plaintext.
         if self.held.read().contains_key(tenant) {
@@ -1235,12 +1179,51 @@ impl TenantKeys for TenantKeyStore {
         if self.plaintext.read().contains(tenant) {
             return TenantStatus::Plaintext;
         }
-        let new = self.unresolved.lock().insert(tenant.to_owned());
-        self.status.refused(tenant);
-        if new {
-            self.wake.notify_one();
-        }
+        self.refused(tenant);
         TenantStatus::Unknown
+    }
+
+    fn wrap_key(&self, tenant: &str, from: Option<KeyId>) -> WrapKey {
+        let Some(may) = self.seals.get() else {
+            return WrapKey::NotYet(Wait::Status);
+        };
+        if !may() {
+            return WrapKey::Never;
+        }
+        let wait = {
+            // One guard for the key and everything said about it: an answer
+            // changes them all under the write lock.
+            let held = self.held.read();
+            match held.get(tenant).map(Held::current_key) {
+                // Held without a usable current key: not plaintext.
+                Some(None) => return WrapKey::NotYet(Wait::Status),
+                Some(Some(current)) => {
+                    if from == Some(current.public_key().id()) {
+                        return WrapKey::Already;
+                    }
+                    if self.answered.read().contains(tenant) {
+                        // A new keyring does not wait for the copy. One made
+                        // before the write lands does not open after a
+                        // restart with the control plane down (#4067).
+                        if from.is_some() && self.unwritten.load(Ordering::Acquire) {
+                            return WrapKey::NotYet(Wait::Copy);
+                        }
+                        return WrapKey::This(Arc::clone(current));
+                    }
+                    Wait::Answer
+                }
+                None => {
+                    if self.plaintext.read().contains(tenant) {
+                        return WrapKey::Never;
+                    }
+                    Wait::Status
+                }
+            }
+        };
+        if from.is_none() {
+            self.refused(tenant);
+        }
+        WrapKey::NotYet(wait)
     }
 
     fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
@@ -1251,10 +1234,6 @@ impl TenantKeys for TenantKeyStore {
         self.rewrap_wanted.notify_one();
     }
 
-    fn may_rewrap(&self) -> bool {
-        !self.unwritten.load(Ordering::Acquire)
-    }
-
     fn tenant_of(&self, id: KeyId) -> Option<String> {
         self.held
             .read()
@@ -1262,128 +1241,6 @@ impl TenantKeys for TenantKeyStore {
             .find(|(_, held)| held.keys.contains_key(&id))
             .map(|(tenant, _)| tenant.clone())
     }
-
-    fn answered(&self, tenant: &str) -> bool {
-        self.answered.read().contains(tenant)
-    }
-
-    /// Ask the control plane about `tenant` now, as for an unknown one.
-    fn unanswered(&self, tenant: &str) {
-        let new = self.unresolved.lock().insert(tenant.to_owned());
-        self.status.refused(tenant);
-        if new {
-            self.wake.notify_one();
-        }
-    }
-}
-
-/// `fresh`, plus every tenant of `before` it leaves out, with that tenant's
-/// entry as `before` has it. The tenants left out are returned too.
-///
-/// What is kept on disk and held in memory: an answer that lists fewer
-/// tenants than the broker knows is never taken as those tenants having
-/// stopped encrypting. The same goes for a key version: a listed tenant keeps
-/// every version `before` has that the answer lacks, sealed as stored, since
-/// a control plane restored from an older export lacks versions that shards
-/// are still wrapped to. The answer wins for versions both have and for which
-/// one is current. A version in `dropped`, retired and dropped by the salvage
-/// rule, is not carried over from `before`.
-fn keep_dropped(before: &Snapshot, fresh: &Snapshot, dropped: &Retired) -> (Snapshot, Kept) {
-    let mut merged = fresh.clone();
-    let mut kept = Kept::default();
-    for (tenant, entry) in &before.tenants {
-        match merged.tenants.get_mut(tenant) {
-            None => {
-                let mut entry = entry.clone();
-                entry.keys.retain(|key| {
-                    key.kid == entry.current
-                        || !dropped.contains(&(tenant.clone(), key.kid.clone()))
-                });
-                merged.tenants.insert(tenant.clone(), entry);
-                kept.tenants.push(tenant.clone());
-            }
-            Some(listed) => {
-                for kid in merge_versions(listed, entry, tenant, dropped) {
-                    kept.versions.push((tenant.clone(), kid));
-                }
-            }
-        }
-    }
-    (merged, kept)
-}
-
-/// Add to `listed` each key of `before` it lacks, as stored, except one of
-/// `tenant` in `dropped`. Returns their ids. A version leaves the copy only
-/// that way: when the control plane named it retired and the salvage rule
-/// dropped it.
-fn merge_versions(
-    listed: &mut Tenant,
-    before: &Tenant,
-    tenant: &str,
-    dropped: &Retired,
-) -> Vec<String> {
-    let mut added = Vec::new();
-    for key in &before.keys {
-        if listed.keys.iter().any(|have| have.kid == key.kid)
-            || dropped.contains(&(tenant.to_string(), key.kid.clone()))
-        {
-            continue;
-        }
-        listed.keys.push(key.clone());
-        added.push(key.kid.clone());
-    }
-    added
-}
-
-/// What [`keep_dropped`] kept that the control plane's answer lacks.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Kept {
-    /// Tenants the answer does not list at all.
-    tenants: Vec<String>,
-    /// `(tenant, kid)` of versions of a listed tenant the answer lacks.
-    versions: Vec<(String, String)>,
-}
-
-impl Kept {
-    fn is_empty(&self) -> bool {
-        self.tenants.is_empty() && self.versions.is_empty()
-    }
-
-    fn keeps(&self, tenant: &str, kid: &str) -> bool {
-        self.tenants.iter().any(|kept| kept == tenant)
-            || self.versions.iter().any(|(t, k)| t == tenant && k == kid)
-    }
-}
-
-fn warn_dropped(dropped: &[String]) {
-    if dropped.is_empty() {
-        return;
-    }
-    metrics::counter!(TENANTS_DROPPED_TOTAL).increment(dropped.len() as u64);
-    tracing::warn!(
-        tenants = ?dropped,
-        "the control plane no longer lists tenants that had encryption keys; keeping their \
-         keys and treating them as encrypting"
-    );
-}
-
-/// The copy under `root`, or `None` when there is none yet.
-pub(crate) fn read(root: &Path) -> Result<Option<Snapshot>> {
-    let path = root.join(FILE_NAME);
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .with_context(|| format!("parse {}", path.display())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).with_context(|| format!("read {}", path.display())),
-    }
-}
-
-/// Keep `snapshot` under `root`, durably: a crash leaves the old copy or this
-/// one.
-pub(crate) fn write(root: &Path, snapshot: &Snapshot) -> Result<()> {
-    let bytes = serde_json::to_vec(snapshot).context("encode tenant keys")?;
-    crate::cluster::controlplane_group::write_file_bytes(root, FILE_NAME, &bytes)
 }
 
 /// What the control plane says now.
@@ -1422,7 +1279,8 @@ const FIRST_FETCH_BUDGET: Duration = Duration::from_secs(30);
 /// How long to wait between those asks.
 const FIRST_FETCH_RETRY: Duration = Duration::from_secs(1);
 
-/// Fill `store` before any shard opens.
+/// Fill `store` before any shard opens. Returns what takes the answers from
+/// then on, for [`follow`].
 ///
 /// The control plane is asked first, and its answer kept. When it cannot be
 /// reached, the copy is used; with no copy either, the start is refused
@@ -1431,129 +1289,48 @@ const FIRST_FETCH_RETRY: Duration = Duration::from_secs(1);
 ///
 /// Any key that does not open refuses the start, from either place: the root
 /// key or the cluster is not the one the keys were sealed for.
-pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result<()> {
-    let copy = read(&source.root)?;
+pub(crate) async fn load(store: &Arc<TenantKeyStore>, source: &Source) -> Result<Answers> {
+    let mut answers = Answers::open(Arc::clone(store), source.root.clone())?;
     let deadline = Instant::now() + FIRST_FETCH_BUDGET;
-    let (snapshot, kept, reached, seq, retired) = loop {
+    loop {
         match fetch(&source.client, &source.base_url, source.credential.as_ref()).await {
-            Ok(mut answer) => {
-                let retired = answer.take_retired();
-                let Answer {
-                    snapshot: fresh,
-                    seq,
-                } = answer;
-                store.unretire(&fresh);
+            Ok(answer) => {
                 store.status.reached(true);
-                let (snapshot, kept) = match &copy {
-                    Some(copy) => {
-                        let (merged, kept) = keep_dropped(copy, &fresh, &store.dropped.read());
-                        warn_dropped(&kept.tenants);
-                        (merged, kept)
-                    }
-                    None => (fresh, Kept::default()),
-                };
-                if copy.as_ref() != Some(&snapshot) {
-                    write(&source.root, &snapshot)?;
-                }
-                break (snapshot, kept, true, seq, Some(retired));
+                answers.start(answer).await?;
+                return Ok(answers);
             }
-            Err(err) => match &copy {
-                Some(copy) => {
-                    store.status.reached(false);
-                    tracing::warn!(
-                        error = format!("{err:#}"),
-                        "cannot read tenant encryption keys from the control plane; \
-                         using the copy in the data directory"
-                    );
-                    // Which tenants it still lists is unknown, so every key
-                    // must open. No `seq`: the copy says nothing about how
-                    // fresh this process's keys are.
-                    break (copy.clone(), Kept::default(), false, None, None);
-                }
-                None if Instant::now() >= deadline => {
-                    return Err(err).context(
-                        "no tenant encryption keys: the control plane did not answer and the \
-                         data directory has no copy",
-                    );
-                }
-                None => tokio::time::sleep(FIRST_FETCH_RETRY).await,
-            },
+            Err(err) if answers.has_copy() => {
+                store.status.reached(false);
+                tracing::warn!(
+                    error = format!("{err:#}"),
+                    "cannot read tenant encryption keys from the control plane; \
+                     using the copy in the data directory"
+                );
+                answers.start_from_copy().await?;
+                return Ok(answers);
+            }
+            Err(err) if Instant::now() >= deadline => {
+                return Err(err).context(
+                    "no tenant encryption keys: the control plane did not answer and the \
+                     data directory has no copy",
+                );
+            }
+            Err(_) => tokio::time::sleep(FIRST_FETCH_RETRY).await,
         }
-    };
-    // The copy alone is not an answer: see `TenantKeyStore::answered`.
-    let applied = apply(store, snapshot.clone(), kept.clone(), seq, reached).await?;
-    applied.map_err(|errors| {
-        let lines: Vec<String> = errors.iter().map(|err| format!("{err:#}")).collect();
-        let hint = if reached {
-            ""
-        } else {
-            " (the control plane did not answer: after a root rotation, start with it \
-             reachable or with the earlier root in FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES)"
-        };
-        anyhow::anyhow!(
-            "tenant encryption keys do not open{hint}: {}",
-            lines.join("; ")
-        )
-    })?;
-    if let Some(retired) = retired {
-        store.saw_retired(retired);
     }
-    // What was applied is on disk: written above, or read from the copy.
-    store.written(&snapshot);
-    let (rewrapped, moved) = rewrap_dropped(store, snapshot, kept).await?;
-    if moved > 0 {
-        write(&source.root, &rewrapped)?;
-    }
-    Ok(())
 }
 
-/// [`TenantKeyStore::apply_answer`] on a blocking thread: opening a key may
-/// ask a KMS, and its custody blocks on its own client.
-async fn apply(
-    store: &Arc<TenantKeyStore>,
-    snapshot: Snapshot,
-    kept: Kept,
-    seq: Option<u64>,
-    answered: bool,
-) -> Result<Result<(), Vec<anyhow::Error>>> {
-    let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || store.apply_answer(&snapshot, &kept, seq, answered))
-        .await
-        .context("open tenant encryption keys")
-}
-
-/// [`TenantKeyStore::rewrap_dropped`] on a blocking thread, for the same
-/// reason. Returns `snapshot` with the moved entries, and how many moved.
-async fn rewrap_dropped(
-    store: &Arc<TenantKeyStore>,
-    mut snapshot: Snapshot,
-    kept: Kept,
-) -> Result<(Snapshot, usize)> {
-    if kept.is_empty() {
-        return Ok((snapshot, 0));
-    }
-    let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || {
-        let moved = store.rewrap_dropped(&mut snapshot, &kept);
-        (snapshot, moved)
-    })
-    .await
-    .context("move tenant encryption keys to the current root")
-}
-
-/// Ask the control plane every `interval` until `shutdown`, taking and
-/// keeping each answer. A key that does not open is logged, and its tenant
+/// Ask the control plane every `interval` until `shutdown`, and hand each
+/// answer to `answers`. A key that does not open is logged, and its tenant
 /// keeps the keys it had.
 pub(crate) async fn follow(
     store: Arc<TenantKeyStore>,
+    mut answers: Answers,
     source: Source,
     interval: Duration,
     shutdown: CancellationToken,
 ) {
-    let mut last: Option<Snapshot> = read(&source.root).ok().flatten();
     let mut last_warned: Option<Instant> = None;
-    let mut last_dropped: Vec<String> = Vec::new();
-    let mut retry_at = Backoff::default();
     let mut last_refresh: Option<Instant> = None;
     tokio::spawn(rewraps(
         Arc::clone(&store),
@@ -1571,7 +1348,7 @@ pub(crate) async fn follow(
             () = tokio::time::sleep(interval) => false,
             () = store.wake.notified() => true,
         };
-        let (asked, resolved) = resolve_unresolved(&store, &source, &mut last, &mut retry_at).await;
+        let (asked, mut failed) = ask_unresolved(&mut answers, &source).await;
         // A wake from a shard open that asked nothing new is not a reason to
         // fetch every tenant's keys again before the interval is up.
         let due = !woken || asked > 0 || last_refresh.is_none_or(|at| at.elapsed() >= interval);
@@ -1581,36 +1358,31 @@ pub(crate) async fn follow(
         // Whatever the per-tenant asks found: one tenant that will not
         // resolve must not stop the others' rotations being taken.
         last_refresh = Some(Instant::now());
-        let refreshed = refresh(&store, &source, &mut last, &mut last_dropped).await;
+        if let Err(err) = refresh(&mut answers, &source).await {
+            failed.push(err);
+        }
         // Every pass, changed or not: a rewrap that failed is tried again and
         // the count of keyrings on older keys follows shards that closed.
         store.rewrap_wanted.notify_one();
-        let result = match (resolved, refreshed) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
-            (Err(first), Err(second)) => Err(anyhow::anyhow!("{first:#}; {second:#}")),
-        };
-        store.status.reached(result.is_ok());
-        match result {
-            Ok(()) => {
-                if last_warned.take().is_some() {
-                    tracing::info!("tenant encryption keys refresh again");
-                }
+        store.status.reached(failed.is_empty());
+        if failed.is_empty() {
+            if last_warned.take().is_some() {
+                tracing::info!("tenant encryption keys refresh again");
             }
-            Err(err) => {
-                metrics::counter!(REFRESH_ERRORS_TOTAL).increment(1);
-                let now = Instant::now();
-                if last_warned.is_none_or(|warned| now.duration_since(warned) >= WARN_EVERY) {
-                    last_warned = Some(now);
-                    tracing::warn!(
-                        error = format!("{err:#}"),
-                        "cannot refresh tenant encryption keys; shards that open meanwhile \
-                         use the keys already held"
-                    );
-                } else {
-                    tracing::debug!(error = format!("{err:#}"), "tenant key refresh failed");
-                }
-            }
+            continue;
+        }
+        metrics::counter!(REFRESH_ERRORS_TOTAL).increment(1);
+        let err = answers::joined(failed);
+        let now = Instant::now();
+        if last_warned.is_none_or(|warned| now.duration_since(warned) >= WARN_EVERY) {
+            last_warned = Some(now);
+            tracing::warn!(
+                error = format!("{err:#}"),
+                "cannot refresh tenant encryption keys; shards that open meanwhile \
+                 use the keys already held"
+            );
+        } else {
+            tracing::debug!(error = format!("{err:#}"), "tenant key refresh failed");
         }
     }
 }
@@ -1781,98 +1553,19 @@ pub(crate) async fn take_census(store: &Arc<TenantKeyStore>, roots: &[PathBuf]) 
     );
 }
 
-/// Ask about each tenant that opened a shard while unknown: its keys when it
-/// has some, none when the control plane says it has none. Any other answer
-/// leaves it unknown, and the next open asks again.
-///
-/// A tenant that failed is not asked about again for [`TENANT_RETRY`], so one
-/// that keeps failing does not cost a fetch every pass. Returns how many were
-/// asked, with the failures.
-async fn resolve_unresolved(
-    store: &Arc<TenantKeyStore>,
-    source: &Source,
-    last: &mut Option<Snapshot>,
-    retry_at: &mut Backoff,
-) -> (usize, Result<()>) {
-    let now = Instant::now();
-    // A deleted tenant made again must not wait out its old failures.
-    if retry_at.generation != store.generation() {
-        retry_at.generation = store.generation();
-        retry_at.at.clear();
-    }
-    retry_at.at.retain(|_, at| *at > now);
-    let asked: Vec<String> = store
-        .unresolved
-        .lock()
-        .drain()
-        .filter(|tenant| !retry_at.at.contains_key(tenant))
-        .collect();
-    let count = asked.len();
+/// Ask about each tenant a shard open was refused for while unknown.
+/// Returns how many were asked about, with the failures.
+async fn ask_unresolved(answers: &mut Answers, source: &Source) -> (usize, Vec<anyhow::Error>) {
+    let due = answers.due();
     let mut failed = Vec::new();
-    for tenant in asked {
-        let asked_at = store.generation();
-        match fetch_tenant(source, &tenant).await {
-            Ok(Some(keys)) => {
-                let fresh = Snapshot {
-                    tenants: BTreeMap::from([(tenant.clone(), keys)]),
-                };
-                match apply(store, fresh.clone(), Kept::default(), None, true).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(errors)) => {
-                        failed.extend(errors);
-                        retry_at.at.insert(tenant, Instant::now() + TENANT_RETRY);
-                        continue;
-                    }
-                    Err(err) => {
-                        failed.push(err);
-                        continue;
-                    }
-                }
-                let mut kept = last.take().or_else(|| read(&source.root).ok().flatten());
-                let kept = kept.get_or_insert_with(Snapshot::default);
-                for (id, entry) in fresh.tenants {
-                    match kept.tenants.get_mut(&id) {
-                        Some(have) => {
-                            let mut merged = entry;
-                            merge_versions(&mut merged, have, &id, &store.dropped.read().clone());
-                            *have = merged;
-                        }
-                        None => {
-                            kept.tenants.insert(id, entry);
-                        }
-                    }
-                }
-                if let Err(err) = write(&source.root, kept) {
-                    failed.push(err);
-                    continue;
-                }
-                store.written(kept);
-                *last = Some(kept.clone());
-            }
-            Ok(None) => {
-                // A tenant a snapshot listed that the control plane no longer
-                // lists: it keeps its keys but gets no new keyring until it is
-                // listed again. Asked again only after a pause, so its shard
-                // opens retrying do not each cost a fetch.
-                if !store.mark_plaintext(&tenant, asked_at) && store.listed.read().contains(&tenant)
-                {
-                    retry_at.at.insert(tenant, Instant::now() + TENANT_RETRY);
-                }
-            }
-            Err(err) => {
-                failed.push(err.context(format!("tenant {tenant}")));
-                retry_at.at.insert(tenant, Instant::now() + TENANT_RETRY);
-            }
+    for tenant in &due {
+        let ask = answers.ask(tenant);
+        let keys = fetch_tenant(source, tenant).await;
+        if let Err(err) = answers.take_one(ask, keys).await {
+            failed.push(err);
         }
     }
-    let result = match failed.len() {
-        0 => Ok(()),
-        _ => {
-            let lines: Vec<String> = failed.iter().map(|err| format!("{err:#}")).collect();
-            Err(anyhow::anyhow!("{}", lines.join("; ")))
-        }
-    };
-    (count, result)
+    (due.len(), failed)
 }
 
 /// One tenant's keys, or `None` when the control plane has none for it.
@@ -1890,63 +1583,19 @@ async fn fetch_tenant(source: &Source, tenant: &str) -> Result<Option<Tenant>> {
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    let mut keys: Tenant = response
+    let keys = response
         .error_for_status()
         .context("encryption keys status")?
         .json()
         .await
         .context("encryption keys body")?;
-    // Only a whole answer's tombstones count (`TenantKeyStore::saw_retired`).
-    keys.retired.clear();
     Ok(Some(keys))
 }
 
-async fn refresh(
-    store: &Arc<TenantKeyStore>,
-    source: &Source,
-    last: &mut Option<Snapshot>,
-    last_dropped: &mut Vec<String>,
-) -> Result<()> {
-    let mut answer = fetch(&source.client, &source.base_url, source.credential.as_ref()).await?;
-    let retired = answer.take_retired();
-    let Answer {
-        snapshot: fresh,
-        seq,
-    } = answer;
-    store.unretire(&fresh);
-    let (snapshot, kept) = match last.as_ref() {
-        Some(before) => {
-            let (merged, kept) = keep_dropped(before, &fresh, &store.dropped.read().clone());
-            if *last_dropped != kept.tenants {
-                warn_dropped(&kept.tenants);
-                last_dropped.clone_from(&kept.tenants);
-            }
-            // Before the comparison: a kept key is held from an earlier
-            // apply, and moving it changes the copy.
-            let (merged, _) = rewrap_dropped(store, merged, kept.clone()).await?;
-            if merged == *before && !store.lacks_listed(&fresh) {
-                store.answered_same(&fresh);
-                if let Some(seq) = seq {
-                    store.answered_unchanged(seq, fresh.tenants.keys());
-                }
-                store.saw_retired(retired);
-                return Ok(());
-            }
-            (merged, kept)
-        }
-        None => (fresh.clone(), Kept::default()),
-    };
-    let applied = apply(store, snapshot.clone(), kept, seq, true).await?;
-    // Kept even when a tenant's key did not open: the next start checks
-    // every key again and refuses rather than use one that does not.
-    write(&source.root, &snapshot)?;
-    store.saw_retired(retired);
-    store.written(&snapshot);
-    *last = Some(snapshot);
-    applied.map_err(|errors| {
-        let lines: Vec<String> = errors.iter().map(|err| format!("{err:#}")).collect();
-        anyhow::anyhow!("{}", lines.join("; "))
-    })
+/// Ask for every tenant's keys and hand the answer over.
+async fn refresh(answers: &mut Answers, source: &Source) -> Result<()> {
+    let answer = fetch(&source.client, &source.base_url, source.credential.as_ref()).await?;
+    answers.take(answer).await
 }
 
 #[cfg(test)]

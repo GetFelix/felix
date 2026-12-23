@@ -148,6 +148,42 @@ fn a_raft_member_reports_the_role_its_group_gave_it() {
     }
 }
 
+/// **A copy that could not be opened is `failed`, with the error**, whether
+/// this broker was to lead the shard or to follow.
+#[test]
+fn a_copy_that_could_not_open_is_failed_with_its_error() {
+    for (leader, role) in [(ME, "leader"), ("broker-b", "follower")] {
+        let view = build(Observed {
+            route: Some(route(leader, 42)),
+            open_failure: Some("frame checksum mismatch".to_string()),
+            ..leading()
+        });
+        assert_eq!((view.role.as_str(), view.phase.as_str()), (role, "failed"));
+        assert_eq!(why(&view), (false, Some("failed")));
+        assert_eq!(view.detail.as_deref(), Some("frame checksum mismatch"));
+    }
+}
+
+/// A stopped copy's detail carries the term and the error.
+#[test]
+fn a_stopped_copy_says_why_it_stopped() {
+    let mut raft = raft_member("stopped", "broker-b");
+    raft.leader = None;
+    raft.stopped = Some(felix_wire::InspectedStop {
+        term: 3,
+        error: "fsync failure".to_string(),
+    });
+    let view = build(Observed {
+        raft: Some(raft),
+        ..leading()
+    });
+    assert_eq!(view.role, "none");
+    assert_eq!(
+        view.detail.as_deref(),
+        Some("a storage error stopped this broker's copy at term 3: fsync failure")
+    );
+}
+
 /// **A Raft leader lists the members its group replicates to**, which no
 /// replication board holds, and a follower lists none.
 #[test]

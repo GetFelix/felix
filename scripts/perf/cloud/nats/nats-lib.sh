@@ -10,6 +10,21 @@ nats_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 here="$(cd "${nats_dir}/.." && pwd)"
 # shellcheck source=scripts/perf/cloud/cells.sh
 source "${here}/cells.sh"
+# shellcheck source=scripts/perf/cloud/rf3-streams.sh
+source "${here}/rf3-streams.sh"
+
+# FELIX_RESET=recreate empties Felix's durable stream by recreating it, where a 0.8 broker would
+# not lead its shards after a wipe. The default, wipe, clears the whole directory.
+felix_clear_cmd() { if [ "${FELIX_RESET:-wipe}" = recreate ]; then echo "systemctl stop felix-broker"; else echo "felix-agent wipe"; fi; }
+felix_cell() {   # felix_cell <stream> <cell arguments>...
+  local stream="$1"
+  shift
+  if [ "${FELIX_RESET:-wipe}" = recreate ] && [ "${stream}" = perf-durable ]; then
+    WIPE_DURABLE=0 DURABLE_PREP=fresh_durable durable_cell "$@"
+  else
+    cell "$@"
+  fi
+}
 
 # Pinned releases, checked against the SHA256SUMS published with each.
 # https://github.com/nats-io/nats-server/releases/tag/v2.15.0
@@ -241,13 +256,17 @@ nats-agent snapshot" "${NATS_VM}" || rc=1
   fetch_series "${dir}" "${name}"
   cell_line "${dir}"
 
-  local got bad="" mtu f busy
+  local got bad="" mtu f busy was now
   got="$(grep -l '^NATS_BENCH_JSON' "${dir}"/*.run.txt 2>/dev/null | wc -l | tr -d ' ')"
   grep -qs '"ran_out":true' "${dir}"/*.run.txt && bad="${bad} count-ran-out"
   for f in "${dir}/${NATS_VM}.before.txt" "${dir}"/*.armed.txt; do
     mtu="$(sed -n 's/^host\.mtu=//p' "${f}" | head -1)"
     [ "${mtu}" = "${EXPECT_MTU}" ] || bad="${bad} mtu:$(basename "${f}" | cut -d. -f1)=${mtu:-?}"
   done
+  # Restart=on-failure would hide a crash as a slow cell.
+  was="$(sed -n 's/^proc\.id=//p' "${dir}/${NATS_VM}.before.txt" | tail -1)"
+  now="$(sed -n 's/^proc\.id=//p' "${dir}/${NATS_VM}.after.txt" | tail -1)"
+  { [ -n "${was}" ] && [ "${was}" = "${now}" ]; } || bad="${bad} nats-restarted:${was:-?}->${now:-?}"
   busy="$(cat "${dir}"/*.after.txt 2>/dev/null | sed -n 's/^s\.cpu_busy=//p' | sort -n | tail -1)"
   echo "gen_cpu_busy_max=${busy:-}" >> "${dir}/meta.env"
   if [ -n "${busy}" ] && awk -v b="${busy}" -v m="${NATS_GEN_BUSY_MAX}" 'BEGIN { exit !(b > m) }'; then

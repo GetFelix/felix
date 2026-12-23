@@ -215,6 +215,23 @@ pub(crate) async fn write_frame_parts(send: &mut SendStream, frame: &Frame) -> R
     Ok(())
 }
 
+/// How long a failed write waits for the refusal that explains it.
+pub(crate) const REFUSAL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The coded `error` a broker sent before it stopped reading a request, if
+/// it sent one.
+pub(crate) async fn refusal_after_failed_write(
+    recv: &mut RecvStream,
+    scratch: &mut BytesMut,
+    max_frame_bytes: usize,
+) -> Option<Message> {
+    let read = read_message_with_limit(recv, scratch, max_frame_bytes);
+    match tokio::time::timeout(REFUSAL_WAIT, read).await {
+        Ok(Ok(Some(refusal @ Message::Error { code: Some(_), .. }))) => Some(refusal),
+        _ => None,
+    }
+}
+
 pub(crate) async fn write_message(send: &mut SendStream, message: Message) -> Result<()> {
     let frame = message.encode().context("encode message")?;
     write_frame_parts(send, &frame).await

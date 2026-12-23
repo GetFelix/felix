@@ -1021,11 +1021,11 @@ impl EngineShards for PlacedOn {
     fn dispatch(
         &self,
         _key: &ShardKey,
-        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
+        nodes: &dyn Fn(&str) -> Option<NodeAt>,
     ) -> Option<Dispatch> {
         Some(Dispatch::Forward {
             node_id: self.leader.to_string(),
-            advertise_addr: nodes(self.leader)?,
+            advertise_addr: nodes(self.leader)?.addr,
             generation: 0,
             incarnation: 0,
         })
@@ -1164,11 +1164,11 @@ impl EngineShards for RemovedMember {
     fn dispatch(
         &self,
         _key: &ShardKey,
-        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
+        nodes: &dyn Fn(&str) -> Option<NodeAt>,
     ) -> Option<Dispatch> {
         Some(Dispatch::Forward {
             node_id: "broker-b".to_string(),
-            advertise_addr: nodes("broker-b")?,
+            advertise_addr: nodes("broker-b")?.addr,
             generation: 0,
             incarnation: 0,
         })
@@ -1205,12 +1205,12 @@ impl EngineShards for FollowsElected {
     fn dispatch(
         &self,
         _key: &ShardKey,
-        nodes: &dyn Fn(&str) -> Option<SocketAddr>,
+        nodes: &dyn Fn(&str) -> Option<NodeAt>,
     ) -> Option<Dispatch> {
         Some(match nodes(self.leader) {
-            Some(advertise_addr) => Dispatch::Forward {
+            Some(node) => Dispatch::Forward {
                 node_id: self.leader.to_string(),
-                advertise_addr,
+                advertise_addr: node.addr,
                 generation: 3,
                 incarnation: 0,
             },

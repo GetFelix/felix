@@ -213,3 +213,29 @@ fn an_unreachable_leader_is_not_described() {
     );
     assert!(rendered.contains("unreachable"), "{rendered}");
 }
+
+/// A copy its broker could not open shows the error, on the leader's line
+/// and on a follower's row, where the leader can only say `stalled`.
+#[test]
+fn a_copy_that_could_not_open_shows_its_error() {
+    let failed = |node: &str| ShardInspection {
+        reason: Some("failed".to_string()),
+        detail: Some("frame checksum mismatch".to_string()),
+        ..view(node, "failed")
+    };
+    let rendered = render(&report(
+        &target(),
+        3,
+        Some(&assignment()),
+        &views(vec![failed("broker-a"), failed("broker-b")]),
+        &["broker-c".to_string()],
+    ));
+    assert!(
+        rendered.contains("broker-a  not serving: failed, frame checksum mismatch"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("failed (frame checksum mismatch)"),
+        "{rendered}"
+    );
+}

@@ -20,6 +20,11 @@ public class GroupTests
             return;
         }
 
+        Assert.Equal(48, sizeof(NativeBrokerError));
+        Assert.Equal(16, (int)Marshal.OffsetOf<NativeBrokerError>(nameof(NativeBrokerError.RetryAfterMs)));
+        Assert.Equal(24, (int)Marshal.OffsetOf<NativeBrokerError>(nameof(NativeBrokerError.Reason)));
+        Assert.Equal(40, (int)Marshal.OffsetOf<NativeBrokerError>(nameof(NativeBrokerError.LimitBytes)));
+
         Assert.Equal(232, sizeof(NativeConnectOptions));
         Assert.Equal(8, (int)Marshal.OffsetOf<NativeConnectOptions>(nameof(NativeConnectOptions.Publishers)));
         Assert.Equal(16, (int)Marshal.OffsetOf<NativeConnectOptions>(nameof(NativeConnectOptions.TokenFetch)));

@@ -37,7 +37,7 @@ pub(crate) async fn append_flushed<S: crate::raft_log::RaftStore>(
     }
 }
 
-fn vote(term: u64, node: u64, committed: bool) -> VoteOf<Types> {
+pub(crate) fn vote(term: u64, node: u64, committed: bool) -> VoteOf<Types> {
     let leader = <Types as openraft::RaftTypeConfig>::LeaderId::new(term, node);
     VoteOf::<Types>::from_leader_id(leader, committed)
 }

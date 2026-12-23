@@ -34,6 +34,9 @@ pub(crate) enum SealStep {
     /// A truncation or an epoch start holds its locks and has checked the
     /// poison. The fence is held, so a poison waits.
     CutChecked,
+    /// A page read found an index missing and let the log's lock go; the
+    /// load has not begun.
+    IndexCold,
 }
 
 #[derive(Debug, Default)]

@@ -16,6 +16,8 @@
 //!   stream or cache deleted and created again under the same name, which
 //!   can start at the generation the deleted one had. `StaleRoute`, in either
 //!   direction: generations of two incarnations say nothing about each other.
+//!   On Raft it is compared with the incarnation of the very group the
+//!   request is then served by.
 //!
 //! Ownership says this broker *may* write the shard; it says nothing about
 //! whether the client behind the forward may. That is the second check: the
@@ -45,7 +47,8 @@ use super::CacheRequest;
 use crate::serving::auth::{AuthContext, BrokerAuth};
 use crate::serving::lease::LeaseMint;
 use crate::shards::lifecycle::fence::{self, Fenced};
-use crate::shards::routing::{Dispatch, IngressRouter, RaftRefusal, StreamEngine};
+use crate::shards::routing::{Dispatch, IngressRouter, RaftShard, StreamEngine};
+use crate::shards::write::{ShardWrite, WriteAt};
 use crate::shards::{ShardKey, ShardKind};
 use felix_replication::peer::metrics;
 use felix_replication::peer::server::PeerRequestHandler;
@@ -138,10 +141,10 @@ impl ForwardingHandler {
             kind: ShardKind::Stream,
         };
 
-        let on_raft = self.engine.on_raft(&key);
-        if let Some(denial) = self.check_ownership(correlation_id, &key, &publish.shard) {
-            return denial.into_publish_answer(correlation_id);
-        }
+        let on_raft = match self.check_ownership(correlation_id, &key, &publish.shard) {
+            Ok(on_raft) => on_raft,
+            Err(denial) => return denial.into_publish_answer(correlation_id),
+        };
 
         let resource = stream_resource(
             &TenantId::new(&key.tenant_id),
@@ -189,9 +192,15 @@ impl ForwardingHandler {
                 return error(correlation_id, ErrorCode::Unavailable, err.to_string());
             }
         };
+        // The stream registered here can be ahead of the routes and the
+        // groups. The fanout below is through this very handle, so it
+        // reaches only the subscribers of the stream the requester named.
+        if let Some(denial) = other_incarnation(&key, &publish.shard, handle.incarnation()) {
+            return denial.into_publish_answer(correlation_id);
+        }
 
-        if on_raft {
-            return self.apply_on_raft(&key, &handle, publish, publisher).await;
+        if let Some(raft) = on_raft {
+            return self.apply_on_raft(&raft, &handle, publish, publisher).await;
         }
         // Off Raft a batch takes one sequence, so records that each take one
         // are refused before anything is written, and the requester sends
@@ -228,7 +237,29 @@ impl ForwardingHandler {
                 )
                 .await
             {
-                Ok(written) => turn = Some(written),
+                Ok(written) => {
+                    // The group can have been replaced since the ownership
+                    // check. Nothing reads its log, and nothing was fanned
+                    // out yet, so refused here nothing is written.
+                    if publish.shard.incarnation.is_some() {
+                        let denial = match self.engine.memory_incarnation(&key) {
+                            Some(held) => other_incarnation(&key, &publish.shard, held),
+                            None => Some(
+                                self.fenced(
+                                    correlation_id,
+                                    &key,
+                                    &publish.shard,
+                                    Fenced::NotServing,
+                                )
+                                .await,
+                            ),
+                        };
+                        if let Some(denial) = denial {
+                            return denial.into_publish_answer(correlation_id);
+                        }
+                    }
+                    turn = Some(written);
+                }
                 Err(err) => {
                     metrics::record_served(metrics::OUTCOME_REFUSED);
                     return match err {
@@ -317,6 +348,12 @@ impl ForwardingHandler {
                 metrics::record_served(metrics::OUTCOME_REFUSED);
                 error(correlation_id, ErrorCode::UnsupportedKind, err.to_string())
             }
+            // Deleted since the handle was taken. Checked before anything is
+            // fanned out, so the requester may try again.
+            Err(err @ felix_broker::BrokerError::StreamHandleInactive(_)) => {
+                metrics::record_served(metrics::OUTCOME_REFUSED);
+                error(correlation_id, ErrorCode::Unavailable, err.to_string())
+            }
             Err(err) => {
                 // The owner accepted the request and the write failed. Distinct
                 // from a refusal: the requester must not retry, because this
@@ -327,12 +364,15 @@ impl ForwardingHandler {
         }
     }
 
-    /// Propose a forwarded batch to the shard's Raft group, which this
-    /// broker leads, and answer at its commit. The requester's generation is
+    /// Propose a forwarded batch to `raft`, the shard's group the ownership
+    /// check passed, and answer at its commit. The requester's generation is
     /// the term it saw; the batch is written at the term served here now.
+    ///
+    /// The group is not looked up again: one closed since refuses, so the
+    /// batch never lands in the group of a stream created again meanwhile.
     async fn apply_on_raft(
         &self,
-        key: &ShardKey,
+        raft: &RaftShard,
         handle: &felix_broker::StreamHandle,
         publish: ForwardPublish,
         publisher: Option<bytes::Bytes>,
@@ -342,125 +382,68 @@ impl ForwardingHandler {
             publisher,
             headers: publish.headers,
         };
-        let records = publish.payloads.len() as u64;
-        let Some(term) = self.engine.raft_term(key) else {
+        let Some(term) = raft.open_term() else {
             metrics::record_served(metrics::OUTCOME_REFUSED);
             let detail = "this broker stopped leading the shard's Raft group";
             return error(correlation_id, ErrorCode::Unavailable, detail.to_string());
         };
-        // Deposed since the ownership check, or the group is taking no
-        // more. Nothing was written, so the requester may send it again.
-        let not_taken = |refused: RaftRefusal| {
-            metrics::record_served(metrics::OUTCOME_REFUSED);
-            // As on the hybrid: the requester saw a finalize this broker
-            // has not, and answers `feature_not_enabled`.
-            let code = match refused {
-                RaftRefusal::Broker(felix_broker::BrokerError::RecordHeadersNotEnabled {
-                    ..
-                }) => ErrorCode::UnsupportedKind,
-                _ => ErrorCode::Unavailable,
-            };
-            error(correlation_id, code, refused.to_string())
-        };
-        // A refused sequence is answered as the hybrid refuses it. So is a
-        // batch the engine does not take: answered `Unavailable` it would be
-        // sent again, and `UnsupportedKind` would be read as an owner too old
-        // for the request.
-        let refused = |refused: RaftRefusal| match refused {
-            RaftRefusal::Broker(err) if permanent(&err) => {
-                metrics::record_served(metrics::OUTCOME_ERROR);
-                error(correlation_id, ErrorCode::StorageFailed, err.to_string())
-            }
-            refused => not_taken(refused),
-        };
-        // As on the hybrid: a sequenced forward can be sent again to whoever
-        // leads now.
-        let resendable = |err: CommitError| {
-            let code = match err {
-                CommitError::LeadershipLost { .. } | CommitError::NotAppended { .. } => {
-                    ErrorCode::LeadershipLost
-                }
-                _ => refused_code(&err),
-            };
-            (code, err.to_string())
-        };
-        let committed = match publish.producer {
-            Some(producer) if producer.per_record => {
-                let turn = self
-                    .broker
-                    .producer_turn(handle, producer.producer_id)
-                    .await;
-                let proposed = self.engine.publish_records_idempotent_on_raft(
-                    &self.broker,
-                    handle,
-                    key,
-                    term,
-                    turn,
-                    producer.sequence,
-                    publish.payloads,
-                    attribution,
-                    SequenceReuse::Refuse,
-                    self.quorum_timeout,
-                );
-                match proposed {
-                    Some(Ok(proposed)) => proposed.complete().await.map_err(resendable),
-                    Some(Err(refusal)) => return refused(refusal),
-                    None => return not_taken(RaftRefusal::NotLeading { term }),
-                }
-            }
+        let sequenced = publish.producer.is_some();
+        let write = match publish.producer {
             Some(producer) => {
                 let turn = self
                     .broker
                     .producer_turn(handle, producer.producer_id)
                     .await;
-                let proposed = self.engine.publish_idempotent_on_raft(
-                    &self.broker,
-                    handle,
-                    key,
-                    term,
-                    turn,
-                    producer.sequence,
-                    SequenceReuse::Refuse,
-                    publish.payloads,
-                    attribution,
-                    self.quorum_timeout,
-                );
-                match proposed {
-                    Some(Ok(proposed)) => proposed.complete().await.map_err(resendable),
-                    Some(Err(refusal)) => return refused(refusal),
-                    None => return not_taken(RaftRefusal::NotLeading { term }),
+                let reuse = SequenceReuse::Refuse;
+                if producer.per_record {
+                    ShardWrite::IdempotentRecords {
+                        turn,
+                        first_sequence: producer.sequence,
+                        reuse,
+                        payloads: publish.payloads,
+                        attribution,
+                    }
+                } else {
+                    ShardWrite::Idempotent {
+                        turn,
+                        sequence: producer.sequence,
+                        reuse,
+                        payloads: publish.payloads,
+                        attribution,
+                    }
                 }
             }
-            None => {
-                let proposed = self.engine.publish_on_raft(
-                    &self.broker,
-                    handle,
-                    key,
-                    term,
-                    publish.payloads,
-                    attribution,
-                    self.quorum_timeout,
-                );
-                match proposed {
-                    Some(Ok(proposed)) => proposed
-                        .complete()
-                        .await
-                        .map(|first| first.map(|first| (first, first + records.saturating_sub(1))))
-                        .map_err(|err| (refused_code(&err), err.to_string())),
-                    Some(Err(refused)) => return not_taken(refused),
-                    None => return not_taken(RaftRefusal::NotLeading { term }),
-                }
-            }
+            None => ShardWrite::Plain {
+                payloads: publish.payloads,
+                attribution,
+            },
         };
-        match committed {
-            Ok(offsets) => {
+        let at = WriteAt {
+            broker: &self.broker,
+            handle,
+            term,
+            timeout: self.quorum_timeout,
+        };
+        let written = match raft.write(at, write) {
+            Ok(proposed) => proposed.complete().await,
+            Err(refused) => Err(refused),
+        };
+        match written {
+            Ok(written) => {
                 metrics::record_served(metrics::OUTCOME_OK);
-                InternalMessage::ForwardPublishOk(ForwardPublishOk::new(correlation_id, offsets))
+                InternalMessage::ForwardPublishOk(ForwardPublishOk::new(
+                    correlation_id,
+                    written.offsets,
+                ))
             }
-            // The batch may still commit, so this is not a refusal.
-            Err((code, detail)) => {
-                metrics::record_served(metrics::OUTCOME_ERROR);
-                error(correlation_id, code, detail)
+            Err(failed) => {
+                let code = failed.peer_code(sequenced);
+                metrics::record_served(match code {
+                    // Nothing was written, so the requester may send it again.
+                    ErrorCode::Unavailable | ErrorCode::UnsupportedKind => metrics::OUTCOME_REFUSED,
+                    _ => metrics::OUTCOME_ERROR,
+                });
+                error(correlation_id, code, failed.to_string())
             }
         }
     }
@@ -519,10 +502,10 @@ impl ForwardingHandler {
             kind: ShardKind::Cache,
         };
 
-        let on_raft = self.engine.on_raft(&key);
-        if let Some(denial) = self.check_ownership(correlation_id, &key, &op.shard) {
-            return denial.into_cache_answer(correlation_id);
-        }
+        let on_raft = match self.check_ownership(correlation_id, &key, &op.shard) {
+            Ok(on_raft) => on_raft,
+            Err(denial) => return denial.into_cache_answer(correlation_id),
+        };
 
         let action = match op.op {
             CacheOpKind::Get | CacheOpKind::CounterGet => Action::CacheRead,
@@ -590,9 +573,9 @@ impl ForwardingHandler {
         let entry_expires_at = (op.ttl_ms > 0).then(|| {
             felix_common::clock::system_time() + std::time::Duration::from_millis(op.ttl_ms)
         });
-        if on_raft {
+        if let Some(raft) = on_raft {
             return self
-                .apply_cache_on_raft(op, &key, mint, entry_expires_at)
+                .apply_cache_on_raft(&raft, op, &key, mint, entry_expires_at)
                 .await;
         }
         // A Raft broker keeps every cache shard on a group. With no member
@@ -783,16 +766,18 @@ impl ForwardingHandler {
         })
     }
 
-    /// A forwarded cache or counter op on a shard a Raft group runs here,
-    /// proposed at the term led now, as a forwarded publish is.
+    /// A forwarded cache or counter op on `raft`, the shard's group the
+    /// ownership check passed, proposed at the term led now and to no other
+    /// group, as a forwarded publish is.
     async fn apply_cache_on_raft(
         &self,
+        raft: &RaftShard,
         op: ForwardCacheOp,
         key: &ShardKey,
         mint: Option<LeaseMint>,
         entry_expires_at: Option<std::time::SystemTime>,
     ) -> InternalMessage {
-        use crate::serving::cache_routing::raft::{self, NotServed};
+        use crate::serving::cache_routing::raft;
         let correlation_id = op.correlation_id;
         let request = match raft_request(&op) {
             Ok(request) => request,
@@ -805,21 +790,20 @@ impl ForwardingHandler {
             request,
             CacheRequest::Get | CacheRequest::GetVersioned | CacheRequest::CounterGet
         );
-        let Some(term) = self.engine.raft_term(key) else {
+        let Some(term) = raft.open_term() else {
             metrics::record_served(metrics::OUTCOME_REFUSED);
             let detail = "this broker stopped leading the shard's Raft group";
             return cache_error(correlation_id, ErrorCode::Unavailable, detail.to_string());
         };
-        let applied = raft::apply(
-            &self.engine,
+        let applied = raft::apply_to(
+            raft.group(),
             key,
             term,
             &op.key,
             &request,
             self.quorum_timeout,
         )
-        .await
-        .unwrap_or(Err(NotServed::Refused(RaftRefusal::NotLeading { term })));
+        .await;
         let answered = match applied {
             Ok(answered) => answered,
             Err(not_served) => {
@@ -945,21 +929,31 @@ impl ForwardingHandler {
     /// generation match — and two copies of them would eventually disagree
     /// about which writes a broker may accept.
     ///
-    /// `None` means this broker owns `key` at exactly the claimed generation,
-    /// and at the claimed incarnation when the requester named one. `Some` is
-    /// why it does not, for the caller to answer in its own shape.
+    /// `Ok` means this broker owns `key`, at the claimed incarnation when the
+    /// requester named one, and holds the Raft group that runs it here, if
+    /// one does: the caller serves the request through that group and no
+    /// other. With no group it owns it at exactly the claimed generation.
+    /// `Err` is why it does not, for the caller to answer in its own shape.
     fn check_ownership(
         &self,
         correlation_id: u64,
         key: &ShardKey,
         claimed: &ShardRef,
-    ) -> Option<Denial> {
+    ) -> Result<Option<RaftShard>, Denial> {
         let claimed_generation = claimed.generation;
         match self.ingress.dispatch(key) {
-            // The group's term is the whole check: the requester's number is
-            // the term it saw, and the write is proposed at the one led now.
-            Dispatch::Local { .. } if self.engine.on_raft(key) => return None,
-            Dispatch::Local { .. } => {}
+            Dispatch::Local { .. } => {
+                // The requester's generation is the term it saw, and the
+                // write is proposed at the one led now, so on Raft only the
+                // incarnation is compared: a group created again under the
+                // same name has terms of its own.
+                if let Some(raft) = self.engine.raft_shard(key) {
+                    return match other_incarnation(key, claimed, raft.incarnation()) {
+                        Some(denial) => Err(denial),
+                        None => Ok(Some(raft)),
+                    };
+                }
+            }
             Dispatch::Forward {
                 node_id,
                 advertise_addr,
@@ -971,16 +965,18 @@ impl ForwardingHandler {
                 // relaying to the next would make one request's latency and
                 // failure modes unbounded. The requester decides.
                 metrics::record_served(metrics::OUTCOME_NOT_LEADER);
-                return Some(Denial::Answer(InternalMessage::NotLeader(NotLeader {
-                    correlation_id,
-                    node_id,
-                    advertise_addr: advertise_addr.to_string(),
-                    generation,
-                })));
+                return Err(Denial::Answer(Box::new(InternalMessage::NotLeader(
+                    NotLeader {
+                        correlation_id,
+                        node_id,
+                        advertise_addr: advertise_addr.to_string(),
+                        generation,
+                    },
+                ))));
             }
             Dispatch::Unavailable(reason) => {
                 metrics::record_served(metrics::OUTCOME_REFUSED);
-                return Some(Denial::Refused {
+                return Err(Denial::Refused {
                     code: ErrorCode::Unavailable,
                     detail: reason.to_string(),
                 });
@@ -999,7 +995,7 @@ impl ForwardingHandler {
             // one.
             _ => {
                 metrics::record_served(metrics::OUTCOME_REFUSED);
-                return Some(Denial::Refused {
+                return Err(Denial::Refused {
                     code: ErrorCode::Unavailable,
                     detail: "ownership changed while the request was being served".to_string(),
                 });
@@ -1007,31 +1003,18 @@ impl ForwardingHandler {
         };
 
         // Checked before the generation: two incarnations' generations are
-        // unrelated numbers. A requester that named none predates the check,
-        // or routes a stream from before incarnations.
-        if let Some(sent) = claimed.incarnation {
-            let held = routes
-                .table()
-                .get(&router_key)
-                .map_or(0, |route| route.incarnation);
-            if sent != held {
-                metrics::record_served(metrics::OUTCOME_REFUSED);
-                let what = match key.kind {
-                    ShardKind::Stream => "stream",
-                    ShardKind::Cache => "cache",
-                };
-                return Some(Denial::Refused {
-                    code: ErrorCode::StaleRoute,
-                    detail: format!(
-                        "this broker routes incarnation {held} of the {what}, the requester {sent}"
-                    ),
-                });
-            }
+        // unrelated numbers.
+        let held = routes
+            .table()
+            .get(&router_key)
+            .map_or(0, |route| route.incarnation);
+        if let Some(denial) = other_incarnation(key, claimed, held) {
+            return Err(denial);
         }
 
         if claimed_generation != ours {
             metrics::record_served(metrics::OUTCOME_REFUSED);
-            return Some(if claimed_generation > ours {
+            return Err(if claimed_generation > ours {
                 // The requester has seen a newer assignment than this broker.
                 // Accepting would be writing a shard we may already have lost.
                 Denial::Refused {
@@ -1041,16 +1024,16 @@ impl ForwardingHandler {
                     ),
                 }
             } else {
-                Denial::Answer(InternalMessage::NotLeader(NotLeader {
+                Denial::Answer(Box::new(InternalMessage::NotLeader(NotLeader {
                     correlation_id,
                     node_id: self.router.local_node_id().to_string(),
                     advertise_addr: self.advertise_addr.clone(),
                     generation: ours,
-                }))
+                })))
             });
         }
 
-        None
+        Ok(None)
     }
 
     /// A write that passed the ownership check and was then refused by the
@@ -1073,7 +1056,7 @@ impl ForwardingHandler {
                 detail: refused.to_string(),
             };
         }
-        if let Some(denial) = self.check_ownership(correlation_id, key, claimed) {
+        if let Err(denial) = self.check_ownership(correlation_id, key, claimed) {
             return denial;
         }
         metrics::record_served(metrics::OUTCOME_REFUSED);
@@ -1209,22 +1192,41 @@ impl Denied {
 enum Denial {
     /// Already complete. `NotLeader` is a routing answer and is the same
     /// message whichever path asked.
-    Answer(InternalMessage),
+    Answer(Box<InternalMessage>),
     /// A refusal each path wraps in its own error kind.
     Refused { code: ErrorCode, detail: String },
+}
+
+/// The refusal for a request routed by another incarnation of the stream or
+/// cache than `held`, the one served here. `None` for one that names it, or
+/// names none: that requester predates the check, or routes a stream or
+/// cache from before incarnations.
+fn other_incarnation(key: &ShardKey, claimed: &ShardRef, held: u64) -> Option<Denial> {
+    let sent = claimed.incarnation.filter(|sent| *sent != held)?;
+    metrics::record_served(metrics::OUTCOME_REFUSED);
+    let what = match key.kind {
+        ShardKind::Stream => "stream",
+        ShardKind::Cache => "cache",
+    };
+    Some(Denial::Refused {
+        code: ErrorCode::StaleRoute,
+        detail: format!(
+            "this broker serves incarnation {held} of the {what}, the requester {sent}"
+        ),
+    })
 }
 
 impl Denial {
     fn into_publish_answer(self, correlation_id: u64) -> InternalMessage {
         match self {
-            Self::Answer(message) => message,
+            Self::Answer(message) => *message,
             Self::Refused { code, detail } => error(correlation_id, code, detail),
         }
     }
 
     fn into_cache_answer(self, correlation_id: u64) -> InternalMessage {
         match self {
-            Self::Answer(message) => message,
+            Self::Answer(message) => *message,
             Self::Refused { code, detail } => {
                 InternalMessage::ForwardCacheError(ForwardCacheError {
                     correlation_id,
@@ -1250,15 +1252,6 @@ fn cache_error(correlation_id: u64, code: ErrorCode, detail: String) -> Internal
         code,
         detail,
     })
-}
-
-/// The code for a publish the engine refused or failed. A batch refused for
-/// its size was never appended, and is answered as a direct write is.
-fn refused_code(err: &CommitError) -> ErrorCode {
-    match err {
-        CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. } => ErrorCode::TooLarge,
-        _ => ErrorCode::StorageFailed,
-    }
 }
 
 /// The code a Raft cache op that was not served is answered with.
@@ -1328,15 +1321,3 @@ fn outcome(written: felix_storage::ConditionalWrite) -> ForwardCacheOutcome {
 
 #[cfg(test)]
 mod tests;
-
-/// A refusal of a sequence or batch that sending it again cannot change.
-fn permanent(err: &felix_broker::BrokerError) -> bool {
-    matches!(
-        err,
-        felix_broker::BrokerError::SequenceGap { .. }
-            | felix_broker::BrokerError::UnknownProducer { .. }
-            | felix_broker::BrokerError::SequenceExpired { .. }
-            | felix_broker::BrokerError::SequenceReused { .. }
-            | felix_broker::BrokerError::NotOnEngineStream { .. }
-    )
-}

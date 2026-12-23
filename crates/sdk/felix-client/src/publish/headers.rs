@@ -10,11 +10,11 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use felix_wire::{AckMode, RecordHeaders};
-use tokio::sync::oneshot;
 
-use super::send::CancelledAfterEnqueue;
+use super::send::{CancelledAfterEnqueue, WRITER_STOPPED};
 use super::writer::PublishRequest;
 use super::{AckOutcome, Publisher};
+use crate::answer;
 use crate::error::RecordHeadersError;
 
 /// Names the broker keeps for itself.
@@ -137,7 +137,7 @@ impl Publisher {
             &blocks,
         )?;
         let permit = self.inner.admission.acquire(bytes.len()).await?;
-        let (response_tx, response_rx) = oneshot::channel();
+        let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
         worker
             .tx
             .send(PublishRequest::BinaryBytes {
@@ -153,9 +153,7 @@ impl Publisher {
             .await
             .context("enqueue batch with headers")?;
         let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx
-            .await
-            .context("batch with headers response dropped")?;
+        let answer = response_rx.await;
         cancelled.answered();
         answer
     }

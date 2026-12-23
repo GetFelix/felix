@@ -40,8 +40,8 @@ pub trait EngineLogs: Send + Sync + std::fmt::Debug {
         through: u64,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
-    /// [`Self::close_through`] for a cache's shards that the engine keeps in
-    /// memory. The broker forgets the cache once this returns.
+    /// [`Self::close_through`] for a cache's shards, on a log or in memory. A
+    /// stream of the same name keeps its own members.
     fn close_cache_through<'a>(
         &'a self,
         tenant_id: &'a str,
@@ -513,7 +513,8 @@ impl Broker {
             &self.ring_bytes,
             durable,
             metadata.consistency,
-        );
+        )
+        .of_incarnation(metadata.incarnation);
         if engine_log {
             state = state.on_engine_log();
         }
@@ -535,6 +536,18 @@ impl Broker {
         let topic = TopicKey::new(tenant_id, namespace, stream, shard);
         self.hydrate_durable_stream(&state).await?;
 
+        // Registry lock order: streams before topics.
+        let streams = self.streams.read().await;
+        let registered = streams
+            .get(&StreamKeyRef::new(tenant_id, namespace, stream))
+            .map(|metadata| metadata.incarnation);
+        // Deleted, or created again, while this was opening. The state would
+        // stand for a stream that is gone.
+        if registered != Some(state.incarnation) {
+            return Err(BrokerError::Storage(format!(
+                "stream {stream} was deleted while shard {shard} was opening"
+            )));
+        }
         let mut topics = self.topics.write().await;
         // No retry loop: a caller that lost the race takes the winner's state
         // rather than building another, so there is nothing to go round for.
@@ -802,6 +815,13 @@ impl StreamHandle {
         self.state.tail_seq()
     }
 
+    /// Whether the shard is known to hold an atomic commit that landed, so
+    /// [`BrokerError::TrimOnCommitStream`] is for good. Otherwise the trim
+    /// was refused for a commit that is not settled yet.
+    pub fn holds_commit(&self) -> bool {
+        self.state.commits.seen()
+    }
+
     /// What an acknowledgement of a publish through this handle means.
     pub fn consistency(&self) -> ConsistencyLevel {
         self.state.consistency()
@@ -817,6 +837,12 @@ impl StreamHandle {
 
     pub fn id(&self) -> u64 {
         self.state.handle_id
+    }
+
+    /// The incarnation of the stream this handle is for. A stream created
+    /// again under the name has handles of its own.
+    pub fn incarnation(&self) -> u64 {
+        self.state.incarnation
     }
 
     pub fn is_active(&self) -> bool {

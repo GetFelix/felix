@@ -703,11 +703,7 @@ pub unsafe extern "C" fn felix_cache_watch_next(
 /// The end of the feed, with why it ended when it could not be followed.
 fn closed(done: Completion<Item>, ended: &Mutex<Option<String>>) {
     match lock(ended).clone() {
-        Some(message) => done.fail(Failure {
-            status: FELIX_STATUS_CLOSED,
-            message,
-            cursor: None,
-        }),
+        Some(message) => done.fail(Failure::new(FELIX_STATUS_CLOSED, message)),
         None => done.status(FELIX_STATUS_CLOSED),
     }
 }

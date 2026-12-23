@@ -289,6 +289,49 @@ async fn replay_holding(cluster: &Cluster, node: &str, owed: &[Vec<u8>]) -> Vec<
 /// [`replay_holding`] with each record's offset, `None` from a broker that
 /// sends none.
 async fn replay_at(cluster: &Cluster, node: &str, owed: &[Vec<u8>]) -> Vec<(Option<u64>, Vec<u8>)> {
+    replay_or_redirect(cluster, node, owed, false)
+        .await
+        .expect("a replay that stays on its broker follows no redirect")
+}
+
+/// Everything the shard's leader replays, and the leader it came from. A move
+/// can take the seat of the broker [`leader_among`] named before the replay
+/// opens there, so a redirect sends this back to ask who leads.
+async fn replay_on_leader(
+    cluster: &Cluster,
+    among: &[String],
+    owed: &[Vec<u8>],
+) -> (String, Vec<Vec<u8>>) {
+    let deadline =
+        tokio::time::Instant::now() + felix_cluster::wait::budget(Duration::from_secs(60));
+    loop {
+        let leader = leader_among(cluster, among).await;
+        match replay_or_redirect(cluster, &leader, owed, true).await {
+            Ok(held) => {
+                let held = held.into_iter().map(|(_, payload)| payload).collect();
+                return (leader, held);
+            }
+            Err(redirect) if tokio::time::Instant::now() < deadline => {
+                eprintln!("{leader} no longer serves the shard, asking again: {redirect}");
+            }
+            Err(redirect) => panic!("no leader served a replay; {leader} answered: {redirect}"),
+        }
+    }
+}
+
+/// [`replay_at`], which with `stop_on_redirect` returns the redirect `node`
+/// answers instead of asking `node` again.
+async fn replay_or_redirect(
+    cluster: &Cluster,
+    node: &str,
+    owed: &[Vec<u8>],
+    stop_on_redirect: bool,
+) -> Result<Vec<(Option<u64>, Vec<u8>)>, felix_client::NotLeaderError> {
+    let redirect = |err: &anyhow::Error| {
+        err.downcast_ref::<felix_client::NotLeaderError>()
+            .filter(|_| stop_on_redirect)
+            .cloned()
+    };
     let deadline =
         tokio::time::Instant::now() + felix_cluster::wait::budget(Duration::from_secs(60));
     // A shard just taken refuses reads until its leader commits in its term
@@ -297,11 +340,16 @@ async fn replay_at(cluster: &Cluster, node: &str, owed: &[Vec<u8>]) -> Vec<(Opti
     let (client, mut subscription) = loop {
         match cluster.replay_on(node, STREAM).await {
             Ok(opened) => break opened,
-            Err(err) if tokio::time::Instant::now() < deadline => {
+            Err(err) => {
+                if let Some(redirect) = redirect(&err) {
+                    return Err(redirect);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("replay on {node}: {err:#}");
+                }
                 eprintln!("replay on {node} refused, retrying: {err:#}");
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            Err(err) => panic!("replay on {node}: {err:#}"),
         }
     };
     let mut held: Vec<(Option<u64>, Vec<u8>)> = Vec::new();
@@ -325,7 +373,7 @@ async fn replay_at(cluster: &Cluster, node: &str, owed: &[Vec<u8>]) -> Vec<(Opti
             Err(_) => ended.push("no event for 10 s".to_string()),
         }
         if tokio::time::Instant::now() < deadline {
-            if let Ok(resumed) = client
+            match client
                 .subscribe_from(
                     &cluster.tenant_id,
                     &cluster.namespace,
@@ -334,9 +382,13 @@ async fn replay_at(cluster: &Cluster, node: &str, owed: &[Vec<u8>]) -> Vec<(Opti
                 )
                 .await
             {
-                subscription = resumed;
-            } else {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(resumed) => subscription = resumed,
+                Err(err) => {
+                    if let Some(redirect) = redirect(&err) {
+                        return Err(redirect);
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
             }
             continue;
         }
@@ -350,7 +402,7 @@ async fn replay_at(cluster: &Cluster, node: &str, owed: &[Vec<u8>]) -> Vec<(Opti
             owed.iter().map(|payload| text(payload)).collect::<Vec<_>>(),
         );
     }
-    held
+    Ok(held)
 }
 
 /// **A record published through any broker reaches a subscriber, whether
@@ -3002,21 +3054,39 @@ async fn place_until(
 /// Asserts `node` holds every acknowledged record of `sent` exactly once,
 /// and nothing a refusal promised was not written.
 async fn assert_holds_acknowledged(cluster: &Cluster, node: &str, sent: &Sent) {
-    let owed: Vec<Vec<u8>> = sent
-        .acked
+    let held = replay_holding(cluster, node, &acknowledged(sent)).await;
+    check_acknowledged(node, &held, sent);
+}
+
+/// [`assert_holds_acknowledged`] on whichever broker of `among` leads the
+/// shard, for a check made while a move may still change that. Returns it.
+async fn assert_leader_holds_acknowledged(
+    cluster: &Cluster,
+    among: &[String],
+    sent: &Sent,
+) -> String {
+    let (leader, held) = replay_on_leader(cluster, among, &acknowledged(sent)).await;
+    check_acknowledged(&leader, &held, sent);
+    leader
+}
+
+fn acknowledged(sent: &Sent) -> Vec<Vec<u8>> {
+    sent.acked
         .iter()
         .map(|(_, payload)| payload.clone())
-        .collect();
-    let held = replay_holding(cluster, node, &owed).await;
+        .collect()
+}
+
+fn check_acknowledged(node: &str, held: &[Vec<u8>], sent: &Sent) {
     for (offset, payload) in &sent.acked {
         assert_eq!(
-            copies(&held, payload),
+            copies(held, payload),
             1,
             "{node} lost {:?}, acknowledged at offset {offset}",
             String::from_utf8_lossy(payload)
         );
     }
-    if let Err(wrong) = sent.check(node, &held) {
+    if let Err(wrong) = sent.check(node, held) {
         panic!("{wrong}");
     }
 }
@@ -4109,17 +4179,13 @@ async fn a_raft_move_cut_short_by_kills_keeps_what_was_acknowledged() {
         .restart_node(&old)
         .await
         .expect("restart the old leader");
-    let leader = leader_among(
-        &cluster,
-        &[
-            kept.clone(),
-            short.clone(),
-            destination.clone(),
-            old.clone(),
-        ],
-    )
-    .await;
-    assert_holds_acknowledged(&cluster, &leader, &sent).await;
+    let everyone = [
+        kept.clone(),
+        short.clone(),
+        destination.clone(),
+        old.clone(),
+    ];
+    assert_leader_holds_acknowledged(&cluster, &everyone, &sent).await;
     voters_become(
         &cluster,
         &[kept.clone(), short.clone(), destination.clone()],

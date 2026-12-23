@@ -773,3 +773,32 @@ async fn an_anonymous_connection_closes_when_its_client_certificate_expires() {
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), serving).await;
 }
+
+/// **What a failed Raft produce answers a Kafka client.** A term that moved
+/// sends it back to Metadata, and a broker refusal keeps its own error.
+#[test]
+fn a_raft_failure_is_answered_as_kafka_reads_it() {
+    use crate::shards::write::NotLeading;
+
+    let (what, detail) = ("batch", "a newer leader");
+    let timeout = Duration::from_secs(1);
+    let answered = |failed: WriteFailure| match produce_error(failed) {
+        ProduceError::Write(err) => err,
+        ProduceError::Broker(err) => panic!("a broker refusal: {err}"),
+    };
+    let moved = NotLeading { term: 2 };
+    assert_eq!(answered(moved.into()), WriteError::NotLeader);
+    let timed_out = CommitError::TimedOut { what, timeout };
+    assert_eq!(answered(timed_out.into()), WriteError::QuorumTimeout);
+    for lost in [
+        CommitError::LeadershipLost { what, detail },
+        CommitError::NotAppended { what, detail },
+    ] {
+        assert_eq!(answered(lost.into()), WriteError::LeadershipLost);
+    }
+    let gap = felix_broker::BrokerError::SequenceGap { expected: 3 };
+    assert!(matches!(
+        produce_error(gap.into()),
+        ProduceError::Broker(felix_broker::BrokerError::SequenceGap { expected: 3 })
+    ));
+}

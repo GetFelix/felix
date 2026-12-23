@@ -3,7 +3,8 @@
 //! at login, but the owner cannot know that: a forward must carry a chain
 //! that this broker's client CA issued, to the token's subject, or it is
 //! refused before anything is written. Every forwarded request takes this
-//! path: publishes, cache ops, counter ops and lease claims.
+//! path: publishes, cache ops, counter ops and lease claims. The owner leads
+//! both shards on Raft, as every broker does.
 
 use felix_wire::internal::ClientCertified;
 
@@ -58,57 +59,13 @@ impl Ca {
 
 /// An owner with a stream, a cache and counters, binding subjects or not.
 struct Owner {
-    handler: ForwardingHandler,
-    broker: Arc<Broker>,
+    raft: incarnation::Owner,
     credentials: Credentials,
     ca: Ca,
-    _dir: TempDir,
 }
 
 impl Owner {
     async fn start(bind: bool) -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = LogConfig {
-            fsync_mode: FsyncMode::None,
-            preallocate_segments: false,
-            ..LogConfig::default()
-        };
-        let storage =
-            DurableStorage::open(dir.path().join("streams"), config.clone()).expect("storage");
-        let counters = felix_storage::CounterStore::open(dir.path().join("counters"), config)
-            .expect("counters");
-        let broker = Broker::new(EphemeralCache::new().into())
-            .with_durable_storage(storage)
-            .with_counters(Arc::new(counters));
-        broker.register_tenant(TENANT).await.expect("tenant");
-        broker
-            .register_namespace(TENANT, NAMESPACE)
-            .await
-            .expect("namespace");
-        broker
-            .register_stream(
-                TENANT,
-                NAMESPACE,
-                STREAM,
-                StreamMetadata {
-                    durable: true,
-                    shards: 1,
-                    consistency: ConsistencyLevel::Leader,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("stream");
-        broker
-            .register_cache(
-                TENANT,
-                NAMESPACE,
-                CACHE,
-                felix_broker::CacheMetadata::default(),
-            )
-            .await
-            .expect("cache");
-        let broker = Arc::new(broker);
         let credentials = Credentials::new();
         let ca = Ca::new();
         let lease = crate::serving::lease::LeaseTokens::from_keys(
@@ -123,13 +80,10 @@ impl Owner {
                 .with_client_verifier(Some(ca.verifier()))
                 .with_lease_tokens(Some(Arc::new(lease))),
         );
-        let handler = handler_with(Arc::clone(&broker), Duration::from_secs(1), auth);
         Self {
-            handler,
-            broker,
+            raft: incarnation::Owner::new(auth).await,
             credentials,
             ca,
-            _dir: dir,
         }
     }
 
@@ -191,15 +145,14 @@ impl Owner {
             }),
             None => request,
         };
-        Answer::of(self.handler.handle(request).await)
+        Answer::of(self.raft.handler.handle(request).await)
     }
 
-    async fn stream_tail(&self) -> u64 {
-        self.broker
-            .cursor_tail(TENANT, NAMESPACE, STREAM, 0)
-            .await
-            .expect("tail")
-            .next_seq()
+    /// Stop the owner, and return how many records its stream holds.
+    async fn written(self) -> usize {
+        let written = self.raft.stored().await.len();
+        self.raft.stop().await;
+        written
     }
 }
 
@@ -251,7 +204,7 @@ async fn a_binding_owner_serves_a_forward_whose_chain_is_issued_to_the_subject()
             .await
             .served(name);
     }
-    assert_eq!(owner.stream_tail().await, 1);
+    assert_eq!(owner.written().await, 1);
 }
 
 #[tokio::test]
@@ -263,11 +216,7 @@ async fn a_binding_owner_refuses_a_chain_issued_to_someone_else() {
             .await
             .refused(name, "not issued to the token's subject");
     }
-    assert_eq!(
-        owner.stream_tail().await,
-        0,
-        "a refused forward was written"
-    );
+    assert_eq!(owner.written().await, 0, "a refused forward was written");
 }
 
 #[tokio::test]
@@ -279,11 +228,7 @@ async fn a_binding_owner_refuses_a_forward_with_no_chain() {
             .await
             .refused(name, "sent no client certificate");
     }
-    assert_eq!(
-        owner.stream_tail().await,
-        0,
-        "a refused forward was written"
-    );
+    assert_eq!(owner.written().await, 0, "a refused forward was written");
 }
 
 /// The chain is verified against the owner's own client CA, so a forwarder
@@ -307,11 +252,7 @@ async fn a_binding_owner_refuses_a_chain_its_client_ca_did_not_issue() {
         )
         .await
         .refused(name, "forwarded client certificate");
-    assert_eq!(
-        owner.stream_tail().await,
-        0,
-        "a refused forward was written"
-    );
+    assert_eq!(owner.written().await, 0, "a refused forward was written");
 }
 
 /// Without binding, a forward is served as it always was, with or without
@@ -330,7 +271,7 @@ async fn an_owner_that_does_not_bind_ignores_the_chain() {
         )
         .await
         .served(name);
-    assert_eq!(owner.stream_tail().await, 2);
+    assert_eq!(owner.written().await, 2);
 }
 
 /// The forwarding side keeps the chain a client presented, whether or not it
