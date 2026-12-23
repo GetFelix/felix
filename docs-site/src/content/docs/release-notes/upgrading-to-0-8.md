@@ -23,7 +23,9 @@ will recreate while 0.7 is still running:
 Apart from `tenant ls`, each of these commands covers one tenant or one
 namespace. Run `namespace ls` and the two `rbac` commands for every tenant, and
 `stream ls` and `cache ls` for every namespace of every tenant, with a
-control-plane token minted for that tenant:
+control-plane token minted for that tenant (a token exchange with
+`"audience": "felix-controlplane"`), in `FELIX_CONTROLPLANE_TOKEN`, and the
+control plane's address in `FELIX_CONTROLPLANE_URL`:
 
 ```bash
 felixctl tenant ls --json > tenants.json
@@ -71,7 +73,9 @@ Keep the old data directories if you may want to go back to 0.7.
 5. Initialize an operator tenant and mint a new credential for each broker
    (the
    [Kubernetes day 0](/deployment/kubernetes/#2-day-0-an-operator-tenant-and-the-broker-credential)
-   steps show the policies both need). Replace the brokers' old token files.
+   steps show the policies and the token exchange). A broker's token has to be
+   exchanged with `"audience": "felix-controlplane"`. Replace the brokers' old
+   token files.
    Every 0.7 token is refused, and a broker holding one keeps asking the
    control plane for its identity and never starts serving.
 6. Start every broker on 0.8 with an empty `FELIX_DURABLE_STORAGE_DIR` and its
@@ -82,6 +86,16 @@ Keep the old data directories if you may want to go back to 0.7.
    policies, so no token for it can be had, and only a token minted for a
    tenant can manage it.
 
+   First compute the principal id of each admin and user you name. It is the
+   SHA-256 of the `iss` and `sub` claims in their identity provider token:
+
+   ```bash
+   printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum | cut -d' ' -f1
+   ```
+
+   `$FELIX_BOOTSTRAP_TOKEN` is the bootstrap token you started the control
+   plane with.
+
    ```bash
    curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/acme/initialize \
      -H "X-Felix-Bootstrap-Token: $FELIX_BOOTSTRAP_TOKEN" \
@@ -90,22 +104,26 @@ Keep the old data directories if you may want to go back to 0.7.
        "idp_issuers": [ { "issuer": "https://login.example.com/",
                           "audiences": ["api://felix-controlplane"],
                           "claim_mappings": { "subject_claim": "sub", "groups_claim": "groups" } } ],
-       "initial_admin_principals": ["<principal id>"],
+       "initial_admin_principals": ["<ADMIN_PRINCIPAL_ID>"],
        "policies": [
          { "subject": "role:reader", "object": "stream:acme/payments/*", "action": "stream.subscribe" }
        ],
-       "groupings": [ { "user": "<principal id>", "role": "role:reader" } ]
+       "groupings": [ { "user": "<READER_PRINCIPAL_ID>", "role": "role:reader" } ]
      }'
    ```
 
-   A principal id is the SHA-256 of the token's issuer and subject:
-   `printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum`.
-8. [Exchange](/security/authentication/#token-exchange-oidc--felix) an identity
-   provider token for a token of each tenant, and create that tenant's
-   namespaces, streams and caches with it:
+8. For each tenant,
+   [exchange](/security/authentication/#token-exchange-oidc--felix) an admin's
+   identity provider token, here in `$OIDC_TOKEN`, for a Felix token, and create
+   the tenant's namespaces, streams and caches with it:
 
    ```bash
-   export FELIX_CONTROLPLANE_TOKEN=<acme's Felix token>
+   export FELIX_CONTROLPLANE_URL=http://felix-controlplane:8443
+   export FELIX_CONTROLPLANE_TOKEN=$(curl -sS -X POST \
+     "$FELIX_CONTROLPLANE_URL/v1/tenants/acme/token/exchange" \
+     -H "Authorization: Bearer $OIDC_TOKEN" \
+     -H 'Content-Type: application/json' \
+     -d '{"audience": "felix-controlplane"}' | jq -r .felix_token)
    felixctl namespace create payments --tenant acme
    felixctl stream create orders --tenant acme -n payments --shards 4 --replication 3 --consistency quorum
    ```

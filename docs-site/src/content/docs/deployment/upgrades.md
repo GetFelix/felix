@@ -803,14 +803,15 @@ for exactly what it checks.
    new cluster, with
    [bootstrap mode](/security/authentication/#bootstrap-mode-day-0) enabled.
 5. Initialize an operator tenant and mint new broker credentials. 0.7 tokens
-   no longer work.
+   no longer work, and new ones for the control plane have to be exchanged with
+   `"audience": "felix-controlplane"`.
 6. Start every broker on 0.8 with an empty data directory and its new
    credential.
 7. While bootstrap mode is still on, initialize each of your other tenants with
    its issuers, admins and RBAC rules. A tenant made with
    `felixctl tenant create` has none, so no token for it can be had.
-8. With a token minted for each tenant, create its namespaces, streams and
-   caches.
+8. With a `felix-controlplane` token exchanged for each tenant, create its
+   namespaces, streams and caches.
 9. Turn bootstrap mode off, and issue new client tokens.
 
 [Upgrading to 0.8](/release-notes/upgrading-to-0-8/) has the same steps with

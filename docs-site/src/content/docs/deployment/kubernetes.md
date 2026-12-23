@@ -198,7 +198,16 @@ so it is reachable only through a port-forward.
 Cluster scope (`node.view:cluster:*`, `node.manage`) cannot be granted by a
 tenant admin, so it is seeded at bootstrap. Initialise a tenant with a policy
 granting the broker role what a broker needs, and an operator role for
-yourself:
+yourself.
+
+Policies and groupings name a principal by its id. For a token exchanged from
+your IdP, that is the SHA-256 of the token's `iss` and `sub` claims. Compute it
+for yourself and for the broker's identity before you run the command, because
+a tenant can be initialized only once:
+
+```bash
+printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum | cut -d' ' -f1
+```
 
 ```bash
 kubectl -n felix port-forward svc/felix-controlplane-bootstrap 9095 &
@@ -208,7 +217,7 @@ curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/ops/initialize
     "display_name": "Operations",
     "idp_issuers": [ { "issuer": "https://login.example.com/", "audiences": ["api://felix-controlplane"],
                        "claim_mappings": { "subject_claim": "sub", "groups_claim": "groups" } } ],
-    "initial_admin_principals": ["p:alice"],
+    "initial_admin_principals": ["<ALICE_PRINCIPAL_ID>"],
     "policies": [
       { "subject": "role:broker",   "object": "cluster:*", "action": "node.view" },
       { "subject": "role:broker",   "object": "cluster:*", "action": "node.manage" },
@@ -217,20 +226,25 @@ curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/ops/initialize
       { "subject": "role:operator", "object": "cluster:*", "action": "node.manage" }
     ],
     "groupings": [
-      { "user": "p:broker", "role": "role:broker" },
-      { "user": "p:alice",  "role": "role:operator" }
+      { "user": "<BROKER_PRINCIPAL_ID>", "role": "role:broker" },
+      { "user": "<ALICE_PRINCIPAL_ID>",  "role": "role:operator" }
     ]
   }'
 ```
 
-`p:alice` and `p:broker` stand for principal ids. For a token exchanged from
-your IdP, the id is the SHA-256 of its issuer and subject
-(`printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum`), and that is what
-`initial_admin_principals` and `groupings` have to name.
+Then [exchange](/security/authentication/#token-exchange-oidc--felix) the
+broker's IdP token, here in `$BROKER_IDP_TOKEN`, and put the Felix token in a
+Secret. The body has to ask for the `felix-controlplane` audience. Without it
+the exchange mints a token for brokers, which the control plane refuses with
+`401`:
 
-Then exchange an IdP token for the broker principal (the
-[token exchange](/security/authentication/#token-exchange-oidc--felix) flow)
-and put the Felix token in a Secret:
+```bash
+kubectl -n felix port-forward svc/felix-controlplane 8443 &
+curl -sS -X POST http://127.0.0.1:8443/v1/tenants/ops/token/exchange \
+  -H "Authorization: Bearer $BROKER_IDP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"audience": "felix-controlplane"}' | jq -r .felix_token > felix-node-token
+```
 
 ```bash
 kubectl -n felix create secret generic felix-broker-credential \
@@ -279,8 +293,14 @@ streams it does not know yet. Verify:
 ```bash
 kubectl -n felix get pods -l app.kubernetes.io/component=broker
 kubectl -n felix exec felix-broker-0 -- wget -qO- http://127.0.0.1:8080/ready
-# and the fleet as the control plane sees it, with an operator token:
-curl -sS -H "Authorization: Bearer $OPERATOR_TOKEN" http://felix-controlplane.felix.svc:8443/v1/nodes
+# and the fleet as the control plane sees it, with an operator token exchanged
+# from your own IdP token:
+kubectl -n felix port-forward svc/felix-controlplane 8443 &
+OPERATOR_TOKEN=$(curl -sS -X POST http://127.0.0.1:8443/v1/tenants/ops/token/exchange \
+  -H "Authorization: Bearer $ALICE_IDP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"audience": "felix-controlplane"}' | jq -r .felix_token)
+curl -sS -H "Authorization: Bearer $OPERATOR_TOKEN" http://127.0.0.1:8443/v1/nodes
 ```
 
 ## Zones

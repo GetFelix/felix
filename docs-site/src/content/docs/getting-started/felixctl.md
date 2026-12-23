@@ -397,7 +397,9 @@ felixctl namespace rm payments --yes
 Streams and caches go in the current tenant and namespace, namespaces in the
 current tenant. A tenant made with `tenant create` has no identity provider or
 policies, so no token for it can be had yet. To get one you can use, initialize
-it through [bootstrap mode](/security/authentication/#bootstrap-mode-day-0). `stream create` defaults to one shard, a replication factor
+it through [bootstrap mode](/security/authentication/#bootstrap-mode-day-0).
+
+`stream create` defaults to one shard, a replication factor
 of 1, `leader` consistency, `at-least-once` delivery, a durable log and the
 broker's own retention bounds:
 
@@ -552,9 +554,9 @@ felixctl rbac policy add role:alice-session cache:t1/default/sessions/user:alice
 felixctl rbac policy add role:users cache:t1/default/sessions/user:* cache.write
 felixctl rbac policy rm role:reader stream:t1/payments/* stream.subscribe
 felixctl rbac grouping ls --role role:reader
-felixctl rbac grouping add p:alice role:reader
+felixctl rbac grouping add '<principal id>' role:reader
 felixctl rbac grouping add 'group:https://idp.example#ops' role:reader
-felixctl rbac grouping rm p:alice role:reader --yes
+felixctl rbac grouping rm '<principal id>' role:reader --yes
 ```
 
 A policy lets a subject, usually a role, take an action on an object. A

@@ -733,7 +733,7 @@ Content-Type: application/json
 {
   "display_name": "Tenant One",
   "idp_issuers": [...],
-  "initial_admin_principals": ["p:alice"]
+  "initial_admin_principals": ["<principal id>"]
 }
 ```
 

@@ -133,8 +133,15 @@ Content-Type: application/json
 
 A new tenant is initialized through
 [bootstrap mode](/security/authentication/#bootstrap-mode-day-0), which gives it
-its identity provider and first admin. `<principal id>` is the SHA-256 of
-`iss|sub` in the admin's IdP token:
+its identity provider and first admin. The admin is named by principal id, the
+SHA-256 of the `iss` and `sub` claims in their IdP token:
+
+```bash
+printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum | cut -d' ' -f1
+```
+
+With the bootstrap token you started the control plane with in
+`$FELIX_BOOTSTRAP_TOKEN`:
 
 ```bash
 curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/acme/initialize \
@@ -143,15 +150,21 @@ curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/acme/initializ
     "display_name": "Acme Corp",
     "idp_issuers": [ { "issuer": "https://idp.example", "audiences": ["api://felix-controlplane"],
                        "claim_mappings": { "subject_claim": "sub", "groups_claim": "groups" } } ],
-    "initial_admin_principals": ["<principal id>"]
+    "initial_admin_principals": ["<ADMIN_PRINCIPAL_ID>"]
   }'
 ```
 
 Then [exchange](/security/authentication/#token-exchange-oidc--felix) the
-admin's IdP token for a Felix token of `acme` and use it:
+admin's IdP token, in `$OIDC_TOKEN`, for a `felix-controlplane` token of `acme`
+and use it:
 
 ```bash
-export FELIX_CONTROLPLANE_TOKEN=<acme's Felix token>
+export FELIX_CONTROLPLANE_URL=http://felix-controlplane:8443
+export FELIX_CONTROLPLANE_TOKEN=$(curl -sS -X POST \
+  "$FELIX_CONTROLPLANE_URL/v1/tenants/acme/token/exchange" \
+  -H "Authorization: Bearer $OIDC_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"audience": "felix-controlplane"}' | jq -r .felix_token)
 export FELIX_AUTH_TENANT=acme FELIX_NAMESPACE=projects
 
 felixctl namespace create projects
