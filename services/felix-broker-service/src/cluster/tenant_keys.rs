@@ -1828,7 +1828,9 @@ async fn resolve_unresolved(
                         continue;
                     }
                 }
-                let mut kept = last.take().or_else(|| read(&source.root).ok().flatten());
+                // `last` stays until the write lands: the next answer merges
+                // with it, so an empty one would drop what only the copy has.
+                let mut kept = last.clone().or_else(|| read(&source.root).ok().flatten());
                 let kept = kept.get_or_insert_with(Snapshot::default);
                 for (id, entry) in fresh.tenants {
                     match kept.tenants.get_mut(&id) {

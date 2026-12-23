@@ -1524,6 +1524,45 @@ async fn a_single_tenant_answer_keeps_the_copys_other_versions() {
     );
 }
 
+/// A copy that cannot be written while one tenant's answer is taken loses
+/// nothing: the next whole answer still merges with what the copy held.
+#[tokio::test]
+async fn a_failed_write_of_one_tenants_answer_loses_no_version_from_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, _) = sealed(&root, CLUSTER, "t1");
+    let (z, _) = sealed(&root, CLUSTER, "t2");
+    let held = snapshot(vec![("t1", tenant(&[&x, &y], &y))]);
+    write(dir.path(), &held).unwrap();
+    // A restored control plane lists t1 without Y.
+    let body = Arc::new(RwLock::new(answer(&snapshot(vec![
+        ("t1", tenant(&[&x], &x)),
+        ("t2", tenant(&[&z], &z)),
+    ]))));
+    let (base_url, _stop) = serve(body).await;
+    let store = store(root);
+    store.apply_copy(&held).unwrap();
+    let source = source(base_url, dir.path());
+    let mut last = read(dir.path()).unwrap();
+    // The write goes through a temporary file, which cannot be made here.
+    let blocked = dir.path().join(FILE_NAME).with_extension("tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let _ = store.status("t2");
+    let (_, result) = resolve_unresolved(&store, &source, &mut last, &mut Backoff::default()).await;
+    result.unwrap_err();
+    std::fs::remove_dir(&blocked).unwrap();
+
+    refresh(&store, &source, &mut last, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        read(dir.path()).unwrap().unwrap().tenants["t1"].keys.len(),
+        2,
+        "the copy lost a version its shards may be wrapped to"
+    );
+}
+
 /// `answer` with the control plane's key counter at `seq`.
 fn answer_at(snapshot: &Snapshot, seq: u64) -> serde_json::Value {
     let mut value = answer(snapshot);
