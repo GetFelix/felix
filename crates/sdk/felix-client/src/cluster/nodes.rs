@@ -4,7 +4,7 @@
 //! The entry broker, a shard's owner, the target of a redirect and an
 //! idempotent producer's leader are often the same broker. Sharing one client
 //! among them means a broker costs one connection until the streams on it
-//! need more.
+//! need more, or publishes can be spread over several listeners.
 //!
 //! A cluster client acting as another identity has its own `Nodes` whose
 //! clients are derived from the parent's, so it shares their connections.
@@ -340,6 +340,9 @@ impl Nodes {
         {
             return Ok(Arc::clone(client));
         }
+        if let Some(lost) = held.as_ref() {
+            lost.close_if_lost();
+        }
         if let Some((at, why, tried)) = slot.failed.lock().expect("slot failure").as_ref()
             && *at >= queued
             && *tried >= limit
@@ -439,6 +442,7 @@ impl Nodes {
     /// Stop handing out `client`, so the next caller for its broker gets a
     /// fresh one. A replacement someone else already made is left alone.
     pub(super) async fn forget(&self, client: &Arc<Connection>) {
+        client.close_if_lost();
         let slot = self.slot(client.dialled());
         let mut held = slot.client.lock().await;
         if held

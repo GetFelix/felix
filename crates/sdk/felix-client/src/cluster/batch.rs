@@ -37,7 +37,9 @@ use bytes::Bytes;
 use felix_wire::AckMode;
 
 use super::publish::Routing;
+use super::retry::Pace;
 use super::{Attempt, Client, Next, Retrying, ShardKey};
+use crate::publish::is_stale_width;
 
 /// How one shard's piece of a batch fared.
 #[derive(Debug)]
@@ -153,21 +155,43 @@ impl Client {
         if payloads.is_empty() {
             return Ok(None);
         }
-        let (shard, width) = self
-            .widths
-            .shard_of(tenant_id, namespace, stream, key.as_ref())
-            .await;
-        let shard: ShardKey = (
-            tenant_id.to_string(),
-            namespace.to_string(),
-            stream.to_string(),
-            shard,
-        );
-        let outcome = self
-            .publish_to_shard(shard, payloads, Routing::Keyed(key), ack, Some(width))
-            .await;
-        self.forget_width_if_stale(tenant_id, namespace, stream, &outcome);
-        outcome
+        let mut payloads = payloads;
+        let mut pace = Pace::new(&self.policy);
+        loop {
+            // The key decides the shard, and the shard decides the owner. Computed
+            // with the same function the broker routes with, so the cache is
+            // bounded by shard count rather than by distinct keys. The width goes
+            // with the batch, so the broker that takes it checks the width that
+            // chose it.
+            let (shard, width) = self
+                .widths
+                .shard_of(tenant_id, namespace, stream, key.as_ref())
+                .await;
+            let shard: ShardKey = (
+                tenant_id.to_string(),
+                namespace.to_string(),
+                stream.to_string(),
+                shard,
+            );
+            // The width of a stream just created may not be known yet. If the
+            // broker then refuses the one shard taken for it, the batch is
+            // routed again.
+            let guessed = (!width.learned).then(|| payloads.clone());
+            let routing = Routing::Keyed(key.clone());
+            let outcome = self
+                .publish_to_shard(shard, payloads, routing, ack, Some(width))
+                .await;
+            self.forget_width_if_stale(tenant_id, namespace, stream, &outcome);
+            match (outcome, guessed) {
+                (Err(err), Some(again)) if is_stale_width(&err) => {
+                    if !pace.wait(Duration::ZERO).await {
+                        return Err(pace.gave_up(err, Duration::ZERO));
+                    }
+                    payloads = again;
+                }
+                (outcome, _) => return outcome,
+            }
+        }
     }
 
     /// Publish records that carry their own routing keys, splitting them by
@@ -321,6 +345,9 @@ impl Client {
 
     /// Split `pending` records by shard and send each piece, concurrently.
     /// Returns every piece, ascending by shard.
+    ///
+    /// Without the stream's width they go as one piece. If the broker refuses
+    /// that, they are split again.
     async fn send_pieces(
         &self,
         tenant_id: &str,
@@ -330,8 +357,34 @@ impl Client {
         pending: Vec<usize>,
         ack: AckMode,
     ) -> Vec<ShardPublish> {
+        let mut pace = Pace::new(&self.policy);
+        loop {
+            let (sent, guessed) = self
+                .split_and_send(tenant_id, namespace, stream, records, &pending, ack)
+                .await;
+            let refused = |piece: &ShardPublish| {
+                let refusal = piece.outcome.as_ref().err();
+                refusal.is_some_and(is_stale_width)
+            };
+            if !(guessed && sent.iter().all(refused) && pace.wait(Duration::ZERO).await) {
+                return sent;
+            }
+        }
+    }
+
+    /// One attempt of [`Self::send_pieces`], and whether the width it split by
+    /// was a guess.
+    async fn split_and_send(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        records: &[(Bytes, Vec<u8>)],
+        pending: &[usize],
+        ack: AckMode,
+    ) -> (Vec<ShardPublish>, bool) {
         let Some(&first) = pending.first() else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         // One width for the whole call, so every record is split by the same
         // mapping.
@@ -340,7 +393,7 @@ impl Client {
             .shard_of(tenant_id, namespace, stream, records[first].0.as_ref())
             .await;
         let mut pieces: Vec<(u32, Vec<usize>)> = Vec::new();
-        for index in pending {
+        for index in pending.iter().copied() {
             let shard = felix_wire::routing::shard_for_routing(
                 width.routing,
                 width.shards,
@@ -375,7 +428,7 @@ impl Client {
         });
         let mut done = join_all(sends.collect()).await;
         done.sort_by_key(|piece| piece.shard);
-        done
+        (done, !width.learned)
     }
 }
 

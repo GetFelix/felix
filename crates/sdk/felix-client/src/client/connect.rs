@@ -23,10 +23,10 @@ use crate::config::{
     CACHE_WORKER_QUEUE_DEPTH, ClientConfig, ClientRuntimeConfig, cache_transport_config,
     event_transport_config, shared_transport_config,
 };
-use crate::connection::{Credentials, NodeConnections, NodeLimits, OpenedStream};
+use crate::connection::{Carries, Credentials, NodeConnections, NodeLimits, OpenedStream};
 use crate::error::token_failure;
 use crate::publish::{
-    LearnWidth, OpenWorker, PublishAdmission, PublishWorker, ShardStreams, StreamWidths,
+    LearnWidth, OpenWorker, PoolLanes, PublishAdmission, PublishWorker, ShardStreams, StreamWidths,
     run_publisher_writer_with_limit,
 };
 
@@ -230,8 +230,9 @@ impl Connection {
     }
 
     /// A client whose publish, cache and event streams all share one
-    /// connection, with more opened only when it is saturated, up to
-    /// `cluster_conn_pool`. What a [`crate::Client`] holds per broker.
+    /// connection. More open when it is saturated, or, for a broker with
+    /// several listeners, when publish streams can be spread over them, up to
+    /// `cluster_conn_pool` in all. What a [`crate::Client`] holds per broker.
     pub(crate) async fn connect_shared(
         addr: SocketAddr,
         server_name: &str,
@@ -389,7 +390,7 @@ impl Connection {
         // every datagram for that socket. Connections that all dial one port
         // land entirely on one driver, which is the per-broker ceiling this
         // exists to lift.
-        let first = publish_node.open().await?;
+        let mut first = publish_node.open().await?;
         debug!("client publish stream authenticated");
         let negotiated = first.negotiated.clone();
         // Every stream negotiates with the same broker, so any stream's answer
@@ -400,15 +401,27 @@ impl Connection {
             node.learn_listeners(addr, &negotiated.listener_ports);
         }
         note_connection(&mut worker_connections, first.lease.connection());
+        // The pool's first stream, so the rest of its round goes elsewhere.
+        publish_node.count_publishes(&mut first, Carries::Pooled { round: 0 });
+        let mut pool_listeners = vec![first.lease.target()];
         publish_workers.push(spawn_publish_worker(
             first,
             &runtime_config,
             worker_settings,
         ));
-        for _ in 1..publish_stream_count {
+        // Opened now, the rest of the pool would all be on this connection, or
+        // cost a client that never publishes a connection per listener.
+        let pool_on_demand = publish_node.spreads_publishes();
+        let opened_now = if pool_on_demand {
+            1
+        } else {
+            publish_stream_count
+        };
+        for _ in 1..opened_now {
             let opened = publish_node.open().await?;
             debug!("client publish stream authenticated");
             note_connection(&mut worker_connections, opened.lease.connection());
+            pool_listeners.push(opened.lease.target());
             publish_workers.push(spawn_publish_worker(
                 opened,
                 &runtime_config,
@@ -422,6 +435,23 @@ impl Connection {
             runtime_config,
             worker_settings,
         );
+        let publish_pool_streams = pool_on_demand.then(|| {
+            pool_streams(
+                &publish_node,
+                &credentials,
+                &worker_connections,
+                runtime_config,
+                worker_settings,
+                publish_stream_count,
+            )
+        });
+        // Settled here, before the first publish, and never changed: a shard
+        // that moved would be on two writers.
+        let publish_lanes = if pool_on_demand {
+            PoolLanes::on_demand(publish_stream_count, publish_node.usable_listeners())
+        } else {
+            PoolLanes::opened(&pool_listeners)
+        };
         let cache_request_counter = Arc::new(AtomicU64::new(1));
         let publish_widths = stream_widths(
             &event_node,
@@ -484,6 +514,8 @@ impl Connection {
             server_features,
             server_features_hi,
             publish_workers: Arc::new(publish_workers),
+            publish_pool_streams,
+            publish_lanes: publish_lanes.map(Arc::new),
             publish_stream_hasher: ahash::RandomState::new(),
             publish_shard_streams,
             publish_widths,
@@ -545,10 +577,30 @@ impl Connection {
         self.worker_connections
             .iter()
             .all(|connection| connection.close_reason().is_none())
-            && self
+            && (self
                 .publish_workers
                 .iter()
                 .any(|worker| !worker.tx.is_closed())
+                || self
+                    .publish_pool_streams
+                    .as_ref()
+                    .is_some_and(|streams| !streams.is_closed()))
+    }
+
+    /// Whether a publish that just failed was on a lost connection to another
+    /// of the broker's listeners. This client then opens a new one for the
+    /// next publish, and does not need replacing.
+    pub(crate) async fn lost_only_a_listener(&self) -> bool {
+        self.is_usable() && self.publish_node.lost_only_a_listener().await
+    }
+
+    /// Close the publish connections to the broker's other listeners if this
+    /// client has lost its first one, before another client takes its place.
+    ///
+    /// They can outlive the first. A publish still in flight on one could then
+    /// land after a later publish to the same shard through the new client.
+    pub(crate) fn close_if_lost(&self) {
+        self.publish_node.close_if_first_lost();
     }
 
     /// Open an authenticated stream for a request of its own, or a
@@ -573,7 +625,8 @@ impl Connection {
 enum Layout {
     /// A pool per kind of traffic, every connection opened up front.
     Pooled,
-    /// One set for everything, starting from a single connection.
+    /// One set for everything, starting from a single connection, with one
+    /// more per further listener of the broker once publishes need it.
     Shared,
 }
 
@@ -599,10 +652,51 @@ pub(super) fn shard_streams(
     runtime_config: ClientRuntimeConfig,
     settings: WorkerSettings,
 ) -> Arc<ShardStreams> {
+    let open = open_publish_worker(node, credentials, pooled, runtime_config, settings, |_| {
+        Carries::OneShard
+    });
+    Arc::new(ShardStreams::new(settings.publish_shard_streams, open))
+}
+
+/// A publish pool of `count` streams that open on first use, a round over
+/// the broker's listeners at a time.
+pub(super) fn pool_streams(
+    node: &Arc<NodeConnections>,
+    credentials: &Arc<Credentials>,
+    pooled: &[QuicConnection],
+    runtime_config: ClientRuntimeConfig,
+    settings: WorkerSettings,
+    count: usize,
+) -> Arc<ShardStreams> {
+    let width = node.usable_listeners().min(count).max(1);
+    let open = open_publish_worker(
+        node,
+        credentials,
+        pooled,
+        runtime_config,
+        settings,
+        move |slot| Carries::Pooled {
+            round: slot as usize / width,
+        },
+    );
+    Arc::new(ShardStreams::new(count, open))
+}
+
+/// Opens one publish stream on demand and starts its writer. Refuses once
+/// one of the `pooled` connections is lost; see [`shard_streams`].
+fn open_publish_worker(
+    node: &Arc<NodeConnections>,
+    credentials: &Arc<Credentials>,
+    pooled: &[QuicConnection],
+    runtime_config: ClientRuntimeConfig,
+    settings: WorkerSettings,
+    carries: impl Fn(u32) -> Carries + Send + Sync + 'static,
+) -> OpenWorker {
     let node = Arc::clone(node);
     let credentials = Arc::clone(credentials);
     let pooled = pooled.to_vec();
-    let open: OpenWorker = Arc::new(move || {
+    Arc::new(move |index| {
+        let carries = carries(index);
         let node = Arc::clone(&node);
         let credentials = Arc::clone(&credentials);
         let lost = pooled
@@ -610,12 +704,11 @@ pub(super) fn shard_streams(
             .any(|connection| connection.close_reason().is_some());
         Box::pin(async move {
             anyhow::ensure!(!lost, "the client's connection to the broker was lost");
-            let opened = node.open_as(&credentials).await?;
-            debug!("client shard publish stream authenticated");
+            let opened = node.open_publish_as(&credentials, carries).await?;
+            debug!("client publish stream authenticated");
             Ok(spawn_publish_worker(opened, &runtime_config, settings))
         })
-    });
-    Arc::new(ShardStreams::new(settings.publish_shard_streams, open))
+    })
 }
 
 /// Where a client's publishers learn a stream's width: asked of the broker
