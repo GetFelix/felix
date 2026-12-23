@@ -567,7 +567,7 @@ impl LaneGuard {
             return Vec::new();
         }
         let mut state = self.partition.state.lock();
-        if state.queue.queued_on(&self.lane) < min {
+        if min > 0 && state.queue.queued_on(&self.lane) < min {
             return Vec::new();
         }
         let taken = state.queue.take_more(&self.lane, max, take);

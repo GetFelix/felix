@@ -870,7 +870,9 @@ const CLAIM_MAX_BYTES: usize = 1024 * 1024;
 /// Raft proposal takes. Past it the whole proposal would be refused.
 const CLAIM_MAX_RECORDS: usize = felix_replication::raft::MAX_BATCH_RECORDS;
 
-/// Publishes per Raft proposal or in-memory write. Close to 1 means the lanes are not backing up.
+/// Publishes per Raft proposal or in-memory write. Close to 1 means the
+/// lanes are not backing up, or in memory that fewer than
+/// [`IN_MEMORY_MIN_QUEUED`] wait.
 const PUBLISH_CLAIM_JOBS: &str = "felix_broker_publish_claim_jobs";
 
 /// One publish in a proposal that carries several.
