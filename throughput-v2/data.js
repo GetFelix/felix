@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798032266279,
+  "lastUpdate": 1798037275931,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89492,6 +89492,58 @@ window.BENCHMARK_DATA = {
             "range": "6714.44",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 831993.02\nmean: 831356.43\nstdev: 6714.44\ncv: 0.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e9c95706c04f204eaf9055a02a8667ef394e7e87",
+          "message": "ci: judge idle CPU in the release gate at the shipped sync interval (#4065) (#4099)\n\nPart of #4065.\n\nThe groups cell of the release gate judged idle CPU at a 200 ms control-plane sync interval, which only the test harness uses. The shipped default is 2 s, and the brokers' routing feed walks every shard at that interval.\n\n- Each side and size now runs twice, on a fresh cluster each time. The 2000 ms run gives the idle CPU verdict. The 200 ms run gives every other check, and its idle CPU is reported without a verdict, so it can be compared with earlier runs.\n- The trial script reads the interval back from each broker's own environment and fails if it is not the one asked for.\n- A run whose groups never reach their placement cannot give a passing verdict.\n- A round now takes about 33 minutes, so the workflow refuses more than 7.\n- The limits do not change.\n\n`docs/per-shard-raft.md` no longer claims 1.2% at 2,000 groups over a network. A later run over the real transport measured 3.98%.\n\nSpec-Unaffected: CI scripts and docs only",
+          "timestamp": "2026-12-23T12:22:47Z",
+          "tree_id": "de93e64b54fb96c0d91d10b13e348040977cd669",
+          "url": "https://github.com/GetFelix/felix/commit/e9c95706c04f204eaf9055a02a8667ef394e7e87"
+        },
+        "date": 1798037275054,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 715875.24,
+            "range": "41205.19",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 715875.24\nmean: 691355.04\nstdev: 41205.19\ncv: 5.96%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 715875.24,
+            "range": "41205.19",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 715875.24\nmean: 691355.04\nstdev: 41205.19\ncv: 5.96%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 162231.88,
+            "range": "1506.05",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 162231.88\nmean: 161453.85\nstdev: 1506.05\ncv: 0.93%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1622318.77,
+            "range": "15060.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1622318.77\nmean: 1614538.46\nstdev: 15060.53\ncv: 0.93%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
