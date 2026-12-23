@@ -333,8 +333,9 @@ offset gap above). Run these in order.
    The line marked `(raft)` is a Raft copy cut at the point, at the entry
    whose first record is at that offset. The command
    first checks that every stream, cache and counter log in the data directory
-   is a Raft copy a broker can open. If one is not, or a log the point needs is
-   missing, it changes nothing at all. It also
+   is a Raft copy. If one is not, or a log the point needs is missing, it
+   changes nothing at all. This check does not read the records, so run
+   `restore-point --check` on the copies first to find a damaged one. It also
    refuses, and writes nothing to that copy, when the point falls inside an
    entry, when the copy holds a snapshot,
    a purge or a floor at or past the point: a copy taken after the point
