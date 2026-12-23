@@ -1933,7 +1933,10 @@ than the nearest arbitrary name.
 
 **Type**: String (filter expression)
 
-**Default**: Varies by build
+**Default**: `info` for Felix and `warn` for the Raft library, plus that
+library's leader changes and heartbeat recoveries.
+Plain `info` also logs every shard's Raft heartbeats, which is hundreds of
+lines a second on a broker with many shards.
 
 **Example**:
 ```bash
