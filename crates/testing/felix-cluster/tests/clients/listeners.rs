@@ -56,6 +56,57 @@ async fn a_client_spreads_its_pool_across_the_advertised_listeners() {
     cluster.shutdown().await;
 }
 
+/// **The default client spreads its publishes the same way.** It connects
+/// once, and opens a connection per listener as it publishes to more shards.
+#[serial]
+#[tokio::test]
+async fn a_cluster_client_publishes_through_every_listener() {
+    let cluster = Cluster::start(ClusterConfig {
+        nodes: 1,
+        streams: vec![StreamSpec::new(STREAM, 16)],
+        quic_listeners: 4,
+        ..Default::default()
+    })
+    .await
+    .expect("start cluster");
+    let client = felix_cluster::client::connect_cluster(
+        &cluster.broker_addrs(),
+        &cluster.tenant_id,
+        &cluster.client_token(),
+    )
+    .await
+    .expect("connect");
+    let connections = || async {
+        let counts = client.connections_per_node().await;
+        counts.iter().map(|(_, count)| count).sum::<usize>()
+    };
+    assert_eq!(connections().await, 1, "a client that has not published");
+
+    for key in 0..64 {
+        client
+            .publish_keyed(
+                &cluster.tenant_id,
+                &cluster.namespace,
+                STREAM,
+                b"x".to_vec(),
+                format!("k{key}").into(),
+                felix_wire::AckMode::PerMessage,
+            )
+            .await
+            .expect("publish");
+    }
+    // A dial a publish did not wait for finishes on its own.
+    felix_cluster::wait::until(
+        std::time::Duration::from_secs(10),
+        "a connection to each listener",
+        || async { connections().await == 4 },
+    )
+    .await
+    .expect("one connection per listener");
+
+    cluster.shutdown().await;
+}
+
 /// **The default is one listener, and a client stays on the one address.**
 ///
 /// The common case must be untouched: a broker that has not asked for more

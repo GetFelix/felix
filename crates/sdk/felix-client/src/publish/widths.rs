@@ -6,22 +6,20 @@
 //! the writer, so two callers that disagree about a width cannot put one key
 //! on two writers.
 //!
-//! The width is asked of the broker once per stream and kept, failures
-//! included: an answer that changed while publishes were in flight would
-//! move keys to other writers, and they could reach the broker out of order.
-//! A stream whose width could not be learned is kept as one shard, which
-//! puts all its keyed publishes on one writer. A stream the broker reports
-//! gone (`forget`) is asked again: it may come back with another width, and
-//! nothing in flight to it can land meanwhile.
-//!
 //! The broker is told the width each keyed batch was routed by
-//! (`publish_width`), and refuses a batch routed by
-//! one the stream no longer has. Nothing sent by a stale width lands there,
-//! so a changed answer is safe to take. A learned width
-//! is asked again every [`REVALIDATE_AFTER`] while the stream is published
-//! to, and dropped when a publish is refused with `stale_width`. That is how
-//! a client catches a stream deleted and created again at another width
-//! without being told.
+//! (`publish_width`), and refuses a batch routed by one the stream does not
+//! have. So a changed answer is safe to take at any time: nothing sent by the
+//! old one lands. A width is asked again every [`REVALIDATE_AFTER`] while the
+//! stream is published to, and dropped when a publish is refused with
+//! `stale_width` or `not_found`. That is how a client catches a stream deleted
+//! and created again at another width without being told.
+//!
+//! A stream whose width could not be learned, because the ask failed or the
+//! broker does not know the stream yet, is taken as one shard wide until a
+//! later ask answers. It is asked again every [`UNLEARNED_AFTER`] while the
+//! stream is published to. The one shard is declared like any other width, so
+//! if the stream is wider the broker refuses its keyed batches: the client
+//! cannot tell which shard's writer they belong on.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -45,6 +43,10 @@ use super::routing::{StreamKey, StreamKeyRef};
 /// publishes to a stream created again at another width keep being dropped.
 pub(crate) const REVALIDATE_AFTER: Duration = Duration::from_secs(5);
 
+/// The same for a width that could not be learned. Shorter, because until it
+/// is learned the keyed publishes to a stream with several shards are refused.
+pub(crate) const UNLEARNED_AFTER: Duration = Duration::from_millis(200);
+
 /// How long a background re-ask may take before it is given up and the
 /// width is asked again on the next interval.
 pub(crate) const REVALIDATE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -66,9 +68,7 @@ pub(crate) type LearnWidth = Arc<
 pub(crate) struct Width {
     pub(crate) shards: u32,
     pub(crate) routing: ShardRouting,
-    /// The framed `publish_width` for it, when this is the broker's answer
-    /// rather than the one-shard fallback. The fallback keeps the stream on
-    /// one writer, which needs no check.
+    /// The framed `publish_width` for it.
     pub(crate) declaration: Option<Bytes>,
     /// The broker's answer, not the fallback for a width that could not be
     /// learned.
@@ -76,12 +76,10 @@ pub(crate) struct Width {
 }
 
 impl Width {
-    fn fallback() -> Self {
+    fn fallback(key: StreamKeyRef<'_>) -> Self {
         Self {
-            shards: 1,
-            routing: ShardRouting::default(),
-            declaration: None,
             learned: false,
+            ..Self::learned(key, 1, ShardRouting::default())
         }
     }
 
@@ -184,14 +182,13 @@ impl StreamWidths {
                 .width
                 .get_or_init(|| async {
                     let width = self.ask(stream_key).await;
-                    entry.due.store(self.due_from_now(), Ordering::Relaxed);
+                    let due = millis_since(self.origin) + self.check_after(&width);
+                    entry.due.store(due, Ordering::Relaxed);
                     Arc::new(width)
                 })
                 .await,
         );
-        if width.declaration.is_some() {
-            self.check_again_if_due(&entry, stream_key, &width);
-        }
+        self.check_again_if_due(&entry, stream_key, &width);
         let shard = felix_wire::routing::shard_for_routing(width.routing, width.shards, Some(key));
         (shard, width)
     }
@@ -213,14 +210,14 @@ impl StreamWidths {
         .await
         {
             Ok((shards, routing)) if shards > 0 => Width::learned(key, shards, routing),
-            Ok(_) => Width::fallback(),
+            Ok(_) => Width::fallback(key),
             Err(err) => {
                 tracing::debug!(
                     stream = key.stream,
                     error = %err,
-                    "could not learn the stream's width; its keyed publishes share one writer",
+                    "could not learn the stream's width; taking it as one shard until it answers",
                 );
-                Width::fallback()
+                Width::fallback(key)
             }
         }
     }
@@ -241,16 +238,17 @@ impl StreamWidths {
         let learn = Arc::clone(&self.recheck);
         let known = Arc::clone(&self.known);
         let entry = Arc::clone(entry);
-        let held = (current.shards, current.routing);
+        // An answer of one shard still has to replace the fallback.
+        let held = current.learned.then_some((current.shards, current.routing));
         let owned = StreamKey::new(key.tenant_id, key.namespace, key.stream);
         let (tenant_id, namespace, stream) = (
             key.tenant_id.to_string(),
             key.namespace.to_string(),
             key.stream.to_string(),
         );
-        let (origin, check_after, check_timeout) =
-            (self.origin, self.check_after, self.check_timeout);
-        let spread = spread(&owned, check_after);
+        let (origin, check_timeout) = (self.origin, self.check_timeout);
+        let same_again = self.check_after(current) + spread(&owned, self.check_after(current));
+        let fresh_again = self.learned_after() + spread(&owned, self.learned_after());
         tokio::spawn(async move {
             // Bounded, so a re-ask that never answers cannot leave `due` at
             // `u64::MAX` and stop the stream from ever being checked again.
@@ -259,11 +257,9 @@ impl StreamWidths {
                 learn(tenant_id.clone(), namespace.clone(), stream.clone()),
             )
             .await;
-            let due = millis_since(origin)
-                .saturating_add(check_after.as_millis() as u64)
-                .saturating_add(spread);
+            let now = millis_since(origin);
             match answer {
-                Ok(Ok((shards, routing))) if shards > 0 && (shards, routing) != held => {
+                Ok(Ok((shards, routing))) if shards > 0 && Some((shards, routing)) != held => {
                     let width = Width::learned(
                         StreamKeyRef::new(&tenant_id, &namespace, &stream),
                         shards,
@@ -271,7 +267,7 @@ impl StreamWidths {
                     );
                     let fresh = Arc::new(Entry {
                         width: OnceCell::new_with(Some(Arc::new(width))),
-                        due: AtomicU64::new(due),
+                        due: AtomicU64::new(now + fresh_again),
                     });
                     let mut known = known.write().expect("stream widths");
                     // Unless it was forgotten or replaced meanwhile.
@@ -281,7 +277,7 @@ impl StreamWidths {
                         *slot = fresh;
                     }
                 }
-                _ => entry.due.store(due, Ordering::Relaxed),
+                _ => entry.due.store(now + same_again, Ordering::Relaxed),
             }
         });
     }
@@ -298,15 +294,23 @@ impl StreamWidths {
         )
     }
 
-    fn due_from_now(&self) -> u64 {
-        millis_since(self.origin).saturating_add(self.check_after.as_millis() as u64)
+    /// Milliseconds until `width` is asked again.
+    fn check_after(&self, width: &Width) -> u64 {
+        if width.learned {
+            return self.learned_after();
+        }
+        self.learned_after().min(UNLEARNED_AFTER.as_millis() as u64)
+    }
+
+    fn learned_after(&self) -> u64 {
+        self.check_after.as_millis() as u64
     }
 }
 
 /// Up to a fifth of the interval, different per stream and per check, so a
 /// client's streams are not all asked again in the same tick.
-fn spread(key: &StreamKey, every: Duration) -> u64 {
-    let range = (every.as_millis() as u64) / 5;
+fn spread(key: &StreamKey, every: u64) -> u64 {
+    let range = every / 5;
     if range == 0 {
         return 0;
     }

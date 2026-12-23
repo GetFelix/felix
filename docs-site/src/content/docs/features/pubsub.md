@@ -96,7 +96,8 @@ and one busy stream's shards spread over the client's connections and the
 broker's listeners. It keeps up to 4 such streams per broker
 (`publish_shard_streams`); the first four shards the client publishes to
 get one each, first come first served, and later shards share the pooled
-streams, so a stalled pooled shard can hold up the other pooled shards. See
+streams (one per listener of the broker), so a stalled pooled shard can hold up
+the others on its pooled stream. See
 [the Rust client page](/clients/rust/) for the trade-off and how to raise it.
 
 Spreading never reorders a shard. Every publish one client makes to one shard

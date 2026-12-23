@@ -15,7 +15,8 @@
 //!
 //! A broker's connection starts with one QUIC connection and multiplexes every
 //! stream onto it: publish and cache workers, subscriptions, watches and
-//! one-off requests. It opens another only when those are saturated, up to
+//! one-off requests. It opens another when those are saturated, and one for
+//! each further listener of the broker as its publishes need them, up to
 //! [`ClientConfig::cluster_conn_pool`](crate::ClientConfig::cluster_conn_pool).
 //!
 //! # Reconnecting is not resending
@@ -78,7 +79,8 @@ pub use sharded::{
 
 pub(crate) use follow::resume_position;
 pub(crate) use retry::{
-    Attempt, Next, Retrying, expired, next_step, route_went_stale, wants_reconnect,
+    Attempt, Next, Retrying, expired, lost_only_a_listener, next_step, route_went_stale,
+    wants_reconnect,
 };
 
 use std::collections::HashMap;
@@ -400,8 +402,9 @@ impl Client {
     /// Live connections to each broker this client holds one for.
     ///
     /// A broker starts at one, shared by every kind of traffic and every role
-    /// it plays, and gains more only when the streams on it are saturated,
-    /// up to [`ClientConfig::cluster_conn_pool`].
+    /// it plays. It gains one for each further listener this client publishes
+    /// through, and more when the streams on those are saturated, up to
+    /// [`ClientConfig::cluster_conn_pool`].
     pub async fn connections_per_node(&self) -> Vec<(SocketAddr, usize)> {
         self.nodes.connections_per_node().await
     }

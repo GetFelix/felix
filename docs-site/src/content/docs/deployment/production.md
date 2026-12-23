@@ -44,8 +44,9 @@ multiply by your expected total, then add the headroom for the rest of the
 table.
 
 Connections follow from your clients, not from the broker. A cluster `Client`
-holds one connection per broker it uses, more only under heavy stream load (up to
-`FELIX_CLUSTER_CONN_POOL`). A plain `Connection` holds its publish pool
+holds one connection per broker it uses. A publishing one holds up to one per
+listener of the broker (`FELIX_QUIC_LISTENERS`). More open only under heavy
+stream load, up to `FELIX_CLUSTER_CONN_POOL`. A plain `Connection` holds its publish pool
 (`FELIX_PUB_CONN_POOL`, 4) from connect, one event connection per subscription up
 to `FELIX_EVENT_CONN_POOL` (8), and its cache pool (`FELIX_CACHE_CONN_POOL`, 8)
 once it uses the cache. Count clients times those against

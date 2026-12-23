@@ -3,6 +3,9 @@
 use std::path::PathBuf;
 
 use super::*;
+use crate::restore::tests::{
+    assert_untouched, plain_log_in, refused_untouched, tree, write_plain_log,
+};
 use crate::restore::{Manifest, check_copies};
 use crate::serving::cache_routing::{apply_cache_request, put_request};
 use crate::serving::forward::ForwardCredential;
@@ -52,25 +55,45 @@ async fn put_many(member: &Member, from: u64, count: u64) {
     }
 }
 
-async fn point_of(member: &Member, key: &ShardKey) -> Manifest {
-    let read = member
+async fn read_of(member: &Member, key: &ShardKey) -> crate::shards::routing::BackupMember {
+    member
         .shards
         .backup_members()
         .await
         .into_iter()
         .find(|read| read.key == *key)
-        .expect("listed");
+        .expect("listed")
+}
+
+async fn point_of(member: &Member, key: &ShardKey) -> Manifest {
+    let read = read_of(member, key).await;
+    let end = read.committed_end.expect("led");
+    manifest_of(vec![sessions_at(end, read.end_term)])
+}
+
+fn sessions_at(end: u64, end_term: Option<u64>) -> serde_json::Value {
+    serde_json::json!({
+        "tenant_id": "t1", "namespace": "ns", "name": "sessions", "shard": 0,
+        "kind": "cache", "leader": "broker-a", "incarnation": INCARNATION,
+        "end_term": end_term, "logs": { "records": end }
+    })
+}
+
+fn manifest_of(shards: Vec<serde_json::Value>) -> Manifest {
     serde_json::from_value(serde_json::json!({
-        "format_version": 1,
-        "name": "nightly",
-        "shards": [{
-            "tenant_id": "t1", "namespace": "ns", "name": "sessions", "shard": 0,
-            "kind": "cache", "leader": "broker-a", "incarnation": INCARNATION,
-            "end_term": read.end_term,
-            "logs": { "records": read.committed_end.expect("led") }
-        }]
+        "format_version": 1, "name": "nightly", "shards": shards,
     }))
     .expect("manifest")
+}
+
+/// Every offset [`check_copies`] would cut `sessions` in `root` back to.
+fn cuttable(root: &Path) -> Vec<u64> {
+    (0..64)
+        .filter(|end| {
+            let manifest = manifest_of(vec![sessions_at(*end, None)]);
+            check_copies(&manifest, None, root, &LogConfig::default()).is_ok()
+        })
+        .collect()
 }
 
 /// Copy a live data directory in the runbook's order: the small files, then
@@ -189,4 +212,150 @@ async fn a_copy_spoiled_by_a_snapshot_is_reported() {
     let err = check_copies(&manifest, None, empty.path(), &LogConfig::default())
         .expect_err("nothing there");
     assert!(err.to_string().contains("nothing to check"), "{err}");
+}
+
+/// **A restore cuts and records the point's cache incarnation**: the cache
+/// was created again since the point, and nothing is registered on a stopped
+/// broker, so the incarnation the point names is the one cut, and the one
+/// recorded as the cache's again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_cuts_and_records_the_points_cache_incarnation() {
+    let net = Arc::new(Loopback::default());
+    let (member, sessions) = busy_cache(&net, Duration::from_secs(60)).await;
+    put_many(&member, 0, 5).await;
+    let read = read_of(&member, &sessions).await;
+    let point = read.committed_end.expect("led");
+    let manifest = manifest_of(vec![sessions_at(point, read.end_term)]);
+    put_many(&member, 5, 3).await;
+    EngineShards::shutdown(&*member.shards).await;
+    let later = felix_broker::CacheMetadata {
+        incarnation: INCARNATION + 1,
+        ..Default::default()
+    };
+    let broker = &member.broker;
+    broker
+        .register_cache("t1", "ns", "sessions", later)
+        .await
+        .expect("created again");
+    broker.shutdown_storage().await.expect("shutdown");
+
+    let root = member.root.path();
+    let before = cuttable(root);
+    assert!(before.iter().any(|end| *end > point), "{before:?}");
+    let config = || LogConfig {
+        fsync_mode: FsyncMode::None,
+        ..LogConfig::default()
+    };
+    let storage = felix_broker::DurableStorage::open(root, config()).expect("storage");
+    let store = felix_storage::LogCache::open(root.join("caches"), config()).expect("cache");
+    let broker = Broker::new(Box::new(store)).with_durable_storage(storage.clone());
+    let cut = crate::restore::restore(&manifest, None, root, &broker, Some(storage))
+        .await
+        .expect("restore-point");
+    assert_eq!(cut, 1);
+
+    let store = broker.cache().as_log_cache().expect("log cache");
+    match store.marker("t1", "ns", "sessions").await.expect("marker") {
+        felix_storage::MarkerRead::Valid(marker) => {
+            assert_eq!(marker.incarnation, INCARNATION);
+            assert!(!marker.retiring);
+        }
+        other => panic!("no marker for the point's incarnation: {other:?}"),
+    }
+    let kept: Vec<u64> = before.into_iter().filter(|end| *end <= point).collect();
+    assert_eq!(cuttable(root), kept, "cut anywhere but at the point");
+}
+
+/// **One log that is not a Raft copy stops the whole restore**: the Raft
+/// copy beside it is not cut and the storage id stays, and once the other
+/// log is gone the same restore goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raft_copy_beside_a_plain_log_is_not_cut() {
+    let net = Arc::new(Loopback::default());
+    let (member, sessions) = busy_cache(&net, Duration::from_secs(60)).await;
+    put_many(&member, 0, 5).await;
+    let read = read_of(&member, &sessions).await;
+    let end = read.committed_end.expect("led");
+    put_many(&member, 5, 3).await;
+    EngineShards::shutdown(&*member.shards).await;
+    member.broker.shutdown_storage().await.expect("shutdown");
+    let root = member.root.path();
+    let manifest = manifest_of(vec![
+        sessions_at(end, read.end_term),
+        serde_json::json!({
+            "tenant_id": "t1", "namespace": "ns", "name": "old", "shard": 0,
+            "kind": "stream", "leader": "broker-a", "incarnation": INCARNATION,
+            "logs": { "records": 4 }
+        }),
+    ]);
+    write_plain_log(root, felix_broker::LogKind::Stream, &manifest, 1).await;
+    let refused = refused_untouched(&manifest, None, root).await;
+    assert!(
+        refused.contains("t1_ns_old") && !refused.contains("sessions"),
+        "{refused}"
+    );
+
+    let broker = cache_broker_of(root, "sessions", 1).await;
+    let storage = broker.durable_storage().cloned();
+    let before = tree(root);
+    crate::restore::restore(&manifest, None, root, &broker, storage.clone())
+        .await
+        .expect_err("refused with storage open");
+    assert_untouched(root, &before);
+
+    for entry in std::fs::read_dir(root).expect("list") {
+        let path = entry.expect("entry").path();
+        if path.to_string_lossy().contains("t1_ns_old") {
+            std::fs::remove_dir_all(path).expect("remove");
+        }
+    }
+    let cut = crate::restore::restore(&manifest, None, root, &broker, storage)
+        .await
+        .expect("restore-point");
+    assert_eq!(cut, 1);
+}
+
+/// A stopped broker's cache copy without its `raft-copy` file, the point it
+/// was taken at, and what a refusal says about it.
+async fn copy_without_its_copy_file() -> (Member, Manifest, String) {
+    let net = Arc::new(Loopback::default());
+    let (member, sessions) = busy_cache(&net, Duration::from_secs(60)).await;
+    put_many(&member, 0, 5).await;
+    let manifest = point_of(&member, &sessions).await;
+    EngineShards::shutdown(&*member.shards).await;
+    member.broker.shutdown_storage().await.expect("shutdown");
+    let copy_file = find(member.root.path(), "raft-copy").expect("a Raft copy");
+    std::fs::remove_file(&copy_file).expect("remove");
+    let shard = copy_file.parent().expect("shard").display();
+    let missing = format!("{shard} has no `raft-copy` file");
+    (member, manifest, missing)
+}
+
+/// **A Raft copy that lost its `raft-copy` file is refused before anything
+/// changes**: a broker does not start on a directory that holds one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raft_copy_without_its_copy_file_is_refused() {
+    let (member, manifest, missing) = copy_without_its_copy_file().await;
+    let refused = refused_untouched(&manifest, None, member.root.path()).await;
+    assert!(refused.contains(&missing), "{refused}");
+}
+
+/// **It is refused where the point does not name the shard too**, and does
+/// not hide a 0.7 log in a later directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raft_copy_without_its_copy_file_outside_the_plan_is_refused() {
+    let (member, _, missing) = copy_without_its_copy_file().await;
+    let root = member.root.path();
+    let nothing = manifest_of(Vec::new());
+    let refused = refused_untouched(&nothing, None, root).await;
+    assert!(refused.contains(&missing), "{refused}");
+
+    let old = root.join("counters").join("t1_ns_old_0-0123456789abcdef");
+    plain_log_in(&old).await;
+    let refused = refused_untouched(&nothing, None, root).await;
+    let plain = format!("{} is not a Raft copy", old.display());
+    assert!(
+        refused.contains(&missing) && refused.contains(&plain),
+        "{refused}"
+    );
 }
