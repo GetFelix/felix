@@ -9,6 +9,7 @@ use felix_replication::raft::{
 };
 
 use super::*;
+use crate::shards::write::{ShardWrite, WriteAt, WriteFailure};
 
 pub(crate) const INCARNATION: u64 = 3;
 
@@ -2166,20 +2167,21 @@ async fn a_led_term_is_served_only_after_the_stream_is_at_the_committed_tail() {
         .await
         .expect("handle");
     let refused = engine
-        .publish_on_raft(
-            &broker,
-            &handle,
+        .write(
             &orders,
-            term,
-            vec![bytes::Bytes::from_static(b"early")],
-            Default::default(),
-            Duration::from_secs(5),
+            WriteAt {
+                broker: &broker,
+                handle: &handle,
+                term,
+                timeout: Duration::from_secs(5),
+            },
+            plain(&[b"early"]),
         )
-        .expect("a Raft shard");
-    assert!(matches!(
-        refused,
-        Err(crate::shards::routing::RaftRefusal::NotLeading { .. })
-    ));
+        .err();
+    assert!(
+        matches!(refused, Some(WriteFailure::NotLeading(_))),
+        "{refused:?}"
+    );
 
     shards.stall_leading(false);
     until("the term is served", || {
@@ -2817,21 +2819,33 @@ impl Member {
             .await
             .expect("handle");
         let turn = self.broker.producer_turn(&handle, 5).await;
-        let proposed = self.engine.publish_idempotent_on_raft(
-            &self.broker,
-            &handle,
-            &orders,
+        let at = WriteAt {
+            broker: &self.broker,
+            handle: &handle,
             term,
+            timeout: Duration::from_secs(10),
+        };
+        let write = ShardWrite::Idempotent {
             turn,
             sequence,
-            felix_broker::SequenceReuse::Refuse,
-            vec![bytes::Bytes::from_static(payload)],
-            Default::default(),
-            Duration::from_secs(10),
-        );
-        let proposed = proposed.expect("a Raft shard").expect("proposed");
-        let offsets = proposed.complete().await.expect("committed");
-        offsets.expect("an offset").0
+            reuse: felix_broker::SequenceReuse::Refuse,
+            payloads: vec![bytes::Bytes::from_static(payload)],
+            attribution: Default::default(),
+        };
+        let proposed = self.engine.write(&orders, at, write).expect("proposed");
+        let written = proposed.complete().await.expect("committed");
+        written.first().expect("an offset")
+    }
+}
+
+/// A plain publish of `payloads`.
+pub(crate) fn plain(payloads: &[&'static [u8]]) -> ShardWrite {
+    ShardWrite::Plain {
+        payloads: payloads
+            .iter()
+            .map(|payload| bytes::Bytes::from_static(payload))
+            .collect(),
+        attribution: Default::default(),
     }
 }
 

@@ -5,12 +5,13 @@ use felix_broker::Broker;
 use felix_replication::raft::GroupRuntime;
 use tokio_util::sync::CancellationToken;
 
-use super::super::tests::{INCARNATION, broker, cache_broker, key, open_root, until};
+use super::super::tests::{INCARNATION, broker, cache_broker, key, open_root, plain, until};
 use super::*;
 use crate::serving::quic::handlers::publish::{
     Authority, PublishRoute, StreamHandleCache, resolve_route, shard_key_at,
 };
 use crate::shards::routing::{Dispatch, StreamEngine, dispatch};
+use crate::shards::write::WriteAt;
 
 /// A standalone broker's shards and the engine its serving paths ask, fed
 /// by [`run`] until the returned token is cancelled.
@@ -77,23 +78,20 @@ pub(in crate::shards::raft) async fn publish(
     };
     let shard = shard_key_at(None, Some(engine), "t1", "ns", "orders", 0).expect("a Raft key");
     let proposed = engine
-        .publish_on_raft(
-            broker,
-            &handle,
+        .write(
             &shard,
-            generation,
-            payloads
-                .iter()
-                .map(|p| bytes::Bytes::from_static(p))
-                .collect(),
-            Default::default(),
-            Duration::from_secs(10),
+            WriteAt {
+                broker,
+                handle: &handle,
+                term: generation,
+                timeout: Duration::from_secs(10),
+            },
+            plain(payloads),
         )
-        .expect("a Raft shard")
         .expect("proposed");
     let mut offset = None;
     proposed
-        .complete_then(|answered| offset = answered.expect("committed"))
+        .complete_then(|answered| offset = answered.expect("committed").first())
         .await;
     offset.expect("an offset")
 }

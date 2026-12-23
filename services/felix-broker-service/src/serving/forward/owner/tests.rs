@@ -23,9 +23,11 @@ use felix_wire::internal::{AckMode, ForwardProducer, ShardRef};
 use tempfile::TempDir;
 
 use super::*;
+use crate::shards::write::NotLeading;
 use incarnation::Owner;
 
 mod client_certs;
+mod closed_group;
 mod incarnation;
 mod memory_group;
 mod mqtt_no_copy;
@@ -1009,7 +1011,7 @@ mod on_raft {
                 detail: "lease",
             })
         };
-        let not_leading = || NotServed::Refused(RaftRefusal::NotLeading { term: 2 });
+        let not_leading = || NotServed::Refused(NotLeading { term: 2 });
         let unexpected = || NotServed::Unexpected("Sum(3)".to_string());
         let full = || NotServed::Full("sessions".to_string());
 
@@ -1774,15 +1776,4 @@ async fn a_forwarded_cache_op_with_no_raft_member_open_is_not_ready() {
         !cache.on_disk(TENANT, NAMESPACE, CACHE, 0),
         "the hybrid cache store made the shard's directory"
     );
-}
-
-/// A batch refused for its size was never appended, so a forwarded publish
-/// is answered as a direct one is: too large, not a storage failure the
-/// requester would report as an unknown outcome.
-#[test]
-fn a_forwarded_publish_refused_for_its_size_is_answered_too_large() {
-    let records = CommitError::TooManyRecords { records: 3, max: 2 };
-    let bytes = CommitError::TooLarge { bytes: 3, max: 2 };
-    assert_eq!(refused_code(&records), ErrorCode::TooLarge);
-    assert_eq!(refused_code(&bytes), ErrorCode::TooLarge);
 }

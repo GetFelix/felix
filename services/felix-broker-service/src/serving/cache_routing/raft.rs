@@ -13,7 +13,8 @@ use felix_wire::internal::ForwardCacheOutcome;
 
 use crate::serving::forward::CacheRequest;
 use crate::shards::ShardKey;
-use crate::shards::routing::{RaftRefusal, StreamEngine};
+use crate::shards::routing::StreamEngine;
+use crate::shards::write::NotLeading;
 
 /// What a Raft cache shard answered, shaped as the hybrid paths answer.
 #[derive(Debug, Default)]
@@ -29,7 +30,7 @@ pub(crate) struct Answered {
 pub(crate) enum NotServed {
     /// Nothing was proposed; the client may resolve the route and retry.
     #[error(transparent)]
-    Refused(RaftRefusal),
+    Refused(NotLeading),
     /// For a write, an unknown outcome: it may still commit.
     #[error(transparent)]
     Commit(#[from] CommitError),
@@ -49,7 +50,7 @@ impl NotServed {
     pub(crate) fn into_anyhow(self) -> anyhow::Error {
         use crate::serving::quic::client_error::ClientError;
         match self {
-            Self::Refused(refused) => refused.into_anyhow(),
+            Self::Refused(refused) => refused.client_error().into(),
             Self::Commit(err) => ClientError::from_anyhow(&err.into()).into(),
             Self::Full(_) => ClientError::cache_full(self.to_string()).into(),
             Self::Unexpected(_) => ClientError::internal(self.to_string()).into(),
@@ -102,7 +103,7 @@ pub(crate) async fn apply_to(
     // Only the term the operation was routed at, as for a publish. A
     // member that leads a later term answers once routing has seen it.
     if raft.open_term() != Some(term) {
-        return Err(NotServed::Refused(RaftRefusal::NotLeading { term }));
+        return Err(NotServed::Refused(NotLeading { term }));
     }
     on_group(raft, shard, key, request, timeout).await
 }

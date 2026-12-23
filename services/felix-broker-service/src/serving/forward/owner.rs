@@ -47,7 +47,8 @@ use super::CacheRequest;
 use crate::serving::auth::{AuthContext, BrokerAuth};
 use crate::serving::lease::LeaseMint;
 use crate::shards::lifecycle::fence::{self, Fenced};
-use crate::shards::routing::{Dispatch, IngressRouter, RaftRefusal, RaftShard, StreamEngine};
+use crate::shards::routing::{Dispatch, IngressRouter, RaftShard, StreamEngine};
+use crate::shards::write::{ShardWrite, WriteAt};
 use crate::shards::{ShardKey, ShardKind};
 use felix_replication::peer::metrics;
 use felix_replication::peer::server::PeerRequestHandler;
@@ -381,122 +382,68 @@ impl ForwardingHandler {
             publisher,
             headers: publish.headers,
         };
-        let records = publish.payloads.len() as u64;
         let Some(term) = raft.open_term() else {
             metrics::record_served(metrics::OUTCOME_REFUSED);
             let detail = "this broker stopped leading the shard's Raft group";
             return error(correlation_id, ErrorCode::Unavailable, detail.to_string());
         };
-        // Deposed since the ownership check, or the group is taking no
-        // more. Nothing was written, so the requester may send it again.
-        let not_taken = |refused: RaftRefusal| {
-            metrics::record_served(metrics::OUTCOME_REFUSED);
-            // As on the hybrid: the requester saw a finalize this broker
-            // has not, and answers `feature_not_enabled`.
-            let code = match refused {
-                RaftRefusal::Broker(felix_broker::BrokerError::RecordHeadersNotEnabled {
-                    ..
-                }) => ErrorCode::UnsupportedKind,
-                _ => ErrorCode::Unavailable,
-            };
-            error(correlation_id, code, refused.to_string())
-        };
-        // A refused sequence is answered as the hybrid refuses it. So is a
-        // batch the engine does not take: answered `Unavailable` it would be
-        // sent again, and `UnsupportedKind` would be read as an owner too old
-        // for the request.
-        let refused = |refused: RaftRefusal| match refused {
-            RaftRefusal::Broker(err) if permanent(&err) => {
-                metrics::record_served(metrics::OUTCOME_ERROR);
-                error(correlation_id, ErrorCode::StorageFailed, err.to_string())
-            }
-            refused => not_taken(refused),
-        };
-        // As on the hybrid: a sequenced forward can be sent again to whoever
-        // leads now.
-        let resendable = |err: CommitError| {
-            let code = match err {
-                CommitError::LeadershipLost { .. } | CommitError::NotAppended { .. } => {
-                    ErrorCode::LeadershipLost
-                }
-                _ => refused_code(&err),
-            };
-            (code, err.to_string())
-        };
-        let committed = match publish.producer {
-            Some(producer) if producer.per_record => {
-                let turn = self
-                    .broker
-                    .producer_turn(handle, producer.producer_id)
-                    .await;
-                let proposed = self.engine.publish_records_idempotent_to_raft(
-                    raft,
-                    &self.broker,
-                    handle,
-                    term,
-                    turn,
-                    producer.sequence,
-                    publish.payloads,
-                    attribution,
-                    SequenceReuse::Refuse,
-                    self.quorum_timeout,
-                );
-                match proposed {
-                    Ok(proposed) => proposed.complete().await.map_err(resendable),
-                    Err(refusal) => return refused(refusal),
-                }
-            }
+        let sequenced = publish.producer.is_some();
+        let write = match publish.producer {
             Some(producer) => {
                 let turn = self
                     .broker
                     .producer_turn(handle, producer.producer_id)
                     .await;
-                let proposed = self.engine.publish_idempotent_to_raft(
-                    raft,
-                    &self.broker,
-                    handle,
-                    term,
-                    turn,
-                    producer.sequence,
-                    SequenceReuse::Refuse,
-                    publish.payloads,
-                    attribution,
-                    self.quorum_timeout,
-                );
-                match proposed {
-                    Ok(proposed) => proposed.complete().await.map_err(resendable),
-                    Err(refusal) => return refused(refusal),
+                let reuse = SequenceReuse::Refuse;
+                if producer.per_record {
+                    ShardWrite::IdempotentRecords {
+                        turn,
+                        first_sequence: producer.sequence,
+                        reuse,
+                        payloads: publish.payloads,
+                        attribution,
+                    }
+                } else {
+                    ShardWrite::Idempotent {
+                        turn,
+                        sequence: producer.sequence,
+                        reuse,
+                        payloads: publish.payloads,
+                        attribution,
+                    }
                 }
             }
-            None => {
-                let proposed = self.engine.publish_to_raft(
-                    raft,
-                    &self.broker,
-                    handle,
-                    term,
-                    publish.payloads,
-                    attribution,
-                    self.quorum_timeout,
-                );
-                match proposed {
-                    Ok(proposed) => proposed
-                        .complete()
-                        .await
-                        .map(|first| first.map(|first| (first, first + records.saturating_sub(1))))
-                        .map_err(|err| (refused_code(&err), err.to_string())),
-                    Err(refused) => return not_taken(refused),
-                }
-            }
+            None => ShardWrite::Plain {
+                payloads: publish.payloads,
+                attribution,
+            },
         };
-        match committed {
-            Ok(offsets) => {
+        let at = WriteAt {
+            broker: &self.broker,
+            handle,
+            term,
+            timeout: self.quorum_timeout,
+        };
+        let written = match raft.write(at, write) {
+            Ok(proposed) => proposed.complete().await,
+            Err(refused) => Err(refused),
+        };
+        match written {
+            Ok(written) => {
                 metrics::record_served(metrics::OUTCOME_OK);
-                InternalMessage::ForwardPublishOk(ForwardPublishOk::new(correlation_id, offsets))
+                InternalMessage::ForwardPublishOk(ForwardPublishOk::new(
+                    correlation_id,
+                    written.offsets,
+                ))
             }
-            // The batch may still commit, so this is not a refusal.
-            Err((code, detail)) => {
-                metrics::record_served(metrics::OUTCOME_ERROR);
-                error(correlation_id, code, detail)
+            Err(failed) => {
+                let code = failed.peer_code(sequenced);
+                metrics::record_served(match code {
+                    // Nothing was written, so the requester may send it again.
+                    ErrorCode::Unavailable | ErrorCode::UnsupportedKind => metrics::OUTCOME_REFUSED,
+                    _ => metrics::OUTCOME_ERROR,
+                });
+                error(correlation_id, code, failed.to_string())
             }
         }
     }
@@ -1307,15 +1254,6 @@ fn cache_error(correlation_id: u64, code: ErrorCode, detail: String) -> Internal
     })
 }
 
-/// The code for a publish the engine refused or failed. A batch refused for
-/// its size was never appended, and is answered as a direct write is.
-fn refused_code(err: &CommitError) -> ErrorCode {
-    match err {
-        CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. } => ErrorCode::TooLarge,
-        _ => ErrorCode::StorageFailed,
-    }
-}
-
 /// The code a Raft cache op that was not served is answered with.
 ///
 /// A requester sends a retryable code again, so only a refusal made before
@@ -1383,15 +1321,3 @@ fn outcome(written: felix_storage::ConditionalWrite) -> ForwardCacheOutcome {
 
 #[cfg(test)]
 mod tests;
-
-/// A refusal of a sequence or batch that sending it again cannot change.
-fn permanent(err: &felix_broker::BrokerError) -> bool {
-    matches!(
-        err,
-        felix_broker::BrokerError::SequenceGap { .. }
-            | felix_broker::BrokerError::UnknownProducer { .. }
-            | felix_broker::BrokerError::SequenceExpired { .. }
-            | felix_broker::BrokerError::SequenceReused { .. }
-            | felix_broker::BrokerError::NotOnEngineStream { .. }
-    )
-}
