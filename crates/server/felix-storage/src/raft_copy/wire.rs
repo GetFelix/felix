@@ -395,6 +395,10 @@ fn refused_reason(refused: &Refused<String>) -> String {
             "the base ends at offset {base_end}, not at the backup point's {point}; run \
              `felix-broker restore-point` with this point on the copied leader's directory"
         ),
+        Refused::NoEndOffset { broker, index } => format!(
+            "{broker}'s report does not say at which offset the entry at index {index} ends, so \
+             the base cannot be held to the backup point; upgrade that broker and plan again"
+        ),
         Refused::NoIndexLeft => "every index is reserved".into(),
         Refused::RestoreTooLate { planned_at_millis } => format!(
             "the restore's first index at plan time {planned_at_millis} ms is past the last index"
