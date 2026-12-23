@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797994223518,
+  "lastUpdate": 1798000371877,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -113322,6 +113322,72 @@ window.BENCHMARK_DATA = {
             "range": "396.06",
             "unit": "us",
             "extra": "trials: 5\nmedian: 691.00\nmean: 666.40\nstdev: 396.06\ncv: 59.43%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "45628391928aefc7fd5a03f4caa1f17548284b3d",
+          "message": "broker: test the guarantees #4005 lists on a Raft shard (#4074)\n\nSeveral guarantees of durable streams were tested only on a broker that\nappends to the stream directly, a route no real broker takes. They are now\ntested on a Raft shard, and each test fails when its guard is removed.\nnode::StandaloneGroups replaces three copies of the same test setup.\n\nPart of #4071. Closes #4005.\n\nSpec-Unaffected: tests and test fixtures only.",
+          "timestamp": "2026-12-23T04:22:25Z",
+          "tree_id": "a753168db448fb08f9037ecc7d9ecb27701ba016",
+          "url": "https://github.com/GetFelix/felix/commit/45628391928aefc7fd5a03f4caa1f17548284b3d"
+        },
+        "date": 1798000348710,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 143,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 143.60\nstdev: 1.52\ncv: 1.06%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 205,
+            "range": "9.46",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 205.00\nmean: 203.00\nstdev: 9.46\ncv: 4.66%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 271,
+            "range": "681.42",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 271.00\nmean: 660.40\nstdev: 681.42\ncv: 103.18%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 186,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 186.00\nmean: 185.80\nstdev: 1.30\ncv: 0.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 378,
+            "range": "11.17",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 378.00\nmean: 379.20\nstdev: 11.17\ncv: 2.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 535,
+            "range": "635.35",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 535.00\nmean: 899.40\nstdev: 635.35\ncv: 70.64%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
