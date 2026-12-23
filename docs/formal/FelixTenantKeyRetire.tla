@@ -49,7 +49,9 @@
 \* `Fixes` names changes to the design this model found necessary.
 \*
 \* Not modelled: metadata replicas (a control-plane step is one atomic read
-\* and write), the `tenant_key_retire` feature, failures of the census walk
+\* and write), a write of a broker's key copy that fails or lands late (`keys`
+\* is both the keys in memory and the copy on disk, so an answer changes the
+\* two in one step), the `tenant_key_retire` feature, failures of the census walk
 \* other than the change log's bound, `.deleted/` and `.discarded/`, a node
 \* with no storage id, a declare-dead of a running node, a backup restored
 \* without its key copy or after a root rotation, and keyring copies in the

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use felix_keys::{HybridPrivateKey, KeyId};
 use parking_lot::Mutex;
@@ -22,8 +22,6 @@ pub(crate) struct TestKeys {
     pub(crate) unknown_reads: AtomicUsize,
     /// Tenants no control-plane answer has applied for.
     pub(crate) unanswered: Mutex<HashSet<String>>,
-    /// The node's copy lacks a new current key.
-    pub(crate) copy_behind: AtomicBool,
     /// Tenants a new keyring was refused for.
     pub(crate) asked: Mutex<Vec<String>>,
     pub(crate) rewraps_failed: Mutex<Vec<String>>,
@@ -99,9 +97,6 @@ impl TenantKeys for TestKeys {
                 self.asked.lock().push(tenant.to_owned());
             }
             return WrapKey::NotYet(Wait::Answer);
-        }
-        if from.is_some() && self.copy_behind.load(Ordering::SeqCst) {
-            return WrapKey::NotYet(Wait::Copy);
         }
         if from.is_none() {
             let after_read = self.after_read.lock().take();
