@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798032261678,
+  "lastUpdate": 1798037271706,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -113652,6 +113652,72 @@ window.BENCHMARK_DATA = {
             "range": "72.61",
             "unit": "us",
             "extra": "trials: 5\nmedian: 551.00\nmean: 575.80\nstdev: 72.61\ncv: 12.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e9c95706c04f204eaf9055a02a8667ef394e7e87",
+          "message": "ci: judge idle CPU in the release gate at the shipped sync interval (#4065) (#4099)\n\nPart of #4065.\n\nThe groups cell of the release gate judged idle CPU at a 200 ms control-plane sync interval, which only the test harness uses. The shipped default is 2 s, and the brokers' routing feed walks every shard at that interval.\n\n- Each side and size now runs twice, on a fresh cluster each time. The 2000 ms run gives the idle CPU verdict. The 200 ms run gives every other check, and its idle CPU is reported without a verdict, so it can be compared with earlier runs.\n- The trial script reads the interval back from each broker's own environment and fails if it is not the one asked for.\n- A run whose groups never reach their placement cannot give a passing verdict.\n- A round now takes about 33 minutes, so the workflow refuses more than 7.\n- The limits do not change.\n\n`docs/per-shard-raft.md` no longer claims 1.2% at 2,000 groups over a network. A later run over the real transport measured 3.98%.\n\nSpec-Unaffected: CI scripts and docs only",
+          "timestamp": "2026-12-23T12:22:47Z",
+          "tree_id": "de93e64b54fb96c0d91d10b13e348040977cd669",
+          "url": "https://github.com/GetFelix/felix/commit/e9c95706c04f204eaf9055a02a8667ef394e7e87"
+        },
+        "date": 1798037240764,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 63,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 63.00\nmean: 63.20\nstdev: 0.84\ncv: 1.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 89,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 89.00\nmean: 88.60\nstdev: 1.52\ncv: 1.71%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 118,
+            "range": "7.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 118.00\nmean: 122.20\nstdev: 7.66\ncv: 6.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 82,
+            "range": "4.04",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 82.00\nmean: 83.60\nstdev: 4.04\ncv: 4.83%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 214,
+            "range": "520.25",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 214.00\nmean: 540.80\nstdev: 520.25\ncv: 96.20%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 596,
+            "range": "1214.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 596.00\nmean: 1317.80\nstdev: 1214.64\ncv: 92.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
