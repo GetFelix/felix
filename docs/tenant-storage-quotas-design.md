@@ -46,7 +46,7 @@ Four terms used below:
 - A tenant's publish *rate* can be capped per broker, from that broker's
   environment (`limits/tenant_rate.rs:61` `try_admit`). QUIC publishes over it
   are refused (`handlers/publish/ingress.rs:388`); Kafka and MQTT are slowed
-  (`serving/kafka.rs:352` `charge`, `mqtt/writes.rs:151` `charge`). It counts
+  (`serving/kafka.rs:363` `charge`, `mqtt/writes.rs:151` `charge`). It counts
   payload bytes only. The broker that takes the publish charges it, and the
   owner of a forwarded one does not. An atomic commit is charged by nobody:
   only the conditional publish calls `admit_unqueued`
@@ -452,7 +452,7 @@ is reached (`publish/proposed.rs:361` `Held`). So a producer that lost its
 answer still gets it from a full tenant.
 
 The worker merges queued publishes to one stream into one proposal
-(`publish/worker.rs:528` `take_queued_on_raft`). The merged batch is admitted
+(`publish/worker.rs:535` `take_queued_on_raft`). The merged batch is admitted
 or refused whole. Near the limit a small publish can be refused with a large
 one it was merged with; it is safe to send again.
 
@@ -622,7 +622,7 @@ and a named exception where the client has named ones.
 The idempotent producer needs no protocol change, but it does need a client
 change. A quota refusal writes nothing and takes no sequence. Today the Rust
 client only knows that about `stale_width`
-(`publish/idempotent.rs:1176` `refused_unapplied`). Any other refused batch is
+(`publish/idempotent.rs:1177` `refused_unapplied`). Any other refused batch is
 left in doubt, and the producer will not send a different batch on that shard
 until the same one is answered or the call to abandon it is made. A full tenant
 may stay full for a long time.
@@ -639,7 +639,7 @@ when all of these hold:
 
 The client already reads all of these as "nothing was written" for the second
 condition: their retry class is not `outcome_unknown`
-(`publish/idempotent.rs:1167` `applied_nothing`). What it lacks is the step
+(`publish/idempotent.rs:1168` `applied_nothing`). What it lacks is the step
 that frees the sequence.
 
 Then the next call may send a different batch under that sequence. In every
@@ -652,7 +652,7 @@ When several batches are unanswered, the producer keeps them all, and the next
 call must send the same batches again or abandon them.
 
 The change is in the Rust client's producer. Widening `refused_unapplied`
-(`publish/idempotent.rs:1176` `refused_unapplied`) is not enough. The cluster
+(`publish/idempotent.rs:1177` `refused_unapplied`) is not enough. The cluster
 path calls it only for `stale_width`. A quota or `disk_low` refusal leaves by
 one of two other exits: an answer that is not retried, or retries that run out
 or are given up because the wait is too long. Both exits must call it with
