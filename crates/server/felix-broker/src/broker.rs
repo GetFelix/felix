@@ -14,6 +14,7 @@ mod inspect;
 mod keys;
 mod metadata;
 mod mounts;
+mod parked;
 mod publish;
 mod read;
 mod registry;
@@ -117,6 +118,9 @@ pub struct Broker {
     // The streams in `streams` registered as in memory, kept in step with it
     // under its lock so the log opens can check durability without an await.
     in_memory_streams: std::sync::RwLock<hashbrown::HashSet<StreamKey, RandomState>>,
+    // Streams waiting for their tenant's key, written under the lock of
+    // `streams`.
+    parked_streams: std::sync::RwLock<HashMap<StreamKey, StreamMetadata, RandomState>>,
     // Map of cache key -> metadata for existence checks.
     caches: RwLock<HashMap<CacheKey, CacheMetadata, RandomState>>,
     // Map of tenant id -> active marker.
@@ -179,6 +183,8 @@ pub struct Broker {
     tenant_removed: std::sync::OnceLock<TenantRemoved>,
     /// Told when a tenant is added to the registry.
     tenant_added: std::sync::OnceLock<TenantRemoved>,
+    /// Told which tenants the control plane names as encrypting.
+    tenant_encrypts: std::sync::OnceLock<TenantRemoved>,
     /// Whether a follower of a shard on Raft serves reads that could start
     /// below a floor, once the node says. Unset sends them to the leader.
     raft_follower_reads: std::sync::OnceLock<NodeGate>,
@@ -254,6 +260,9 @@ impl Broker {
             in_memory_streams: std::sync::RwLock::new(hashbrown::HashSet::with_hasher(
                 felix_common::random::hash_state(),
             )),
+            parked_streams: std::sync::RwLock::new(HashMap::with_hasher(
+                felix_common::random::hash_state(),
+            )),
             caches: RwLock::new(HashMap::with_hasher(felix_common::random::hash_state())),
             tenants: RwLock::new(HashMap::with_hasher(felix_common::random::hash_state())),
             namespaces: RwLock::new(HashMap::with_hasher(felix_common::random::hash_state())),
@@ -282,6 +291,7 @@ impl Broker {
             follower_reads: std::sync::OnceLock::new(),
             tenant_removed: std::sync::OnceLock::new(),
             tenant_added: std::sync::OnceLock::new(),
+            tenant_encrypts: std::sync::OnceLock::new(),
             raft_follower_reads: std::sync::OnceLock::new(),
             head_trims: std::sync::OnceLock::new(),
             raft_head_trims: std::sync::OnceLock::new(),
@@ -504,6 +514,21 @@ impl Broker {
     /// like no change, and what was learned about the old tenant is stale.
     pub fn tenant_listed(&self, tenant_id: &str) {
         if let Some(hook) = self.tenant_added.get() {
+            (hook.0)(tenant_id);
+        }
+    }
+
+    /// Call `hook` with the tenant's id whenever the control plane names it
+    /// as encrypting. Set once; a later call is ignored.
+    pub fn on_tenant_encrypts(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.tenant_encrypts.set(TenantRemoved(Arc::new(hook)));
+    }
+
+    /// Tell the [`Self::on_tenant_encrypts`] hook that `tenant` has an
+    /// encryption key. Call it before acting on what the same control-plane
+    /// answer lists, so no shard of it opens in the clear.
+    pub fn tenant_encrypts(&self, tenant_id: &str) {
+        if let Some(hook) = self.tenant_encrypts.get() {
             (hook.0)(tenant_id);
         }
     }

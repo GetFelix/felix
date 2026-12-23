@@ -17,7 +17,9 @@ use crate::api::types::{
     RoutedShardAssignmentChange, ShardAssignmentChangesResponse, ShardAssignmentListResponse,
     ShardAssignmentSnapshotResponse, SnapshotShardAssignment,
 };
+use crate::auth::encryption_keys::encrypting_tenants;
 use crate::model::{ShardAssignment, ShardAssignmentChange, ShardKey, StreamRouting};
+use crate::store::ChangeSet;
 
 /// The longest a changes request waits. Under the usual 30 s idle timeout of
 /// proxies and HTTP clients, so a wait ends in an answer rather than a cut
@@ -117,6 +119,14 @@ pub(crate) async fn shard_assignment_snapshot(
         .into_iter()
         .map(|before| (before.key.clone(), before))
         .collect();
+    let encrypting_tenants = encrypting_tenants(
+        &state,
+        snapshot
+            .items
+            .iter()
+            .map(|item| item.key.tenant_id.as_str()),
+    )
+    .await?;
     let items = with_routing(&state, snapshot.items, Some(before))
         .await?
         .into_iter()
@@ -137,6 +147,7 @@ pub(crate) async fn shard_assignment_snapshot(
     Ok(Json(ShardAssignmentSnapshotResponse {
         items,
         next_seq: snapshot.next_seq,
+        encrypting_tenants,
     }))
 }
 
@@ -201,18 +212,12 @@ pub(crate) async fn shard_assignment_changes(
                     }
                     _ = tokio::time::sleep_until(deadline) => {}
                     _ = state.placement_wakes.closing().cancelled() => {
-                        return Ok(Json(ShardAssignmentChangesResponse {
-                            items: changes_with_routing(&state, changes.items, before).await?,
-                            next_seq: changes.next_seq,
-                        }));
+                        return changes_page(&state, changes, before).await;
                     }
                 }
             }
             _ => {
-                return Ok(Json(ShardAssignmentChangesResponse {
-                    items: changes_with_routing(&state, changes.items, before).await?,
-                    next_seq: changes.next_seq,
-                }));
+                return changes_page(&state, changes, before).await;
             }
         }
     }
@@ -317,6 +322,27 @@ async fn with_routing(
         .into_iter()
         .map(|item| routed(&routings, item, incarnation))
         .collect())
+}
+
+/// One answer of the changes feed.
+async fn changes_page(
+    state: &AppState,
+    changes: ChangeSet<ShardAssignmentChange>,
+    before: u64,
+) -> Result<Json<ShardAssignmentChangesResponse>, ApiError> {
+    let encrypting_tenants = encrypting_tenants(
+        state,
+        changes
+            .items
+            .iter()
+            .map(|change| change.key.tenant_id.as_str()),
+    )
+    .await?;
+    Ok(Json(ShardAssignmentChangesResponse {
+        items: changes_with_routing(state, changes.items, before).await?,
+        next_seq: changes.next_seq,
+        encrypting_tenants,
+    }))
 }
 
 async fn changes_with_routing(

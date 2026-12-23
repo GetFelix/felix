@@ -129,6 +129,14 @@ impl MetadataStore {
         Ok(self.applied()?.all_tenant_encryption_keys().await)
     }
 
+    /// Which of `tenants` have an encryption key, sorted.
+    pub async fn encrypting_tenants(
+        &self,
+        tenants: &std::collections::BTreeSet<&str>,
+    ) -> StoreResult<Vec<String>> {
+        Ok(self.applied()?.encrypting_tenants(tenants).await)
+    }
+
     /// Add a version of the tenant's encryption key and make it current.
     /// `key` is generated and sealed by the caller, so every member stores
     /// the same bytes. `NotFound` when the tenant does not exist; `Conflict`

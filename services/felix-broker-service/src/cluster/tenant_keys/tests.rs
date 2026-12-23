@@ -1571,6 +1571,51 @@ async fn a_tenant_whose_new_key_does_not_open_is_behind_and_the_others_move_on()
     );
 }
 
+/// Without the key counter (`seq`) in the answer, too, a tenant whose key
+/// does not open is tried once per change of the answer, not at every
+/// refresh, and a retire named beside that key is not taken as applied.
+#[tokio::test]
+async fn a_tenant_that_failed_is_not_retried_by_an_unchanged_answer_without_seq() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let other_root = LocalCustody::generate().unwrap();
+    let (first, _) = sealed(&root, CLUSTER, "t1");
+    let (bad, _) = sealed(&other_root, CLUSTER, "t1");
+    let (good, good_id) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    let body = answer(&snapshot(vec![("t1", tenant(&[&first], &first))]));
+    let mut answers = started(&store, dir.path(), body).await;
+
+    let mut rotated = answer(&snapshot(vec![("t1", tenant(&[&bad], &bad))]));
+    rotated["tenants"]["t1"]["retired"] = serde_json::json!([
+        { "kid": first.kid, "created_at_secs": 1, "retired_at_secs": 2 }
+    ]);
+    answers.take(parsed(&rotated)).await.unwrap_err();
+    assert!(store.retired_seen().is_empty());
+    answers
+        .take(parsed(&rotated))
+        .await
+        .expect("an unchanged answer is not applied again");
+    assert!(store.retired_seen().is_empty());
+
+    // A changed answer is, and the tenant catches up.
+    let caught_up = answer(&snapshot(vec![("t1", tenant(&[&first, &good], &good))]));
+    answers.take(parsed(&caught_up)).await.unwrap();
+    assert_eq!(store.held.read()["t1"].current, Some(good_id));
+
+    // Having applied, a version it lacks again is taken from an unchanged
+    // answer.
+    store
+        .held
+        .write()
+        .get_mut("t1")
+        .unwrap()
+        .keys
+        .remove(&good_id);
+    answers.take(parsed(&caught_up)).await.unwrap();
+    assert!(store.held.read()["t1"].keys.contains_key(&good_id));
+}
+
 /// A start from the copy, with the control plane down, has no `keys_seq`:
 /// the copy says nothing about how fresh this process's keys are.
 #[tokio::test]
@@ -2334,4 +2379,77 @@ async fn a_refusal_names_an_unwritten_copy_and_not_the_control_plane() {
     }
     assert!(!status.report().control_plane_reachable);
     assert_eq!(status.refusal_reason(), "control plane unreachable");
+}
+
+/// A tenant found without a key gets its first one. Once a feed names it as
+/// encrypting it is refused, not opened in the clear, though no refresh has
+/// listed the key. A lagging member still answering "none" changes nothing,
+/// nor does the key while the copy cannot be written. Once the copy holds
+/// the key, the tenant resolves without waiting for the interval.
+#[tokio::test]
+async fn a_tenant_named_as_encrypting_is_no_longer_plaintext_before_any_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (key, id) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    let status = store.status_handle();
+    status.attach(&store);
+    let mut answers = started(&store, dir.path(), answer(&snapshot(vec![]))).await;
+    assert_eq!(store.status("t1"), TenantStatus::Unknown);
+    assert_eq!(answers.due(), ["t1"]);
+    let ask = answers.ask("t1");
+    answers.take_one(ask, Ok(None)).await.unwrap();
+    assert_eq!(store.status("t1"), TenantStatus::Plaintext);
+
+    let ask = answers.ask("t1");
+    status.tenant_encrypts("t1");
+    let refused = |when: &str| {
+        assert_eq!(store.status("t1"), TenantStatus::Unknown, "{when}");
+        assert!(
+            matches!(store.wrap_key("t1", None), WrapKey::NotYet(Wait::Status)),
+            "{when}"
+        );
+    };
+    refused("a shard would open in the clear after the first key");
+    answers.take_one(ask, Ok(None)).await.unwrap();
+    refused("a lagging member's answer was taken");
+
+    // The write goes through a temporary file of this name.
+    let in_the_way = dir.path().join(FILE_NAME).with_extension("tmp");
+    std::fs::create_dir(&in_the_way).unwrap();
+    let keys = tenant(&[&key], &key);
+    let ask = answers.ask("t1");
+    answers
+        .take_one(ask, Ok(Some(keys.clone())))
+        .await
+        .unwrap_err();
+    refused("the key was used before the copy held it");
+
+    std::fs::remove_dir(&in_the_way).unwrap();
+    let ask = answers.ask("t1");
+    answers.take_one(ask, Ok(Some(keys))).await.unwrap();
+    assert_eq!(store.status("t1"), TenantStatus::Encrypts);
+    assert!(
+        matches!(store.wrap_key("t1", None), WrapKey::This(key) if key.public_key().id() == id)
+    );
+    assert!(
+        read(dir.path())
+            .unwrap()
+            .unwrap()
+            .tenants
+            .contains_key("t1")
+    );
+}
+
+/// Naming a tenant whose key is held changes nothing.
+#[test]
+fn naming_a_tenant_whose_key_is_held_keeps_it_open() {
+    let root = LocalCustody::generate().unwrap();
+    let (key, _) = sealed(&root, CLUSTER, "t1");
+    let store = store(root);
+    store
+        .apply(&snapshot(vec![("t1", tenant(&[&key], &key))]))
+        .unwrap();
+    store.tenant_encrypts("t1");
+    assert_eq!(store.status("t1"), TenantStatus::Encrypts);
 }
