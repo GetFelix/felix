@@ -212,20 +212,26 @@ def steady_state(series, gen_times):
     return out
 
 
+def full_speed(rates):
+    """The rate one second in ten exceeds. A pause of most of a run drags the
+    median down with it and then looks normal; this it leaves alone."""
+    return sorted(rates)[int(0.9 * (len(rates) - 1))]
+
+
 def slow_seconds(starts, steps, durable):
-    """(rates, the seconds under half their median), or None without ten seconds.
+    """(rates, the seconds under half of full speed), or None without ten seconds.
     The rate is what the headline uses: appended bytes when durable and counted,
     else accepted, else received."""
     rates = next((steps[k] for k in (("append",) if durable else ()) + ("publish", "ingress")
-                  if steps.get(k) and statistics.median(steps[k]) > 0), None)
+                  if steps.get(k) and full_speed(steps[k]) > 0), None)
     if not rates or len(rates) < 10:
         return None
-    return rates, [t for t, r in zip(starts, rates) if r < statistics.median(rates) / 2]
+    return rates, [t for t, r in zip(starts, rates) if r < full_speed(rates) / 2]
 
 
 def find_pause(ss, durable):
     """The seconds of the steady window in which the cell as a whole, or any one
-    broker, ran under half its median rate. None without a window of ten seconds.
+    broker, ran under half its full speed. None without a window of ten seconds.
     One of three brokers can stop while the sum still looks healthy."""
     whole = slow_seconds(ss.get("starts"), ss.get("steps") or {}, durable)
     if not whole:
@@ -238,7 +244,7 @@ def find_pause(ss, durable):
             if own and own[1]:
                 brokers[b] = own[1]
     return {"slow": sorted({*slow, *(t for ts in brokers.values() for t in ts)}), "brokers": brokers,
-            "median": statistics.median(rates), "rates": dict(zip(ss["starts"], rates)), "from": ss["publishing_from"]}
+            "full": full_speed(rates), "rates": dict(zip(ss["starts"], rates)), "from": ss["publishing_from"]}
 
 
 def second_detail(series, t):
@@ -270,12 +276,12 @@ def pause_report(cell, series, pause):
     """The paused seconds of one cell and the few around them, as a table."""
     near = [t for t in pause["rates"] if any(abs(t - s) <= PAUSE_CONTEXT_SECS for s in pause["slow"])]
     lines, last = [], None
-    alone = [f"{b} under half its own median: second " + ", ".join(f"{t - pause['from']:.0f}" for t in ts) + "."
+    alone = [f"{b} under half its own full speed: second " + ", ".join(f"{t - pause['from']:.0f}" for t in ts) + "."
              for b, ts in pause["brokers"].items()]
     for t in near:
         detail = second_detail(series, t)
         if last is None:
-            lines += [f"### {cell}: {len(pause['slow'])} of {len(pause['rates'])} s paused, median {fmt(pause['median'] / 1e6)} MB/s", "",
+            lines += [f"### {cell}: {len(pause['slow'])} of {len(pause['rates'])} s paused, full speed {fmt(pause['full'] / 1e6)} MB/s", "",
                       *alone, *([""] if alone else []),
                       f"| second | MB/s | {' | '.join(detail)} |", "|---|---|" + "---|" * len(detail)]
         elif t - last > 1.5:
@@ -496,7 +502,7 @@ def stall_report(path, pause):
 
 def prewrite_report(pdir):
     """The plain write before the first cell: a verdict line, then each drive's
-    rate every second. Its slow seconds are those under half the median."""
+    rate every second. Its slow seconds are those under half of full speed."""
     out = []
     for path in sorted(pdir.glob("*.stall.jsonl.gz")):
         kv = kv_lines(pdir / path.name.replace(".stall.jsonl.gz", ".run.txt"))
@@ -512,10 +518,10 @@ def prewrite_report(pdir):
             out += [f"{path.name}: no seconds recorded", ""]
             continue
         rate = [[v[WRITE_SECTORS] * 512 / 1e6 for v in vs] for _, vs in rows]
-        median = statistics.median(sum(r) for r in rate)
-        slow = [i for i, r in enumerate(rate) if sum(r) < median / 2]
-        out += [f"{int(kv.get('write.bytes', 0)) / 1e9:.0f} GB in {hi - lo:.0f} s, median {median:.0f} MB/s, slowest second {min(sum(r) for r in rate):.0f} MB/s; "
-                + (f"{len(slow)} s under half the median, with no Felix running" if slow else "no second under half the median"), ""]
+        full = full_speed([sum(r) for r in rate])
+        slow = [i for i, r in enumerate(rate) if sum(r) < full / 2]
+        out += [f"{int(kv.get('write.bytes', 0)) / 1e9:.0f} GB in {hi - lo:.0f} s, full speed {full:.0f} MB/s, slowest second {min(sum(r) for r in rate):.0f} MB/s; "
+                + (f"{len(slow)} s under half of that, with no Felix running" if slow else "no second under half of that"), ""]
         out += [f"| second | MB/s | {' | '.join(f'{d} MB/s | {d} ms per write' for d in disks)} |", "|---|---|" + "---|---|" * len(disks)]
         for i, (t, vs) in enumerate(rows):
             total = f"{sum(rate[i]):.0f}"
@@ -707,7 +713,22 @@ def client_problems(cdir):
     wrong = [f"the generators ran the {ran} client, not {want}"] if want in ("plain", "cluster") and ran not in ("", want) else []
     # An arm in LISTENER_REPORT_ONLY keeps a lopsided cell, with a note in the
     # summary. It needs the packet counts like any other: the note comes from them.
-    return wrong + series_gaps(cdir, meta) + listener_gaps(cdir, meta) + (lopsided(cdir, meta) if meta.get("listener_check") != "report" else [])
+    return wrong + uncounted_appends(cdir, meta) + series_gaps(cdir, meta) + listener_gaps(cdir, meta) + (lopsided(cdir, meta) if meta.get("listener_check") != "report" else [])
+
+
+def uncounted_appends(cdir, meta):
+    """A durable cell that took in bytes and appended none, on a build nobody
+    declared to be without the counter."""
+    flags = parse_args(meta.get("args", ""))
+    brokers = [p.name.split(".")[0] for p in sorted(cdir.glob("felixperf-broker-*.before.txt"))]
+    stuck = append_stayed_zero(cdir, brokers, {k: flags.get(k, "") for k in ("stream", "scenario")})
+    return [ZERO_APPEND] if stuck and not declared_no_counter(meta, broker_builds(cdir)) else []
+
+
+def broker_builds(cdir):
+    """The brokers' short commits, joined by commas."""
+    refs = [kv_lines(p).get("bin.broker.ref", "").split()[1:2] for p in sorted(cdir.glob("felixperf-broker-*.before.txt"))]
+    return ",".join(sorted({r[0][:12] for r in refs if r}))
 
 
 def series_gaps(cdir, meta):
@@ -905,7 +926,8 @@ def cell_row(cdir, report=None):
     if stuck and not declared_no_counter(meta, row["build_sha"]):
         row["append_counter"] = "zero"
         row["done"] = False
-        row["invalid"] = "; ".join(filter(None, (row["invalid"], ZERO_APPEND)))
+        if ZERO_APPEND not in row["invalid"]:
+            row["invalid"] = "; ".join(filter(None, (row["invalid"], ZERO_APPEND)))
     elif stuck:
         row["append_counter"] = "missing"
         # Left empty rather than zero, so nothing averages or compares them.
@@ -1068,10 +1090,7 @@ def main():
         return
     if len(sys.argv) > 2 and sys.argv[1] == "--declared-no-counter":
         cdir = Path(sys.argv[2])
-        brokers = {p.name.split(".")[0] for p in cdir.glob("felixperf-broker-*.before.txt")}
-        shas = [kv_lines(cdir / f"{b}.before.txt").get("bin.broker.ref", "").split()[1:2] for b in brokers]
-        build_sha = ",".join(s[0][:12] for s in shas if s)
-        print("1" if declared_no_counter(kv_lines(cdir / "meta.env"), build_sha) else "0")
+        print("1" if declared_no_counter(kv_lines(cdir / "meta.env"), broker_builds(cdir)) else "0")
         return
     if len(sys.argv) > 2 and sys.argv[1] == "--cell":
         line = cell_console_line(Path(sys.argv[2]))
@@ -1159,7 +1178,7 @@ def main():
         "half the run, where the client rate is the number. Spread is (max-min)/mean over trials. "
         "Client is the load generator's layout: `plain` gives each publisher a pooled client of its own, "
         "`cluster` shares one client per generator. Paused s counts, trial by trial, the seconds of the steady window in which the "
-        "cell, or any one of its brokers, ran under half its median rate. `k of n trials` beside a rate counts the trials it comes from, "
+        "cell, or any one of its brokers, ran under half its full speed, the rate that one second in ten exceeds. `k of n trials` beside a rate counts the trials it comes from, "
         "when some have none.",
         "",
         "| cell | n | ref | knobs | MB/s (spread) | of | append MB/s | records/s | payload MB/s | ingress MB/s | accepted MB/s | drops/s | cores | fair | old append / client MB/s | p50 / p99 us | sync ms | fan-in | broker CPU % | gen CPU % | rcvbuf err | ports | client | paused s |",
@@ -1245,7 +1264,7 @@ def main():
         lines += [
             "## Mid-run pauses",
             "",
-            "Seconds in which the cell, or any one of its brokers, ran under half its median rate are bold; `second` counts from when publishing began. Disk figures are summed over "
+            "Seconds in which the cell, or any one of its brokers, ran under half its full speed (the rate one second in ten exceeds) are bold; `second` counts from when publishing began. Disk figures are summed over "
             "the disks under `/data`, busy is their average. A hold (a Raft leader keeping writes back) or a sync is counted in the "
             "second it ends, so a long one shows after the pause it caused. `-` is a figure this run or build does not have.",
             "",

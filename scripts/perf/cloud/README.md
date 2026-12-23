@@ -420,11 +420,13 @@ are not valid; results already recorded take it when summarized. Its durable cel
 publish payload MB/s, labelled `accepted (no append counter)`: not what it
 wrote to disk, so compare it only with another build's accepted payload.
 The last two columns of the summary are the client (`plain` or
-`cluster`) and, per trial, the seconds of the steady window that ran under half its median rate.
-With several brokers, a second in which any one of them ran under half its own median counts too.
+`cluster`) and, per trial, the seconds of the steady window that ran under half of full
+speed, the rate that one second in ten exceeds.
+With several brokers, a second in which any one of them ran under half its own full speed counts too.
 Each cell with such seconds has a table of the disks and waits around them under "Mid-run pauses".
 "Rejected cells" counts the cells that are not valid, with the reason, and the earlier tries of
-cells that ran again (`cells-invalid/`). A cell whose series did not come home is one of them.
+cells that ran again (`cells-invalid/`). A cell whose series did not come home is one of them,
+of Felix or NATS.
 Reading `/metrics` once a second is safe: a scrape does not hold up the threads that record. The
 whole pass costs under 2% of one core, the same on every arm.
 Fire-and-forget publishes also make the client's
@@ -472,7 +474,7 @@ empty and seeds again. The checks and `identity.txt` are those of the cluster ca
 **A 0.8 build needs #4080.** Before it, the default client of 0.8 sent everything to one of a
 broker's listeners, so the run would measure one core. `session.sh` and both campaigns refuse a
 `BUILD_SHA` from 0.8 on whose changelog does not name the fix, before anything is created, and
-`session.sh` refuses such a `BROKER_REFS` too. They read this checkout, so `git fetch` the commit
+`session.sh` refuses such a `BROKER_REFS` or `LOADGEN_REF` (default `main`) too. They read this checkout, so `git fetch` the commit
 first. Measure the commit that has every fix of the release; the baseline is v0.6.2, and there is
 no arm for 0.8 without them.
 
@@ -507,6 +509,8 @@ prints `PASS` or `FAIL` for each of these, in the progress log and `smoke-check.
   time, and every broker passed the fio gate
 - in each arm, the brokers and control plane run its build, its fleet features are on, and
   all generators have the same loadgen, which differs between the arms
+- in each arm, the durable cell appended what it took in, unless `NO_APPEND_COUNTER_REFS` names
+  the build
 - in each arm, no send failed, at most 1% were forwarded, every broker fsynced, and the
   acks came from as many shards as planned (48 on the single broker). That cell gives the
   loadgen no shard count, so it uses the one the broker reports

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # The git of the tests. The commit of 40 a's is a 0.8 build with #4080, or without it when
-# NO_SPREAD is set. Anything else goes to the real git.
+# NO_SPREAD is set, and the one of 40 b's is v0.6.2. Anything else goes to the real git.
 sha="$(printf 'a%.0s' {1..40})"
 case " $* " in
   *" show ${sha}:Cargo.toml "*) echo 'version = "0.8.0"' ;;
+  *" show $(printf 'b%.0s' {1..40}):Cargo.toml "*) echo 'version = "0.6.2"' ;;
   *" grep "*" ${sha} "*) [ -z "${NO_SPREAD:-}" ] ;;
   *) exec "$(type -aP git | grep -vx "$0" | head -1)" "$@" ;;
 esac

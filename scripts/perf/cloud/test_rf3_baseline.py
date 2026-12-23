@@ -81,12 +81,18 @@ pretend_result() {
   case "$1" in ${BAD_CELL:-none}) crash="${CRASH:-}"; lose="${LOSE:-}"; failed="${FAILED:-0}"; silent="${SILENT:-}" ;; esac
   printf 'cell=%s\nref=r\narm=%s\ngenerators=%s\nargs=%s\nclient_mode=%s\n' "$1" "${CELL_ARM:-}" "${GENS[*]}" "${2#* * }" "${CELL_CLIENT_MODE:-}" > "$d/meta.env"
   echo "override.FELIX_QUIC_LISTENERS=${ASKED:-${want}}" >> "$d/meta.env"
+  # NO_APPEND: the arm whose build does not count appends.
+  local arm_sha="${BUILD_SHA}" appended=1000; [ "${CELL_ARM:-}" != "${BASE_ARM:-none}" ] || arm_sha="${BASELINE_REF}"
+  [ "${CELL_ARM:-all}" != "${NO_APPEND:-}" ] || appended=0
+  case " ${NO_APPEND_COUNTER_REFS:-} " in *" ${arm_sha} "*) echo "append_counter=none" >> "$d/meta.env" ;; esac
   case " ${LISTENER_REPORT_ONLY:-} " in *" all "*|*" ${CELL_ARM:-none} "*) echo "listener_check=report" >> "$d/meta.env" ;; esac
   for vm in "${BROKER_VMS[@]}" "$(cp_vm)"; do
     snap 0 > "$d/$vm.before.txt"
     [ "$vm" = "$lose" ] || snap "$([ "$vm" = "${NO_FSYNC:-}" ] && echo 0 || echo "${SYNCS:-5}")" "$([ "$vm" != "$crash" ] || echo 2)" > "$d/$vm.after.txt"
     # ONE_PORT: the arm whose generators all use the first listener. NO_COUNTS: the ports without a count.
     case "$vm" in *broker*)
+      printf 'm.append_bytes=0\nm.publish_bytes=0\n' >> "$d/$vm.before.txt"
+      printf 'm.append_bytes=%s\nm.publish_bytes=1000\n' "${appended}" >> "$d/$vm.after.txt"
       echo "listen.ports=$(echo $ports | tr ' ' ',')" >> "$d/$vm.before.txt"
       for p in $ports; do
         echo "port.$p.pkts=0" >> "$d/$vm.before.txt"
@@ -371,6 +377,14 @@ class Run(unittest.TestCase):
                 self.assertIn(f"baseline pairs incomplete: {bad[5:]}", out)
                 self.assertIn(f"felixperf-broker-0: {why}\n", (self.out / f"cells/{bad}/invalid.txt").read_text())
 
+    def test_a_durable_cell_that_appended_nothing_stops_the_smoke(self):
+        rc, log, out = self.run_it(NO_APPEND="v080")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual([c for c in self.cells(log) if "-smoke-" not in c], [])
+        self.assertIn("smoke cell v080-rf3-smoke-dur-p4096-b64 failed twice (append counter stayed at zero", out)
+        rc, _, out = self.run_it(NO_APPEND="v080", NO_APPEND_COUNTER_REFS=NEW, SMOKE_ONLY="1")
+        self.assertEqual(rc, 0, out)
+
     def test_smoke_check_guards_every_start(self):
         rc, _, out = self.run_it(SMOKE_ONLY="1", NO_DEALLOC="1")
         self.assertEqual(rc, 0, out)
@@ -512,6 +526,35 @@ class Cell(unittest.TestCase):
             self.assertIn("cl=--cluster", sent)
             self.assertIn("but the broker says", sent)
             self.assertTrue((t / "out/cells/one/done").exists(), r.stdout + r.stderr)
+
+
+class NatsCell(unittest.TestCase):
+    """The real nats_cell and nats_lat, with only the transport replaced."""
+
+    def test_a_cell_without_its_series_is_rejected_and_runs_again(self):
+        for source, call, scenario in (("nats-lib.sh", "nats_cell x always js-sync 256 1 1 1 1", "NATS_BENCH_JSON"),
+                                       ("nats-latency.sh", "nats_lat x always js 256", "LOADGEN_JSON")):
+            with self.subTest(source), tempfile.TemporaryDirectory() as t:
+                t = Path(t)
+                shutil.copytree(HERE, t / "c", ignore=shutil.ignore_patterns("sessions", "session.env", "__pycache__"))
+                (t / "c/sessions").mkdir()
+                (t / "c/sessions/t.env").write_text('GROUP=g\nBROKER_IPS=1.1.1.1\nCONTROLPLANE_IP=1.1.1.2\nLOADGENS="felixperf-loadgen"\n')
+                r = subprocess.run(["bash", "-c", f"""
+                    set -uo pipefail; STEPS=none; source {t}/c/nats/{source}
+                    nats_reset() {{ :; }}; calibrate() {{ echo 1; }}
+                    nats_agent_on() {{ printf 'proc.id=1\nhost.mtu=1\n{scenario} {{}}\n'; }}
+                    run_on_str() {{ echo '{scenario} {{}}'; }}
+                    fetch_file() {{ [ -e {t}/again ] || return 1; printf 't\tappend_bytes\n1\t1\n2\t2\n' | gzip | base64 > "$3"; }}
+                    EXPECT_MTU=1 NGEN=1
+                    {call}; echo ===; ls "$OUT/cells/x"; cat "$OUT/cells/x/invalid.txt"
+                    touch {t}/again; {call}; echo ===; ls "$OUT/cells/x" "$OUT/cells-invalid" """, f"{t}/c/nats/{source}"],
+                    env={**os.environ, "SESSION": "t", "CLOUD": "azure", "OUT": f"{t}/out", "AZURE_SUBSCRIPTION_ID": SUB, "FELIX_SCRATCH": f"{t}/s"},
+                    capture_output=True, text=True)
+                _, first, second = r.stdout.split("===\n")
+                self.assertNotIn("done", first.split(), r.stdout + r.stderr)
+                self.assertIn("\nfelixperf-broker-0: no series\n", first)
+                self.assertIn("done", second.split(), r.stdout + r.stderr)
+                self.assertRegex(second, r"(?m)^x\.\d+$")
 
 
 class Summary(unittest.TestCase):

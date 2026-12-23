@@ -81,7 +81,8 @@ class Session(unittest.TestCase):
             self.assertIn(f"targetResourceId: {vms}", bicep)
 
     def test_a_build_without_the_listener_fix_is_never_provisioned(self):
-        for env, why in (({"NO_SPREAD": "1"}, "is a 0.8 build without #4080"), ({"BUILD_SHA": "c" * 40}, "not in this checkout")):
+        for env, why in (({"NO_SPREAD": "1"}, "is a 0.8 build without #4080"), ({"BUILD_SHA": "c" * 40}, "not in this checkout"),
+                         ({"NO_SPREAD": "1", "BROKER_REFS": "b" * 40}, "is a 0.8 build without #4080")):   # only the loadgen
             rc, out = self.run_it(**env)
             self.assertNotEqual(rc, 0)
             self.assertIn(why, out)

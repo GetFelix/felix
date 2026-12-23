@@ -66,9 +66,10 @@ class Pauses(unittest.TestCase):
         lines = [[c.strip() for c in line.split("|")[1:-1]] for line in text.split("## Mid-run pauses")[1].splitlines() if line.startswith("|")]
         return [dict(zip(lines[0], line)) for line in lines[2:]]
 
-    def test_the_seconds_under_half_the_median_are_counted(self):
+    def test_the_seconds_under_half_speed_are_counted(self):
         # Publishing runs from second 10 to 90, so 12 and 88 are in the parts left out.
-        for name, slow, want in (("steady", (), 0), ("paused", (30, 31, 32, 60), 4), ("ramp", (10, 11, 12, 88, 89), 0)):
+        for name, slow, want in (("steady", (), 0), ("paused", (30, 31, 32, 60), 4), ("ramp", (10, 11, 12, 88, 89), 0),
+                                 ("mostly slow", range(30, 75), 45)):
             self.assertEqual(summarize.cell_row(paused_cell(self.root, f"{name}-t1", slow))["paused_s"], want, name)
 
     def test_one_brokers_pause_counts_though_the_sum_hides_it(self):
@@ -80,7 +81,7 @@ class Pauses(unittest.TestCase):
         (d / "felixperf-broker-2.series.tsv").write_text((slow / "felixperf-broker-0.series.tsv").read_text())
         self.assertEqual(summarize.cell_row(d)["paused_s"], 2)
         script(self.root)
-        self.assertIn("felixperf-broker-2 under half its own median: second 20, 21.", (self.root / "summary.md").read_text())
+        self.assertIn("felixperf-broker-2 under half its own full speed: second 20, 21.", (self.root / "summary.md").read_text())
 
     def test_the_summary_counts_and_reports_them(self):
         d = paused_cell(self.root, "p-t1", (30, 31, 60))
@@ -374,7 +375,7 @@ class StallReport(unittest.TestCase):
         (self.root / "prewrite/felixperf-broker-0.run.txt").write_text("write.from=10.5\nwrite.to=90.5\nwrite.bytes=350000000000\n")
         script(self.root)
         text = (self.root / "summary.md").read_text().split("## Pre-write")[1]
-        for want in ("The trim after it freed 350 GB.", "350 GB in 80 s, median 1024 MB/s, slowest second 1 MB/s; 1 s under half the median, with no Felix running",
+        for want in ("The trim after it freed 350 GB.", "350 GB in 80 s, full speed 1024 MB/s, slowest second 1 MB/s; 1 s under half of that, with no Felix running",
                      "| 30 | 513 | 512 | 1.00 | 1 | 90.00 |", "| 50 | **1** | 1 | 90.00 | 1 | 90.00 |"):
             self.assertIn(want, text)
 
