@@ -220,7 +220,10 @@ pub(super) fn copies(members: &[Member], key: &ShardKey) -> BTreeMap<String, u64
 }
 
 /// `next` with the control plane's target `target`.
-fn with_target(next: &ShardAssignment, target: BTreeMap<String, u64>) -> ShardAssignment {
+pub(super) fn with_target(
+    next: &ShardAssignment,
+    target: BTreeMap<String, u64>,
+) -> ShardAssignment {
     let mut fed = next.clone();
     fed.target = Some(RaftTarget {
         version: RaftTargetVersion {
