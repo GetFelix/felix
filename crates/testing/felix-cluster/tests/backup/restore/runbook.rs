@@ -236,8 +236,8 @@ async fn reform_and_verify(backup: &Backup) {
                 .collect();
             let mut here = HashSet::new();
             for (at, payload) in &held {
-                // Written since the restore.
-                if *at >= end + OFFSET_GAP {
+                // Written since the restore, or the harness's startup probe.
+                if *at >= end + OFFSET_GAP || payload == "harness-probe" {
                     continue;
                 }
                 assert!(*at < end, "{stream}/{shard}: {payload} at {at}, past {end}");
