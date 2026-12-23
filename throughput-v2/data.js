@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797962654341,
+  "lastUpdate": 1797992896957,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89128,6 +89128,58 @@ window.BENCHMARK_DATA = {
             "range": "95074.77",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1523546.38\nmean: 1478984.71\nstdev: 95074.77\ncv: 6.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dea8aacc14e08656dc1edbd06be44b9ea864ad55",
+          "message": "broker: one module for writes to a Raft shard (#3830) (#4072)\n\nThe QUIC worker, direct publishes, the forward owner, Kafka, MQTT and the\ncommit operations each called their own wrapper to propose a write and\nmapped its failures by hand. They now call `RaftShard::write`, which checks\nthe term, picks the point a write is answered at, and returns one failure\ntype. Its error codes for clients and for forwarding brokers are next to it.\nEvery caller answers each failure as it did before.\n\nSpec-Unaffected: the same proposals are made in the same order and answered at the same point.",
+          "timestamp": "2026-12-22T18:18:06-08:00",
+          "tree_id": "911da2092f528b4376e04f86afbaa7878b98c695",
+          "url": "https://github.com/GetFelix/felix/commit/dea8aacc14e08656dc1edbd06be44b9ea864ad55"
+        },
+        "date": 1797992896149,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 360582.07,
+            "range": "5153.02",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 360582.07\nmean: 361248.65\nstdev: 5153.02\ncv: 1.43%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 360582.07,
+            "range": "5153.02",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 360582.07\nmean: 361248.65\nstdev: 5153.02\ncv: 1.43%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84541.68,
+            "range": "10785.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84541.68\nmean: 79564.86\nstdev: 10785.70\ncv: 13.56%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 845416.78,
+            "range": "107856.99",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 845416.78\nmean: 795648.61\nstdev: 107856.99\ncv: 13.56%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
