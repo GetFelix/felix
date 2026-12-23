@@ -108,7 +108,7 @@ A 0.7 peer is refused at `auth`, so only 0.8 and 0.9 can meet.
 | --- | --- | --- |
 | 0.8 | 0.8 | Today's frames |
 | 0.8 | 0.9 | Today's frames. The client does not offer the bit, so `auth_ok` does not name it and the broker never sends the layout |
-| 0.9 | 0.8 | Today's frames after `auth`. With default settings a 0.8 Rust client sends `client_flags_ext: 3` (`felix-client/src/config.rs:183` `record_headers`) and a 0.9 client sends `7`. The broker answers with the bits both sides have (`quic/codec.rs:45` `negotiated_ext`), so its `auth_ok` is the one it always sent |
+| 0.9 | 0.8 | Today's frames after `auth`. With default settings a 0.8 Rust client sends `client_flags_ext: 3` (`felix-client/src/config.rs:184` `record_headers`) and a 0.9 client sends `7`. The broker answers with the bits both sides have (`quic/codec.rs:45` `negotiated_ext`), so its `auth_ok` is the one it always sent |
 | 0.9, option off | 0.9 | Today's frames, `auth` included |
 | 0.9 | 0.9 | Binary for the operations below, JSON for the rest |
 
@@ -562,7 +562,7 @@ another request's.
 
 A stream is authenticated as one user. `Connection::with_identity` gives each
 user a `Connection` of its own over the same QUIC connections
-(`client/identity.rs:100` `event_node`). Idle streams are kept with
+(`client/identity.rs:121` `event_node`). Idle streams are kept with
 the QUIC connection they are on, filed under the credentials that opened them,
 and a request is only ever given one opened with its own credentials and their
 current token. Dropping an identity's `Connection` closes its idle streams.
@@ -575,7 +575,7 @@ whoever it belongs to. An idle stream also closes after a minute. While idle it
 does not count toward the connection's load, so it cannot make the client open
 another connection for a subscription.
 
-When a new stream finds no credit (`connection/node.rs:197` `credit`), the
+When a new stream finds no credit (`connection/node.rs:222` `credit`), the
 client closes the idle streams on that connection before it adds a connection
 or waits. The credit comes back once the broker has closed its side.
 
