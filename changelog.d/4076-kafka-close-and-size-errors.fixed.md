@@ -7,4 +7,5 @@
   without idempotence then wrote its records twice.
 - A Kafka batch that a Raft shard can never take in one write, because it holds
   too many records or too many bytes, gets `MESSAGE_TOO_LARGE` instead of
-  `NOT_LEADER_OR_FOLLOWER`, which made the producer retry it without end (#4076).
+  `NOT_LEADER_OR_FOLLOWER`, which made the producer retry it until its delivery
+  timeout (#4076).
