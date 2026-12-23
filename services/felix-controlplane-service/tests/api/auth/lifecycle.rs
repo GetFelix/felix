@@ -257,7 +257,7 @@ async fn a_tenant_reads_its_own_revocations_with_rbac_view() {
     // The position is the whole feed's, past t2's row too, so nothing is
     // read twice and nothing is missed.
     let next = page["next_seq"].as_u64().unwrap();
-    assert!(next > items[0]["seq"].as_u64().unwrap(), "{page}");
+    assert_eq!(next, items[0]["seq"].as_u64().unwrap() + 2, "{page}");
     let response = feed(
         &format!("/v1/tenants/t1/principal-revocations/changes?since={next}"),
         &viewer,

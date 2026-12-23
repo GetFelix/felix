@@ -590,7 +590,9 @@ A service that acts for one tenant's principals reads the same feed at
 namespace, so a grant on part of the tenant is refused. Only the tenant's rows
 come back, but `since` and `next_seq` are positions in the whole feed. A page
 can therefore be empty while more follow: read on until `next_seq` stops
-moving. The positions also show a tenant how many revocations the cluster has
+moving. Always continue from the `next_seq` returned, even if it is lower than
+the last one: a member that is behind, or a replaced store, answers a `since`
+past its end from the start. The positions also show a tenant how many revocations the cluster has
 had, though not whose.
 
 Revocation ends sessions; it does not narrow them. A client that still holds

@@ -180,7 +180,8 @@ pub async fn principal_revocation_changes(
 /// names a principal and no namespace, so a narrower grant cannot be served a
 /// part of it. `since` and `next_seq` are positions in the whole feed, so a
 /// page can be empty while `next_seq` moves on; a reader is caught up once
-/// `next_seq` stops moving.
+/// `next_seq` stops moving. A `since` past the end is answered from the start,
+/// so a reader continues from the `next_seq` returned even if it is lower.
 #[utoipa::path(
     get,
     path = "/v1/tenants/{tenant_id}/principal-revocations/changes",

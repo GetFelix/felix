@@ -279,7 +279,9 @@ tenant by hand. See [Revoking a principal](https://github.com/GetFelix/felix/blo
   requires `rbac.view` on the whole tenant (`tenant:{tenant_id}`). The same
   feed with only that tenant's rows. `next_seq` counts every tenant's
   revocations, so a page can be empty while more follow: read on until
-  `next_seq` stops moving.
+  `next_seq` stops moving. Always continue from the `next_seq` returned, even
+  if it is lower than the last one: a `since` past the end is answered from the
+  start.
 
 ### Audit log
 
