@@ -399,7 +399,10 @@ quorum failures, UDP `RcvbufErrors`/`InErrors`, datagrams per listener port);
 a 1 Hz sampler's CPU and append-rate summary on every broker and generator,
 and each broker's raw 1 Hz series (`<broker>.series.tsv`: append and publish
 bytes, bytes per listener port, UDP datagrams and `RcvbufErrors`, process CPU
-ticks); the instrument's output, with wall-clock `gen.start`/`gen.end` around
+ticks, the writes, flushes and busy time of the disks under `/data` from
+`/proc/diskstats`, and the broker's sums and counts of syncs and of waits for
+the Raft log's room, with its unsynced bytes; a metric the build does not export
+is `NA`); the instrument's output, with wall-clock `gen.start`/`gen.end` around
 it. `summarize.py` writes `cells.csv` and `summary.md`.
 **Steady-state broker append MB/s is the throughput number**: the median
 one-second rate, summed over brokers, over the window when every generator was
@@ -416,6 +419,11 @@ any run that includes such a build, for example
 fails; results already recorded take it when summarized. Its durable cells then report accepted
 publish payload MB/s, labelled `accepted (no append counter)`: not what it
 wrote to disk, so compare it only with another build's accepted payload.
+The last two columns of the summary are the client (`plain` or
+`cluster`) and, per trial, the seconds of the steady window that ran under half its median rate.
+Each cell with such seconds has a table of the disks and waits around them under "Mid-run pauses".
+Reading `/metrics` once a second is safe: a scrape does not hold up the threads that record. The
+whole pass costs under 2% of one core, the same on every arm.
 Fire-and-forget publishes also make the client's
 figure an enqueue rate. Durable cells start from a wiped
 `/data/felix` and dropped page cache (`WIPE_DURABLE=1`; off in session C and in `run-ab.sh`, where
@@ -445,6 +453,7 @@ release write-up needs (all default to `0`/empty, which is the full plan):
 | `RAB_ONLY_HEADLINE=1` | Keep only the three headline shapes and the latency cells in the paired arm. |
 | `SKIP_NATS_TUNE=1` | Drop the NATS stream-count tune; the pairings use `KEYS` (48) streams. |
 | `PAGE_ONLY=1` | Replace the plan with two trials of every figure on the website, the v0.6.2 pairs and the NATS pairings. It sets the `SKIP_*` knobs above and takes no trim. |
+| `PAGE_CORE=1` | `PAGE_ONLY=1` cut to batch 64 at 256 B and 4 KiB, in memory and durable: two trials of each on both arms, and two of each beside NATS. No latency, batch 1, 64 KiB or fire-and-forget figure is measured. |
 | `PAUSE_ONLY=1` | Replace the plan with `PAUSE_TRIALS` (2) of the three durable shapes that have paused mid-run, on `BUILD_SHA` alone. See "Chasing a pause" below. |
 | `SMOKE_ONLY=1` | With a baseline: stop after the smoke cells and their check. |
 
@@ -456,6 +465,22 @@ broker refuses the v0.6.2 client and a 0.8 client refuses a v0.6.2 broker, with 
 broker as with three. Each switch wipes the broker's data, restarts the control plane
 empty and seeds again. The checks and `identity.txt` are those of the cluster campaign
 ([Paired baseline](#paired-baseline)).
+
+**The clients differ by arm.** On this single broker the v0.6.2 cells run the load generator's
+plain client, a pooled client per publisher, and the 0.8 cells `--cluster`, one client per
+generator. Each is what its own release's load generator does without a flag, and the published
+0.6 figures came from the plain one. The v0.6.2 docs already recommended the cluster client to
+users, but in v0.6.2 it holds one connection to a broker and so uses one of its four listeners.
+`BASELINE_CLIENT=cluster` runs the baseline that way. `client_mode` in `meta.env` has what was
+asked for, and a cell whose generators report the other client is not valid.
+
+**A busy listener spoils a cell.** One core reads each listener, so a cell whose packets all go to
+one of four measures that core. An ingest cell is not valid when a broker's busiest listener takes
+more than an even share plus 15 points: 40% of four listeners, 65% of two. With 64 pooled
+publishers placed at random on four listeners the busiest takes about 31%, and more than 40% in
+1 or 2 cells in 100, so the limit passes ordinary bad luck. Not judged: cells with one publish in
+flight, where no listener is near its limit, and cells kept to one shard. `LISTENER_REPORT_ONLY="v062"`
+(arms, or `all`) keeps such cells and notes the share in the summary.
 
 **Durable cells** start on a stream that was just deleted and created again, on a trimmed
 disk, with or without a baseline. Before 0.8 they wiped `/data/felix`. That no longer works
@@ -472,6 +497,8 @@ prints `PASS` or `FAIL` for each of these, in the progress log and `smoke-check.
 - in each arm, no send failed, at most 1% were forwarded, every broker fsynced, and the
   acks came from as many shards as planned (48 on the single broker). That cell gives the
   loadgen no shard count, so it uses the one the broker reports
+- in each arm, no listener took more than its limit of that cell, and every broker with several
+  listeners has packet counts
 
 No measured cell starts without `PASS` on every line, and the check runs again on every start.
 
@@ -744,6 +771,11 @@ client refuses a broker without the 0.8 baseline, and a 0.8 broker refuses an ol
 client. The difference between arms therefore includes the client. `loadgen_ref` in
 each cell's `meta.env` names the one used.
 
+**Clients.** Both arms run `--cluster`, which publishes to each shard's leader. A v0.6.2 cluster
+client holds one connection to a broker, so it uses one of each broker's two listeners, and the
+smoke check stops the campaign on that. `LISTENER_REPORT_ONLY=v062` accepts it and says so in the
+summary.
+
 **Fleet features.** A new v0.6.2 cluster turns on nine fleet features at its first
 registration, but only if no stream or cache exists yet. This harness creates its
 caches first, so it finalizes the same nine itself (`BASELINE_FEATURES`). Without
@@ -788,7 +820,8 @@ any pair is incomplete.
 `python3 -m unittest scripts/perf/cloud/test_rf3_baseline.py` and `test_campaign_final.py`
 beside it run whole campaigns against a pretend cluster, with no cloud access. The second
 covers the timeouts, the spend stop and deallocation in both campaigns, and `test_session.py`
-what `session.sh` and `teardown.sh` leave behind when they fail.
+what `session.sh` and `teardown.sh` leave behind when they fail. `test_pauses.py` runs both
+samplers against a pretend `/proc` and checks the pause reports.
 
 ### What is committed, and what is not
 

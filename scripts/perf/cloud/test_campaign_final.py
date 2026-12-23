@@ -316,6 +316,12 @@ class Page(unittest.TestCase):
         self.assertLessEqual(total, 42)
         self.assertGreater(total, 30)
 
+    def test_the_core_of_the_page(self):
+        r, names = self.plan("campaign-final.sh", PAGE_CORE="1", PAGE_ONLY="0")
+        shapes = [f"m-{m}-p{p}-b64-ack-spread" for m in ("mem", "dur") for p in (256, 4096)]
+        self.assertEqual(sorted(names), sorted(f"{arm}-{c}-t{t}" for arm in ("v062", "v080") for c in shapes for t in (1, 2)))
+        self.assertIn("AB_PAIRS='dur-a64 inmem-b64' AB_PAYLOADS='4096 256' AB_TRIALS=2", r.stdout)
+
     def test_no_trim_can_take_a_trial_away(self):
         for campaign in ("campaign-final.sh", "campaign-rf3.sh"):
             self.assertEqual(self.plan(campaign, "--trim=4")[0].returncode, 2)

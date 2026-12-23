@@ -62,6 +62,8 @@
 #   per-connection form of the same thing; the loadgen does not offer it).
 #
 # PAGE_ONLY=1 replaces the plan with two trials of every figure on the website, and the pairs.
+# PAGE_CORE=1 cuts that to batch 64 at 256 B and 4 KiB, in memory and durable: the two arms, and
+# each shape beside NATS.
 #
 # PAUSE_ONLY=1 replaces it with PAUSE_TRIALS (2) of each durable shape that has paused mid-run, on
 # BUILD_SHA alone, and records what the broker's blocked threads and the disks were doing
@@ -105,6 +107,7 @@ fi
 : "${OLD_LOADGEN:=13b6003e548cf5fd7f9c62813549e36577b5a261}" # the original loadgen (#900)
 : "${RELEASE_SHA:=}"     # set to run the pair step: this release against BUILD_SHA
 : "${PAGE_ONLY:=0}"      # 1: only what the website shows, two trials each
+: "${PAGE_CORE:=0}"      # 1: only the shapes that back the page's main figures
 : "${PAUSE_ONLY:=0}"     # 1: only the shapes that have paused mid-run
 : "${SMOKE_ONLY:=0}"     # 1: stop after the smoke check
 : "${BASELINE_REF:=}"    # a tag or ref (say v0.6.2) resolved to RELEASE_SHA: a paired baseline arm on the same VMs
@@ -113,6 +116,7 @@ fi
 : "${SKIP_SW:=0}"        # 1 drops the listener and receive-window sweeps
 : "${RAB_ONLY_HEADLINE:=0}" # 1 keeps only the three headline shapes and the latency cells in the paired arm
 : "${SKIP_NATS_LAT:=0}"  # 1 drops the NATS latency block
+if [ "${PAGE_CORE}" = 1 ]; then PAGE_ONLY=1; : "${AB_PAIRS:=dur-a64 inmem-b64}"; fi
 if [ "${PAGE_ONLY}" = 1 ]; then SKIP_GATE=1; SKIP_DF=1; SKIP_SW=1; SKIP_NATS_LAT=1; SKIP_NATS_TUNE=1; fi
 if [ "${PAUSE_ONLY}" = 1 ]; then
   [ "${PAGE_ONLY}${BASELINE_REF}${RELEASE_SHA}" = 0 ] \
@@ -262,6 +266,10 @@ PAIR_SHAPES=("dur 4096 64 ack spread" "mem 4096 64 ff spread" "mem 256 1 ack spr
              "mem 4096 64 ack spread" "mem 65536 64 ff spread" "mem 256 64 ff spread")
 PAIR_LAT=("oncommit 256" "oncommit 4096" "inmem 256")
 PAGE_PAIR_SHAPES=("dur 4096 64 ack spread" "mem 4096 64 ack spread" "mem 256 64 ack spread" "mem 256 1 ack spread")
+if [ "${PAGE_CORE}" = 1 ]; then
+  PAIR_LAT=()
+  PAGE_PAIR_SHAPES=("dur 4096 64 ack spread" "mem 4096 64 ack spread" "dur 256 64 ack spread" "mem 256 64 ack spread")
+fi
 PAGE_SHAPES=("mem 256 1" "mem 256 64" "mem 4096 1" "mem 4096 64" "mem 65536 64"
              "dur 256 1" "dur 256 64" "dur 4096 1" "dur 4096 64" "dur 65536 64")
 
@@ -297,7 +305,7 @@ plan_pair() {
         set -- ${s}
         ing "${arm}-m-$(shape_label "$1" "$2" "$3" "$4" "$5")-t${t}" pair "${lref}" "${BASE_B}" "" "${lg}" "$1" "$2" "$3" "$(fl_of "$4")" "$5"
       done
-      for s in "${PAIR_LAT[@]}"; do set -- ${s}; l1 "${arm}" pair "$1" "$2" "${t}"; done
+      for s in ${PAIR_LAT[@]+"${PAIR_LAT[@]}"}; do set -- ${s}; l1 "${arm}" pair "$1" "$2" "${t}"; done
       [ "${SKIP_DF}" = 1 ] && continue
       ing "${arm}-defaults-dur-p256-b1-ack-t${t}" pair "${lref}" "${DEFAULTS_B}" "" "${lg}" dur 256 1 "${INFLIGHT}" spread
       add "${arm}-defaults-lat-dur-p256-t${t}" pair lat "${lref}" "${DEFAULTS_B}" "" "${lg}" perf-durable 256 1 ff none 1 0
@@ -308,7 +316,7 @@ plan_pair() {
 # plan_page: two trials of every figure on the website's performance page, and nothing else.
 plan_page() {
   local t s m p f
-  for t in 1 2; do
+  for t in $([ "${PAGE_CORE}" = 1 ] || echo 1 2); do
     for s in "${PAGE_SHAPES[@]}"; do
       set -- ${s}
       ing "m-$(shape_label "$1" "$2" "$3" ack spread)-t${t}" m2 "${BUILD_SHA}" "${BASE_B}" "" "${LG_NEW}" "$1" "$2" "$3" "${INFLIGHT}" spread

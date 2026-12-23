@@ -213,5 +213,49 @@ class NoAppendCounter(unittest.TestCase):
         self.assertEqual((memory["append_counter"], memory["ss_append_mb_s"]), ("", 0))
 
 
+class Clients(unittest.TestCase):
+    """Which client a cell ran, and how evenly it used the broker's listeners."""
+
+    def made(self, packets, args="", ran=True, meta=""):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = cell(tmp.name, "x-t1", append=APPEND_PER_S)
+        ports = range(5000, 5000 + len(packets))
+        text = (d / "meta.env").read_text().replace("args=--scenario ingest", f"args=--scenario ingest {args}".rstrip())
+        (d / "meta.env").write_text(text + meta)
+        (d / "g.run.txt").write_text(f'gen.start=10\ngen.end=90\nLOADGEN_JSON {{"throughput_mb_s":50,"cluster":{str(ran).lower()}}}\n')
+        for when, n in (("before", 0), ("after", 1)):
+            with (d / f"felixperf-broker-0.{when}.txt").open("a") as f:
+                f.write(f"listen.ports={','.join(map(str, ports))}\n" + "".join(f"port.{p}.pkts={7 + n * k}\n" for p, k in zip(ports, packets)))
+        return d
+
+    def test_a_busy_listener_is_a_problem(self):
+        for packets, limit in (((41, 20, 20, 19), 40), ((39, 21, 20, 20), None), ((100, 0, 0, 0), 40), ((66, 34), 65), ((64, 36), None),
+                               ((100,), None), ((30, *[10] * 7), 28), ((25, *[11] * 6, 9), None)):
+            got = script("--problems", self.made(packets))
+            self.assertEqual(got, "" if limit is None else
+                             f"felixperf-broker-0: port 5000 took {100 * packets[0] / sum(packets):.0f}% of the packets over {len(packets)} listeners (limit {limit}%)\n", packets)
+
+    def test_cells_that_no_listener_limits_are_not_judged(self):
+        for args in ("--in-flight 1", "--shards 1"):
+            self.assertEqual(script("--problems", self.made((100, 0, 0, 0), args)), "", args)
+        self.assertIn("took 100%", script("--problems", self.made((100, 0, 0, 0), "--in-flight 64 --shards 48")))
+
+    def test_a_reported_cell_stands_with_a_note(self):
+        d = self.made((100, 0, 0, 0), meta="listener_check=report\n")
+        self.assertEqual(script("--problems", d), "")
+        script(d.parent.parent)
+        self.assertIn("- x-t1: felixperf-broker-0: port 5000 took 100%", (d.parent.parent / "summary.md").read_text())
+
+    def test_the_client_is_recorded_and_checked(self):
+        for ran, mode in ((True, "cluster"), (False, "plain")):
+            d = self.made((25, 25, 25, 25), ran=ran, meta="client_mode=plain\n")
+            self.assertEqual(script("--problems", d), "" if mode == "plain" else "the generators ran the cluster client, not plain\n")
+            script(d.parent.parent)
+            head, row = ([c.strip() for c in line.split("|")] for line in (d.parent.parent / "summary.md").read_text().splitlines()
+                         if line.startswith(("| cell ", "| x ")))
+            self.assertEqual((len(head), row[head.index("client")]), (len(row), mode))
+
+
 if __name__ == "__main__":
     unittest.main()
