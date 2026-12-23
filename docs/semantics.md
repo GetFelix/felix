@@ -139,19 +139,19 @@ set of five needs three, and a set of one needs one, which is why
 
 ## Failover
 
-Each durable shard is a Raft group, and its leader is whichever member the
-group elected. A new leader holds every committed entry (Raft's leader
-completeness), and an acknowledged write is a committed one under `Quorum`, so
-a failover keeps every `Quorum` acknowledgement. Under `Leader` a write is
-acknowledged once the leader has it, before it is committed, so a leader lost
-with records no follower has yet loses them: the survivors keep a prefix of
-what was acknowledged. This happens when the leader's broker crashes, the
-process or the machine, and the others elect a new leader, which takes 1 to 2
-seconds. The records are lost even if the broker restarts. 0.7.3 kept them after a process crash on Linux if the broker was
-back before it was replaced, about 15 seconds by default, and after a machine
-crash if every follower was behind the old leader.
-([#3103](https://github.com/GetFelix/felix/issues/3103)). The control plane does not take part in
-the election.
+Each durable shard is a Raft group, and its leader is whichever member the group
+elected. A new leader holds every committed entry (Raft's leader completeness),
+and an acknowledged write is a committed one under `Quorum`, so a failover keeps
+every `Quorum` acknowledgement. Under `Leader` a write is acknowledged once the
+leader has it, before it is committed, so a leader lost with records no follower
+has yet loses them: the survivors keep a prefix of what was acknowledged. This
+happens when the leader's broker crashes, the process or the machine, and the
+others elect a new leader, which takes 1 to 2 seconds. The records are lost even
+if the broker restarts. 0.7.3 could keep them if the broker was back before it
+was replaced, about 15 seconds by default: all of them after a process crash on
+Linux, and after a machine crash those already on disk, if every follower was
+behind that point ([#3103](https://github.com/GetFelix/felix/issues/3103)). The
+control plane does not take part in the election.
 
 > `a_followers_subscriber_keeps_every_acknowledged_record_when_the_leader_dies`,
 > `a_leader_stream_lost_with_its_leader_keeps_a_prefix_of_what_was_acknowledged`

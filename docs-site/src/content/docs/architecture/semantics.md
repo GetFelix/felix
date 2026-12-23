@@ -196,10 +196,10 @@ holds, and as a `Quorum` one when it does not. The followers elect a new leader,
 so the shard stays available, and what a lost leader acknowledged alone on its
 lease is lost. `Leader` is the default. When a leader's broker crashes, the
 process or the machine, and the others elect a new leader, which takes 1 to 2
-seconds, the records only it held are lost even if the broker restarts.
-0.7.3 kept them after a process crash on Linux if the broker was
-back before it was replaced, about 15 seconds by default, and after a machine
-crash if every follower was behind the old leader.
+seconds, the records only it held are lost even if the broker restarts. 0.7.3
+could keep them if the broker was back before it was replaced, about 15 seconds
+by default: all of them after a process crash on Linux, and after a machine
+crash those already on disk, if every follower was behind that point
 ([#3103](https://github.com/GetFelix/felix/issues/3103)).
 
 `Quorum` never loses an acknowledged record to a failover, and it tells you

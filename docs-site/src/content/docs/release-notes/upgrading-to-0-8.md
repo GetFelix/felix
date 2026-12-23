@@ -276,8 +276,8 @@ wait for it as before.
 This changes what a `Leader` stream, the default, can lose. It loses the records
 that only its leader held when the leader's broker crashes, the process or the
 machine, and the others elect a new leader, which takes 1 to 2 seconds. The
-records are lost even if the broker restarts. 0.7.3 kept them after a process
-crash on Linux if the broker was back before it was replaced, about 15 seconds
-by default, and after a machine crash if every follower was behind the old
-leader. Use `Quorum` where that matters
+records are lost even if the broker restarts. 0.7.3 could keep them if the
+broker was back before it was replaced, about 15 seconds by default: all of them
+after a process crash on Linux, and after a machine crash those already on disk,
+if every follower was behind that point. Use `Quorum` where that matters
 ([#3103](https://github.com/GetFelix/felix/issues/3103)).
