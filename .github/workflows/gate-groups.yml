@@ -10,6 +10,10 @@ name: Gate - groups per broker
 # names (Raft elects first and hands over; v0.7 has no hand-over). A side whose CPU did not
 # settle, or a census that saw fewer groups than were created, decides nothing.
 #
+# Each side and size runs twice. Idle CPU is judged on the run at the sync interval
+# Felix ships with (2000 ms). The run at the harness's 200 ms carries every other
+# check, and its idle CPU is reported without a verdict.
+#
 # - small size (1,500): memory at most 250 MB over v0.7 per broker, idle CPU under 2%.
 # - large size (5,000): idle CPU under 5%, total memory reported, and with one broker
 #   killed under load the survivors' peak memory adds under 1 GB over v0.7's idle.
@@ -98,6 +102,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_TARGET_DIR_BASELINE: /tmp/felix-gate-target-baseline
   CARGO_TARGET_DIR_HEAD: /tmp/felix-gate-target-head
+  # The broker's default, and what `felix-cluster up` sets (scripts/ci/test_gate.py holds both).
+  SHIPPED_SYNC_MS: "2000"
+  HARNESS_SYNC_MS: "200"
 
 jobs:
   member-memory:
@@ -324,23 +331,27 @@ jobs:
           # A trial that fails leaves no file, and the judge reads that. Round 1 is the
           # file the judge reads; later rounds add `-rN` files for the paired table. The
           # order alternates each round so neither side always runs first. The kill phase
-          # runs on the head at the large size only.
+          # runs on the head at the large size only. Files at the shipped sync interval add
+          # `-sync<ms>`.
           head_ref=$(git rev-parse --short HEAD)
           base_ref=$(git -C /tmp/felix-gate-baseline rev-parse --short HEAD)
           echo "condition: head ref=$head_ref engine=raft; baseline ref=$BASELINE ($base_ref) engine=${BASELINE_ENGINE:-release default}; rounds=$ROUNDS; sizes=$SMALL,$LARGE; cluster=true (3 nodes, RF 3)"
           base_failed=0
-          run_side() { # side size round
-            local side=$1 size=$2 round=$3 kill=0 eng ref suffix=
-            [ "$side" = head ] && [ "$size" = "$LARGE" ] && [ "$round" = 1 ] && kill=1
-            [ "$round" = 1 ] || suffix=-r$round
+          run_side() { # side size round sync_ms
+            local side=$1 size=$2 round=$3 ms=$4 kill=0 eng ref suffix=
+            [ "$side" = head ] && [ "$size" = "$LARGE" ] && [ "$round" = 1 ] && [ "$ms" = "$HARNESS_SYNC_MS" ] && kill=1
+            [ "$ms" = "$HARNESS_SYNC_MS" ] || suffix=-sync$ms
+            [ "$round" = 1 ] || suffix=$suffix-r$round
             if [ "$side" = head ]; then eng=raft; ref=$head_ref; else eng=$BASELINE_ENGINE; ref=$base_ref; fi
-            ENGINE=$eng REF=$ref scripts/ci/gate-groups-cell.sh "/tmp/felix-gate/$side" "$side" "$size" "$SETTLE" "$WINDOW" "$kill" "cells/$side-$size$suffix.json" \
-              || { echo "::warning::the $side trial at $size members, round $round, failed"; [ "$side" = head ] || base_failed=1; }
+            ENGINE=$eng REF=$ref scripts/ci/gate-groups-cell.sh "/tmp/felix-gate/$side" "$side" "$size" "$SETTLE" "$WINDOW" "$kill" "cells/$side-$size$suffix.json" "$ms" \
+              || { echo "::warning::the $side trial at $size members, round $round, sync interval $ms ms, failed"; [ "$side" = head ] || base_failed=1; }
           }
           for size in "$SMALL" "$LARGE"; do
             for round in $(seq 1 "$ROUNDS"); do
               if [ $((round % 2)) -eq 1 ]; then order="baseline head"; else order="head baseline"; fi
-              for side in $order; do run_side "$side" "$size" "$round"; done
+              for ms in "$HARNESS_SYNC_MS" "$SHIPPED_SYNC_MS"; do
+                for side in $order; do run_side "$side" "$size" "$round" "$ms"; done
+              done
             done
           done
           ls -l cells
@@ -365,7 +376,8 @@ jobs:
           mkdir -p cells
           python3 scripts/ci/gate_groups.py cells gate-groups --engine "$ENGINE" \
             --small "$SMALL" --large "$LARGE" --small-cpu "$SMALL_CPU" --large-cpu "$LARGE_CPU" \
-            --over-baseline-mb "$OVER" --kill-add-mb "$KILL_ADD"
+            --over-baseline-mb "$OVER" --kill-add-mb "$KILL_ADD" \
+            --harness-ms "$HARNESS_SYNC_MS" --shipped-ms "$SHIPPED_SYNC_MS"
           cat gate-groups/section.md >> "$GITHUB_STEP_SUMMARY"
           cp cells/*.json gate-groups/ 2>/dev/null || true
 

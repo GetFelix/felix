@@ -3,11 +3,13 @@
 # three brokers with one RF 3 stream of N shards, let them settle, then read each broker's
 # resident memory and CPU from /proc over an idle window. Writes one JSON object.
 #
-#   gate-groups-cell.sh <bin dir> <side> <shards> <settle cap secs> <window secs> <kill 0|1> <out.json>
+#   gate-groups-cell.sh <bin dir> <side> <shards> <settle cap secs> <window secs> <kill 0|1> <out.json> <sync ms>
 #
 # <bin dir> holds the side's felix-cluster, felix-broker and felix-loadgen (see gate-perf.yml).
 #   ENGINE=raft   sets FELIX_SHARD_ENGINE and checks the shard directories carry the Raft marker.
 #                 Without it the side must carry none (the v0.7 baseline).
+#   <sync ms>     the brokers' FELIX_CONTROLPLANE_SYNC_INTERVAL_MS. It is set over the harness's own
+#                 value and then read back from each broker's environment.
 #   REF=<name>    only printed in the measured-condition line.
 #   kill=1        after the idle window, drive ingest and SIGKILL one broker ten seconds in. The
 #                 survivors' resident memory is sampled every two seconds until the load ends.
@@ -16,12 +18,14 @@
 set -euo pipefail
 
 bin=${1:?bin dir}; side=${2:?side}; shards=${3:?shards}; settle=${4:?settle secs}
-window=${5:?window secs}; kill_one=${6:?kill 0|1}; out=${7:?out file}
-[[ "$shards" =~ ^[1-9][0-9]{0,5}$ && "$settle" =~ ^[0-9]{1,4}$ && "$window" =~ ^[1-9][0-9]{0,3}$ ]] \
-  || { echo "shards, settle and window must be numbers" >&2; exit 2; }
+window=${5:?window secs}; kill_one=${6:?kill 0|1}; out=${7:?out file}; sync_ms=${8:?sync interval ms}
+[[ "$shards" =~ ^[1-9][0-9]{0,5}$ && "$settle" =~ ^[0-9]{1,4}$ && "$window" =~ ^[1-9][0-9]{0,3}$ && "$sync_ms" =~ ^[1-9][0-9]{0,5}$ ]] \
+  || { echo "shards, settle, window and sync ms must be numbers" >&2; exit 2; }
 engine=${ENGINE:-}
 case "$engine" in ''|raft) ;; *) echo "ENGINE must be raft or empty" >&2; exit 2 ;; esac
 [ -z "$engine" ] || export FELIX_SHARD_ENGINE=$engine
+# `up` sets its own short interval on each broker; `env`, last in the wrapper, overrides it.
+export FELIX_BROKER_WRAPPER="${FELIX_BROKER_WRAPPER:+$FELIX_BROKER_WRAPPER }env FELIX_CONTROLPLANE_SYNC_INTERVAL_MS=$sync_ms"
 
 work=$(mktemp -d)
 export TMPDIR=$work
@@ -29,7 +33,7 @@ export FELIX_DURABLE_PREALLOCATE=false
 cluster_pid=
 cleanup() {
   if [ -n "${UP_LOG_DIR:-}" ] && [ -f "$work/up.log" ]; then
-    mkdir -p "$UP_LOG_DIR" && gzip -c "$work/up.log" > "$UP_LOG_DIR/$side-$shards.up.log.gz" || true
+    mkdir -p "$UP_LOG_DIR" && gzip -c "$work/up.log" > "$UP_LOG_DIR/$side-$shards-sync$sync_ms.up.log.gz" || true
   fi
   if [ -n "$cluster_pid" ]; then
     # The brokers are the cluster's children and a SIGTERM during start-up skips its teardown, so
@@ -68,8 +72,8 @@ up_failed() {
   local reason
   reason=$(sed 's/\x1b\[[0-9;]*m//g' "$work/up.log" | grep -m1 '^Error:' | cut -c1-300 || true)
   tail -20 "$work/up.log" | cut -c1-300
-  jq -cn --arg side "$side" --argjson shards "$shards" --argjson secs "$((SECONDS - started))" --arg why "${reason:-$1}" \
-    '{side: $side, shards: $shards, replication_factor: 3, nodes: 3, failed: "up", up_secs: $secs, reason: $why}' > "$out"
+  jq -cn --arg side "$side" --argjson shards "$shards" --argjson secs "$((SECONDS - started))" --arg why "${reason:-$1}" --argjson sync "$sync_ms" \
+    '{side: $side, sync_ms: $sync, shards: $shards, replication_factor: 3, nodes: 3, failed: "up", up_secs: $secs, reason: $why}' > "$out"
   echo "$side did not get every group a leader at $shards shards after $((SECONDS - started)) s: ${reason:-$1}" >&2
   exit 1
 }
@@ -112,7 +116,10 @@ pids=($(pgrep -P "$cluster_pid" -x felix-broker | sort -n))
 [ "${#pids[@]}" -eq 3 ] || { echo "expected 3 felix-broker children, found ${#pids[@]}" >&2; exit 1; }
 
 markers=$(find "$work" -type f -name engine -exec grep -lx raft {} + 2>/dev/null | wc -l | tr -d ' ')
-echo "measured condition: side=$side ref=${REF:-unset} engine=${engine:-release default} FELIX_SHARD_ENGINE=${FELIX_SHARD_ENGINE:-unset} cluster=true shards=$shards rf=3 nodes=3 brokers=${pids[*]} up_secs=$up_secs raft_markers=$markers"
+echo "measured condition: side=$side ref=${REF:-unset} engine=${engine:-release default} FELIX_SHARD_ENGINE=${FELIX_SHARD_ENGINE:-unset} cluster=true shards=$shards rf=3 nodes=3 brokers=${pids[*]} up_secs=$up_secs raft_markers=$markers sync_ms=$sync_ms"
+environs=()
+for p in "${pids[@]}"; do environs+=("/proc/$p/environ"); done
+"$(dirname "$0")/gate-check-sync-interval.sh" "$sync_ms" "${environs[@]}"
 case "${engine:-default}" in
   raft) [ "$markers" -ge $((shards * 3)) ] || { echo "asked for raft: $markers markers is under 3 x $shards members" >&2; exit 1; } ;;
   *) [ "$markers" -eq 0 ] || { echo "baseline carries $markers raft markers" >&2; exit 1; } ;;
@@ -146,7 +153,7 @@ prev=
 while [ $((SECONDS - settle_started)) -lt "$settle" ]; do
   sample_cpu 30
   now=$(printf '%s\n' "${cpu[@]}" | sort -g | tail -1)
-  echo "settling $side shards=$shards: busiest broker ${now}% of a core after $((SECONDS - settle_started)) s"
+  echo "settling $side shards=$shards sync_ms=$sync_ms: busiest broker ${now}% of a core after $((SECONDS - settle_started)) s"
   if [ -n "$prev" ] && awk -v a="$prev" -v b="$now" 'BEGIN {d = a - b; if (d < 0) d = -d; exit !((a < 0.5 && b < 0.5) || d <= 0.1 * a)}'; then
     settled=true; break
   fi
@@ -161,7 +168,7 @@ for p in "${pids[@]}"; do rss1+=("$(rss_kb "$p")"); done
 for v in "${rss0[@]}" "${rss1[@]}"; do
   [ -n "$v" ] || { echo "a broker gave no resident-memory reading" >&2; exit 1; }
 done
-echo "idle $side shards=$shards: rss_kb start=${rss0[*]} end=${rss1[*]} cpu_percent=${cpu[*]}"
+echo "idle $side shards=$shards sync_ms=$sync_ms: rss_kb start=${rss0[*]} end=${rss1[*]} cpu_percent=${cpu[*]}"
 
 killed=null
 if [ "$kill_one" = 1 ]; then
@@ -197,8 +204,8 @@ jq -cn --arg side "$side" --arg engine "${engine:-default}" --argjson shards "$s
   --argjson r0 "$(printf '%s\n' "${rss0[@]}" | jq -cs .)" \
   --argjson r1 "$(printf '%s\n' "${rss1[@]}" | jq -cs .)" \
   --argjson cpu "$(printf '%s\n' "${cpu[@]}" | jq -cs .)" \
-  --argjson killed "$killed" \
-  '{side: $side, engine: $engine, shards: $shards, replication_factor: 3, nodes: 3, up_secs: $up, avail_secs: $avail,
+  --argjson killed "$killed" --argjson sync "$sync_ms" \
+  '{side: $side, engine: $engine, sync_ms: $sync, shards: $shards, replication_factor: 3, nodes: 3, up_secs: $up, avail_secs: $avail,
     balanced_secs: $balanced, census: $census,
     settle_secs: $settle, settled: $settled, window_secs: $window, rss_kb_start: $r0, rss_kb: $r1,
     cpu_percent: $cpu, killed: $killed}' > "$out"
