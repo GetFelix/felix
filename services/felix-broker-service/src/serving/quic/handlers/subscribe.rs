@@ -565,10 +565,7 @@ pub(crate) async fn handle_subscribe_message(
         // Batching configuration.
         // Note: `batch_size` is the “fanout batch size” (publisher -> broker internal),
         // but for subscriber delivery we compute and enforce independent limits.
-        let max_events = config
-            .event_batch_max_events
-            .min(config.fanout_batch_size.max(1));
-        let max_bytes = config.event_batch_max_bytes.max(1);
+        let (max_bytes, max_events) = config.event_frame_limits();
         let flush_delay = Duration::from_micros(config.event_batch_max_delay_us);
 
         let writer_config = EventWriterConfig {
