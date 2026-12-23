@@ -194,9 +194,13 @@ idempotent producer sends them again to the new leader.
 A `Leader` publish is acknowledged from the leader's own log while its lease
 holds, and as a `Quorum` one when it does not. The followers elect a new leader,
 so the shard stays available, and what a lost leader acknowledged alone on its
-lease is lost. `Leader` is the default. When a leader's machine crashes, those
-records are lost even if it comes back. 0.7.3 kept them when no follower was ahead
-of it ([#3103](https://github.com/GetFelix/felix/issues/3103)).
+lease is lost. `Leader` is the default. When a leader's broker crashes, the
+process or the machine, and the others elect a new leader, which takes 1 to 2
+seconds, the records only it held are lost even if the broker restarts.
+0.7.3 kept them after a process crash on Linux if the broker was
+back before it was replaced, about 15 seconds by default, and after a machine
+crash if every follower was behind the old leader.
+([#3103](https://github.com/GetFelix/felix/issues/3103)).
 
 `Quorum` never loses an acknowledged record to a failover, and it tells you
 about a problem at publish time, while you still hold the record. `Leader` can

@@ -239,11 +239,11 @@ the machine still up, keeps the id. On macOS it does not.
 | | `Leader` (default) | `Quorum` |
 | --- | --- | --- |
 | Acknowledged once | The leader has it | A majority of the shard's replicas, the leader included, has it |
-| Leader dies | A follower is promoted only if the leader's last replica report showed it caught up, and what the leader acknowledged after that report is lost. With no follower reported caught up, the shard is unavailable until the old leader returns with its disk. | A follower holding every acknowledged record is promoted. |
+| Leader dies | The other copies elect a new leader in 1 to 2 seconds. Records only the old leader held are lost, even if it restarts. Without a majority of the copies, the shard waits. | The other copies elect a new leader in 1 to 2 seconds, and it holds every acknowledged record. Without a majority of the copies, the shard waits. |
 | Cost | Lowest latency | A replication round trip per commit. A wait past `FELIX_PUBLISH_QUORUM_TIMEOUT_MS` (5 s) is refused. |
-| Failure shows up as | Failover time, and records lost past the leader's last report | Publish time |
+| Failure shows up as | Failover time, and records only the old leader held are lost | Publish time |
 
-`Quorum` loses no acknowledged record to a failover. `Leader` trades a loss window and availability for latency; see the
+`Quorum` loses no acknowledged record to a failover. `Leader` trades a loss window for latency; see the
 [Leader vs Quorum demo](https://github.com/GetFelix/felix/blob/main/docs/demos.md#leader-vs-quorum-felix-cluster-consistency).
 A refused `Quorum` publish means "cannot be vouched for", and the record may
 still be present, so check before you retry if a duplicate matters.
@@ -271,7 +271,7 @@ so a rolling upgrade does not trigger copies.
 | Survive a broker process restart | Durable, RF 1 | `periodic` | A machine or disk loss loses the shard. |
 | Survive a machine crash on one broker | Durable, RF 1 | `on_commit` | Still lost with the volume. |
 | Survive a broker or volume loss with no acknowledged record lost | Durable, `Quorum`, RF 3 across 3 zones | `on_commit` on every broker | An ack then means fsynced on at least two brokers. |
-| Lowest latency, tolerate a pause when a leader's disk is lost | Durable, `Leader`, RF 3 | `periodic` or `on_commit` | Failover waits for the old leader or its disk. |
+| Lowest latency, accept losing the newest records when a leader crashes | Durable, `Leader`, RF 3 | `periodic` or `on_commit` | The other copies elect a new leader in 1 to 2 seconds. |
 
 `periodic` with `Quorum` is a middle choice: a majority holds the record in
 page cache, so only a correlated machine crash across a majority loses it,

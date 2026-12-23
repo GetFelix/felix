@@ -207,22 +207,21 @@ felixctl placement abandon orders 0 --yes
 felixctl placement abandon sessions 2 --cache --yes
 ```
 
-Placement holds a durable shard unplaced rather than lose records when its
-leader is not serving and no replica holds everything the leader may have
-acknowledged. That includes every durable shard with a replication factor of 1
-whose broker is down. `placement plan` shows it waiting with one of these reasons:
+A replicated shard elects its own leader, and one that lost most of its copies
+is re-formed (see [A shard has no leader](/deployment/diagnosing/#a-shard-has-no-leader)).
+`abandon` is for the case where no copy is left. A durable shard with a
+replication factor of 1 whose broker is down is held, not placed elsewhere, and
+`placement plan` shows why:
 
 ```text
 the only copy of this shard's log is on broker-2, which is not serving; waiting for it to return
-the leader is gone and no replica holding this shard's log can take over
 ```
 
-The shard comes back on its own when the old leader returns or a replica
-catches up. Use `abandon` only when that will not happen, for example when the
-broker's disk is lost and there is no backup to restore. The shard is then
-placed as a new one: the new leader starts from whatever it holds, usually
-nothing, at a new generation. The control plane logs a warning naming the
-shard.
+The shard comes back on its own when that broker returns. Use `abandon` only when
+it will not, for example when its disk is lost and there is no backup to restore.
+The call is refused until every broker that held the shard has been declared dead
+(`POST /v1/nodes/{node_id}/declare-dead`). The shard is then placed as a new one,
+starting empty. The control plane logs a warning naming the shard.
 
 It is refused with `not_stranded` when the leader is serving or a replica can
 take over without loss, and with `unplaceable` when no node can take the

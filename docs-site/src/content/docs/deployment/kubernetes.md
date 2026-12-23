@@ -456,9 +456,20 @@ instead: scale everything to zero, start on new volumes.
 What you delete depends on the control-plane backend of your 0.7 release
 (`controlplane.storage.backend`). `postgres` is the 0.7.3 default. It runs the
 control plane as a Deployment with no volumes. `raft` runs a StatefulSet with one
-volume per member, and leaves the `<release>-felix-controlplane-raft-formed`
+volume per member, and leaves the `<prefix>-controlplane-raft-formed`
 ConfigMap behind. While that ConfigMap exists every control-plane member starts
 with `existing`, so empty members never form a group.
+
+The prefix of every name is the release name if it contains `felix`, and
+`<release>-felix` otherwise (`fullnameOverride` replaces it). With
+`broker.zones`, there is one StatefulSet per zone, `<prefix>-broker-<zone>`, with
+claims `data-<prefix>-broker-<zone>-<n>`, so the commands below miss them. List
+the real names first and use those:
+
+```bash
+kubectl -n felix get statefulset,deployment,pvc -l app.kubernetes.io/instance=felix
+kubectl -n felix get configmap
+```
 
 :::danger
 These commands destroy all of the cluster's data. Run them only when moving from

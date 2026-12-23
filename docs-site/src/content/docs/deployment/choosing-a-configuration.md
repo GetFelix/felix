@@ -93,10 +93,9 @@ retention keeps the records it has not acknowledged, so plan disk for that.
 cheaper middle ground. A majority must then lose power at once to lose an
 acknowledged record, which separate zones make unlikely. The cost shows after
 a machine crash. The broker comes back under a new storage id, the identity
-of its data directory, and its shards are copied to it again. If a shard's
-leader and every follower its last report named lose power together, the
-shard stays closed until the old leader comes back or an operator gives up
-the newest records with `felixctl placement abandon`.
+of its data directory, and its shards are copied to it again. If most of a
+shard's copies lose power at once, the shard can stay closed until an operator
+re-forms it with `felixctl raft reform`, which can lose the newest records.
 
 Depth: [Choosing durability](/deployment/production/#choosing-durability),
 [Consistency](/architecture/semantics/#consistency-how-many-brokers-must-hold-it),
@@ -245,8 +244,9 @@ change `Quorum` streams and caches.
   ([`FELIX_SHARD_RAFT_LEASE_MS`](/reference/environment-variables/)). While
   the lease does not hold, a write is answered at its commit, as on a
   `Quorum` stream.
-- If the disk itself is lost, an operator has to act, for example with
-  `felixctl placement abandon`, which gives up the newest records.
+- If the disk itself is lost with 2 copies, no majority is left and an operator
+  has to re-form the shard with `felixctl raft reform`. With 1 copy, only
+  `felixctl placement abandon` is left, which gives up the shard's records.
 
 **When not to use it.** You must keep serving through losing a machine or a
 zone. Use the [production default](#production-default), `Quorum`.

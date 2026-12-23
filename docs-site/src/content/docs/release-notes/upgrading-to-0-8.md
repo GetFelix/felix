@@ -56,8 +56,9 @@ On Kubernetes, write a new values file before you start. The 0.8 chart refuses
 the values of a 0.7.3 release, so `helm upgrade --reuse-values` fails. The
 Postgres backend is gone, and the control plane now defaults to a Raft group of
 three, which needs a peer token Secret. If you ran 0.7 with the `raft` backend,
-delete the `<release>-felix-controlplane-raft-formed` ConfigMap along with the
-old volumes, or install into a new namespace. See
+delete the `<prefix>-controlplane-raft-formed` ConfigMap along with the old
+volumes, or install into a new namespace. The prefix is the release name if it
+contains `felix`, and `<release>-felix` otherwise. See
 [Kubernetes](/deployment/kubernetes/).
 
 1. Stop every client, broker and control-plane member.
@@ -272,7 +273,11 @@ shard's leader dies, its Raft group elects a new one among the copies that are
 left. In-memory streams still have one owner that the control plane places, and
 wait for it as before.
 
-This changes what a `Leader` stream, the default, can lose. When a leader's machine
-crashes, records that only it held are lost, even if it comes back. 0.7.3 kept them
-when no follower was ahead of the old leader. Use `Quorum` where that matters
+This changes what a `Leader` stream, the default, can lose. It loses the records
+that only its leader held when the leader's broker crashes, the process or the
+machine, and the others elect a new leader, which takes 1 to 2 seconds. The
+records are lost even if the broker restarts. 0.7.3 kept them after a process
+crash on Linux if the broker was back before it was replaced, about 15 seconds
+by default, and after a machine crash if every follower was behind the old
+leader. Use `Quorum` where that matters
 ([#3103](https://github.com/GetFelix/felix/issues/3103)).

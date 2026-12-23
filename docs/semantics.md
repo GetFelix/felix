@@ -145,10 +145,13 @@ completeness), and an acknowledged write is a committed one under `Quorum`, so
 a failover keeps every `Quorum` acknowledgement. Under `Leader` a write is
 acknowledged once the leader has it, before it is committed, so a leader lost
 with records no follower has yet loses them: the survivors keep a prefix of
-what was acknowledged. They are lost even if the old leader comes back. 0.7.3
-kept them when no follower was ahead of it
-([#3103](https://github.com/GetFelix/felix/issues/3103)). The control plane does not take
-part in the election.
+what was acknowledged. This happens when the leader's broker crashes, the
+process or the machine, and the others elect a new leader, which takes 1 to 2
+seconds. The records are lost even if the broker restarts. 0.7.3 kept them after a process crash on Linux if the broker was
+back before it was replaced, about 15 seconds by default, and after a machine
+crash if every follower was behind the old leader.
+([#3103](https://github.com/GetFelix/felix/issues/3103)). The control plane does not take part in
+the election.
 
 > `a_followers_subscriber_keeps_every_acknowledged_record_when_the_leader_dies`,
 > `a_leader_stream_lost_with_its_leader_keeps_a_prefix_of_what_was_acknowledged`
@@ -195,10 +198,11 @@ acknowledged, and the client cannot tell whether the write landed.
 > `a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes`,
 > `a_raft_member_that_does_not_lead_refuses_group_operations`.
 
-**A cut-off leader acknowledges nothing the group loses.** A leader cut off
-from its peers stops serving once its leader lease runs out, which is before
-a new leader can be elected, so nothing it acknowledged is lost when the
-group moves on.
+**A cut-off leader stops acknowledging before it is replaced.** A leader cut
+off from its peers stops serving once its leader lease runs out, which is before
+a new leader can be elected. A `Quorum` stream loses nothing it acknowledged. A
+`Leader` stream loses what the old leader answered on its lease and no majority
+held.
 
 > `a_cut_off_leader_acknowledges_nothing_the_group_loses_after_its_lease`.
 
