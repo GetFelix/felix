@@ -301,6 +301,31 @@ async fn a_retire_is_noted_only_once_the_copy_is_written() {
     assert_eq!(copy_kids(dir.path(), "t1"), kids(&[&x, &y, &z]));
 }
 
+/// A retire named by an answer that changes nothing in the copy is noted: a
+/// broker that started from a copy taken after an earlier such answer would
+/// otherwise never drop the version.
+#[tokio::test]
+async fn an_unchanged_answer_notes_what_it_names_retired() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let (y, _) = sealed(&root, CLUSTER, "t1");
+    // The order an answer that leaves X out gives the copy.
+    let copy = snapshot(vec![("t1", tenant(&[&y, &x], &y))]);
+    write(dir.path(), &copy).unwrap();
+    let store = store(root);
+    let mut answers = answers(&store, dir.path());
+    answers.start_from_copy().await.unwrap();
+    let next = answer_retiring(&snapshot(vec![("t1", tenant(&[&y], &y))]), 3, "t1", &[&x]);
+    let _unwritable = Unwritable::new(dir.path());
+    answers.take(parsed(&next)).await.unwrap();
+    assert_eq!(
+        store.retired_seen(),
+        Retired::from([("t1".to_owned(), x.kid.clone())])
+    );
+    assert_eq!(read(dir.path()).unwrap(), Some(copy));
+}
+
 /// A root key that calls `opening` each time it opens a tenant key.
 struct Watched {
     root: LocalCustody,

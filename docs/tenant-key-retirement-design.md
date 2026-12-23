@@ -249,7 +249,7 @@ plane keeps a counter that every key add and every retire raises, and
 `GET /v1/encryption-keys` answers it as `seq`. The broker reports the `seq`
 of the last answer it applied before the census started, and only an
 answer it applied whole counts. Today a tenant whose new key does not open
-on a broker keeps what it had (`TenantKeyStore::apply_dropped` takes each
+on a broker keeps what it had (`TenantKeyStore::apply_answer` takes each
 tenant whole or not at all), so that broker goes on making keyrings under
 the older version. So the report also lists, in `behind`, each tenant whose
 last answer did not apply, with the `seq` of the last answer that did:
@@ -503,9 +503,10 @@ rotation does exactly that, and keyrings under the newer version stop
 opening; that is a bug on main today (#3978). A version missing from an
 answer is not proof that it was retired, so the copy and the held keys
 merge per version: a version the broker ever held stays, in memory and in
-the copy, until an answer names it under `retired`. `load` and `refresh`
-both merge this way, so the first write at start never drops a version a
-restored copy holds.
+the copy, until an answer names it under `retired`. Every answer is merged
+this way, so the first write at start never drops a version a
+restored copy holds. If the write of the copy fails, what it should hold
+stays in memory and is written with the next answer.
 
 On seeing a version retired, the broker keeps it until a complete census
 taken by this process, started after it saw the retire, finds nothing
