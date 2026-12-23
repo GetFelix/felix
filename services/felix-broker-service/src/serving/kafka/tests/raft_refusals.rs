@@ -1,12 +1,16 @@
-//! The error code a Kafka producer gets when its shard's Raft group closes
-//! around the write, or cannot take the batch at all.
+//! The error code a Kafka client gets when its shard's Raft group closes
+//! around the request, or cannot take the batch at all.
 
 use bytes::{Bytes, BytesMut};
 use felix_broker::ConsistencyLevel;
 use felix_storage::log::FsyncMode;
 use kafka_protocol::ResponseError;
+use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
-use kafka_protocol::messages::{ProduceRequest, ProduceResponse, RequestHeader, TopicName};
+use kafka_protocol::messages::{
+    FetchRequest, ListOffsetsRequest, ProduceRequest, RequestHeader, TopicName,
+};
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
 use kafka_protocol::records::{
     Compression, NO_PARTITION_LEADER_EPOCH, NO_PRODUCER_EPOCH, NO_PRODUCER_ID, NO_SEQUENCE, Record,
@@ -18,8 +22,6 @@ use super::*;
 use crate::shards::raft::RaftShards;
 use crate::shards::raft::tests as fixture;
 use crate::shards::routing::{EngineShards, StreamEngine};
-
-const PRODUCE_VERSION: i16 = 9;
 
 /// One record, from nobody in particular or an idempotent producer's first.
 fn batch(producer: Option<i64>) -> Bytes {
@@ -47,25 +49,16 @@ fn batch(producer: Option<i64>) -> Bytes {
     buf.freeze()
 }
 
-/// Produce `records` to `ns.orders` partition 0 with `acks=all` and return
-/// the partition's error code.
-async fn produce(socket: &mut TcpStream, records: Bytes) -> i16 {
-    let partition = PartitionProduceData::default().with_records(Some(records));
-    let topic = TopicProduceData::default()
-        .with_name(TopicName(StrBytes::from_static_str("ns.orders")))
-        .with_partition_data(vec![partition]);
-    let request = ProduceRequest::default()
-        .with_acks(-1)
-        .with_timeout_ms(5_000)
-        .with_topic_data(vec![topic]);
+/// Send `request` and read its answer.
+async fn call<R: Request>(socket: &mut TcpStream, request: &R, version: i16) -> R::Response {
     let header = RequestHeader::default()
-        .with_request_api_key(ProduceRequest::KEY)
-        .with_request_api_version(PRODUCE_VERSION);
+        .with_request_api_key(R::KEY)
+        .with_request_api_version(version);
     let mut body = BytesMut::new();
     header
-        .encode(&mut body, ProduceRequest::header_version(PRODUCE_VERSION))
+        .encode(&mut body, R::header_version(version))
         .expect("header");
-    request.encode(&mut body, PRODUCE_VERSION).expect("request");
+    request.encode(&mut body, version).expect("request");
     socket
         .write_all(&(body.len() as i32).to_be_bytes())
         .await
@@ -75,18 +68,76 @@ async fn produce(socket: &mut TcpStream, records: Bytes) -> i16 {
     let size = socket.read_i32().await.expect("answered");
     let mut answer = vec![0u8; size as usize];
     socket.read_exact(&mut answer).await.expect("answer");
-    // The correlation id and an empty set of tagged fields.
-    let mut answer = Bytes::from(answer).slice(5..);
-    let response = ProduceResponse::decode(&mut answer, PRODUCE_VERSION).expect("response");
+    // The correlation id, then an empty set of tagged fields in a flexible
+    // version.
+    let header = if R::Response::header_version(version) >= 1 {
+        5
+    } else {
+        4
+    };
+    let mut answer = Bytes::from(answer).slice(header..);
+    R::Response::decode(&mut answer, version).expect("response")
+}
+
+fn topic() -> TopicName {
+    TopicName(StrBytes::from_static_str("ns.orders"))
+}
+
+/// Produce `records` to `ns.orders` partition 0 with `acks=all` and return
+/// the partition's error code.
+async fn produce(socket: &mut TcpStream, records: Bytes) -> i16 {
+    let partition = PartitionProduceData::default().with_records(Some(records));
+    let topic = TopicProduceData::default()
+        .with_name(topic())
+        .with_partition_data(vec![partition]);
+    let request = ProduceRequest::default()
+        .with_acks(-1)
+        .with_timeout_ms(5_000)
+        .with_topic_data(vec![topic]);
+    let response = call(socket, &request, 9).await;
     response.responses[0].partition_responses[0].error_code
 }
 
-/// What happens to a produce once it is admitted.
+/// Fetch `ns.orders` partition 0 from `offset`: its error code, high
+/// watermark and how many bytes of records it carries.
+async fn fetch(socket: &mut TcpStream, offset: i64) -> (i16, i64, usize) {
+    let partition = FetchPartition::default()
+        .with_fetch_offset(offset)
+        .with_partition_max_bytes(1 << 20);
+    let request = FetchRequest::default()
+        .with_max_bytes(1 << 20)
+        .with_session_epoch(-1)
+        .with_topics(vec![
+            FetchTopic::default()
+                .with_topic(topic())
+                .with_partitions(vec![partition]),
+        ]);
+    let response = call(socket, &request, 12).await;
+    let answer = &response.responses[0].partitions[0];
+    let bytes = answer.records.as_ref().map_or(0, Bytes::len);
+    (answer.error_code, answer.high_watermark, bytes)
+}
+
+/// The latest offset of `ns.orders` partition 0, as `(error code, offset)`.
+async fn latest(socket: &mut TcpStream) -> (i16, i64) {
+    let partition = ListOffsetsPartition::default().with_timestamp(-1);
+    let request = ListOffsetsRequest::default().with_topics(vec![
+        ListOffsetsTopic::default()
+            .with_name(topic())
+            .with_partitions(vec![partition]),
+    ]);
+    let response = call(socket, &request, 7).await;
+    let answer = &response.topics[0].partitions[0];
+    (answer.error_code, answer.offset)
+}
+
+/// What happens to a request once it is admitted.
 #[derive(Clone)]
 enum Then {
-    /// It is written as it came.
+    /// It is served as it came.
     Write,
-    /// The shard's group closes before the write. Its stream is still open.
+    /// The shard's group closes before the write or the read. Its stream is
+    /// still open.
     CloseBefore,
     /// The group closes once the write is answered, before the listener asks
     /// whether it has what `acks=all` promises.
@@ -96,7 +147,7 @@ enum Then {
     WriteInstead(Vec<Bytes>),
 }
 
-/// The broker's own [`Cluster`], with [`Then`] in the middle of a produce.
+/// The broker's own [`Cluster`], with [`Then`] in the middle of a request.
 struct Interrupted {
     cluster: BrokerCluster,
     shards: Arc<RaftShards>,
@@ -128,8 +179,23 @@ impl Cluster for Interrupted {
         self.cluster.local_node_id()
     }
 
+    /// What a read is admitted by. It cannot wait, so closing the group here
+    /// needs a multi-threaded test.
     fn placement(&self, shard: &ShardRef<'_>) -> Placement {
-        self.cluster.placement(shard)
+        let placement = self.cluster.placement(shard);
+        if matches!(self.then(), Then::CloseBefore) {
+            let close = fixture::close_group(&self.shards, &self.key);
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(close));
+        }
+        placement
+    }
+
+    fn committed_until(
+        &self,
+        shard: &ShardRef<'_>,
+        handle: &StreamHandle,
+    ) -> Result<Option<u64>, felix_kafka::Unreadable> {
+        self.cluster.committed_until(shard, handle)
     }
 
     async fn admit_write(&self, shard: &ShardRef<'_>) -> Result<WritePermit, WriteError> {
@@ -171,8 +237,8 @@ impl Cluster for Interrupted {
     }
 }
 
-/// A cluster member leading the `Quorum` stream `orders`, and a Kafka client
-/// connected to it.
+/// A cluster member leading the stream `orders`, and a Kafka client connected
+/// to it.
 struct Leading {
     _root: tempfile::TempDir,
     cluster: Arc<Interrupted>,
@@ -183,13 +249,13 @@ struct Leading {
 }
 
 impl Leading {
-    async fn start() -> Self {
+    async fn start(consistency: ConsistencyLevel) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
         let broker = fixture::broker_at(
             root.path(),
             1,
             fixture::INCARNATION,
-            ConsistencyLevel::Quorum,
+            consistency,
             FsyncMode::None,
         )
         .await;
@@ -262,7 +328,7 @@ impl Leading {
 async fn a_produce_during_a_shard_close_is_not_leader() {
     let mut answers = Vec::new();
     for producer in [None, Some(7)] {
-        let mut leading = Leading::start().await;
+        let mut leading = Leading::start(ConsistencyLevel::Quorum).await;
         assert_eq!(leading.produce(None, Then::Write).await, 0);
         let tail = leading.tail().await;
         answers.push(leading.produce(producer, Then::CloseBefore).await);
@@ -279,7 +345,7 @@ async fn a_produce_during_a_shard_close_is_not_leader() {
 /// twice.
 #[tokio::test]
 async fn a_committed_produce_is_acknowledged_though_its_group_closed() {
-    let mut leading = Leading::start().await;
+    let mut leading = Leading::start(ConsistencyLevel::Quorum).await;
     let tail = leading.tail().await;
 
     let answer = leading.produce(None, Then::CloseAfter).await;
@@ -293,7 +359,7 @@ async fn a_committed_produce_is_acknowledged_though_its_group_closed() {
 /// not an error the producer retries, and nothing of it is written.
 #[tokio::test]
 async fn a_batch_past_the_raft_limits_is_too_large() {
-    let mut leading = Leading::start().await;
+    let mut leading = Leading::start(ConsistencyLevel::Quorum).await;
     let tail = leading.tail().await;
     let half = Bytes::from(vec![0u8; 17 << 20]);
     let bytes = vec![half.clone(), half];
@@ -307,4 +373,32 @@ async fn a_batch_past_the_raft_limits_is_too_large() {
     assert_eq!(leading.tail().await, tail, "written");
     assert_eq!(leading.produce(None, Then::Write).await, 0);
     leading.stop().await;
+}
+
+/// **A read whose group closed after it was admitted is
+/// `NOT_LEADER_OR_FOLLOWER`**, with no records and no offset, at either
+/// consistency level. The log is still open, but nothing here can say which
+/// of its records are committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_during_a_shard_close_is_not_leader() {
+    let not_leader = ResponseError::NotLeaderOrFollower.code();
+    for consistency in [ConsistencyLevel::Leader, ConsistencyLevel::Quorum] {
+        let mut leading = Leading::start(consistency).await;
+        assert_eq!(leading.produce(None, Then::Write).await, 0);
+        let tail = leading.tail().await as i64;
+        let (error, high_watermark, bytes) = fetch(&mut leading.client, tail - 1).await;
+        assert_eq!((error, high_watermark), (0, tail), "before");
+        assert!(bytes > 0, "before");
+
+        *leading.cluster.then.lock().expect("lock") = Then::CloseBefore;
+        let fetched = fetch(&mut leading.client, tail - 1).await;
+        leading.stop().await;
+        assert_eq!(fetched, (not_leader, -1, 0), "{consistency:?} fetch");
+
+        let mut leading = Leading::start(consistency).await;
+        *leading.cluster.then.lock().expect("lock") = Then::CloseBefore;
+        let listed = latest(&mut leading.client).await;
+        leading.stop().await;
+        assert_eq!(listed, (not_leader, -1), "{consistency:?} list offsets");
+    }
 }

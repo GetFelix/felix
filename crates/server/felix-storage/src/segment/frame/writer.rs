@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::fs::{File, OpenOptions};
 use crate::io::{preallocate, sync_data, sync_dir, write_at};
 use crate::log::{Index, Offset};
+use crate::metrics_names;
 use crate::segment::format::INDEX_HEADER_LEN;
 use crate::segment::frame::index::{FRAME_INDEX_ENTRY_LEN, FrameIndex, FrameIndexEntry, Spacing};
 use crate::segment::frame::scan::FrameScan;
@@ -354,7 +355,9 @@ impl FrameWriter {
         if let Some(extension) = self.reservation.due(self.size) {
             self.extensions.push(extension);
         }
+        let mut records = 0;
         for (frame, (position, len)) in frames.iter().zip(positions) {
+            records += u64::from(frame.count());
             let entry = FrameIndexEntry {
                 index: frame.index(),
                 base_offset: frame.base_offset(),
@@ -366,6 +369,13 @@ impl FrameWriter {
             }
         }
         (self.next_index, self.next_offset, self.last_generation) = (index, offset, generation);
+        metrics::counter!(metrics_names::APPEND_BYTES_TOTAL).increment(self.staging.len() as u64);
+        // A write of blanks or other bookkeeping holds no record, and is no
+        // batch: a zero sample would drag the batch size down.
+        if records > 0 {
+            metrics::counter!(metrics_names::APPEND_RECORDS_TOTAL).increment(records);
+            metrics::histogram!(metrics_names::APPEND_BATCH_RECORDS).record(records as f64);
+        }
         Ok(())
     }
 

@@ -48,7 +48,7 @@ fn publisher() -> (Publisher, mpsc::UnboundedReceiver<Sent>) {
     let (sent, received) = mpsc::unbounded_channel();
     let opener: OpenWorker = {
         let sent = sent.clone();
-        Arc::new(move || {
+        Arc::new(move |_| {
             let sent = sent.clone();
             Box::pin(async move { Ok(worker(1, sent)) })
         })

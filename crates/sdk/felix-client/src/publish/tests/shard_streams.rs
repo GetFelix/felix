@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use felix_wire::AckMode;
 
 use super::fake_worker;
-use crate::publish::routing::Selected;
+use crate::publish::routing::{Selected, StreamKeyRef};
 use crate::publish::writer::{PublishRequest, PublishWorker};
 use crate::publish::{OpenWorker, Publisher, PublisherInner};
 
@@ -16,7 +16,7 @@ use crate::publish::{OpenWorker, Publisher, PublisherInner};
 fn opener(opens: &Arc<AtomicUsize>, fail: &Arc<std::sync::atomic::AtomicBool>) -> OpenWorker {
     let opens = Arc::clone(opens);
     let fail = Arc::clone(fail);
-    Arc::new(move || {
+    Arc::new(move |_| {
         let opens = Arc::clone(&opens);
         let fail = Arc::clone(&fail);
         Box::pin(async move {
@@ -143,9 +143,10 @@ async fn past_the_cap_shards_fall_back_to_the_pool() {
         panic!("a shard past the cap got a stream of its own");
     };
     // The pool slot is the one the stream hashes to, so it stays put.
-    let expected = f
+    let expected = &*f
         .publisher
-        .select_worker("t", "ns", "orders")
+        .select_worker(StreamKeyRef::new("t", "ns", "orders"))
+        .await
         .expect("pool") as *const PublishWorker;
     assert_eq!(pooled, expected);
     // Shards that already hold a stream keep it.

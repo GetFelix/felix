@@ -159,8 +159,8 @@ impl Client {
     /// Every stream it opens authenticates with `tenant_id` and `token`, and
     /// the broker checks its requests against that token's grants alone. It
     /// follows shards and failovers as this client does, reaching each broker
-    /// over this client's connection to it, so a gateway serving many users
-    /// holds one connection per broker. Pass `token`, fixed for the identity's
+    /// over this client's connections to it, so a gateway's connection count
+    /// does not grow with its users. Pass `token`, fixed for the identity's
     /// life, or `token_provider` as for `Client(...)`. A refused token fails
     /// here.
     #[pyo3(signature = (tenant_id, token=None, *, token_provider=None))]

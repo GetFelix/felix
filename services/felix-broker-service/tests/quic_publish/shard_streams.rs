@@ -22,16 +22,16 @@ fn shard_key(shard: u32) -> ShardKey {
     }
 }
 
-/// An ownership view in which this broker leads both shards of `orders`. A
+/// An ownership view in which this broker leads all `shards` of `orders`. A
 /// broker routes a keyed publish by shard only when it has one; without it
 /// every publish is shard 0.
-fn leading_both_shards() -> Arc<IngressRouter> {
+pub(super) fn leading(shards: u32) -> Arc<IngressRouter> {
     let router = Arc::new(ShardRouter::new(
         NODE,
         "us-west-2",
         RegionRouter::new("us-west-2".to_string()),
     ));
-    let assignments: std::collections::HashMap<ShardKey, ShardAssignment> = (0..2)
+    let assignments: std::collections::HashMap<ShardKey, ShardAssignment> = (0..shards)
         .map(|shard| {
             (
                 shard_key(shard),
@@ -94,7 +94,7 @@ impl TwoShards {
         )?;
         let broker =
             Arc::new(Broker::new(standalone::log_cache(dir.path())?).with_durable_storage(storage));
-        let groups = standalone::Standalone::start_routed(&broker, Some(leading_both_shards()))?;
+        let groups = standalone::Standalone::start_routed(&broker, Some(leading(2)))?;
         broker.register_tenant("t1").await?;
         broker.register_namespace("t1", "default").await?;
         broker

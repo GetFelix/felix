@@ -447,9 +447,46 @@ fn finalized_batch_entries_block_a_plan_that_is_not_in_offsets() {
     };
     let (state, reason) = planned(&["a", "b"]);
     assert_eq!(state, "blocked");
-    assert!(reason.expect("why").contains("raft_batch_entries"));
+    let reason = reason.expect("why");
+    assert!(reason.contains("raft_batch_entries"), "{reason}");
+    assert!(
+        reason.starts_with("c answered without raft_reform_offsets"),
+        "{reason}"
+    );
     let (state, reason) = planned(&["a", "b", "c"]);
     assert_eq!(state, "reform", "{reason:?}");
+}
+
+/// **A broker whose answer never arrives is named.** An operator restarts
+/// a silent broker and upgrades one without the feature, so the reason says
+/// which it is.
+#[test]
+fn a_silent_broker_is_named_when_batch_entries_block_the_plan() {
+    let plans = ReformPlans::default();
+    let now = Instant::now();
+    let id = plans.create(
+        ReformScope::Cluster,
+        None,
+        &[shard()],
+        &BTreeSet::new(),
+        true,
+        true,
+        now,
+    );
+    for survey in plans.surveys_for("a", now) {
+        let mut answer = answer(&survey, copy(&LOG, Some(4), Some(2), &survey.probes));
+        answer.features = set(&[OFFSETS]);
+        plans.record("a", vec![answer], now);
+    }
+    let later = now + ROUND_TIMEOUT + Duration::from_secs(1);
+    let shard = &plans.view(&id, later).expect("plan").shards[0];
+    assert_eq!(shard.state, "blocked");
+    let reason = shard.reason.as_deref().expect("why");
+    assert!(
+        reason.starts_with("b, c did not answer the survey within 30 s; batch entries may exist"),
+        "{reason}"
+    );
+    assert!(!reason.contains("answered without"), "{reason}");
 }
 
 /// **A plan made before batch entries were finalized does not settle by
