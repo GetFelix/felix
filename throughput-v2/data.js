@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798037275931,
+  "lastUpdate": 1798040156379,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89544,6 +89544,58 @@ window.BENCHMARK_DATA = {
             "range": "15060.53",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1622318.77\nmean: 1614538.46\nstdev: 15060.53\ncv: 0.93%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "826b87a79f763731ca568f762adf6ee37b8f7815",
+          "message": "keys: refuse an encrypted tenant until its keys are held (#3967, #3994, #3957) (#4105)\n\nCloses gaps in encryption at rest: a broker now refuses a tenant from the moment it learns the tenant has a key until it holds that key, records which tenants failed only when keys go into use, and reports a consumer group on a stream that waits for its key as not ready (#3967, #3994, #3957). The re-encrypt test no longer races with background rotations (#4095).\n\nSpec-Unaffected: which tenants a broker refuses while it lacks a key; no vote, lease, commit or membership step changes",
+          "timestamp": "2026-12-23T13:55:21Z",
+          "tree_id": "7b01e35646680496b54e300f5b74bcce9b893022",
+          "url": "https://github.com/GetFelix/felix/commit/826b87a79f763731ca568f762adf6ee37b8f7815"
+        },
+        "date": 1798040155676,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 425442.62,
+            "range": "27590.46",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 425442.62\nmean: 415177.72\nstdev: 27590.46\ncv: 6.65%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 425442.62,
+            "range": "27590.46",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 425442.62\nmean: 415177.72\nstdev: 27590.46\ncv: 6.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 102965.58,
+            "range": "1186.12",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 102965.58\nmean: 103124.54\nstdev: 1186.12\ncv: 1.15%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1029655.85,
+            "range": "11861.20",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1029655.85\nmean: 1031245.42\nstdev: 11861.20\ncv: 1.15%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
