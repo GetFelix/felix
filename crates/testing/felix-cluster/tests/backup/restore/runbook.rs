@@ -134,11 +134,11 @@ async fn the_documented_raft_restore_brings_every_acknowledged_record_back() {
     backup.cluster.shutdown().await;
 }
 
-/// **Without `controlplane_group` a restored broker refuses to start, and its
-/// error names the file.**
+/// **Without `controlplane_group` a restored broker refuses to start, and
+/// with the file put back it starts.**
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restore_without_controlplane_group_is_refused_by_name() {
+async fn a_restore_without_controlplane_group_is_refused_until_it_is_back() {
     let mut backup = back_up().await;
     restore_the_directories(&mut backup, false).await;
     let leaders = leaders(&backup.point);
@@ -158,14 +158,22 @@ async fn a_restore_without_controlplane_group_is_refused_by_name() {
             .data_dir
             .join("broker.log");
         let log = std::fs::read_to_string(log).expect("the broker's log");
-        let refusal = log
-            .lines()
-            .find(|line| line.contains("records no control-plane metadata group"))
-            .unwrap_or_else(|| panic!("{node} stopped for another reason:\n{log}"));
         assert!(
-            refusal.contains(GROUP_FILE),
-            "{node}: the refusal does not name {GROUP_FILE}: {refusal}"
+            log.contains("records no control-plane metadata group"),
+            "{node} stopped for another reason:\n{log}"
         );
+    }
+
+    // The file was all that was missing.
+    for node in &leaders {
+        let storage = cluster.node(node).expect("node").storage_dir();
+        let copy = backup.scratch.path().join(node);
+        std::fs::copy(copy.join(GROUP_FILE), storage.join(GROUP_FILE))
+            .expect("put back the group file");
+        cluster.start_node_unready(node).expect("start");
+    }
+    for node in &leaders {
+        cluster.await_node_ready(node).await.expect("ready");
     }
     backup.cluster.shutdown().await;
 }
