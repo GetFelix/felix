@@ -968,15 +968,25 @@ class Report(unittest.TestCase):
 class GroupsPart(unittest.TestCase):
     """Cell 10: an unmeasured check is unavailable, never a pass."""
 
-    def cell(self, rss_mb, cpu=0.5, killed=None, shards=1500):
-        return {"rss_kb": [m * 1024 for m in rss_mb], "cpu_percent": [cpu] * 3, "killed": killed,
+    def cell(self, rss_mb, cpu=0.5, killed=None, shards=1500, sync_ms=200):
+        return {"sync_ms": sync_ms, "rss_kb": [m * 1024 for m in rss_mb], "cpu_percent": [cpu] * 3, "killed": killed,
                 "up_secs": 40, "avail_secs": 40, "balanced_secs": 40, "settle_secs": 90, "settled": True,
                 "side": "trial", "census": {"total": shards, "serving": shards, "placed": shards, "sweep_ms_max": 900}}
 
+    def checks(self, head, base, shards=1500, limit=2):
+        """Both intervals' runs read the same, so these cases exercise one CPU figure."""
+        at = lambda c: c and dict(c, sync_ms=2000)
+        out = gate_groups.idle_cpu_checks(at(head), at(base), head, base, shards, limit, 2000, 200)
+        if shards == 1500:
+            return out + gate_groups.small_checks(head, base, shards, 250)
+        return out + gate_groups.large_checks(head, base, shards, 1024)
+
     def judge(self, small_head, small_base, large_head, large_base):
-        checks = gate_groups.small_checks(small_head, small_base, 1500, 2, 250)
-        checks += gate_groups.large_checks(large_head, large_base, 5000, 5, 1024)
-        return gate_groups.verdict(checks)
+        return gate_groups.verdict(self.checks(small_head, small_base)
+                                   + self.checks(large_head, large_base, 5000, 5))
+
+    def cpu_verdict_check(self, checks):
+        return [c for c in checks if "idle CPU per broker under" in c["name"]][0]
 
     def full(self):
         kill = {"survivor_peak_rss_kb": [900 * 1024, 950 * 1024]}
@@ -1013,7 +1023,7 @@ class GroupsPart(unittest.TestCase):
     def test_head_that_never_got_every_leader_fails_with_its_time(self):
         a, b, c, d = self.full()
         lost = {"failed": "up", "up_secs": 612, "reason": "Error: not every Raft shard was led"}
-        checks = gate_groups.small_checks(lost, b, 1500, 2, 250)
+        checks = self.checks(lost, b)
         self.assertEqual(gate_groups.verdict(checks), "fail")
         self.assertIn("612 s", checks[0]["detail"])
         self.assertEqual(self.judge(a, b, lost, d), "fail")
@@ -1025,8 +1035,8 @@ class GroupsPart(unittest.TestCase):
         self.assertEqual(self.judge(noisy, quiet_base, c, d), "fail")
         # v0.7 as busy as the head: the runner was not idle, so nothing is decided.
         busy_base = self.cell([200] * 3, cpu=60.0)
-        checks = gate_groups.small_checks(noisy, busy_base, 1500, 2, 250)
-        cpu = [c for c in checks if "idle CPU" in c["name"]][0]
+        checks = self.checks(noisy, busy_base)
+        cpu = self.cpu_verdict_check(checks)
         self.assertEqual(cpu["status"], "unavailable")
         self.assertIn("dedicated runner", cpu["detail"])
         self.assertEqual(self.judge(noisy, busy_base, c, d), "unavailable")
@@ -1035,8 +1045,8 @@ class GroupsPart(unittest.TestCase):
         a, b, c, d = self.full()
 
         def cpu_status(head_cpu):
-            checks = gate_groups.small_checks(self.cell([400] * 3, cpu=head_cpu), self.cell([200] * 3, cpu=40.0), 1500, 2, 250)
-            return [x for x in checks if "idle CPU" in x["name"]][0]["status"]
+            checks = self.checks(self.cell([400] * 3, cpu=head_cpu), self.cell([200] * 3, cpu=40.0))
+            return self.cpu_verdict_check(checks)["status"]
 
         self.assertEqual(cpu_status(40.0 * 1.25), "unavailable")
         self.assertEqual(cpu_status(40.0 * 1.25 + 0.1), "fail")
@@ -1045,11 +1055,11 @@ class GroupsPart(unittest.TestCase):
         a, b, c, d = self.full()
         for seen in (0, 1499):
             empty = dict(a, census={"total": seen, "serving": seen, "placed": seen})
-            checks = gate_groups.small_checks(empty, b, 1500, 2, 250)
+            checks = self.checks(empty, b)
             self.assertEqual(gate_groups.verdict(checks), "fail", seen)
             self.assertIn(f"census saw {seen} of 1500", checks[0]["detail"])
         # The baseline's census gets the same rule, as a check that was not measured.
-        checks = gate_groups.small_checks(a, dict(b, census={"total": 0}), 1500, 2, 250)
+        checks = self.checks(a, dict(b, census={"total": 0}))
         self.assertEqual(gate_groups.verdict(checks), "unavailable")
 
     def test_an_unsettled_side_decides_nothing(self):
@@ -1073,9 +1083,25 @@ class GroupsPart(unittest.TestCase):
     def test_a_head_that_leads_but_never_balances_fails_with_the_count(self):
         a, b, c, d = self.full()
         lopsided = dict(a, balanced_secs=None, census={"total": 1500, "serving": 1500, "placed": 1200})
-        checks = gate_groups.small_checks(lopsided, b, 1500, 2, 250)
+        checks = self.checks(lopsided, b)
         self.assertEqual(gate_groups.verdict(checks), "fail")
         self.assertIn("300 of 1500", [c["detail"] for c in checks if "placed leader" in c["name"]][0])
+
+    def test_a_shipped_run_that_never_balances_fails(self):
+        a, b = self.full()[:2]
+        lopsided = dict(a, sync_ms=2000, balanced_secs=None, census={"total": 1500, "serving": 1500, "placed": 1200})
+        checks = gate_groups.idle_cpu_checks(lopsided, dict(b, sync_ms=2000), a, b, 1500, 2, 2000, 200)
+        self.assertEqual(gate_groups.verdict(checks), "fail")
+        self.assertIn("placed leader at 2000 ms", [c["name"] for c in checks if c["status"] == "fail"][0])
+
+    def test_a_baseline_that_never_balances_decides_nothing(self):
+        a, b, c, d = self.full()
+        self.assertEqual(self.judge(a, dict(b, balanced_secs=None), c, d), "unavailable")
+        self.assertEqual(self.judge(a, b, c, dict(d, balanced_secs=None)), "unavailable")
+        # Over the bound, its CPU would have decided the fail.
+        noisy, lopsided = dict(a, sync_ms=2000, cpu_percent=[2.5] * 3), dict(b, sync_ms=2000, balanced_secs=None)
+        checks = gate_groups.idle_cpu_checks(noisy, lopsided, a, b, 1500, 2, 2000, 200)
+        self.assertEqual(self.cpu_verdict_check(checks)["status"], "unavailable")
 
     def test_baseline_that_never_formed_is_unavailable(self):
         a, b, c, d = self.full()
@@ -1086,6 +1112,87 @@ class GroupsPart(unittest.TestCase):
         a, b, c, d = self.full()
         c["killed"] = {"survivor_peak_rss_kb": [800 * 1024 + 1100 * 1024, 900 * 1024]}
         self.assertEqual(self.judge(a, b, c, d), "fail")
+
+    def write_run(self, root, shipped_cpu, harness_cpu, shipped_ms=2000, skip=()):
+        """The files of one job: every side and size at both intervals. Returns the judge's checks."""
+        a, b, c, d = self.full()
+        for side, size, cell in (("head", 1500, a), ("baseline", 1500, b), ("head", 5000, c), ("baseline", 5000, d)):
+            for tag, ms, cpu in (("", 200, harness_cpu), ("-sync2000", shipped_ms, shipped_cpu)):
+                name = f"{side}-{size}{tag}.json"
+                if name not in skip:
+                    run = dict(cell, sync_ms=ms, cpu_percent=[cpu if side == "head" else 0.1] * 3)
+                    (root / name).write_text(json.dumps(run), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            gate_groups.main([str(root), str(root / "out"), "--small", "1500", "--large", "5000",
+                              "--small-cpu", "2", "--large-cpu", "5", "--over-baseline-mb", "250",
+                              "--kill-add-mb", "1024", "--harness-ms", "200", "--shipped-ms", "2000"])
+        return json.loads((root / "out" / "result.json").read_text(encoding="utf-8"))
+
+    def test_idle_cpu_is_judged_at_the_shipped_interval_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = self.write_run(pathlib.Path(d), shipped_cpu=1.0, harness_cpu=30.0)
+            self.assertEqual(result["status"], "pass", result["summary"])
+            by_name = {c["name"]: c for c in result["checks"]}
+            reported = by_name["1500: idle CPU per broker at 200 ms sync interval (not judged)"]
+            self.assertEqual(reported["status"], "reported")
+            self.assertIn("30.00%", reported["detail"])
+            judged = by_name["1500: idle CPU per broker under 2.0% of one core at 2000 ms sync interval"]
+            self.assertIn("1.00%", judged["detail"])
+            section = (pathlib.Path(d) / "out" / "section.md").read_text(encoding="utf-8")
+            self.assertIn("Head CPU % at 2000 ms", section)
+            for check in result["checks"]:
+                self.assertRegex(check["name"] + check["detail"], r"\b(200|2000) ms\b")
+        with tempfile.TemporaryDirectory() as d:
+            result = self.write_run(pathlib.Path(d), shipped_cpu=3.0, harness_cpu=0.5)
+            self.assertEqual(result["status"], "fail")
+
+    def test_no_run_at_the_shipped_interval_is_not_a_pass(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = self.write_run(pathlib.Path(d), 1.0, 1.0, skip=("head-1500-sync2000.json",))
+            self.assertEqual(result["status"], "fail")
+
+    def test_a_run_at_another_interval_stops_the_judge(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(SystemExit, "ran at sync interval 200 ms, expected 2000 ms"):
+                self.write_run(pathlib.Path(d), 1.0, 1.0, shipped_ms=200)
+
+
+class GroupsSyncInterval(unittest.TestCase):
+    """The interval a groups trial is labelled with is the one its brokers ran with."""
+
+    ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+    def check(self, *values):
+        with tempfile.TemporaryDirectory() as d:
+            files = []
+            for i, value in enumerate(values):
+                env = ["PATH=/bin"] + ([] if value is None else [f"FELIX_CONTROLPLANE_SYNC_INTERVAL_MS={value}"])
+                files.append(pathlib.Path(d) / str(i))
+                files[-1].write_bytes("".join(f"{v}\0" for v in env).encode())
+            return subprocess.run([str(self.ROOT / "scripts/ci/gate-check-sync-interval.sh"), "2000", *map(str, files)],
+                                  capture_output=True, text=True)
+
+    def test_every_broker_at_the_interval_passes(self):
+        self.assertEqual(self.check(2000, 2000, 2000).returncode, 0)
+
+    def test_one_broker_at_another_interval_fails_loudly(self):
+        for other, shown in ((200, "=200,"), (None, "=unset,")):
+            run = self.check(2000, other, 2000)
+            self.assertEqual(run.returncode, 1, shown)
+            self.assertIn(shown, run.stderr)
+
+    def test_the_cell_checks_each_broker_it_measures(self):
+        cell = (self.ROOT / "scripts/ci/gate-groups-cell.sh").read_text(encoding="utf-8")
+        self.assertIn('gate-check-sync-interval.sh" "$sync_ms" "${environs[@]}"', cell)
+
+    def test_the_workflow_intervals_are_the_shipped_and_harness_defaults(self):
+        read = lambda path: (self.ROOT / path).read_text(encoding="utf-8")
+        workflow = read(".github/workflows/gate-groups.yml")
+        for name, source, field in (
+                ("SHIPPED_SYNC_MS", "services/felix-broker-service/src/config.rs", "controlplane_sync_interval_ms"),
+                ("HARNESS_SYNC_MS", "crates/testing/felix-cluster/src/config.rs", "sync_interval_ms")):
+            default = re.search(rf"\b{field}: (\d+),", read(source)).group(1)
+            self.assertIn(f'{name}: "{default}"', workflow)
 
 
 if __name__ == "__main__":

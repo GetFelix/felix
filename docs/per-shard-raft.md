@@ -7850,6 +7850,11 @@ them. The cell is given a new budget only if longer idle timers and
 coalescing still miss, and sleep returns only after that ("Deferred: sleep
 and wake").
 
+The gate cell judges idle CPU with the brokers at the control-plane sync
+interval Felix ships with, 2000 ms (issue #4065). The test harness sets 200 ms,
+and the routing feed walks every shard at that interval, so the cell reports the
+200 ms figure too, with no verdict (release-gate.md, cell 10).
+
 Measured on the group runtime (Linux, release build, three runtimes in one
 process as three brokers, RF 3, real peers and no network, 1 s idle
 heartbeat): 1,500 members cost 2.1% to 2.3% of a core per broker and 2,000
@@ -7857,9 +7862,16 @@ cost 2.8%, so the limit is still missed. A profile puts about nine tenths
 of that inside openraft: a heartbeat round wakes the leader's core task
 three times and each follower's once, and every wake rebuilds and
 republishes the member's metrics. Felix's ticker and message envelope are
-the other tenth. A 2 s idle heartbeat measures 1.2%, at the price of
-noticing a dead leader of an idle group later ("Idle groups"). The
+the other tenth. A 2 s idle heartbeat measured 1.2% at 2,000 members, at the
+price of noticing a dead leader of an idle group later ("Idle groups"). The
 upstream asks are on issue #2215.
+
+That 1.2% had no network and does not hold over one. A later run of 2,000
+members with a 2 s idle heartbeat, three runtimes in one process joined by the
+real peer transport on loopback, measured 3.98% of a core per broker, over the
+2% limit: a hosted runner, one 30 s window (`raft-idle.yml` run 45903135784,
+2026-11-26, commit c332977e). That is the Raft runtime alone, not a whole
+broker.
 
 10,000 members is a stress run. Its numbers go upstream and nothing passes
 or fails on it.
@@ -8825,6 +8837,7 @@ numbers stay.
 
 15. **Does the due-group ticker meet the idle CPU limits without sleep?**
     Measured: no, at 2.8% of a core for 2,000 members with a 1 s idle
-    heartbeat, against 2% ("The groups-per-broker gate"). Decided (issue
+    heartbeat and no network, against 2% ("The groups-per-broker gate", which
+    also has the higher figure over the real transport). Decided (issue
     #2167): the limits stay. Recommended: first a longer idle heartbeat and
     coalescing, then a new budget for the cell, and sleep only after that.
