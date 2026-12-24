@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798092018888,
+  "lastUpdate": 1798101095110,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89856,6 +89856,58 @@ window.BENCHMARK_DATA = {
             "range": "68348.72",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1308771.38\nmean: 1285718.71\nstdev: 68348.72\ncv: 5.32%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f019749dd9a263332dd0381f3c0fe288ff8c1551",
+          "message": "client: the producer settles only the batch whose own caller went away (#4136)\n\nFixes #4133\n\nThe producer marked whatever batch was in doubt on a shard as abandoned when any call's answer could not be delivered, then re-sent it. Its caller, told it was in doubt, sent it again and it was written twice.\n\n- A batch is now settled by the producer only when the call that sent it never read the answer, including a call cancelled as the answer arrived.\n- A re-send of only the first batches of a run no longer takes over the ones behind it. Cancelling that re-send used to make the producer send them too.\n- `felix.h` and the C, C#, Python and TypeScript docs said to send a cancelled batch again, which also writes it twice.\n\nThe `felix-capi` change on the Go branch (\"an answer beats a cancel\") is not included. On this branch a cancel that wins leaves the answer unread, so the producer settles the batch, which matches what the C and C# docs now say. Reordering without the new function that tells the two apart would make things worse.\n\nTests: the three new ones fail without their fix; `cargo test -p felix-client --lib` passes (459).\n\nFor the 0.8.1 backport: `idempotent.rs` in v0.8.0 differs from main, so this will not cherry-pick cleanly.\n\nSpec-Unaffected: the change is which batch the client producer re-sends on its own, which no model covers",
+          "timestamp": "2026-12-24T08:11:42Z",
+          "tree_id": "c1016ecca459c3e6c42cc008901a7f210c2d681c",
+          "url": "https://github.com/GetFelix/felix/commit/f019749dd9a263332dd0381f3c0fe288ff8c1551"
+        },
+        "date": 1798101094235,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 360768.17,
+            "range": "9623.27",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 360768.17\nmean: 359874.97\nstdev: 9623.27\ncv: 2.67%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 360768.17,
+            "range": "9623.27",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 360768.17\nmean: 359874.97\nstdev: 9623.27\ncv: 2.67%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83982.84,
+            "range": "353.07",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83982.84\nmean: 83965.60\nstdev: 353.07\ncv: 0.42%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 839828.44,
+            "range": "3530.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 839828.44\nmean: 839656.04\nstdev: 3530.66\ncv: 0.42%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
