@@ -5235,30 +5235,28 @@ answer a trim that its followers synced before it did. So the floor check of
 leader's log holds to apply, as a read does; a lower trim checked in that
 gap would otherwise be written below a floor the client was already given.
 
-Where only the leader serves readers, once a trim is answered no reader
-is served below its floor. A Raft follower serves
-from its own log, which may not hold a trim the leader has already
-answered, and so may a leader cut off from a successor that trimmed: it
-never heard the later term, so in its own view it still leads. So before
-a follower serves a resume from an offset or from `earliest`, a cursor
-subscribe, a tail subscribe, a history page or a stream read, it asks the
-leader for a read index (the `ReadPoint` peer message) and waits until it
-has applied that entry. The leader answers with the later of its commit index (after
-a majority confirms it still leads) and the last write it
-answered once a majority had written it: the same value `confirm_read`
-waits for. It names the entry's index and the offset the entry ends at,
-and the follower waits for both. The offset alone is not enough: past the
-offset-rule marker a trim takes no offset, so a follower that lacks the
-trim already stands at the offset where it ends. Every trim
-answered before the read began is then committed in the follower's log,
-so its floor applies there. A tail subscribe asks too, with or without
-event offsets: it starts at the follower's committed tail, which can be
-below a floor it has not received, and the records between would reach
-the subscriber live. Once the index is applied the tail is past the trim,
-so past its floor. A tail subscriber then starts at that committed tail
-(and never below the floor): a log pass already running, or one held up
-by another subscriber, may still be delivering what the member applied
-below it, and the subscriber drops those records.
+Where only the leader serves readers, once a trim is answered no reader is
+served below its floor. A Raft follower serves from its own log, which may not
+hold a trim the leader has already answered, and so may a leader cut off from a
+successor that trimmed: it never heard the later term, so in its own view it
+still leads. So before a follower serves a resume from an offset or from
+`earliest`, a cursor subscribe, a tail subscribe, a history page or a stream
+read, it asks the leader for a read index (the `ReadPoint` peer message) and
+waits until it has applied that entry. The leader answers with the later of its
+commit index (after a majority confirms it still leads) and the last write it
+answered once a majority had written it: the same value `confirm_read` waits
+for. It names the entry's index and the offset the entry ends at, and the
+follower waits for both. The offset alone is not enough: past the offset-rule
+marker a trim takes no offset, so a follower that lacks the trim already stands
+at the offset where it ends. Every trim answered before the read began is then
+committed in the follower's log, so its floor applies there. A tail subscribe
+asks too, with or without event offsets: it starts at the follower's committed
+tail, which can be below a floor it has not received, and the records between
+would reach the subscriber live. Once the index is applied the tail is past the
+trim, so past its floor. A tail subscriber then starts at that committed tail
+(and never below the floor): a log pass already running, or one held up by
+another subscriber, may still be delivering what the member applied below it,
+and the subscriber drops those records.
 
 The leader needs a read index of its own before the same reads, a Kafka
 fetch below its tail included, but not before a tail subscribe. While its
