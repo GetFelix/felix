@@ -2329,7 +2329,15 @@ encryption-root` subcommands need no node id either: they register nothing, and
 
 **Type**: Path
 
-**Default**: unset, so nothing is encrypted
+**Default**: unset. The broker then encrypts nothing. With durable storage and a
+control plane, it opens no shard of a tenant that has an encryption key, rather
+than write it in the clear: clients get `shard_unavailable`, the log names the
+tenant, and `felix_tenant_keys_tenants_without_root_key` counts such tenants.
+Other tenants are served as usual. The control plane places no new shard of such
+a tenant on it. Shards already on disk stay as they are and open again after a
+restart with the root key. A shard that is open when its tenant gets its first
+key stays open, in the clear, until the broker closes it.
+Give every durable broker the root key before you add the first tenant key.
 
 **Example**:
 ```bash
@@ -2411,8 +2419,10 @@ export FELIX_ENCRYPTION_TRANSIT_TOKEN_FILE="/run/openbao/token"
 **Behaviour**: Calls are made when tenant keys arrive or a new one is
 made, never on a read or write, and time out after 10 seconds. A KMS that
 refuses or cannot be reached at startup stops the broker the same way a key
-file that does not open does; afterwards the broker keeps the keys it holds
-and retries on the next refresh.
+file that does not open does. Afterwards the broker keeps the keys it holds and
+tries a key that did not open again after 30 seconds, then less often, up to
+every 5 minutes. A key the control plane no longer lists does not stop a start;
+it is tried again the same way.
 
 ## Next Steps
 

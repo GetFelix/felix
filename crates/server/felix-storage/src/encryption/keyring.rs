@@ -116,6 +116,9 @@ pub enum KeyringError {
     /// its tenant since this process started, so the current key may be one
     /// a copy from a restored backup names, retired since.
     Unanswered(String),
+    /// The shard has no keyring, its tenant encrypts, and the node has no
+    /// root key to open the tenant's key with.
+    NoRootKey(String),
     /// A rotation was asked of keys that do not rotate: a copy's, or a
     /// test's.
     NotRotating,
@@ -154,6 +157,12 @@ impl fmt::Display for KeyringError {
                 "tenant {tenant} has no keyring here and the control plane has not answered for \
                  it since this broker started; a new keyring is made only under a key the \
                  control plane named"
+            ),
+            KeyringError::NoRootKey(tenant) => write!(
+                f,
+                "tenant {tenant} has an encryption key and this broker has no encryption root \
+                 key, so it does not open the shard rather than write it in the clear; set the \
+                 root key and restart the broker"
             ),
             KeyringError::NotRotating => write!(f, "these keys do not rotate"),
             KeyringError::Replaced => write!(

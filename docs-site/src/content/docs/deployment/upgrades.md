@@ -635,6 +635,13 @@ start without `FELIX_NODE_ID`, `FELIX_NODE_ADVERTISE_ADDR` and a node credential
 so that it registers with the control plane, which needs every broker's report
 before it retires an old tenant key. Set them before adding a root key.
 
+Give every broker with durable storage the root key before you add the first
+tenant key. One without it opens no shard of a tenant that has a key, rather
+than write it in the clear, so a shard with most of its replicas on such brokers
+stops at their next restart. New shards of the tenant are placed only on brokers
+that report a root key, and wait if there are fewer of those than the
+replication factor.
+
 Retiring a tenant key version (`DELETE /v1/tenants/{t}/encryption-keys/{kid}`)
 needs every control-plane member at metadata level 68 and every broker on a
 0.9 build, which reports `tenant_key_retire`: until then each retire is

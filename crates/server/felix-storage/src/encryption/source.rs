@@ -34,6 +34,10 @@ pub enum TenantStatus {
     /// without a keyring must not open, because writing now could put
     /// plaintext in a tenant that encrypts.
     Unknown,
+    /// The tenant encrypts and this node has no root key, so it can never
+    /// hold the tenant's key as it is configured. A shard without a keyring
+    /// must not open.
+    NoRootKey,
 }
 
 /// What a keyring may be wrapped to now, as [`TenantKeys::wrap_key`] answers.
@@ -366,6 +370,9 @@ impl KeyringSource {
     /// - Without one, for a tenant that waits for a control-plane answer
     ///   ([`Wait::Answer`]), the open is refused with
     ///   [`KeyringError::Unanswered`] and nothing is written.
+    /// - Without one, for a tenant that encrypts on a node without a root
+    ///   key, the open is refused with [`KeyringError::NoRootKey`] and
+    ///   nothing is written.
     pub fn open(&self, dir: &Path, tenant: &str) -> Result<Option<SegmentKeys>, KeyringError> {
         self.open_with(dir, tenant, || self.encrypting(tenant))
     }
@@ -422,6 +429,9 @@ impl KeyringSource {
             TenantStatus::Plaintext => return Ok(None),
             TenantStatus::Unknown => {
                 return Err(KeyringError::UnknownTenantKey(tenant.to_string()));
+            }
+            TenantStatus::NoRootKey => {
+                return Err(KeyringError::NoRootKey(tenant.to_string()));
             }
         }
         // From the read of the current key until the handle is registered:

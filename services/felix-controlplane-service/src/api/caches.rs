@@ -358,13 +358,14 @@ pub(crate) async fn cache_snapshot(
         .cache_tombstones()
         .await
         .map_err(|err| api_internal("failed to load cache tombstones", &err))?;
-    let encrypting_tenants = encrypting_tenants(
+    let (encrypting_tenants, encrypting_tenants_seq) = encrypting_tenants(
         &state,
         snapshot.items.iter().map(|cache| cache.tenant_id.as_str()),
     )
     .await?;
     Ok(Json(CacheSnapshotResponse {
         encrypting_tenants,
+        encrypting_tenants_seq,
         items: snapshot.items,
         next_seq: snapshot.next_seq,
         tombstones,
@@ -398,7 +399,7 @@ pub(crate) async fn cache_changes(
         .cache_changes(since)
         .await
         .map_err(|err| api_internal("failed to load cache changes", &err))?;
-    let encrypting_tenants = encrypting_tenants(
+    let (encrypting_tenants, encrypting_tenants_seq) = encrypting_tenants(
         &state,
         changes
             .items
@@ -408,6 +409,7 @@ pub(crate) async fn cache_changes(
     .await?;
     Ok(Json(CacheChangesResponse {
         encrypting_tenants,
+        encrypting_tenants_seq,
         items: changes.items,
         next_seq: changes.next_seq,
         group_id: crate::api::identity::group_id(&state).await?,

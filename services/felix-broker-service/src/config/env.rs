@@ -103,7 +103,11 @@ impl BrokerConfig {
                         .collect()
                 })
                 .unwrap_or_default();
-        let membership = membership_from_env(&controlplane_url, &controlplane_token)?;
+        let membership = membership_from_env(
+            &controlplane_url,
+            &controlplane_token,
+            encryption_root_key_file.is_some() || encryption_transit.is_some(),
+        )?;
         let peer_transport = match &membership {
             Some(membership) => {
                 let peer = felix_replication::peer::PeerTransportConfig::from_env(

@@ -397,6 +397,33 @@ count, and no tenant admin can grant it.
 **What to do.** Mint a token with the grant, or fix the tenant the client
 authenticates under. See [Authentication and RBAC](/security/authentication/).
 
+## A tenant's shards do not open and the log names the root key
+
+**What you see.** Publishes and reads of one tenant are refused with
+`shard_unavailable`, or its shards run one replica short. A broker's log says
+`a tenant has an encryption key and this broker has no encryption root key`, and
+`felix_tenant_keys_tenants_without_root_key` is above 0 there. Or a new shard is
+not placed, or its group does not form, and the reason the control plane gives
+names the encryption root key. Other tenants work.
+
+**Why.** The tenant is marked for encryption and this broker cannot encrypt. It
+refuses the tenant's shards rather than write them in the clear, and the control
+plane gives it no new ones. New shards wait if too few other brokers have the
+key. A shard placed before the tenant's first key can still have this broker as
+a member; its group runs without that copy. The data on the broker's disk is not
+changed.
+
+A broker without the root key also keeps refusing a tenant that was deleted
+while the broker was down and made again without a key. The control plane does
+place that tenant's shards on it, and their groups do not form.
+
+**What to do.** Set `FELIX_ENCRYPTION_ROOT_KEY_FILE` or
+`FELIX_ENCRYPTION_TRANSIT_ADDR` to the cluster's root key, as on the other
+brokers, and restart the broker. See
+[Environment variables](/reference/environment-variables/#felix_encryption_root_key_file).
+For the tenant made again without a key, you can instead delete it and make it
+once more while the broker runs.
+
 ## A tenant key version will not retire
 
 **What you see.** `DELETE /v1/tenants/{tenant}/encryption-keys/{kid}` answers
@@ -420,7 +447,7 @@ Each entry names a reason, and per node the node id:
 | `current` | the version is the tenant's current one | rotate first: `POST /v1/tenants/{tenant}/encryption-keys` |
 | `no_nodes` | no node is registered, so nothing has been proven | start the brokers |
 | `old_build` | the node runs a build that would not keep a retired version it still needs | upgrade the broker |
-| `never_reported` | no census from the node's current registration: it has not sent one yet, or it is down | wait for the broker to report (it counts at start and every 10 minutes), bring it back, or declare it dead if its disk is gone for good |
+| `never_reported` | no census from the node's current registration: it has not sent one yet, it is down, it has no encryption root key, or it has no durable storage | set the root key if it has none; if it has no durable storage, give it storage and the root key, or stop it and declare it dead; otherwise wait for the broker to report (it counts at start and every 10 minutes), bring it back, or declare it dead if its disk is gone for good |
 | `report_predates_rotation` | the node's census was counted against keys from before the rotation, the tenant's new key does not open there, or the node cannot write its copy of the tenant keys | wait for its next census; if it stays, see `behind` in the broker's `GET /encryption/tenant-keys`, and free disk space if `felix_tenant_keys_copy_unwritten` is 1 there |
 | `incomplete` | the node's census could not read every keyring | read `census.incomplete` on the broker's `GET /encryption/tenant-keys` |
 | `holds_keyrings` | keyrings on the node are still wrapped to the version | wait for the rewrap pass, which runs after each rotation at 64 keyrings a second; `felix_tenant_keys_rewrap_at_rest_failed_total` and `felix_tenant_keys_rewrap_at_rest_skipped` show what it cannot move |

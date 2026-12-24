@@ -16,30 +16,39 @@ pub(super) async fn get(
         .ok_or_else(|| StoreError::NotFound("encryption keys".into()))
 }
 
-/// Every tenant's keys, by tenant.
+/// Every tenant's keys, by tenant, and the key counter at that moment, as
+/// in [`encrypting`].
 pub(super) async fn all(
     store: &InMemoryStore,
-) -> std::collections::BTreeMap<String, TenantEncryptionKeys> {
-    store
-        .tenant_encryption_keys
-        .read()
-        .await
+) -> (
+    std::collections::BTreeMap<String, TenantEncryptionKeys>,
+    u64,
+) {
+    let keys = store.tenant_encryption_keys.read().await;
+    let all = keys
         .iter()
         .map(|(tenant_id, keys)| (tenant_id.clone(), keys.clone()))
-        .collect()
+        .collect();
+    let seq = store.tenant_key_counter.read().await.seq;
+    (all, seq)
 }
 
-/// Which of `tenants` have a key, sorted.
+/// Which of `tenants` have a key, sorted, and the key counter at that
+/// moment: every write that raises it holds the keys' lock, taken here first
+/// too. An answer at the same count or a later one that lacks one of them
+/// was therefore read after that tenant was deleted.
 pub(super) async fn encrypting(
     store: &InMemoryStore,
     tenants: &std::collections::BTreeSet<&str>,
-) -> Vec<String> {
+) -> (Vec<String>, u64) {
     let keys = store.tenant_encryption_keys.read().await;
-    tenants
+    let named = tenants
         .iter()
         .filter(|tenant| keys.contains_key(**tenant))
         .map(|tenant| (*tenant).to_owned())
-        .collect()
+        .collect();
+    let seq = store.tenant_key_counter.read().await.seq;
+    (named, seq)
 }
 
 /// Most key versions a tenant may hold, retired ones not counted. Each is a
@@ -114,3 +123,6 @@ pub(super) async fn reseal(
     version.sealed = sealed;
     Ok(keys.clone())
 }
+
+#[cfg(test)]
+mod tests;

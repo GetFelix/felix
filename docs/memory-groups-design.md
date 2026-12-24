@@ -164,8 +164,8 @@ These are documented, and every one is kept:
 - A cut-off owner refuses writes and ends its readers once its lease runs out.
 - Idempotent producer sequences last as long as the owner.
 - A replication factor above 1 is accepted and ignored: the shard has one
-  copy (`placement/plan.rs:747-753` `replication_factor`, and the stream API
-  skips the live-broker check for it, `api/streams.rs:196` `durable`).
+  copy (`placement/plan.rs:784-790` `replication_factor`, and the stream API
+  skips the live-broker check for it, `api/streams.rs:201` `durable`).
 - Waiting for the control plane: with it down, a lost owner is not replaced.
 
 The status tables say an in-memory stream "runs no Raft group" (rows

@@ -271,6 +271,11 @@ pub struct StreamSnapshotResponse {
     /// while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub encrypting_tenants: Vec<String>,
+    /// The tenant key counter when `encrypting_tenants` was read, as
+    /// `GET /v1/encryption-keys` answers it in `seq`. Left out with
+    /// `encrypting_tenants`, and before the counter starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypting_tenants_seq: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
@@ -289,6 +294,11 @@ pub struct StreamChangesResponse {
     /// while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub encrypting_tenants: Vec<String>,
+    /// The tenant key counter when `encrypting_tenants` was read, as
+    /// `GET /v1/encryption-keys` answers it in `seq`. Left out with
+    /// `encrypting_tenants`, and before the counter starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypting_tenants_seq: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
@@ -319,6 +329,11 @@ pub struct CacheSnapshotResponse {
     /// while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub encrypting_tenants: Vec<String>,
+    /// The tenant key counter when `encrypting_tenants` was read, as
+    /// `GET /v1/encryption-keys` answers it in `seq`. Left out with
+    /// `encrypting_tenants`, and before the counter starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypting_tenants_seq: Option<u64>,
 }
 
 /// The cluster's identity, recorded once when the metadata group forms.
@@ -352,6 +367,11 @@ pub struct CacheChangesResponse {
     /// while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub encrypting_tenants: Vec<String>,
+    /// The tenant key counter when `encrypting_tenants` was read, as
+    /// `GET /v1/encryption-keys` answers it in `seq`. Left out with
+    /// `encrypting_tenants`, and before the counter starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypting_tenants_seq: Option<u64>,
 }
 
 /// A broker's report that it is alive.
@@ -737,6 +757,11 @@ pub struct ShardAssignmentSnapshotResponse {
     /// while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub encrypting_tenants: Vec<String>,
+    /// The tenant key counter when `encrypting_tenants` was read, as
+    /// `GET /v1/encryption-keys` answers it in `seq`. Left out with
+    /// `encrypting_tenants`, and before the counter starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypting_tenants_seq: Option<u64>,
 }
 
 /// A seal leader's report of its shard's seal.
@@ -828,6 +853,11 @@ pub struct ShardAssignmentChangesResponse {
     /// while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub encrypting_tenants: Vec<String>,
+    /// The tenant key counter when `encrypting_tenants` was read, as
+    /// `GET /v1/encryption-keys` answers it in `seq`. Left out with
+    /// `encrypting_tenants`, and before the counter starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypting_tenants_seq: Option<u64>,
 }
 
 /// Where a move in progress has got to.

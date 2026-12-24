@@ -121,19 +121,23 @@ impl MetadataStore {
         self.applied()?.get_tenant_encryption_keys(tenant_id).await
     }
 
-    /// Every tenant's sealed encryption keys, by tenant. A tenant with none
-    /// is absent.
+    /// Every tenant's sealed encryption keys, by tenant, and the tenant key
+    /// counter as of that read. A tenant with none is absent.
     pub async fn all_tenant_encryption_keys(
         &self,
-    ) -> StoreResult<std::collections::BTreeMap<String, crate::model::TenantEncryptionKeys>> {
+    ) -> StoreResult<(
+        std::collections::BTreeMap<String, crate::model::TenantEncryptionKeys>,
+        u64,
+    )> {
         Ok(self.applied()?.all_tenant_encryption_keys().await)
     }
 
-    /// Which of `tenants` have an encryption key, sorted.
+    /// Which of `tenants` have an encryption key, sorted, and the tenant key
+    /// counter as of that read.
     pub async fn encrypting_tenants(
         &self,
         tenants: &std::collections::BTreeSet<&str>,
-    ) -> StoreResult<Vec<String>> {
+    ) -> StoreResult<(Vec<String>, u64)> {
         Ok(self.applied()?.encrypting_tenants(tenants).await)
     }
 

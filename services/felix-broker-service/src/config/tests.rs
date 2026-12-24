@@ -27,7 +27,7 @@ use super::file::BrokerConfigOverride;
 use super::*;
 
 // Helper to clear all Felix env vars
-fn clear_felix_env() {
+pub(crate) fn clear_felix_env() {
     for (key, _) in env::vars() {
         if key.starts_with("FELIX_") {
             unsafe {

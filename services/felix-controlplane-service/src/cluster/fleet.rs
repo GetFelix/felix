@@ -106,18 +106,25 @@ where
 }
 
 /// Refuse to enable [`felix_common::fleet::PEER_ELECTION`],
-/// [`felix_common::fleet::START_HOLDERS`] or
-/// [`felix_common::fleet::NON_VOTING`]. They are reports, not features: a
-/// broker states them so the control plane can gate other finalizes, and
-/// enabling one would make [`admit`] refuse every broker that predates it.
+/// [`felix_common::fleet::START_HOLDERS`],
+/// [`felix_common::fleet::NON_VOTING`] or
+/// [`felix_common::fleet::ENCRYPTION_ROOT_KEY`]. They are reports, not
+/// features: a broker states them so the control plane can gate other
+/// finalizes or place shards, and enabling one would make [`admit`] refuse
+/// every broker that does not report it, for good.
 ///
 /// Checked when the operator asks, like [`check_prerequisites`], so a Raft
 /// member applying the finalize decides the same as one on an older release.
 pub(crate) fn check_operator_finalizable(feature: &str) -> Result<(), StoreError> {
-    use felix_common::fleet::{NON_VOTING, PEER_ELECTION, START_HOLDERS};
-    if [PEER_ELECTION, START_HOLDERS, NON_VOTING]
-        .iter()
-        .any(|report| feature == report.name())
+    use felix_common::fleet::{ENCRYPTION_ROOT_KEY, NON_VOTING, PEER_ELECTION, START_HOLDERS};
+    if [
+        PEER_ELECTION,
+        START_HOLDERS,
+        NON_VOTING,
+        ENCRYPTION_ROOT_KEY,
+    ]
+    .iter()
+    .any(|report| feature == report.name())
     {
         return Err(StoreError::Conflict(format!(
             "cannot finalize {feature}: it is how a broker reports a capability, not a \
