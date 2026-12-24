@@ -136,7 +136,7 @@ fn hand_off<H, HF>(
 ///
 /// A cancel before the task has the batch stops it and reports
 /// `FELIX_STATUS_CANCELLED`; after, the batch is still sent and the call
-/// reports `FELIX_STATUS_OUTCOME_UNKNOWN`. A closed producer completes with
+/// reports `FELIX_STATUS_OUTCOME_UNKNOWN`, so do not send it again. A closed producer completes with
 /// `FELIX_STATUS_CLOSED`.
 ///
 /// # Safety
