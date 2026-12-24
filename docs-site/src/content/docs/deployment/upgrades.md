@@ -433,10 +433,17 @@ A 0.8.0 follower has a bug here: until it receives a head trim, it can still
 serve the trimmed records after the leader answered the trim (#4139). Retention
 and purges on a Raft shard rest on a head trim too. Only an upgrade of the
 follower's broker fixes it, so upgrade every broker. Until then, if trimmed
-records must not be read again, publish a record to the shard after the trim, at
-ack level `leader` or `quorum`. Once that publish is acknowledged, a 0.8.0
-follower waits for it, and so for the trim before it, before it serves a new
-read.
+records must not be read again, publish a record to the shard after the trim,
+with the stream at `Quorum`, and wait for its acknowledgement. A 0.8.0 follower
+then waits for that record, and so for the trim before it, before it serves a
+new read.
+
+At `Leader` one record is not enough: a failover can lose it although it was
+acknowledged, and the gap opens again. On such a stream, publish one again after
+each failover until every broker is upgraded. 0.8.0 creates durable streams at
+`Quorum` by default, but one made on a 0.8 preview, or with
+`--consistency leader`, can be at `Leader`. `felixctl stream info` shows the
+level.
 
 A 0.8.0 broker cannot tell a follower which log entry a read needs. While a
 shard's leader still runs 0.8.0, followers on a later build redirect these reads
