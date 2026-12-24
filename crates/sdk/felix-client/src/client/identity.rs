@@ -9,9 +9,10 @@ use tracing::debug;
 
 use super::Connection;
 use super::cache::CacheWorkers;
+use super::cache_streams::open_cache_worker;
 use super::connect::{
-    WorkerSettings, note_connection, open_cache_worker, pool_streams, shard_streams,
-    spawn_publish_worker, stream_widths,
+    WorkerSettings, note_connection, pool_streams, shard_streams, spawn_publish_worker,
+    stream_widths,
 };
 use crate::auth::{StaticToken, TokenProvider};
 use crate::connection::Carries;
@@ -33,10 +34,9 @@ impl Connection {
     /// them, alone.
     ///
     /// The broker ends a stream that carried a refused publish or cache
-    /// request, on this client as on any other. With one stream of each, a
-    /// refused request leaves this client unable to publish or reach the
-    /// cache, so a gateway that forwards requests its users may not make
-    /// should replace the client after a refusal.
+    /// request, on this client as on any other. The cache stream is opened
+    /// again; the one publish stream is not. A gateway that forwards publishes
+    /// its users may not make should replace the client after a refusal.
     ///
     /// Publish admission is per identity, so one user's unanswered publishes
     /// cannot hold back another's. The connections' flow-control windows are
@@ -75,7 +75,7 @@ impl Connection {
                     &credentials,
                     &self.cache_conn_counts,
                     &mut worker_connections,
-                    self.runtime_config.max_frame_bytes,
+                    self.runtime_config,
                 )
                 .await?,
             ])

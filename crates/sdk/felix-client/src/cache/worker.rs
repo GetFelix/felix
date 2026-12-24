@@ -4,7 +4,12 @@
 //! Strictly sequential exchanges keep each response next to its request, so
 //! matching them is just a request-id check. Callers reach a worker through a
 //! bounded queue, which is what pushes back when it falls behind.
+//!
+//! A worker outlives its stream. When the stream ends it opens another, trying
+//! again after a backoff for as long as the connection lives, and hands back
+//! what reaches it meanwhile, so no request waits on a stream that is not there.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12,7 +17,7 @@ use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use felix_wire::Message;
 use quinn::{RecvStream, SendStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::debug;
 
 use super::{CacheConditionResult, LeaseToken, LeaseWrite, VersionedValue};
@@ -24,6 +29,19 @@ use crate::timings;
 pub(crate) struct CacheWorker {
     pub(crate) tx: mpsc::Sender<CacheRequest>,
     pub(crate) conn_index: usize,
+    pub(crate) stream: watch::Receiver<StreamState>,
+}
+
+/// Whether a worker has a stream to send requests on.
+#[derive(Debug, Clone)]
+pub(crate) enum StreamState {
+    Open,
+    /// The stream ended, and the first try at another is still going.
+    Reopening,
+    /// That try failed, for this reason. The worker keeps trying.
+    Down(Arc<anyhow::Error>),
+    /// The connection is gone, and the worker with it.
+    Stopped,
 }
 
 pub(crate) enum CacheRequest {
@@ -63,15 +81,73 @@ pub(crate) enum CacheRequest {
     },
 }
 
+/// Why a worker stopped using its stream.
+#[derive(Debug)]
+pub(crate) enum Ended {
+    /// Nothing can send it another request.
+    Finished,
+    /// The stream failed, or the broker stopped reading it.
+    Failed,
+}
+
+impl CacheRequest {
+    pub(crate) fn into_message(self) -> Message {
+        match self {
+            Self::Put { message, .. }
+            | Self::Get { message, .. }
+            | Self::Counter { message, .. }
+            | Self::Versioned { message, .. }
+            | Self::Conditional { message, .. } => message,
+        }
+    }
+
+    /// Give a request that was never written back to its caller, which can
+    /// hand it to another worker.
+    fn hand_back(self) {
+        fn unsent<T>(message: Message, response: oneshot::Sender<Result<T>>) {
+            drop(response.send(Err(Unsent(Box::new(message)).into())));
+        }
+        match self {
+            Self::Put {
+                message, response, ..
+            } => unsent(message, response),
+            Self::Get {
+                message, response, ..
+            } => unsent(message, response),
+            Self::Counter {
+                message, response, ..
+            } => unsent(message, response),
+            Self::Versioned {
+                message, response, ..
+            } => unsent(message, response),
+            Self::Conditional {
+                message, response, ..
+            } => unsent(message, response),
+        }
+    }
+}
+
+/// A request handed back unwritten, with its message.
+#[derive(Debug)]
+pub(crate) struct Unsent(pub(crate) Box<Message>);
+
+impl std::fmt::Display for Unsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the cache stream ended before the request was sent")
+    }
+}
+
+impl std::error::Error for Unsent {}
+
 pub(crate) async fn run_cache_worker_with_limit(
     conn_index: usize,
     mut send: SendStream,
     mut recv: RecvStream,
-    mut rx: mpsc::Receiver<CacheRequest>,
-    cache_conn_counts: Arc<Vec<AtomicUsize>>,
+    rx: &mut mpsc::Receiver<CacheRequest>,
+    cache_conn_counts: &[AtomicUsize],
     max_frame_bytes: usize,
     mut renewal: Option<Renewal>,
-) {
+) -> Ended {
     // Single writer for a cache stream; handles sequential request/response pairs.
     let sample = crate::telemetry::t_should_sample();
     #[cfg(not(feature = "telemetry"))]
@@ -83,6 +159,7 @@ pub(crate) async fn run_cache_worker_with_limit(
     }
     let mut frame_scratch = BytesMut::with_capacity(64 * 1024);
     debug!(conn_index, "cache worker started");
+    let mut ended = Ended::Finished;
     while let Some(request) = rx.recv().await {
         debug!(conn_index, "cache worker received request");
         // Requests run one at a time, so nothing is in flight to settle first.
@@ -101,32 +178,59 @@ pub(crate) async fn run_cache_worker_with_limit(
         )
         .await;
 
-        // Decrement "in-flight ops" gauge for this connection, saturating at 0.
-        let counter = &cache_conn_counts[conn_index];
-        let mut current = counter.load(Ordering::Relaxed);
-        while current > 0 {
-            match counter.compare_exchange(
-                current,
-                current - 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    t_gauge!("felix_client_cache_conn_ops", "conn" => conn_index.to_string())
-                        .set((current - 1) as f64);
-                    break;
-                }
-                Err(next) => current = next,
-            }
-        }
-
+        count_done(cache_conn_counts, conn_index);
         if let Err(err) = result {
             debug!(conn_index, error = %err, "cache worker request failed");
+            ended = Ended::Failed;
             break;
         }
     }
     let _ = send.finish();
     debug!(conn_index, "cache worker exited");
+    ended
+}
+
+/// Wait for `work`, handing back every request that arrives meanwhile. `None`
+/// means nothing can send another request.
+pub(crate) async fn hand_back_during<T>(
+    rx: &mut mpsc::Receiver<CacheRequest>,
+    cache_conn_counts: &[AtomicUsize],
+    conn_index: usize,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return Some(done),
+            request = rx.recv() => {
+                request?.hand_back();
+                count_done(cache_conn_counts, conn_index);
+            }
+        }
+    }
+}
+
+/// Hand back what is still queued for a worker that has stopped.
+pub(crate) async fn hand_back_queued(mut rx: mpsc::Receiver<CacheRequest>) {
+    rx.close();
+    while let Some(request) = rx.recv().await {
+        request.hand_back();
+    }
+}
+
+/// Lower the connection's in-flight gauge, saturating at 0.
+fn count_done(cache_conn_counts: &[AtomicUsize], conn_index: usize) {
+    let counter = &cache_conn_counts[conn_index];
+    let lowered = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        current.checked_sub(1)
+    });
+    if let Ok(before) = lowered {
+        t_gauge!("felix_client_cache_conn_ops", "conn" => conn_index.to_string())
+            .set((before - 1) as f64);
+        #[cfg(not(feature = "telemetry"))]
+        let _ = before;
+    }
 }
 
 async fn handle_cache_request(
@@ -279,13 +383,13 @@ async fn handle_cache_request(
 /// Whether the stream can take the next request after `err`.
 ///
 /// A refusal the broker sent back is a whole answer, so the stream is still in
-/// step and the worker keeps going. Anything else may have left half a frame
-/// on it, so the worker stops.
+/// step and the worker keeps going, unless it refused to read the frame.
+/// Anything else may have left half a frame on it, so the worker stops.
 fn stream_outcome(err: &anyhow::Error) -> Result<()> {
-    if err.downcast_ref::<crate::error::BrokerError>().is_some() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("cache stream failed"))
+    let unread = Some(felix_wire::limit_reason::FRAME_TOO_LARGE);
+    match err.downcast_ref::<crate::error::BrokerError>() {
+        Some(refusal) if refusal.reason() != unread => Ok(()),
+        _ => Err(anyhow::anyhow!("cache stream failed")),
     }
 }
 

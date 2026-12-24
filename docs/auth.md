@@ -763,9 +763,9 @@ How an identity behaves:
 - Dropping it closes its streams and leaves the connections to the gateway and
   the other users.
 - A refused publish or cache request ends the stream it came on, on every
-  client. With one stream of each, the identity can no longer publish or reach
-  the cache after that, so a gateway that forwards requests a user may not make
-  should build a new identity after a refusal.
+  client. The identity opens another stream for the cache by itself, but it has
+  one stream for publishing, so a gateway that forwards publishes a user may not
+  make should build a new identity after a refusal.
 - Each identity has its own limits on both sides. The client gives every
   identity its own `publish_inflight_bytes`. The broker keys its per-connection
   limits by tenant and token subject: each user on a connection gets

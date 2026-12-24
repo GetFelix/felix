@@ -217,12 +217,12 @@ async fn a_cache_stream_writes_with_the_renewed_token() -> Result<()> {
     let tokens = Arc::new(Swappable(Mutex::new("old".to_string())));
     let (_node, opened) = open(&broker, endpoint, &tokens).await?;
     let renewal = opened.renewal(MAX_FRAME).checking_every(Duration::ZERO);
-    let (tx, rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::channel(8);
     let (send, recv) = (opened.send, opened.recv);
-    let counts = Arc::new(vec![std::sync::atomic::AtomicUsize::new(1)]);
+    let counts = [std::sync::atomic::AtomicUsize::new(1)];
     let worker = tokio::spawn(async move {
         let _lease = opened.lease;
-        run_cache_worker_with_limit(0, send, recv, rx, counts, MAX_FRAME, Some(renewal)).await
+        run_cache_worker_with_limit(0, send, recv, &mut rx, &counts, MAX_FRAME, Some(renewal)).await
     });
 
     for (request_id, token) in [(1, "old"), (2, "new")] {
