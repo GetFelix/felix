@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 use crate::closable::Closable;
 use crate::errors::to_py_err;
 use crate::feed::Feed;
+use crate::kept::Kept;
 use crate::producer::timeout_of;
 use crate::runtime::block_on;
 use crate::types::OwnedEvent;
@@ -16,6 +17,7 @@ use crate::watch_progress::SubscriptionProgress;
 #[pyclass(module = "felix")]
 pub struct SubscriptionHandle {
     inner: Arc<Closable<Feed>>,
+    kept: Kept<OwnedEvent>,
     progress: Arc<SubscriptionProgress>,
     /// Where the subscription began, as of when it opened.
     #[pyo3(get)]
@@ -32,6 +34,7 @@ impl SubscriptionHandle {
             live_offset: subscription.live_offset(),
             progress: Arc::new(SubscriptionProgress::of(&subscription)),
             inner: Arc::new(Closable::new(subscription)),
+            kept: Kept::new(),
         }
     }
 }
@@ -48,14 +51,14 @@ impl SubscriptionHandle {
         let inner = Arc::clone(&self.inner);
         let progress = Arc::clone(&self.progress);
         let timeout = timeout_of(timeout)?;
-        let event = block_on(py, async move {
+        let read = async move {
             let Some(mut guard) = inner.lock().await else {
                 return Ok(None);
             };
             let Some(subscription) = guard.as_mut() else {
                 return Ok(None);
             };
-            let read = async {
+            let next_event = async {
                 match timeout {
                     Some(duration) => {
                         tokio::time::timeout(duration, subscription.next_event()).await
@@ -64,7 +67,7 @@ impl SubscriptionHandle {
                     None => Ok(subscription.next_event().await),
                 }
             };
-            let outcome = inner.until_closed(read).await;
+            let outcome = inner.until_closed(next_event).await;
             progress.record(subscription);
             let next = match outcome {
                 Some(Ok(result)) => result.map_err(to_py_err)?,
@@ -78,15 +81,11 @@ impl SubscriptionHandle {
             if next.is_none() {
                 guard.end();
             }
-            Ok(next)
-        })?;
-
-        event
-            .map(|event| {
-                OwnedEvent::from(event)
-                    .into_pyobject(py)
-                    .map(|b| b.into_any().unbind())
-            })
+            Ok(next.map(OwnedEvent::from))
+        };
+        self.kept
+            .or_read(py, || block_on(py, read))?
+            .map(|event| event.into_pyobject(py).map(|b| b.into_any().unbind()))
             .transpose()
     }
 
@@ -129,6 +128,7 @@ impl SubscriptionHandle {
     /// Stop receiving. Idempotent.
     fn close(&self) {
         self.inner.close();
+        self.kept.clear();
     }
 
     #[getter]
