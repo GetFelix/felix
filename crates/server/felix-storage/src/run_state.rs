@@ -1595,6 +1595,8 @@ pub(crate) fn replace_file(root: &Path, name: &str, bytes: &[u8], durable: bool)
         let mut file = crate::fs::File::create(&temporary).map_err(StorageError::Io)?;
         file.write_all(bytes).map_err(StorageError::Io)?;
         if durable {
+            #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+            crate::fault::hold_record(root);
             crate::io::sync_all(&file)?;
         }
     }

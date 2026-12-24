@@ -16,7 +16,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use felix_storage::log::FsyncMode;
 use felix_storage::raft_log::{
-    FrameStore, LogPoint, LogPositions, WrittenAt, WrittenPoint, WrittenToken,
+    FrameStore, LogPoint, LogPositions, RaftLog, WrittenAt, WrittenPoint, WrittenToken,
 };
 use felix_storage::segment::frame::{FRAME_RECORD_HEADER_LEN, PackedRecords};
 use felix_storage::waiters::Waiters;
@@ -30,6 +30,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::cache::{self, CacheCommand};
+use super::codec::ShardCodec;
 use super::group::Pace;
 use super::lead::Leadership;
 use super::machine::{Cache, Machine};
@@ -984,6 +985,21 @@ pub(crate) async fn run(
             continue;
         }
         let leading = leads(&raft);
+        // The append writes these markers on the Raft core if nothing has,
+        // and a slow sync there stops the heartbeats (#4103).
+        if (leading || term.is_some())
+            && until_stopped(
+                Box::pin(log.raft_log.mark_ahead(
+                    commands.iter().any(|command| command.trim.is_some()),
+                    commands.iter().any(|command| command.headers.is_some()),
+                )),
+                &stop,
+            )
+            .await
+            .is_none()
+        {
+            return;
+        }
         if leading {
             pace.wrote();
             // Held or paced here, off the Raft core, so the core keeps
@@ -1115,6 +1131,8 @@ async fn rate_cap(
 /// future, which every group keeps, stays small.
 pub(crate) struct ProposeLog {
     pub(crate) store: FrameStore,
+    /// The log openraft appends to, for its root's markers.
+    pub(crate) raft_log: RaftLog<ShardTypes, ShardCodec, FrameStore>,
     pub(crate) positions: watch::Receiver<LogPositions>,
     pub(crate) bucket: OffsetBucket,
 }
