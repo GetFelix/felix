@@ -48,9 +48,12 @@ impl CacheWatchHandle {
     /// The next change, or `None` once the watch ends.
     #[pyo3(signature = (timeout=None))]
     fn recv(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Py<PyAny>>> {
+        let timeout = timeout_of(timeout)?;
+        if self.inner.is_closed() {
+            return Ok(None);
+        }
         let inner = Arc::clone(&self.inner);
         let progress = Arc::clone(&self.progress);
-        let timeout = timeout_of(timeout)?;
         let read = async move {
             let Some(mut guard) = inner.lock().await else {
                 return Ok(None);
@@ -109,8 +112,8 @@ impl CacheWatchHandle {
     /// Stop watching. Idempotent, and returns even while another thread is
     /// blocked in `recv`, which then returns `None`.
     fn close(&self) {
+        // A kept change stays, so `resume_from` still points at it.
         self.inner.close();
-        self.kept.clear();
     }
 
     #[getter]
