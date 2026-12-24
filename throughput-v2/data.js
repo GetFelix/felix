@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798144285336,
+  "lastUpdate": 1798151235504,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90532,6 +90532,58 @@ window.BENCHMARK_DATA = {
             "range": "4176.98",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1279901.12\nmean: 1281176.07\nstdev: 4176.98\ncv: 0.33%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3a79f526b14bb8fd142d4391bfffe652eebf6746",
+          "message": "storage: refuse new data on a low disk, with one refusal for every protocol (#2804) (#4129)\n\nSlice 1 of the tenant storage quotas design (#4101).\n\n- A broker reads the free space on its data volume once a second. Below 5% of the volume or 5 GiB, whichever is smaller, it logs and sets `felix_storage_disk_low`, with a new alert.\n- With `FELIX_DISK_RESERVE_BYTES` set, it refuses new data on the shards it leads below the reserve, and group polls, discards and deletes below half of it. Reads, trims, deletes and acks go on. A refusal comes before any offset is taken or anything is proposed.\n- Clients see `overloaded` with reason `disk_low` on QUIC, `KAFKA_STORAGE_ERROR` on Kafka and `PUBACK` 0x97 on MQTT 5.\n- Between brokers the new answer is sent only once the `storage_refusals` fleet feature is finalized.\n- After a storage refusal an idempotent producer may send a different batch, unless an earlier attempt at the refused one may still land.\n\nRefs #2804.\n\nSpec-Unaffected: only the admission check moves, and a refused write is one that was never proposed; what is proposed and how it applies are unchanged.",
+          "timestamp": "2026-12-24T22:19:13Z",
+          "tree_id": "f89220e23021ba736e43fee7440cf451caf1af5d",
+          "url": "https://github.com/GetFelix/felix/commit/3a79f526b14bb8fd142d4391bfffe652eebf6746"
+        },
+        "date": 1798151234883,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 753539.32,
+            "range": "78817.38",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 753539.32\nmean: 742517.43\nstdev: 78817.38\ncv: 10.61%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 753539.32,
+            "range": "78817.38",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 753539.32\nmean: 742517.43\nstdev: 78817.38\ncv: 10.61%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 165144.6,
+            "range": "6672.74",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 165144.60\nmean: 164574.92\nstdev: 6672.74\ncv: 4.05%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1651445.95,
+            "range": "66727.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1651445.95\nmean: 1645749.21\nstdev: 66727.39\ncv: 4.05%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
