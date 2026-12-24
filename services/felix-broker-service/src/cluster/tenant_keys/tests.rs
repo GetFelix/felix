@@ -9,6 +9,7 @@ use super::answers::FILE_NAME;
 use super::*;
 use crate::test_support::{spawn_axum_with_shutdown, wait_for_listen};
 
+mod registered_root_key;
 mod retire;
 
 pub(super) const CLUSTER: &str = "group-a";

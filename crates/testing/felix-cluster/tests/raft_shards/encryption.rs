@@ -114,6 +114,48 @@ async fn an_encrypted_tenants_records_are_sealed_on_every_member_and_read_back()
     }
 }
 
+/// Publish `payload` to `stream` through `node` until it is acknowledged,
+/// stepping placement as it waits: the harness runs none by itself for a
+/// stream made after the start.
+async fn takes_a_publish(cluster: &Cluster, node: &str, stream: &str, payload: &[u8]) {
+    let last = std::sync::Mutex::new(None);
+    let attempt = || async {
+        let client = cluster.client_on(node).await?;
+        let publisher = client.publisher().await?;
+        publisher
+            .publish(
+                &cluster.tenant_id,
+                &cluster.namespace,
+                stream,
+                payload.to_vec(),
+                AckMode::PerMessage,
+            )
+            .await?;
+        anyhow::Ok(())
+    };
+    let what = format!("{stream} to take a publish");
+    let taken = felix_cluster::wait::until_some(ELECTED_WITHIN, &what, || async {
+        cluster.place_shards().await;
+        match attempt().await {
+            Ok(()) => Some(()),
+            Err(err) => {
+                *last.lock().expect("last error") = Some(format!("{err:#}"));
+                None
+            }
+        }
+    })
+    .await;
+    if let Err(err) = taken {
+        let last = last.into_inner().expect("last error");
+        panic!(
+            "{err}\nlast publish error: {:?}\nplacement: {:?}\nassignments: {:?}",
+            last,
+            cluster.placement_waits().await,
+            cluster.shard_assignments().await,
+        );
+    }
+}
+
 /// **A broker without the root key is given no shard of a tenant that
 /// encrypts.** Three brokers with the key serve every stream. The fourth
 /// stays up, is in no replica set, writes nothing of the tenant, and says in
@@ -153,23 +195,7 @@ async fn a_broker_without_the_root_key_holds_nothing_of_an_encrypting_tenant() {
             .expect("create stream");
     }
     for stream in &streams {
-        let what = format!("{stream} to take a publish");
-        felix_cluster::wait::until_some(ELECTED_WITHIN, &what, || async {
-            let client = cluster.client_on(&keyed[0]).await.ok()?;
-            let publisher = client.publisher().await.ok()?;
-            publisher
-                .publish(
-                    &cluster.tenant_id,
-                    &cluster.namespace,
-                    stream,
-                    MARKER.to_vec(),
-                    AckMode::PerMessage,
-                )
-                .await
-                .ok()
-        })
-        .await
-        .expect("the brokers with the root key serve the tenant");
+        takes_a_publish(&cluster, &keyed[0], stream, MARKER).await;
     }
     let placed = cluster.shard_assignments().await.expect("assignments");
     assert_eq!(placed.len(), streams.len(), "{placed:?}");
