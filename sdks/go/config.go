@@ -57,7 +57,10 @@ type Config struct {
 
 // ReconnectConfig bounds how long a call keeps trying to reach a broker.
 type ReconnectConfig struct {
-	// Attempts is how many times a call tries every known broker. Default 5.
+	// Attempts is how many times a call tries every known broker. Zero is the
+	// default, 5, and then a call whose shard has no leader ready is also
+	// retried for 30 s, however many attempts that takes. Any other number is
+	// exact.
 	Attempts uint32
 	// Deadline bounds one call across its attempts. Default none.
 	Deadline time.Duration
