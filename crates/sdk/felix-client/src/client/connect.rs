@@ -16,12 +16,12 @@ use tracing::debug;
 
 use super::Connection;
 use super::cache::CacheWorkers;
+use super::cache_streams::open_cache_worker;
 use super::discovery::ask_stream_routing;
 use crate::auth::{FETCH_TIMEOUT, TokenProvider};
-use crate::cache::{CacheWorker, run_cache_worker_with_limit};
 use crate::config::{
-    CACHE_WORKER_QUEUE_DEPTH, ClientConfig, ClientRuntimeConfig, cache_transport_config,
-    event_transport_config, shared_transport_config,
+    ClientConfig, ClientRuntimeConfig, cache_transport_config, event_transport_config,
+    shared_transport_config,
 };
 use crate::connection::{Carries, Credentials, NodeConnections, NodeLimits, OpenedStream};
 use crate::error::token_failure;
@@ -487,7 +487,7 @@ impl Connection {
                             &credentials,
                             &cache_conn_counts,
                             &mut worker_connections,
-                            runtime_config.max_frame_bytes,
+                            runtime_config,
                         )
                         .await?,
                     );
@@ -767,40 +767,6 @@ pub(super) fn stream_widths(
         })
     });
     Arc::new(StreamWidths::new(learn).rechecking_with(recheck))
-}
-
-/// Open one cache stream as `credentials` and start the worker that owns it.
-pub(super) async fn open_cache_worker(
-    node: &NodeConnections,
-    credentials: &Arc<Credentials>,
-    counts: &Arc<Vec<AtomicUsize>>,
-    worker_connections: &mut Vec<QuicConnection>,
-    max_frame_bytes: usize,
-) -> Result<CacheWorker> {
-    let opened = node.open_as(credentials).await?;
-    let renewal = opened.renewal(max_frame_bytes);
-    let OpenedStream {
-        send, recv, lease, ..
-    } = opened;
-    let conn_index = lease.slot();
-    debug!(conn_index, "client cache stream authenticated");
-    note_connection(worker_connections, lease.connection());
-    let (tx, rx) = mpsc::channel(CACHE_WORKER_QUEUE_DEPTH);
-    let counts = Arc::clone(counts);
-    tokio::spawn(async move {
-        let _lease = lease;
-        run_cache_worker_with_limit(
-            conn_index,
-            send,
-            recv,
-            rx,
-            counts,
-            max_frame_bytes,
-            Some(renewal),
-        )
-        .await
-    });
-    Ok(CacheWorker { tx, conn_index })
 }
 
 /// Start the writer for one publish stream. The writer holds the stream's
