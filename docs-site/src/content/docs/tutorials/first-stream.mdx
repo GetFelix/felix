@@ -4,11 +4,25 @@ description: "Create a durable stream, publish to it, read it back with offsets,
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Lesson from '../../../components/Lesson.astro';
+import still from '../../../assets/lesson-first-stream.webp';
 
 You will write a small program that publishes records to a durable stream and
 a second mode of the same program that reads them back. The reader remembers
 the last offset it handled in a file, so after you stop it and start it again
 it carries on with the first record it has not seen.
+
+The video shows a stream at work first, with Python and the `orders` stream from
+the [quickstart](/getting-started/quickstart/).
+
+<Lesson
+  wide="dDxHzaZ3wLI"
+  tall="Ro7TiP5m-x8"
+  title="Your first Felix stream"
+  text="Start Felix, publish from Python and read it back, then mix in three more languages."
+  length="2 min video"
+  still={still}
+/>
 
 ## Prerequisites
 
