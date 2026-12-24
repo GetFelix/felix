@@ -1,8 +1,8 @@
 //! The asyncio idempotent producer.
 //!
 //! Cancelling an awaited call after the batch was handed over does not stop
-//! it: the batch is still sent, so it is in doubt. Settle it by calling again
-//! with the same payloads and key.
+//! it. Do not send that batch again, or it is written twice: if it ends in
+//! doubt the producer settles it before the shard's next batch.
 
 use std::sync::Arc;
 

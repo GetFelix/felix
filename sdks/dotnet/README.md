@@ -106,7 +106,7 @@ catch (FelixException e) when (e.IsRetryable)
 
 ## Supported platforms
 
-net8.0 and net10.0 on Linux, macOS and Windows, each on x64 and arm64. The package carries the native library for all six, built for glibc, so Alpine and other musl systems need a library built by hand (see [Building the native library yourself](https://docs.getfelix.dev/clients/csharp/#building-the-native-library-yourself)). The broker scenarios run in CI on Linux x64 only.
+net8.0 and net10.0 on Linux, macOS and Windows, each on x64 and arm64. The package carries the native library for all six, built for glibc (on Linux, 2.28 or newer), so Alpine and other musl systems need a library built by hand (see [Building the native library yourself](https://docs.getfelix.dev/clients/csharp/#building-the-native-library-yourself)). The broker scenarios run in CI on Linux x64 only.
 
 ## Documentation
 

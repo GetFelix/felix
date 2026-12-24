@@ -622,7 +622,7 @@ and a named exception where the client has named ones.
 The idempotent producer needs no protocol change, but it does need a client
 change. A quota refusal writes nothing and takes no sequence. Today the Rust
 client only knows that about `stale_width`
-(`publish/idempotent.rs:1177` `refused_unapplied`). Any other refused batch is
+(`publish/idempotent.rs:1218` `refused_unapplied`). Any other refused batch is
 left in doubt, and the producer will not send a different batch on that shard
 until the same one is answered or the call to abandon it is made. A full tenant
 may stay full for a long time.
@@ -639,7 +639,7 @@ when all of these hold:
 
 The client already reads all of these as "nothing was written" for the second
 condition: their retry class is not `outcome_unknown`
-(`publish/idempotent.rs:1168` `applied_nothing`). What it lacks is the step
+(`publish/idempotent.rs:1209` `applied_nothing`). What it lacks is the step
 that frees the sequence.
 
 Then the next call may send a different batch under that sequence. In every
@@ -652,7 +652,7 @@ When several batches are unanswered, the producer keeps them all, and the next
 call must send the same batches again or abandon them.
 
 The change is in the Rust client's producer. Widening `refused_unapplied`
-(`publish/idempotent.rs:1177` `refused_unapplied`) is not enough. The cluster
+(`publish/idempotent.rs:1218` `refused_unapplied`) is not enough. The cluster
 path calls it only for `stale_width`. A quota or `disk_low` refusal leaves by
 one of two other exits: an answer that is not retried, or retries that run out
 or are given up because the wait is too long. Both exits must call it with
