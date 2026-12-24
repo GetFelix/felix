@@ -249,6 +249,33 @@ async fn a_refused_batch_does_not_abandon_the_one_in_doubt() -> Result<()> {
     Ok(())
 }
 
+/// **A shorter re-send owns only what it sends.** The batches behind it stay
+/// with the caller that heard they are in doubt, so cancelling the re-send must
+/// not make the producer send them as well.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_dropped_shorter_resend_leaves_the_rest_to_their_caller() -> Result<()> {
+    let (broker, producer) = in_doubt_first().await?;
+    let run = vec![vec![b"one".to_vec()], vec![b"two".to_vec()]];
+    let handed = producer
+        .hand_off_batches("t1", "default", "orders", run)
+        .await?;
+    assert!(handed.done().await.is_err());
+
+    let unread = hand_off(&producer, "orders", "one").await?;
+    producer
+        .publish("t1", "default", "other", b"after".to_vec())
+        .await?;
+    drop(unread);
+    let sent = broker.sequences().len();
+
+    producer
+        .publish("t1", "default", "orders", b"two".to_vec())
+        .await?;
+    assert_eq!(broker.sequences()[sent..], [(None, 1)]);
+    Ok(())
+}
+
 /// **Dropping the producer lets what it was handed finish.** `close` waits
 /// for it.
 #[tokio::test]
