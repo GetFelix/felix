@@ -643,7 +643,9 @@ impl Driver {
         if batches.is_empty() {
             return Ok(Vec::new());
         }
-        let (acked, result) = self.send(key, routing_key.as_ref(), &batches, first).await;
+        let (acked, result) = self
+            .send(key, routing_key.as_ref(), &batches, first, resending)
+            .await;
         let settled = first + acked.len() as u64;
         match result {
             Ok(()) if doubted.is_empty() => {
@@ -675,21 +677,13 @@ impl Driver {
                 // Anything short of a terminal refusal may have landed: a
                 // timeout, a dropped connection, or a not-leader refusal that
                 // ended a run of retries whose earlier attempts went unanswered.
-                let unsettled = batches.len() - acked.len() + doubted.len();
                 let cursor = match err.downcast_ref::<PublishRefused>() {
                     Some(refused)
                         if !matches!(refused.reason, PublishRefusalReason::NotLeader { .. }) =>
                     {
                         Cursor::Ended(refused.clone())
                     }
-                    // Refused before it was written, and nothing went out
-                    // behind it: the sequence is free for another batch.
-                    _ if err.downcast_ref::<NotApplied>().is_some()
-                        && !resending
-                        && unsettled == 1 =>
-                    {
-                        Cursor::Next(settled)
-                    }
+                    _ if err.downcast_ref::<SequenceFree>().is_some() => Cursor::Next(settled),
                     _ => {
                         let mut unsettled = batches.split_off(acked.len());
                         unsettled.extend(doubted);
@@ -713,13 +707,18 @@ impl Driver {
     /// first unanswered one until all are answered or the policy runs out.
     /// Returns the offsets of those acknowledged, from the first. Only ever the
     /// same numbers: a re-send is safe *because* the numbers did not move.
+    /// `resending` is whether an earlier call left `batches` in doubt.
     async fn send(
         &self,
         key: &ShardKey,
         routing_key: Option<&Bytes>,
         batches: &[Vec<Vec<u8>>],
         first: u64,
+        resending: bool,
     ) -> (Vec<Option<u64>>, Result<()>) {
+        // With a batch behind the refused one, which of them went out is not
+        // known.
+        let alone = |acked: usize| !resending && batches.len() - acked == 1;
         match &self.source {
             Source::Single(client) => {
                 // One attempt, after at most a not-leader refusal, which
@@ -727,7 +726,8 @@ impl Driver {
                 let (acked, result) = self
                     .send_via(client, key, routing_key, batches, first)
                     .await;
-                (acked, result.map_err(|err| refused_unapplied(err, true)))
+                let free = alone(acked.len());
+                (acked, result.map_err(|err| refused_unapplied(err, free)))
             }
             Source::Cluster(cluster) => {
                 let started = std::time::Instant::now();
@@ -788,10 +788,8 @@ impl Driver {
                     // Retrying under the width the batch is numbered by
                     // cannot help: the next call learns the stream's width.
                     if super::routing::is_stale_width(&err) {
-                        return (
-                            acked,
-                            Err(refused_unapplied(doubts.settle(err), !ambiguous)),
-                        );
+                        let free = !ambiguous && alone(acked.len());
+                        return (acked, Err(refused_unapplied(doubts.settle(err), free)));
                     }
                     ambiguous |= !applied_nothing(&err);
                     // A leader remembered now was either used for this attempt
@@ -808,10 +806,8 @@ impl Driver {
                         // A typed refusal or a fatal code is the broker's
                         // answer, and no other broker answers it differently.
                         Next::Fail => {
-                            return (
-                                acked,
-                                Err(refused_unapplied(doubts.settle(err), !ambiguous)),
-                            );
+                            let free = !ambiguous && alone(acked.len());
+                            return (acked, Err(refused_unapplied(doubts.settle(err), free)));
                         }
                         Next::Reroute => {
                             self.leaders.lock().await.remove(key);
@@ -823,12 +819,16 @@ impl Driver {
                 }
                 let sequence = first + acked.len() as u64;
                 let last = last.unwrap_or_else(|| doubts.failed(anyhow::anyhow!("publish failed")));
-                let last = refused_unapplied(doubts.settle(last), !ambiguous);
+                let free = !ambiguous && alone(acked.len());
+                let last = refused_unapplied(doubts.settle(last), free);
+                let next = match last.downcast_ref::<SequenceFree>() {
+                    Some(_) => "is free, and the next call may send any batch",
+                    None => "was not advanced; re-send the same batch under it",
+                };
                 (
                     acked,
                     Err(last.context(format!(
-                        "gave up after {:?} and at most {} attempts; sequence {sequence} \
-                             was not advanced; re-send the same batch under it",
+                        "gave up after {:?} and at most {} attempts; sequence {sequence} {next}",
                         started.elapsed(),
                         policy.attempts.max(1),
                     ))),
@@ -1166,11 +1166,13 @@ fn in_doubt_on(cursors: &HashMap<ShardKey, Cursor>, key: &ShardKey) -> bool {
     })
 }
 
-/// Says a failed batch was refused before anything was written.
+/// Says a failed batch was refused before it was written, with no attempt
+/// before it and no batch behind it that may have landed: its sequence is free
+/// for any other.
 #[derive(Debug)]
-struct NotApplied;
+struct SequenceFree;
 
-impl std::fmt::Display for NotApplied {
+impl std::fmt::Display for SequenceFree {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("the batch was refused before it was written")
     }
@@ -1184,12 +1186,12 @@ fn applied_nothing(err: &anyhow::Error) -> bool {
             .is_some_and(|err| err.retry != felix_wire::RetryClass::OutcomeUnknown)
 }
 
-/// Mark a refusal that leaves the sequence free as unapplied, when no attempt
-/// of the same run may have landed: a stale width, or no room to store the
-/// batch, which may last too long to hold the stream for.
-fn refused_unapplied(err: anyhow::Error, nothing_landed: bool) -> anyhow::Error {
-    if nothing_landed && (super::routing::is_stale_width(&err) || is_storage_refusal(&err)) {
-        err.context(NotApplied)
+/// Mark a refusal of a batch known not to have landed as one that frees its
+/// sequence: a stale width, or no room to store the batch, which may last too
+/// long to hold the stream for.
+fn refused_unapplied(err: anyhow::Error, not_landed: bool) -> anyhow::Error {
+    if not_landed && (super::routing::is_stale_width(&err) || is_storage_refusal(&err)) {
+        err.context(SequenceFree)
     } else {
         err
     }

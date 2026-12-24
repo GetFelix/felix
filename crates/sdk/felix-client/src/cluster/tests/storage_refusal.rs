@@ -113,6 +113,12 @@ async fn a_producer_refused_once_sends_a_different_batch_next() -> Result<()> {
         assert_eq!(refusal.reason(), reason);
         assert!(!crate::outcome_unknown(&err), "{err:#}");
         assert_eq!(broker.publishes(), 1, "{reason:?} was sent again");
+        let said = format!("{err:#}");
+        assert!(!said.contains("re-send"), "{said}");
+        // The broker's own "do not retry" is returned without giving up.
+        if retry == RetryClass::RetryAfter {
+            assert!(said.contains("the next call may send any batch"), "{said}");
+        }
 
         send(&producer, &["b"]).await?;
         assert_eq!(sequences(&broker), [0, 0], "{reason:?}");
@@ -154,6 +160,9 @@ async fn a_producer_with_an_earlier_attempt_in_doubt_sends_only_the_same_batch()
             for _ in 0..calls {
                 let err = send(&producer, &["a"]).await.expect_err("refused");
                 assert_eq!(crate::outcome_unknown(&err), typed, "{err:#}");
+                let said = format!("{err:#}");
+                assert!(said.contains("re-send the same batch"), "{said}");
+                assert!(!said.contains("may send any batch"), "{said}");
             }
             assert_eq!(broker.publishes(), sent);
 
@@ -174,9 +183,13 @@ async fn a_producer_with_an_earlier_attempt_in_doubt_sends_only_the_same_batch()
 #[serial_test::serial]
 async fn a_run_of_refused_batches_is_sent_again_whole() -> Result<()> {
     let (broker, producer) = cluster_producer(vec![Say::Ok, quota(), quota()]).await?;
-    send(&producer, &["a", "b", "c"])
+    let err = send(&producer, &["a", "b", "c"])
         .await
         .expect_err("refused from b on");
+    assert!(
+        !format!("{err:#}").contains("may send any batch"),
+        "{err:#}"
+    );
     let sent = broker.publishes();
     send(&producer, &["d"]).await.expect_err("b is in doubt");
     assert_eq!(broker.publishes(), sent, "another batch was sent");
