@@ -10,16 +10,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cluster::controlplane_group;
 use crate::cluster::credential::NodeCredential;
+use crate::cluster::tenant_keys::rootless::{self, RootlessTenants};
 use crate::cluster::tenant_keys::{self, Source, TenantKeyStore};
 use crate::config::BrokerConfig;
 
-/// What a broker with a root key opens its shards under.
+/// What a durable broker opens its shards under.
 pub(super) struct Encryption {
     /// The keyring source for every log this broker opens.
     pub(super) keyrings: Keyrings,
     /// The tenant keys behind it, whose sealing gate is set once the fleet
-    /// is known ([`TenantKeyStore::seal_when`]).
-    pub(super) keys: Arc<TenantKeyStore>,
+    /// is known ([`TenantKeyStore::seal_when`]). `None` without a root key:
+    /// the source then only refuses the tenants that encrypt.
+    pub(super) keys: Option<Arc<TenantKeyStore>>,
 }
 
 impl std::fmt::Debug for Encryption {
@@ -31,7 +33,10 @@ impl std::fmt::Debug for Encryption {
 }
 
 /// What every log this broker opens is encrypted under, or `None` when it
-/// has no root key or nothing durable to encrypt.
+/// has nothing durable to encrypt or no control plane to hear of keys from.
+///
+/// Without a root key nothing is asked before this returns, and nothing it
+/// asks later can stop the broker: see [`rootless`].
 ///
 /// Called once the data directory is admitted under the control plane's
 /// group, so the group's id is recorded: it is the cluster each tenant key
@@ -45,7 +50,7 @@ pub(super) async fn keyrings(
     status: &Arc<tenant_keys::Status>,
 ) -> Result<Option<Encryption>> {
     if !config.encrypts() {
-        return Ok(None);
+        return without_root_key(config, durable_root, credential, shutdown, status);
     }
     let Some(root) = durable_root else {
         tracing::warn!(
@@ -96,7 +101,40 @@ pub(super) async fn keyrings(
     ));
     Ok(Some(Encryption {
         keyrings,
-        keys: store,
+        keys: Some(store),
+    }))
+}
+
+/// [`keyrings`] on a broker without a root key: every shard opens in the
+/// clear except those of a tenant that encrypts, which are refused.
+fn without_root_key(
+    config: &BrokerConfig,
+    durable_root: Option<&Path>,
+    credential: &Option<NodeCredential>,
+    shutdown: &CancellationToken,
+    status: &Arc<tenant_keys::Status>,
+) -> Result<Option<Encryption>> {
+    let (Some(root), Some(base_url)) = (durable_root, &config.controlplane_url) else {
+        return Ok(None);
+    };
+    let tenants = Arc::new(RootlessTenants::open(root, Arc::clone(status))?);
+    status.attach(&tenants);
+    tokio::spawn(rootless::follow(
+        Arc::clone(&tenants),
+        Source {
+            client: crate::cluster::controlplane_client::build()?,
+            base_url: base_url.clone(),
+            credential: credential.clone(),
+            root: root.to_owned(),
+        },
+        Duration::from_millis(config.controlplane_sync_interval_ms),
+        shutdown.clone(),
+    ));
+    // No keyring is made or opened, so the cluster they are bound to is not
+    // needed.
+    Ok(Some(Encryption {
+        keyrings: Keyrings::new(KeyringSource::new("", tenants as _)),
+        keys: None,
     }))
 }
 
@@ -117,7 +155,7 @@ pub(super) fn follow_tenants(broker: &felix_broker::Broker, status: &Arc<tenant_
     // ... as does one a feed names as encrypting.
     broker.on_tenant_encrypts({
         let status = Arc::clone(status);
-        move |tenant| status.tenant_encrypts(tenant)
+        move |tenant, seq| status.tenant_encrypts(tenant, seq)
     });
 }
 

@@ -365,6 +365,10 @@ struct SnapshotResponse {
     /// control plane that predates it: no claim.
     #[serde(default)]
     encrypting_tenants: Vec<String>,
+    /// The tenant key counter as of `encrypting_tenants`. Absent from a
+    /// control plane that predates it.
+    #[serde(default)]
+    encrypting_tenants_seq: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -435,6 +439,10 @@ struct ChangesResponse {
     /// As in [`SnapshotResponse`].
     #[serde(default)]
     encrypting_tenants: Vec<String>,
+    /// The tenant key counter as of `encrypting_tenants`. Absent from a
+    /// control plane that predates it.
+    #[serde(default)]
+    encrypting_tenants_seq: Option<u64>,
 }
 
 /// What this broker currently believes about shard ownership.
@@ -894,14 +902,15 @@ pub fn check_continuity(since: u64, first_seq: Option<u64>, next_seq: u64) -> Op
     }
 }
 
-/// Called with each tenant an assignment answer names as encrypting, before
+/// Called with each tenant an assignment answer names as encrypting, and the
+/// control plane's tenant key counter as of that when it sent one, before
 /// the answer's assignments are taken.
-pub type TenantEncrypts = Arc<dyn Fn(&str) + Send + Sync>;
+pub type TenantEncrypts = Arc<dyn Fn(&str, Option<u64>) + Send + Sync>;
 
-fn note_encrypting(encrypts: &Option<TenantEncrypts>, tenants: &[String]) {
+fn note_encrypting(encrypts: &Option<TenantEncrypts>, tenants: &[String], seq: Option<u64>) {
     if let Some(encrypts) = encrypts {
         for tenant in tenants {
-            encrypts(tenant);
+            encrypts(tenant, seq);
         }
     }
 }
@@ -1264,7 +1273,11 @@ async fn snapshot(
         return Ok(Progress::Behind);
     }
 
-    note_encrypting(encrypts, &response.encrypting_tenants);
+    note_encrypting(
+        encrypts,
+        &response.encrypting_tenants,
+        response.encrypting_tenants_seq,
+    );
     let count = response.items.len();
     let (items, first, previous) = seed_of(response.items);
     ownership
@@ -1308,7 +1321,11 @@ async fn poll(
 
     let mut changed = false;
     if !response.items.is_empty() {
-        note_encrypting(encrypts, &response.encrypting_tenants);
+        note_encrypting(
+            encrypts,
+            &response.encrypting_tenants,
+            response.encrypting_tenants_seq,
+        );
         changed = ownership.write().await.apply_changes(&response.items);
         mm::record_applied(response.items.len());
     }

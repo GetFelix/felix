@@ -497,8 +497,9 @@ async fn a_shard_assigned_after_a_tenants_first_key_is_refused_until_it_can_be_s
     let keys = encryption::keyrings(&config, Some(root.path()), &None, &stop, &status)
         .await
         .expect("keyrings")
-        .expect("a root key");
-    keys.keys.seal_when(|| true);
+        .expect("durable storage");
+    let store = keys.keys.as_ref().expect("a root key");
+    store.seal_when(|| true);
     let broker = raft::registered(
         Broker::new(EphemeralCache::new().into()),
         root.path(),
@@ -515,7 +516,7 @@ async fn a_shard_assigned_after_a_tenants_first_key_is_refused_until_it_can_be_s
     .await;
     encryption::follow_tenants(&broker, &status);
     raft::until("the broker hears that the tenant has no key", || {
-        matches!(keys.keys.status("t1"), TenantStatus::Plaintext)
+        matches!(store.status("t1"), TenantStatus::Plaintext)
             && status.report().unresolved_tenants == 0
     })
     .await;
@@ -573,6 +574,173 @@ async fn a_shard_assigned_after_a_tenants_first_key_is_refused_until_it_can_be_s
     let _ = tokio::join!(tasks.watch, tasks.feed);
     members.shutdown().await;
     server.abort();
+}
+
+/// **A broker without a root key opens no shard of a tenant that encrypts.**
+/// Through the node's own wiring. Its shards of a tenant without a key open
+/// in the clear, also while the control plane has no key routes. When the
+/// tenant gets its first key the open shard stays open. The next start refuses
+/// it and one placed since, leaves the first as it is and makes no log for the
+/// second, and so does a start that is told of no key.
+#[tokio::test]
+async fn a_broker_without_a_root_key_opens_no_shard_of_a_tenant_with_one() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::Json;
+    use axum::http::StatusCode;
+
+    use crate::cluster::client_endpoints::ClientEndpoints;
+    use crate::node::encryption;
+    use crate::shards::raft::tests as raft;
+    use crate::shards::routing::EngineShards;
+    use crate::test_support::fake_link::FakeLink;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let has_key = Arc::new(AtomicBool::new(false));
+    let all = {
+        let has_key = Arc::clone(&has_key);
+        move || {
+            let answer = has_key.load(Ordering::SeqCst).then(|| {
+                Json(serde_json::json!({
+                    "tenants": { "t1": { "current": "k", "keys": [] } }, "seq": 2,
+                }))
+            });
+            async move { answer.ok_or(StatusCode::NOT_FOUND) }
+        }
+    };
+    let routes = axum::Router::new().route("/v1/encryption-keys", axum::routing::get(all));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let controlplane_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+    let config = BrokerConfig {
+        controlplane_url: Some(controlplane_url),
+        controlplane_sync_interval_ms: 20,
+        membership: Some(MembershipConfig {
+            node_id: "broker-a".to_string(),
+            advertise_addr: "127.0.0.1:7001".to_string(),
+            client_advertise_addr: None,
+            kafka_advertise_addr: None,
+            region: "local".to_string(),
+            zone: None,
+            internal: false,
+            durable_storage: true,
+            region_bridges: Vec::new(),
+            features: Default::default(),
+        }),
+        ..BrokerConfig::default()
+    };
+    let assigned = |shards: &[u32], encrypting: &[&str]| {
+        let items: Vec<_> = shards
+            .iter()
+            .map(|shard| {
+                serde_json::json!({
+                    "tenant_id": "t1", "namespace": "ns", "stream": "orders", "shard": shard,
+                    "leader": "broker-a", "replicas": ["broker-a"], "generation": 1,
+                    "state": "active", "incarnation": raft::INCARNATION,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "items": items, "next_seq": 1, "encrypting_tenants": encrypting,
+            "encrypting_tenants_seq": 2,
+        })
+    };
+    let (first, second) = (raft::key("orders", 0), raft::key("orders", 1));
+
+    for (start, page) in [
+        ("no key", assigned(&[0], &[])),
+        ("a first key", assigned(&[0, 1], &["t1"])),
+        ("a restart", assigned(&[0, 1], &[])),
+    ] {
+        has_key.store(start == "a first key", Ordering::SeqCst);
+        let (status, stop) = (Arc::default(), CancellationToken::new());
+        let source = encryption::keyrings(&config, Some(root.path()), &None, &stop, &status)
+            .await
+            .expect("keyrings")
+            .expect("durable storage");
+        assert!(source.keys.is_none(), "{start}");
+        let broker = raft::registered(
+            Broker::new(EphemeralCache::new().into()),
+            root.path(),
+            1,
+            raft::INCARNATION,
+            felix_broker::ConsistencyLevel::Leader,
+            felix_storage::log::LogConfig {
+                fsync_mode: felix_storage::log::FsyncMode::None,
+                preallocate_segments: false,
+                keyrings: Some(source.keyrings.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        encryption::follow_tenants(&broker, &status);
+        let members = raft::shards(&broker);
+        let link = FakeLink::default().reply("assignment_snapshot", page);
+        let before = shard_files(root.path());
+        let tasks = spawn_shard_tasks(ShardTaskDeps {
+            config: &config,
+            cluster: &shard_state(&config),
+            link: &Some(link),
+            credential: &None,
+            client_endpoints: &Arc::new(ClientEndpoints::new()),
+            broker: &broker,
+            fleet: &raft::no_fleet(),
+            nodes: Default::default(),
+            engine_shards: Some(Arc::clone(&members) as Arc<dyn EngineShards>),
+            raft_members: Some(Arc::clone(&members)),
+            sync_shutdown: &stop,
+        })
+        .expect("shard tasks");
+        if start == "no key" {
+            raft::until("a plaintext tenant's shard to open", || {
+                members.shard_for(&first).is_some()
+            })
+            .await;
+            broker.tenant_encrypts("t1", Some(2));
+            assert!(
+                members.shard_for(&first).is_some(),
+                "a shard open in the clear was closed"
+            );
+        } else {
+            raft::until("the tenant to be refused", || {
+                status.report().tenants_without_root_key == Some(1)
+            })
+            .await;
+            // Several passes of the feed.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            for shard in [&first, &second] {
+                assert!(members.shard_for(shard).is_none(), "{start}: {shard:?}");
+            }
+            // A shard placed since has its group's markers and no log.
+            let mut after = shard_files(root.path());
+            after.retain(|path, _| {
+                let marker = path.ends_with("engine") || path.ends_with("raft-copy");
+                before.contains_key(path) || !marker
+            });
+            assert_eq!(after, before, "{start}");
+        }
+        stop.cancel();
+        let _ = tokio::join!(tasks.watch, tasks.feed);
+        members.shutdown().await;
+    }
+    server.abort();
+}
+
+/// Each file of a stream's shards under `dir`, with its size.
+fn shard_files(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, u64> {
+    let mut out = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).expect("dir") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(shard_files(&path));
+        } else if path.to_string_lossy().contains("orders") {
+            out.insert(path, entry.metadata().expect("metadata").len());
+        }
+    }
+    out
 }
 
 /// Whether any directory under `dir` holds a shard's keyring.

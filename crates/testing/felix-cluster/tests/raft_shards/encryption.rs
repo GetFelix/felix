@@ -113,3 +113,89 @@ async fn an_encrypted_tenants_records_are_sealed_on_every_member_and_read_back()
         assert_eq!(copies(&held, payload), 1, "{follower} after a restart");
     }
 }
+
+/// **A broker without the root key writes nothing of a tenant that
+/// encrypts.** The brokers with the key serve the tenant without it. It stays
+/// up, opens none of the tenant's shards, and says so in its metrics.
+#[tokio::test]
+#[serial]
+async fn a_broker_without_the_root_key_holds_nothing_of_an_encrypting_tenant() {
+    if !opted_in() {
+        return;
+    }
+    let cluster = Cluster::start(ClusterConfig {
+        encrypted: true,
+        streams: Vec::new(),
+        node_env: vec![
+            Vec::new(),
+            Vec::new(),
+            vec![("FELIX_ENCRYPTION_ROOT_KEY_FILE".to_string(), String::new())],
+        ],
+        ..raft_cluster()
+    })
+    .await
+    .expect("start cluster");
+    let nodes = cluster.node_ids();
+    let (keyed, rootless) = (&nodes[..2], nodes[2].clone());
+
+    // Several streams: a group that placement has the rootless broker form
+    // does not start, so one stream alone might never take a publish.
+    const MARKER: &[u8] = b"never-in-the-clear-";
+    let streams: Vec<String> = (0..6).map(|index| format!("orders-{index}")).collect();
+    for stream in &streams {
+        cluster
+            .create_stream(&StreamSpec::quorum(stream, 1, 3))
+            .await
+            .expect("create stream");
+    }
+    felix_cluster::wait::until_some(ELECTED_WITHIN, "a stream to take a publish", || async {
+        let client = cluster.client_on(&keyed[0]).await.ok()?;
+        let publisher = client.publisher().await.ok()?;
+        let mut acked = None;
+        for stream in &streams {
+            let sent = publisher
+                .publish(
+                    &cluster.tenant_id,
+                    &cluster.namespace,
+                    stream,
+                    MARKER.to_vec(),
+                    AckMode::PerMessage,
+                )
+                .await;
+            acked = acked.or(sent.ok());
+        }
+        acked
+    })
+    .await
+    .expect("the brokers with the root key serve the tenant");
+
+    felix_cluster::wait::until_some(ELECTED_WITHIN, "the refusal to be reported", || async {
+        let refused = cluster
+            .metric(&rootless, "felix_tenant_keys_tenants_without_root_key")
+            .await
+            .ok()
+            .flatten();
+        refused.filter(|refused| *refused == 1.0)
+    })
+    .await
+    .expect("the gauge");
+    // Long enough for a follower that did open to be sent the records.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let clear = |cluster: &Cluster, node: &str| on_disk(cluster, node, MARKER).2;
+    for node in &nodes {
+        assert_eq!(clear(&cluster, node), Vec::<PathBuf>::new(), "{node}");
+    }
+    assert!(
+        keyed
+            .iter()
+            .any(|node| on_disk(&cluster, node, MARKER).0 > 0),
+        "no broker sealed a shard, so the test proves nothing"
+    );
+    assert_eq!(on_disk(&cluster, &rootless, MARKER).0, 0, "a keyring");
+    assert_eq!(
+        metric(&cluster, &rootless, "felix_broker_raft_shards_led").await,
+        0.0
+    );
+    cluster.shutdown().await;
+}

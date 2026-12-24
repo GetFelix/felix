@@ -227,6 +227,7 @@ pub(crate) fn key_unavailable(err: &anyhow::Error) -> bool {
                 KeyringError::UnknownTenantKey(_)
                     | KeyringError::Unanswered(_)
                     | KeyringError::MissingTenantKey(_)
+                    | KeyringError::NoRootKey(_)
             )
         ) || err
             .downcast_ref::<felix_storage::StorageError>()

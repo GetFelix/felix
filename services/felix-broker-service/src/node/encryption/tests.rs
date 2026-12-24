@@ -17,37 +17,63 @@ fn the_cluster_is_the_recorded_group_or_empty_without_one() {
 }
 
 #[tokio::test]
-async fn without_a_root_key_or_durable_storage_there_are_no_keyrings() {
+async fn without_durable_storage_there_are_no_keyrings() {
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let without_a_key = BrokerConfig {
+        controlplane_url: Some("http://127.0.0.1:1".to_string()),
+        ..BrokerConfig::default()
+    };
+    let with_a_key = BrokerConfig {
+        encryption_root_key_file: Some(dir.path().join("root.key")),
+        ..without_a_key.clone()
+    };
+    for config in [&without_a_key, &with_a_key] {
+        assert!(
+            keyrings(config, None, &None, &shutdown, &Default::default())
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing on disk to encrypt"
+        );
+    }
+
+    let alone = BrokerConfig::default();
+    let root = Some(dir.path());
+    assert!(
+        keyrings(&alone, root, &None, &shutdown, &Default::default())
+            .await
+            .unwrap()
+            .is_none(),
+        "no control plane to hear of a key from"
+    );
+}
+
+/// Without a root key a start asks for nothing and cannot fail for it, not
+/// even with the control plane down and no group recorded.
+#[tokio::test]
+async fn without_a_root_key_a_start_waits_for_nothing() {
     let shutdown = CancellationToken::new();
     let dir = tempfile::tempdir().unwrap();
     let config = BrokerConfig {
         controlplane_url: Some("http://127.0.0.1:1".to_string()),
         ..BrokerConfig::default()
     };
-    assert!(
-        keyrings(
-            &config,
-            Some(dir.path()),
-            &None,
-            &shutdown,
-            &Default::default()
-        )
+    let status = Arc::default();
+    let encryption = keyrings(&config, Some(dir.path()), &None, &shutdown, &status)
         .await
         .unwrap()
-        .is_none()
-    );
-
-    let config = BrokerConfig {
-        encryption_root_key_file: Some(dir.path().join("root.key")),
-        ..config
-    };
-    assert!(
-        keyrings(&config, None, &None, &shutdown, &Default::default())
-            .await
-            .unwrap()
-            .is_none(),
-        "nothing on disk to encrypt"
-    );
+        .expect("a source that refuses tenants with keys");
+    shutdown.cancel();
+    assert!(encryption.keys.is_none());
+    let shard = dir.path().join("shard");
+    let source = &encryption.keyrings.0;
+    assert!(source.open(&shard, "t1").unwrap().is_none(), "plaintext");
+    status.tenant_encrypts("t1", None);
+    let err = source.open(&shard, "t1").map(|_| ()).unwrap_err();
+    assert!(err.to_string().contains("no encryption root key"), "{err}");
+    assert!(source.open(&shard, "t2").unwrap().is_none());
+    assert!(!shard.exists());
 }
 
 #[tokio::test]
@@ -157,7 +183,8 @@ async fn a_loaded_root_key_opens_the_copys_keys_for_the_recorded_group() {
         "a refused open writes nothing"
     );
 
-    encryption.keys.seal_when(|| true);
+    let keys = encryption.keys.as_ref().expect("a root key");
+    keys.seal_when(|| true);
     assert!(source.encrypts("t1"));
     assert!(!source.encrypts("t2"));
     // Still no keyring: the copy may name a retired key as current, so one
@@ -172,7 +199,7 @@ async fn a_loaded_root_key_opens_the_copys_keys_for_the_recorded_group() {
     assert_eq!(files_under(storage_dir.path()), 0);
 
     let copy = tenant_keys::read(dir.path()).unwrap().unwrap();
-    encryption.keys.apply(&copy).unwrap();
+    keys.apply(&copy).unwrap();
     storage.open_stream("t1", "ns", "s", 0).unwrap();
     assert!(
         has_file(storage_dir.path(), felix_storage::encryption::KEYRING_FILE),
@@ -319,14 +346,9 @@ async fn during_a_root_rotation_tenant_keys_open_under_the_old_root_and_the_new(
     .unwrap()
     .expect("keyrings");
     shutdown.cancel();
-    assert!(
-        encryption.keys.by_id("t1", t1).is_some(),
-        "under the old root"
-    );
-    assert!(
-        encryption.keys.by_id("t2", t2).is_some(),
-        "under the new root"
-    );
+    let keys = encryption.keys.expect("a root key");
+    assert!(keys.by_id("t1", t1).is_some(), "under the old root");
+    assert!(keys.by_id("t2", t2).is_some(), "under the new root");
 }
 
 #[tokio::test]

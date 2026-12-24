@@ -270,10 +270,10 @@ census and the node blocks every retire until that tenant's key opens.
 plane. A broker that starts from its `tenant_keys` copy, with the control
 plane down, has no `keys_seq` and sends no census until an answer arrives:
 the copy may come from a restored backup, and the `seq` it would carry
-says nothing about this process. A broker without a root key creates no
-keyring, but it still reads `seq` from the same call so its report carries
-one. A broker without durable storage reports an empty
-census.
+says nothing about this process. A broker with durable storage and no root key
+sends no census: its disk may hold keyrings it cannot open, so it blocks every
+retire as `never_reported` until it has the root key. So does a broker without
+durable storage.
 
 A separate call, rather than a field on the heartbeat, keeps liveness free
 of a write that can fail for reasons of its own, and matches how Raft copy

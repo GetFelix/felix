@@ -81,10 +81,19 @@
 //! a build that predates it takes a sealed segment for damage. A keyring
 //! already on disk opens either way.
 //!
-//! The last census goes to the control plane ([`census_report`]).
+//! A name from a feed page can be stale: a control-plane member that lags
+//! still lists a tenant deleted since. So each page dates its names with the
+//! control plane's key counter, and an answer from the same count or a later
+//! one that does not list the tenant takes such a name back
+//! ([`TenantKeyStore::drop_stale_names`]).
+//!
+//! The last census goes to the control plane ([`census_report`]). A durable
+//! broker without a root key holds no store, only which tenants encrypt, and
+//! refuses their shards ([`rootless`]).
 
 mod answers;
 pub(crate) mod census_report;
+pub(crate) mod rootless;
 
 #[cfg(test)]
 pub(crate) use answers::write;
@@ -148,6 +157,10 @@ const RETIRED_STILL_HELD: &str = "felix_tenant_keys_retired_still_held";
 
 /// Retired versions dropped from memory and from the copy.
 const RETIRED_DROPPED_TOTAL: &str = "felix_tenant_keys_retired_dropped_total";
+
+/// Tenants with an encryption key that this broker refuses, since it has no
+/// root key.
+const WITHOUT_ROOT_KEY: &str = "felix_tenant_keys_tenants_without_root_key";
 
 /// 1 while the last write of the copy in the data directory failed.
 const COPY_UNWRITTEN: &str = "felix_tenant_keys_copy_unwritten";
@@ -246,6 +259,9 @@ struct Opened {
     current: HashMap<String, KeyId>,
     /// Listed tenants with a key that did not open.
     failed: HashSet<String>,
+    /// What the control plane no longer lists and did not open: a tenant, or
+    /// `tenant/kid` for a version of a listed one.
+    unopened: std::collections::BTreeSet<String>,
 }
 
 impl Held {
@@ -259,8 +275,8 @@ impl Held {
 /// last time it was asked. Shared with the status listener.
 #[derive(Default)]
 pub(crate) struct Status {
-    /// The store this reports for, to forget a deleted tenant in it.
-    store: std::sync::OnceLock<std::sync::Weak<TenantKeyStore>>,
+    /// What this reports for, told what the control plane says of tenants.
+    tenants: OnceLock<std::sync::Weak<dyn TenantNews>>,
     /// Tenants a shard open was refused for while unknown, until resolved.
     pending: Mutex<HashSet<String>>,
     /// Those already logged since the control plane last became unreachable.
@@ -274,6 +290,19 @@ pub(crate) struct Status {
     /// The last census taken, and when the last complete one finished.
     census: Mutex<Option<CensusReport>>,
     last_complete: Mutex<Option<Instant>>,
+    /// Encrypting tenants refused for want of a root key, on a broker that
+    /// has none.
+    without_root_key: Mutex<Option<usize>>,
+}
+
+/// What the control plane says of tenants, beside its answers about keys.
+pub(crate) trait TenantNews: Send + Sync {
+    /// `tenant` was deleted.
+    fn deleted(&self, tenant: &str);
+    /// `tenant` appeared in the catalog, or is listed there again.
+    fn added(&self, tenant: &str);
+    /// `tenant` has an encryption key, as of the key counter at `seq`.
+    fn encrypts(&self, tenant: &str, seq: Option<u64>);
 }
 
 /// [`Status`] as the status listener answers it.
@@ -287,6 +316,10 @@ pub(crate) struct StatusReport {
     /// counted. Zero says nothing while the copy cannot be written: the new
     /// key is not current here yet.
     pub(crate) keyrings_on_older_keys: usize,
+    /// Tenants with an encryption key whose shards this broker does not open
+    /// because it has no root key. Absent on a broker that has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tenants_without_root_key: Option<usize>,
     /// The last census of every keyring in the data directory, once one
     /// has been taken.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -294,32 +327,38 @@ pub(crate) struct StatusReport {
 }
 
 impl Status {
-    /// Report for `store`, whose state a deleted tenant is cleared from.
-    pub(crate) fn attach(&self, store: &Arc<TenantKeyStore>) {
-        let _ = self.store.set(Arc::downgrade(store));
+    /// Report for `tenants`, which hears what the control plane says of each.
+    pub(crate) fn attach<T: TenantNews + 'static>(&self, tenants: &Arc<T>) {
+        let tenants: Arc<dyn TenantNews> = Arc::clone(tenants) as _;
+        let _ = self.tenants.set(Arc::downgrade(&tenants));
+    }
+
+    fn tenants(&self) -> Option<Arc<dyn TenantNews>> {
+        self.tenants.get()?.upgrade()
     }
 
     /// The control plane deleted `tenant`: a tenant made again under the same
     /// id starts unknown. Held keys stay.
     pub(crate) fn tenant_deleted(&self, tenant: &str) {
-        if let Some(store) = self.store.get().and_then(std::sync::Weak::upgrade) {
-            store.forget_tenant(tenant);
+        if let Some(tenants) = self.tenants() {
+            tenants.deleted(tenant);
         }
     }
 
     /// `tenant` appeared in the catalog: it may have a key now, so a "no key"
     /// answer taken or in flight before this is not trusted.
     pub(crate) fn tenant_added(&self, tenant: &str) {
-        if let Some(store) = self.store.get().and_then(std::sync::Weak::upgrade) {
-            store.tenant_appeared(tenant);
+        if let Some(tenants) = self.tenants() {
+            tenants.added(tenant);
         }
     }
 
     /// The control plane named `tenant` as encrypting, beside something
-    /// whose shards this broker may be about to open.
-    pub(crate) fn tenant_encrypts(&self, tenant: &str) {
-        if let Some(store) = self.store.get().and_then(std::sync::Weak::upgrade) {
-            store.tenant_encrypts(tenant);
+    /// whose shards this broker may be about to open. `seq` is its key
+    /// counter as of that.
+    pub(crate) fn tenant_encrypts(&self, tenant: &str, seq: Option<u64>) {
+        if let Some(tenants) = self.tenants() {
+            tenants.encrypts(tenant, seq);
         }
     }
 
@@ -328,6 +367,7 @@ impl Status {
             unresolved_tenants: self.pending.lock().len(),
             control_plane_reachable: !self.unreachable.load(Ordering::Relaxed),
             keyrings_on_older_keys: self.on_older_keys.load(Ordering::Relaxed),
+            tenants_without_root_key: *self.without_root_key.lock(),
             census: self.census.lock().clone(),
         }
     }
@@ -366,6 +406,12 @@ impl Status {
     pub(crate) fn keyrings_on_older_keys(&self, count: usize) {
         self.on_older_keys.store(count, Ordering::Relaxed);
         metrics::gauge!(KEYRINGS_ON_OLDER_KEYS).set(count as f64);
+    }
+
+    /// This broker has no root key and refuses `count` encrypting tenants.
+    fn without_root_key(&self, count: usize) {
+        *self.without_root_key.lock() = Some(count);
+        metrics::gauge!(WITHOUT_ROOT_KEY).set(count as f64);
     }
 
     /// Whether the copy in the data directory could be written.
@@ -449,13 +495,16 @@ pub(crate) struct TenantKeyStore {
     /// Tenants any snapshot listed, whether or not their keys opened, or a
     /// catalog or assignment feed named as encrypting. The control plane has
     /// said these have a key, so a per-tenant answer of
-    /// "none" that was in flight meanwhile is stale.
-    listed: RwLock<HashSet<String>>,
+    /// "none" that was in flight meanwhile is stale. Each with the key
+    /// counter as of the newest page that named it, `None` when it is not
+    /// known or an answer listed it.
+    listed: RwLock<HashMap<String, Option<u64>>>,
     /// Counts tenant deletions. A per-tenant answer is taken only if none
     /// happened since the ask: see [`Self::mark_plaintext`].
     forgotten: std::sync::atomic::AtomicU64,
     status: Arc<Status>,
-    /// Dropped tenants already reported as left out.
+    /// What the control plane no longer lists that is reported as left out,
+    /// until it opens.
     unopened: Mutex<HashSet<String>>,
     wake: Notify,
     /// The open shards' keyrings, rewrapped after each refresh pass.
@@ -508,7 +557,7 @@ impl TenantKeyStore {
             seals: OnceLock::new(),
             plaintext: RwLock::new(HashSet::new()),
             unresolved: Mutex::new(HashSet::new()),
-            listed: RwLock::new(HashSet::new()),
+            listed: RwLock::new(HashMap::new()),
             forgotten: std::sync::atomic::AtomicU64::new(0),
             status,
             unopened: Mutex::new(HashSet::new()),
@@ -599,7 +648,7 @@ impl TenantKeyStore {
         // The plaintext lock first, as `apply` takes it: the check and the
         // insert see one snapshot.
         let mut plaintext = self.plaintext.write();
-        if self.listed.read().contains(tenant) || self.generation() != asked_at {
+        if self.listed.read().contains_key(tenant) || self.generation() != asked_at {
             return false;
         }
         plaintext.insert(tenant.to_owned());
@@ -644,13 +693,22 @@ impl TenantKeyStore {
     /// answer from before its first key no longer stands, and one still in
     /// flight, or from a control-plane member that lags, is not taken. Until
     /// the key is in the copy and in use the tenant is unknown, so its shards
-    /// are refused.
-    fn tenant_encrypts(&self, tenant: &str) {
-        if self.listed.read().contains(tenant) {
+    /// are refused. `seq` is the control plane's key counter as of that.
+    fn tenant_encrypts(&self, tenant: &str, seq: Option<u64>) {
+        if self
+            .listed
+            .read()
+            .get(tenant)
+            .is_some_and(|held| newest(*held, seq) == *held)
+        {
             return;
         }
         let mut plaintext = self.plaintext.write();
-        self.listed.write().insert(tenant.to_owned());
+        self.listed
+            .write()
+            .entry(tenant.to_owned())
+            .and_modify(|held| *held = newest(*held, seq))
+            .or_insert(seq);
         if plaintext.remove(tenant) {
             tracing::info!(
                 tenant,
@@ -658,6 +716,26 @@ impl TenantKeyStore {
                  arrives"
             );
         }
+    }
+
+    /// Take back the names that `answer`, whole and read at the key counter
+    /// `seq` or later, shows to be stale: a page named the tenant at that
+    /// count or an earlier one, so an answer without it was read after the
+    /// tenant was deleted. `answer` includes what the copy holds, so a tenant
+    /// whose keys are known here is never taken back. The tenant is unknown
+    /// from then on, not plaintext: its next open asks about it. Returns the
+    /// tenants taken back.
+    fn drop_stale_names(&self, answer: &Snapshot, seq: u64) -> Vec<String> {
+        let mut dropped = Vec::new();
+        self.listed.write().retain(|tenant, named| {
+            let stale =
+                named.is_some_and(|named| named <= seq) && !answer.tenants.contains_key(tenant);
+            if stale {
+                dropped.push(tenant.clone());
+            }
+            !stale
+        });
+        dropped
     }
 
     /// The status the store reports into.
@@ -735,14 +813,21 @@ impl TenantKeyStore {
         {
             let held = self.held.read();
             for (tenant, sealed) in &snapshot.tenants {
-                let (sealed, preopened) =
-                    self.without_unopened_versions(tenant, sealed, kept, held.get(tenant));
+                let (sealed, preopened) = self.without_unopened_versions(
+                    tenant,
+                    sealed,
+                    kept,
+                    held.get(tenant),
+                    &mut opened.unopened,
+                );
                 match self.open_tenant(tenant, &sealed, held.get(tenant), preopened) {
                     Ok((current, next)) => {
+                        self.opens_now(tenant);
                         opened.current.insert(tenant.clone(), current);
                         keys.push((tenant.clone(), next));
                     }
                     Err(err) if kept.tenants.contains(tenant) => {
+                        opened.unopened.insert(tenant.clone());
                         if self.first_unopened(tenant) {
                             metrics::counter!(DROPPED_UNOPENED_TOTAL).increment(1);
                             tracing::error!(
@@ -750,7 +835,7 @@ impl TenantKeyStore {
                                 error = format!("{err:#}"),
                                 "a tenant the control plane no longer lists has a key that does \
                                  not open under the root keys held; leaving it out, and its \
-                                 shards will not open"
+                                 shards do not open until it does"
                             );
                         } else {
                             tracing::debug!(tenant, error = format!("{err:#}"), "still left out");
@@ -770,7 +855,7 @@ impl TenantKeyStore {
         let mut listed = self.listed.write();
         for tenant in &opened.tenants {
             plaintext.remove(tenant);
-            listed.insert(tenant.clone());
+            listed.insert(tenant.clone(), None);
         }
         for (tenant, keys) in keys {
             held.entry(tenant).or_default().keys = keys;
@@ -1043,13 +1128,15 @@ impl TenantKeyStore {
     }
 
     /// `sealed` without the kept versions of a listed `tenant` that are not
-    /// held and do not open here, each logged and counted once.
+    /// held and do not open here, each logged and counted once, and added to
+    /// `unopened`.
     fn without_unopened_versions(
         &self,
         tenant: &str,
         sealed: &Tenant,
         kept: &Kept,
         before: Option<&Held>,
+        unopened: &mut std::collections::BTreeSet<String>,
     ) -> (Tenant, HashMap<KeyId, Arc<HybridPrivateKey>>) {
         let mut out = sealed.clone();
         let mut opened = HashMap::new();
@@ -1061,23 +1148,27 @@ impl TenantKeyStore {
             {
                 return true;
             }
+            let label = format!("{tenant}/{}", entry.kid);
             let err = match self.open_version(tenant, entry, before) {
                 Ok(key) => {
+                    self.opens_now(&label);
                     opened.extend(key);
                     return true;
                 }
                 Err(err) => err,
             };
-            if self.first_unopened(&format!("{tenant}/{}", entry.kid)) {
+            if self.first_unopened(&label) {
                 metrics::counter!(DROPPED_UNOPENED_TOTAL).increment(1);
                 tracing::error!(
                     tenant,
                     kid = entry.kid,
                     error = format!("{err:#}"),
                     "a key version the control plane no longer lists does not open under the \
-                     root keys held; leaving it out, and shards wrapped to it will not open"
+                     root keys held; leaving it out, and shards wrapped to it do not open until \
+                     it does"
                 );
             }
+            unopened.insert(label);
             false
         });
         (out, opened)
@@ -1103,10 +1194,21 @@ impl TenantKeyStore {
         Ok(Some((key.id(), Arc::new(private))))
     }
 
-    /// Whether `tenant` is reported as a dropped tenant left out for the
-    /// first time in this process: it is counted and logged once.
-    fn first_unopened(&self, tenant: &str) -> bool {
-        self.unopened.lock().insert(tenant.to_owned())
+    /// Whether `label`, something the control plane no longer lists, is left
+    /// out for the first time since it last opened: it is counted and logged
+    /// once.
+    fn first_unopened(&self, label: &str) -> bool {
+        self.unopened.lock().insert(label.to_owned())
+    }
+
+    /// `label` opened: if it was reported as left out, it no longer is.
+    fn opens_now(&self, label: &str) {
+        if self.unopened.lock().remove(label) {
+            tracing::info!(
+                key = label,
+                "a key that did not open does now; the shards wrapped to it open again"
+            );
+        }
     }
 
     /// Rewrap each held key `kept` names in `snapshot` (a dropped tenant's
@@ -1232,6 +1334,20 @@ impl TenantKeyStore {
     }
 }
 
+impl TenantNews for TenantKeyStore {
+    fn deleted(&self, tenant: &str) {
+        self.forget_tenant(tenant);
+    }
+
+    fn added(&self, tenant: &str) {
+        self.tenant_appeared(tenant);
+    }
+
+    fn encrypts(&self, tenant: &str, seq: Option<u64>) {
+        self.tenant_encrypts(tenant, seq);
+    }
+}
+
 impl TenantKeys for TenantKeyStore {
     fn status(&self, tenant: &str) -> TenantStatus {
         // Not set yet: nothing is known about whether new data may be sealed,
@@ -1310,6 +1426,12 @@ impl TenantKeys for TenantKeyStore {
             .find(|(_, held)| held.keys.contains_key(&id))
             .map(|(tenant, _)| tenant.clone())
     }
+}
+
+/// The later of two key counters a tenant was named at. One that is not known
+/// may be later than any, so it stays unknown.
+fn newest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    Some(a?.max(b?))
 }
 
 /// What the control plane says now.
@@ -1440,17 +1562,17 @@ pub(crate) async fn follow(
             continue;
         }
         metrics::counter!(REFRESH_ERRORS_TOTAL).increment(1);
-        let err = answers::joined(failed);
+        let err = answers::joined(&failed);
         let now = Instant::now();
         if last_warned.is_none_or(|warned| now.duration_since(warned) >= WARN_EVERY) {
             last_warned = Some(now);
             tracing::warn!(
-                error = format!("{err:#}"),
+                error = err,
                 "cannot refresh tenant encryption keys; shards that open meanwhile \
                  use the keys already held"
             );
         } else {
-            tracing::debug!(error = format!("{err:#}"), "tenant key refresh failed");
+            tracing::debug!(error = err, "tenant key refresh failed");
         }
     }
 }

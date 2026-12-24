@@ -1,0 +1,1 @@
+- A tenant deleted and created again without an encryption key is served again after a control-plane member that lags has named it as encrypting. Before, the broker refused its shards until a restart. The stream, cache and shard-assignment feeds carry `encrypting_tenants_seq` for this (#4028).

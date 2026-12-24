@@ -2000,7 +2000,7 @@ async fn an_encrypting_tenant_is_told_before_its_assignment_is_taken() {
         let told = Arc::clone(&told);
         // The count moves with every assignment taken.
         let changes = ownership.read().await.changes();
-        move |tenant: &str| {
+        move |tenant: &str, _| {
             told.lock()
                 .unwrap()
                 .push((tenant.to_owned(), changes.load(Ordering::SeqCst)));
