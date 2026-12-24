@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798067479161,
+  "lastUpdate": 1798077102702,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -113982,6 +113982,72 @@ window.BENCHMARK_DATA = {
             "range": "920.46",
             "unit": "us",
             "extra": "trials: 5\nmedian: 585.00\nmean: 999.20\nstdev: 920.46\ncv: 92.12%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "33d9f89c1c285b9aa2467debecb0b9057d47adfa",
+          "message": "Read one tenant's principal revocations with rbac.view (#4116)\n\n* Read one tenant's principal revocations with rbac.view\n\nA service acting for one tenant's principals, such as felixd's admission,\nneeds to know when one loses rights, and the revocation feed needs\nnode.view:cluster:*, a cluster-wide credential. GET\n/v1/tenants/{tenant_id}/principal-revocations/changes returns the same\nfeed with only the tenant's rows, under rbac.view on the tenant. since and\nnext_seq stay positions in the whole feed.\n\n* Require rbac.view on the whole tenant for its revocation feed\n\nThe route took any rbac.view permission without looking at its object, so a\ngrant on one namespace, stream or cache read every revocation in the tenant.\nA revocation names no namespace, so it cannot be filtered by scope the way the\npolicy and grouping lists are.\n\nAlso test pages that hold only other tenants' rows, list the route on the API\npage, and say what next_seq shows about other tenants.\n\n* Say that a revocation feed reader follows next_seq even when it goes down\n\nA member that is behind, or a replaced store, answers a since past its end from the start. A reader that kept its highest position would skip rows once the store passed it. Also pin next_seq past the other tenant's row in the test.",
+          "timestamp": "2026-12-23T17:43:15-08:00",
+          "tree_id": "d3ec040bc9420b1130f2be7a8cda1c63aa541fdf",
+          "url": "https://github.com/GetFelix/felix/commit/33d9f89c1c285b9aa2467debecb0b9057d47adfa"
+        },
+        "date": 1798077067492,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 65.20\nstdev: 0.84\ncv: 1.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 113,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 113.00\nmean: 113.80\nstdev: 1.30\ncv: 1.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 145,
+            "range": "6.26",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 145.00\nmean: 145.20\nstdev: 6.26\ncv: 4.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 79,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 79.40\nstdev: 0.89\ncv: 1.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 175,
+            "range": "8.96",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 175.00\nmean: 173.40\nstdev: 8.96\ncv: 5.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 721,
+            "range": "621.27",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 721.00\nmean: 754.60\nstdev: 621.27\ncv: 82.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
