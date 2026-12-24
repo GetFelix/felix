@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/GetFelix/felix/sdks/go/internal/native"
 )
 
 // whoami says who the broker takes c for.
@@ -109,6 +111,34 @@ func TestAFetchEndsWithItsConnect(t *testing.T) {
 	if _, err := connectWith(ctx, provider); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
+}
+
+func TestAProviderThatNeverReturnsIsLetGo(t *testing.T) {
+	noLeaks(t)
+	returned := make(chan struct{})
+	started, answer := make(chan struct{}), make(chan string)
+	provider := func(context.Context) (string, error) {
+		defer close(returned)
+		close(started)
+		return <-answer, nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		<-started
+		cancel()
+	}()
+	if _, err := connectWith(ctx, provider); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); native.Live() != (native.Counts{}) || libraryObjects() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Errorf("held while the provider runs: %+v, library objects %d", native.Live(), libraryObjects())
+			break
+		}
+	}
+	answer <- "late" // Dropped: the fake aborts on a second answer.
+	<-returned
 }
 
 func TestAFetchEndsWithTheLastThatNeedsIt(t *testing.T) {

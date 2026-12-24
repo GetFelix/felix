@@ -24,8 +24,8 @@ const fetchTimeout = 30 * time.Second
 // decides when to fetch, and fetches one token at a time.
 //
 // It is held by the client it was made for and by every handle opened from that
-// client. When the last one is closed nothing can use a token any more, and the
-// context of a fetch in progress ends.
+// client. When the last one is closed nothing can use a token any more. The
+// context of a fetch in progress ends, and the library gets an error for it.
 type TokenSource struct {
 	provide func(context.Context) (string, error)
 	parent  *TokenSource // Of the client an identity was made from.
@@ -87,17 +87,37 @@ func felixgoOnTokenFetch(source C.uintptr_t, reply *C.FelixTokenReply) {
 }
 
 // fetch answers reply once, whatever the provider does.
+//
+// It waits for a provider that ignores its deadline: the library has given up on
+// it by then, but asks no other and uses a late token. Once nothing holds s, no
+// token is of use, and the reply would keep the library's side of s alive.
 func (s *TokenSource) fetch(reply *C.FelixTokenReply) {
 	defer live.fetches.Add(-1)
+	asked := make(chan provided, 1) // Has room, so that a late answer is dropped.
+	go s.ask(asked)
+	answer := provided{problem: "the client is closed"}
+	select {
+	case answer = <-asked:
+	case <-s.ctx.Done():
+	}
+	if answer.token == "" || !replyToken(reply, answer.token) {
+		replyProblem(reply, answer.problem)
+	}
+}
+
+// provided is a provider's token, or why there is none. With a token, problem is
+// for when the library refuses it.
+type provided struct{ token, problem string }
+
+// ask runs the provider.
+func (s *TokenSource) ask(answer chan<- provided) {
 	token, problem := "", "the token provider ended its goroutine"
 	// Deferred, because the provider can panic or call runtime.Goexit.
 	defer func() {
 		if p := recover(); p != nil {
 			token, problem = "", fmt.Sprintf("the token provider panicked: %v", p)
 		}
-		if token == "" || !replyToken(reply, token) {
-			replyProblem(reply, problem)
-		}
+		answer <- provided{token, problem}
 	}()
 	ctx, cancel := context.WithTimeout(s.ctx, fetchTimeout)
 	defer cancel()
