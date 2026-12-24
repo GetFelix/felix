@@ -210,9 +210,14 @@ audit logs, Kafka migration, multi-tenant SaaS and data residency.
     - Mutually authenticated broker-to-broker QUIC, when certificates are
       configured
   </Card>
+  <Card title="Coming in 0.9" icon="seti:lock">
+    - Encryption at rest for durable shards, off by default. It needs a root key
+      on the brokers and the control plane, and an encryption key for each tenant
+  </Card>
   <Card title="Not built yet" icon="seti:plan">
     - Load-aware placement: shards are balanced by count, not by traffic, disk or CPU
-    - End-to-end payload encryption, encryption at rest, and audit logging
+    - End-to-end payload encryption, and audit logging of data access
+      (control-plane changes are audited)
     - Tiered storage: copying old segments to an object store and reading them
       back
     - Cross-region bridges with explicit data movement
@@ -227,7 +232,7 @@ audit logs, Kafka migration, multi-tenant SaaS and data residency.
 1. Clone the repository.
 
    ```bash
-   git clone https://github.com/GetFelix/felix.git
+   git clone --branch v0.8.0 https://github.com/GetFelix/felix.git
    cd felix
    ```
 

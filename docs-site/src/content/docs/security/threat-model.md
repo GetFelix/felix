@@ -335,8 +335,11 @@ the bootstrap listener, behind a separate operator token.
 
 **Open**
 
-- **No encryption at rest.** Segments and the Raft store are plaintext. Use
-  filesystem or block encryption.
+- **Encryption at rest is partial.** From 0.9, not released yet, brokers can
+  encrypt the durable shards of a tenant that has an encryption key, under a
+  root key the brokers and the control plane are given. It is off by default.
+  The control plane's Raft store stays plaintext, so use filesystem or block
+  encryption.
 - **Checksums are not signatures.** Someone who can write a broker's disk can
   write records with valid checksums
   ([#2803](https://github.com/GetFelix/felix/issues/2803)).

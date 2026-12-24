@@ -126,6 +126,10 @@ guarantee. The answer describes the broker you asked, as it is configured now.
 synced. The sync policy is each broker's own, so a cluster is expected to
 run one. Only a `Quorum` stream says `quorum`. The answer says nothing about reads.
 
+In 0.8.0 `copies` reads `Leader` for every durable stream, a replicated `Quorum`
+one included, so the check above is false
+([#4004](https://github.com/GetFelix/felix/issues/4004)).
+
 ### At-least-once may duplicate
 
 By default, if the outcome of a publish is ambiguous (the broker may or may not
