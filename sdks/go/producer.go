@@ -277,6 +277,11 @@ func (h *Handed) Wait(ctx context.Context) (PublishResult, error) {
 	case h.turn <- struct{}{}:
 		defer func() { <-h.turn }()
 	case <-ctx.Done():
+		select {
+		case <-h.done: // Both became ready together.
+			return h.result, h.err
+		default:
+		}
 		return PublishResult{}, h.unread(ctx.Err())
 	}
 	select {

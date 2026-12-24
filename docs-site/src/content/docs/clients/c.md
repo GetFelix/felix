@@ -21,7 +21,7 @@ Later releases follow the same naming with their own tag.
 
 On Linux the libraries need glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
 Releases up to v0.8.0 need glibc 2.38. On macOS they need macOS 11 on Apple silicon
-and 10.14 on Intel. Releases up to v0.8.0 are for a newer one: part of v0.8.0 is built for
+and 10.14 on Intel. The 0.8 releases are for a newer one: part of v0.8.0 is built for
 macOS 26 on Apple silicon and macOS 15 on Intel, and it is not tested on older versions.
 On Windows, `felix.dll` needs the
 [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
