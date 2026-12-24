@@ -326,6 +326,30 @@ impl Discovery {
         Some(Arc::clone(owners.entry(shard.clone()).or_insert(owner)))
     }
 
+    /// A client connected to `owner`, or `None`, with the owner forgotten, when
+    /// it cannot be reached: the entry broker forwards then.
+    pub(super) async fn connect_owner(
+        &self,
+        shard: &ShardKey,
+        owner: &Arc<Owner>,
+    ) -> Option<Arc<Connection>> {
+        let err = match owner.connect(&self.nodes).await {
+            Ok(client) => return Some(client),
+            Err(err) => err,
+        };
+        tracing::debug!(owner = %owner.node_id, error = %err, "shard owner unreachable");
+        // Only if it is still this one: a newer owner may have been
+        // remembered while the connect hung.
+        let mut owners = self.owners.write().await;
+        if owners.get(shard).is_some_and(|c| Arc::ptr_eq(c, owner)) {
+            owners.remove(shard);
+        }
+        drop(owners);
+        let stream: StreamKey = (shard.0.clone(), shard.1.clone(), shard.2.clone());
+        self.mark_unreachable(&stream, &owner.node_id);
+        None
+    }
+
     /// A publish found the cached owners or the width wrong: refresh soon,
     /// and until then trust no snapshot, so the stale owner is not picked
     /// again.
@@ -339,7 +363,7 @@ impl Discovery {
     }
 
     /// An owner would not connect: leave it alone for a while.
-    pub(super) fn mark_unreachable(&self, key: &StreamKey, node_id: &str) {
+    fn mark_unreachable(&self, key: &StreamKey, node_id: &str) {
         let state = self.streams.lock().unwrap().get(key).cloned();
         if let Some(state) = state {
             state

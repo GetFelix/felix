@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use bytes::Bytes;
 use felix_wire::{AckMode, RecordHeaders};
+use tokio::time::Instant;
 
-use super::retry::Pace;
+use super::retry::{Pace, expired, finishing, too_late, until};
 use super::{
     Attempt, Client, Doubts, Next, Retrying, ShardKey, lost_only_a_listener, next_step,
     wants_reconnect,
@@ -61,8 +63,15 @@ impl Client {
             stream.to_string(),
             0,
         );
-        self.publish_to_shard(shard, vec![payload], Routing::Unkeyed, ack, None)
-            .await
+        self.publish_to_shard(
+            shard,
+            vec![payload],
+            Routing::Unkeyed,
+            ack,
+            None,
+            Instant::now(),
+        )
+        .await
     }
 
     /// Publish one payload with a key and headers.
@@ -116,8 +125,15 @@ impl Client {
             stream.to_string(),
             0,
         );
-        self.publish_to_shard(shard, payloads, Routing::Blocks(blocks), ack, None)
-            .await
+        self.publish_to_shard(
+            shard,
+            payloads,
+            Routing::Blocks(blocks),
+            ack,
+            None,
+            Instant::now(),
+        )
+        .await
     }
 
     /// Publish with a routing key, which decides the shard.
@@ -183,7 +199,7 @@ impl Client {
             stream.to_string(),
             shard,
         );
-        self.publish_to_shard(shard, payloads, Routing::Named, ack, None)
+        self.publish_to_shard(shard, payloads, Routing::Named, ack, None, Instant::now())
             .await
     }
 
@@ -215,9 +231,10 @@ impl Client {
 
         let last = 'attempts: loop {
             let sent = publish_once(&client, tenant_id, namespace, stream, payload.clone(), ack);
-            let mut last = match sent.await {
-                Ok(acked) => return Ok(acked.offset),
-                Err(err) => doubts.failed(err),
+            let mut last = match until(pace.deadline(), sent).await {
+                Some(Ok(acked)) => return Ok(acked.offset),
+                Some(Err(err)) => doubts.failed(err),
+                None => doubts.failed(unanswered()),
             };
             let attempt = Attempt {
                 resend_ambiguous: true,
@@ -236,9 +253,11 @@ impl Client {
                 if lost_only_a_listener(&client, &last).await {
                     break;
                 }
-                match self.reconnect(&client).await {
-                    Ok(()) => break,
-                    Err(err) => last = doubts.failed(err.context("no broker answered")),
+                match self.reconnect_by(&client, pace.deadline()).await {
+                    Some(Ok(())) => break,
+                    Some(Err(err)) => last = doubts.failed(err.context("no broker answered")),
+                    // The deadline is spent, so `last` is the answer.
+                    None => break 'attempts last,
                 }
             }
             client = self.client().await;
@@ -319,6 +338,10 @@ impl Client {
     /// refuses before it proposes, and says so with its retry class. Sending
     /// that batch again cannot write it twice. Anything that may have landed
     /// is returned as it came.
+    ///
+    /// The policy's deadline counts from `started`, so a call that sends
+    /// several batches, or one batch by several routes, has one deadline. A
+    /// batch with no answer by then has an unknown outcome.
     pub(super) async fn publish_to_shard(
         &self,
         shard: ShardKey,
@@ -326,12 +349,13 @@ impl Client {
         routing: Routing,
         ack: AckMode,
         width: Option<Arc<Width>>,
+        started: Instant,
     ) -> Result<Option<u64>> {
-        let mut pace = Pace::new(&self.policy);
+        let mut pace = Pace::since(&self.policy, started);
         let mut retrying = Retrying::default();
         loop {
             let err = match self
-                .publish_to_shard_once(&shard, &payload, &routing, ack, &width)
+                .publish_to_shard_once(&shard, &payload, &routing, ack, &width, pace.deadline())
                 .await
             {
                 Ok(offset) => return Ok(offset),
@@ -361,31 +385,43 @@ impl Client {
         routing: &Routing,
         ack: AckMode,
         width: &Option<Arc<Width>>,
+        deadline: Option<Instant>,
     ) -> Result<Option<u64>> {
         // The first publish to a stream asks the cluster who owns its shards
         // (and the ones racing it wait), so a batch with no ack to learn from
         // still reaches its owner. See `discovery`.
         let stream_key: super::StreamKey = (shard.0.clone(), shard.1.clone(), shard.2.clone());
         let state = self.discovery.state(&stream_key).await;
-        self.discovery.ensure(&stream_key, &state).await;
+        match deadline {
+            None => self.discovery.ensure(&stream_key, &state).await,
+            Some(at) => {
+                let discovery = self.discovery.clone();
+                let (stream_key, state) = (stream_key.clone(), Arc::clone(&state));
+                finishing(at, async move {
+                    discovery.ensure(&stream_key, &state).await;
+                })
+                .await
+                .ok_or_else(|| too_late("finding the shard's owner"))?;
+            }
+        }
         let routed = match self.discovery.route(shard, &state).await {
             None => None,
-            Some(owner) => match owner.connect(&self.nodes).await {
-                Ok(client) => Some((client, owner.node_id.clone(), owner.width)),
-                Err(err) => {
-                    // Not an error for the publish: the entry broker forwards.
-                    tracing::debug!(owner = %owner.node_id, error = %err, "shard owner unreachable");
-                    // Only if it is still this one: a newer owner may have been
-                    // remembered while the connect hung.
-                    let mut owners = self.owners.write().await;
-                    if owners.get(shard).is_some_and(|c| Arc::ptr_eq(c, &owner)) {
-                        owners.remove(shard);
+            Some(owner) => {
+                let connected = match deadline {
+                    None => self.discovery.connect_owner(shard, &owner).await,
+                    Some(at) => {
+                        let discovery = self.discovery.clone();
+                        let (shard, owner) = (shard.clone(), Arc::clone(&owner));
+                        finishing(
+                            at,
+                            async move { discovery.connect_owner(&shard, &owner).await },
+                        )
+                        .await
+                        .ok_or_else(|| too_late("connecting to the shard's owner"))?
                     }
-                    drop(owners);
-                    self.discovery.mark_unreachable(&stream_key, &owner.node_id);
-                    None
-                }
-            },
+                };
+                connected.map(|client| (client, owner.node_id.clone(), owner.width))
+            }
         };
         // An owner learned under another width, or under none, owns a shard of
         // the stream as it was or as nobody checked: dropped, and the batch
@@ -406,32 +442,32 @@ impl Client {
             Some(width) => Some((width.shards, width.routing)),
             None => {
                 let (_, w) = self
-                    .widths
-                    .shard_of(&shard.0, &shard.1, &shard.2, b"")
-                    .await;
+                    .width_by(deadline, &shard.0, &shard.1, &shard.2, &Bytes::new())
+                    .await
+                    .ok_or_else(|| too_late("asking for the stream's width"))?;
                 w.learned.then_some((w.shards, w.routing))
             }
         };
         if let Some((owner, node_id)) = routed {
-            let err =
-                match publish_once_to(&owner, shard, payload, routing.clone(), ack, width.clone())
-                    .await
-                {
-                    Ok(acked) => {
-                        if let Some(owner) = acked.forwarded_to {
-                            self.remember_owner(shard.clone(), owner, learned).await;
-                        }
-                        return Ok(acked.offset);
+            let sent = publish_once_to(&owner, shard, payload, routing.clone(), ack, width.clone());
+            let err = match until(deadline, sent).await {
+                Some(Ok(acked)) => {
+                    if let Some(owner) = acked.forwarded_to {
+                        let remember = self.remember_owner(shard.clone(), owner, learned);
+                        until(deadline, remember).await;
                     }
-                    Err(err) => err,
-                };
+                    return Ok(acked.offset);
+                }
+                Some(Err(err)) => err,
+                None => unanswered(),
+            };
             let attempt = Attempt {
                 routed: true,
                 ..Attempt::default()
             };
             let reroute = next_step(&err, attempt) == Next::Reroute;
             let err = self.forget_owner(shard, node_id, err).await;
-            if !reroute {
+            if !reroute || expired(deadline) {
                 return Err(err);
             }
             tracing::debug!(
@@ -442,10 +478,16 @@ impl Client {
 
         let client = self.client().await;
         let sent = publish_once_to(&client, shard, payload, routing.clone(), ack, width.clone());
-        match sent.await {
+        // The broker may only be slow, and it is still settling this batch. If
+        // it is gone, the next publish through this client fails and says so.
+        let Some(sent) = until(deadline, sent).await else {
+            return Err(unanswered());
+        };
+        match sent {
             Ok(acked) => {
                 if let Some(owner) = acked.forwarded_to {
-                    self.remember_owner(shard.clone(), owner, learned).await;
+                    let remember = self.remember_owner(shard.clone(), owner, learned);
+                    until(deadline, remember).await;
                 }
                 Ok(acked.offset)
             }
@@ -453,7 +495,7 @@ impl Client {
             // does not open another. The broker is fine, so the error stays as
             // it is.
             Err(err) if ended_publish_stream(&err) => {
-                let _ = self.reconnect(&client).await;
+                let _ = self.reconnect_by(&client, deadline).await;
                 Err(err)
             }
             Err(err) if !wants_reconnect(&err) => Err(err),
@@ -463,15 +505,26 @@ impl Client {
             Err(err) => {
                 // Reconnect before returning, so the caller's next publish does
                 // not repeat this failure against the same dead broker.
-                match self.reconnect(&client).await {
-                    Ok(()) => Err(err.context("publish failed; reconnected to another broker")),
-                    Err(reconnect_err) => Err(err.context(format!(
+                match self.reconnect_by(&client, deadline).await {
+                    Some(Ok(())) => {
+                        Err(err.context("publish failed; reconnected to another broker"))
+                    }
+                    Some(Err(reconnect_err)) => Err(err.context(format!(
                         "publish failed and no other broker answered: {reconnect_err:#}"
                     ))),
+                    None => Err(err.context(
+                        "publish failed; still reconnecting when the reconnect deadline passed",
+                    )),
                 }
             }
         }
     }
+}
+
+/// The error for a publish the deadline cut off. It was handed to a stream, so
+/// the broker may have it.
+fn unanswered() -> anyhow::Error {
+    crate::answer::lost("the reconnect deadline passed before the broker answered")
 }
 
 /// Whether the broker refused a frame for its size, which closes the stream

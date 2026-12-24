@@ -1,6 +1,8 @@
 //! How a [`super::Client`] paces its retries, and what it does after
 //! each kind of failure.
 
+use std::future::Future;
+use std::task::Poll;
 use std::time::Duration;
 
 use felix_wire::{ErrorCode, RetryClass, shard_unavailable_reason};
@@ -154,6 +156,11 @@ impl<'a> Pace<'a> {
         }
     }
 
+    /// When the deadline counts from.
+    pub(crate) fn started(&self) -> Instant {
+        self.started
+    }
+
     /// Attempts made so far, the first included.
     pub(crate) fn made(&self) -> usize {
         self.made
@@ -255,7 +262,7 @@ impl super::Client {
     pub(crate) async fn paced<T, F, Fut>(&self, read: bool, attempt: F) -> anyhow::Result<T>
     where
         F: FnMut(Option<Instant>) -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<T>>,
+        Fut: Future<Output = anyhow::Result<T>>,
     {
         self.paced_since(Instant::now(), read, attempt).await
     }
@@ -269,7 +276,7 @@ impl super::Client {
     ) -> anyhow::Result<T>
     where
         F: FnMut(Option<Instant>) -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<T>>,
+        Fut: Future<Output = anyhow::Result<T>>,
     {
         let mut pace = Pace::since(&self.policy, started);
         let mut retrying = Retrying::default();
@@ -305,6 +312,43 @@ pub(crate) fn no_leader_ready(error: &anyhow::Error) -> bool {
                 _ => false,
             }
     })
+}
+
+/// The output of `work`, or `None` if `deadline` comes first.
+pub(crate) async fn until<F: Future>(deadline: Option<Instant>, work: F) -> Option<F::Output> {
+    match deadline {
+        None => Some(work.await),
+        Some(deadline) => tokio::time::timeout_at(deadline, work).await.ok(),
+    }
+}
+
+/// [`until`] for work that later calls need too: past the deadline it carries
+/// on by itself. Dropped instead, a step slower than the deadline would never
+/// finish, however many calls were made.
+pub(crate) async fn finishing<F>(deadline: Instant, work: F) -> Option<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut work = Box::pin(work);
+    // Most of the time there is nothing to wait for, and no task is needed.
+    let first = std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await;
+    if let Poll::Ready(done) = first {
+        return Some(done);
+    }
+    match tokio::time::timeout_at(deadline, tokio::spawn(work)).await {
+        Ok(Ok(done)) => Some(done),
+        Ok(Err(stopped)) => match stopped.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    }
+}
+
+/// The error for a call whose deadline came before it sent anything.
+pub(crate) fn too_late(step: &str) -> anyhow::Error {
+    anyhow::anyhow!("the reconnect deadline passed while {step}; nothing was sent")
 }
 
 /// Whether `deadline` has passed.

@@ -50,15 +50,16 @@ impl Client {
         let holder = Arc::new(RwLock::new(client));
         let owners = Arc::new(RwLock::new(HashMap::new()));
         let widths = super::cluster_widths(&holder);
+        let endpoints = Arc::new(RwLock::new(self.endpoints().await));
         Ok(Client {
+            reconnects: super::reconnect::Reconnects::new(&holder, &nodes, &self.seeds, &endpoints),
             discovery: super::discovery::Discovery::new(&holder, &widths, &nodes, &owners),
             seeds: Arc::clone(&self.seeds),
-            endpoints: RwLock::new(self.endpoints().await),
+            endpoints,
             policy: self.policy.clone(),
             widths,
             client: holder,
             owners,
-            reconnecting: tokio::sync::Mutex::new(()),
             group_routes: RwLock::new(HashMap::new()),
             down_redirects: std::sync::Mutex::new(HashMap::new()),
             cache_routes: RwLock::new(HashMap::new()),
