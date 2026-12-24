@@ -1491,9 +1491,13 @@ returned, and they do not wait for each other's answers.
 - A failure other than a broker refusal leaves the batch in doubt: the sequence
   has not advanced and the batch may have landed. Call again with the same
   payloads and key to settle it. A different batch is refused without being sent
-  until then. A cancel after the batch was handed over reports
-  `FELIX_STATUS_OUTCOME_UNKNOWN` and the batch is still sent, so settle it the
-  same way.
+  until then.
+- A cancel after the batch was handed over also reports
+  `FELIX_STATUS_OUTCOME_UNKNOWN`, but the producer goes on with that batch.
+  **Do not send it again**: it would be a new batch, written as well. If it ends
+  in doubt the producer settles it itself before the shard's next batch. If the
+  next call is instead refused with `FELIX_STATUS_ERROR` and "failed without a
+  definite answer", send the cancelled batch again then.
 - A refusal (for example, the shard forgot the producer) ends the producer on
   that stream, and its message says why. `felix_producer_abandon_in_doubt`
   numbers the stream afresh under a new id; a batch given up that way may land
@@ -1566,8 +1570,8 @@ static FelixStatus hand_off_two(const FelixProducer *producer, void *state) {
 - The batch is sent whether or not the answer is read, and `felix_handed_free` does not stop it. A wait still
   pending when the handle is freed completes with `FELIX_STATUS_OUTCOME_UNKNOWN`.
 - A cancel before the producer's task has the batch stops it (`FELIX_STATUS_CANCELLED`). After, the batch is still
-  sent, and the call, or the wait for its answer, completes with `FELIX_STATUS_OUTCOME_UNKNOWN`: settle it as
-  `felix_producer_publish` describes.
+  sent, and the call, or the wait for its answer, completes with `FELIX_STATUS_OUTCOME_UNKNOWN`. Do not hand it
+  off again.
 - A closed producer completes the hand-off with `FELIX_STATUS_CLOSED`.
 
 ## Connecting to a cluster
