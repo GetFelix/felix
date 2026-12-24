@@ -154,9 +154,22 @@ pub(crate) struct Details {
     pub(crate) resume_from: Option<u64>,
     /// For a `FELIX_SHARD_LOST` item. Boxed as `broker` is.
     pub(crate) loss: Option<Box<FelixShardLoss>>,
-    /// For a batch: what the broker said of the records at each set of
-    /// positions, which ascend.
-    pub(crate) records: Vec<(Vec<usize>, BrokerDetail)>,
+    /// For a batch. Boxed as `broker` is.
+    pub(crate) records: Option<Box<RecordRefusals>>,
+}
+
+/// What the broker said of the records at each set of positions, which ascend.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordRefusals(pub(crate) Vec<(Vec<usize>, BrokerDetail)>);
+
+impl RecordRefusals {
+    fn of(&self, record: usize) -> Option<&BrokerDetail> {
+        let (_, broker) = self
+            .0
+            .iter()
+            .find(|(records, _)| records.binary_search(&record).is_ok())?;
+        Some(broker)
+    }
 }
 
 impl Details {
@@ -173,7 +186,7 @@ impl Details {
                 .then(|| find::<SubscriptionLagged>(err).map(|lag| lag.resume_from))
                 .flatten(),
             loss: None,
-            records: Vec::new(),
+            records: None,
         }
     }
 }
@@ -213,7 +226,7 @@ thread_local! {
             broker: None,
             resume_from: None,
             loss: None,
-            records: Vec::new(),
+            records: None,
         })
     };
 }
@@ -321,11 +334,7 @@ pub unsafe extern "C" fn felix_last_record_broker_error(
     LAST_DETAILS
         .try_with(|slot| {
             let slot = slot.borrow();
-            let refusal = slot
-                .records
-                .iter()
-                .find(|(records, _)| records.binary_search(&record).is_ok());
-            let Some((_, broker)) = refusal else {
+            let Some(broker) = slot.records.as_ref().and_then(|r| r.of(record)) else {
                 return false;
             };
             // SAFETY: non-null, and the caller promises it is writable.

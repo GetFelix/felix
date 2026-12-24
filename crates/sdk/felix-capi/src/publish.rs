@@ -17,7 +17,7 @@ use crate::boundary::{Failure, guard, required_str};
 use crate::cancel::{FelixCancelToken, user_token};
 use crate::client::{FelixClient, Shared};
 use crate::completion::{Completion, Deliver, c_message, cancelled, is_cancelled};
-use crate::error::BrokerDetail;
+use crate::error::RecordRefusals;
 use crate::status::{
     FELIX_STATUS_CANCELLED, FELIX_STATUS_ERROR, FELIX_STATUS_OK, FELIX_STATUS_OUTCOME_UNKNOWN,
     FelixStatus,
@@ -196,18 +196,18 @@ impl Recorded {
     }
 
     /// What the broker said of each refused piece.
-    fn refusals(&self) -> Vec<(Vec<usize>, BrokerDetail)> {
+    fn refusals(&self) -> RecordRefusals {
         let refusal = |piece: &Piece| {
             let broker = piece.outcome.as_ref().err()?.details.broker.as_deref()?;
             Some((piece.records.clone(), broker.clone()))
         };
-        self.pieces.iter().filter_map(refusal).collect()
+        RecordRefusals(self.pieces.iter().filter_map(refusal).collect())
     }
 
     pub(crate) fn report(self, done: Completion<Self>) {
         match self.first_failure() {
             Some(mut failure) => {
-                failure.details.records = self.refusals();
+                failure.details.records = Some(Box::new(self.refusals()));
                 done.with_failure(failure, self);
             }
             None => done.ok(self),
