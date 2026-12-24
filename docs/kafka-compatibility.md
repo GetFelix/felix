@@ -115,9 +115,10 @@ topics longer than 249 characters are refused by clients.
 **Partitions.** Partition N is shard N, and a topic has as many partitions as
 its stream has shards.
 
-**Offsets.** Kafka offsets are Felix's own log offsets, untranslated. They are
-contiguous per shard and start at 0, which is exactly the shape Kafka assumes, so
-there is no translation table to keep durable. The high watermark is the shard
+**Offsets.** Kafka offsets are Felix's own log offsets, untranslated. Some offsets hold no
+record, because Felix writes entries of its own to the log, so a new topic's first
+record is usually at offset 2 and there can be gaps. Kafka allows gaps, so there
+is no translation table to keep durable. The high watermark is the shard
 log's tail. The log start offset is the oldest retained offset, and retention
 raises it. A fetch below the log start or past the tail gets
 `OFFSET_OUT_OF_RANGE` and the client applies its `auto.offset.reset`.
