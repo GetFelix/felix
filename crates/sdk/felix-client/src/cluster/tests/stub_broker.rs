@@ -302,6 +302,12 @@ impl StubBroker {
         self.seen.width_hidden.store(hidden, Ordering::SeqCst);
     }
 
+    /// Answer only the first `count` `stream_shards` questions, holding the
+    /// rest until this is raised.
+    pub(super) fn answer_widths(&self, count: usize) {
+        self.seen.widths_answered.send_replace(count);
+    }
+
     /// Advertise `FEATURE_PUBLISH_WIDTH` to streams authenticated from now on.
     pub(super) fn check_widths(&self) {
         self.seen.checks_width.store(true, Ordering::SeqCst);
@@ -402,6 +408,8 @@ struct Seen {
     widths_declared: Arc<AtomicUsize>,
     /// Milliseconds each `stream_shards` answer waits before it is sent.
     width_latency: Arc<AtomicU64>,
+    /// How many `stream_shards` questions may be answered.
+    widths_answered: Arc<tokio::sync::watch::Sender<usize>>,
     /// The producer id `producer_init` hands out next.
     next_producer: Arc<AtomicU64>,
     /// The producer id and sequence of each idempotent batch, in order.
@@ -450,6 +458,7 @@ impl Default for Seen {
             width_asks: Arc::default(),
             widths_declared: Arc::default(),
             width_latency: Arc::default(),
+            widths_answered: Arc::new(tokio::sync::watch::channel(usize::MAX).0),
             next_producer: Arc::new(AtomicU64::new(1)),
             producers: Arc::default(),
             batches: Arc::default(),
@@ -774,7 +783,8 @@ async fn serve_stream(
                 declared = Some(shards);
             }
             Message::StreamShards { request_id, .. } => {
-                seen.width_asks.fetch_add(1, Ordering::SeqCst);
+                let asked = seen.width_asks.fetch_add(1, Ordering::SeqCst);
+                let mut answered = seen.widths_answered.subscribe();
                 let answer = Message::StreamShardsView {
                     shards: match seen.width_hidden.load(Ordering::SeqCst) {
                         true => 0,
@@ -790,6 +800,7 @@ async fn serve_stream(
                 let send = Arc::clone(&send);
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(latency)).await;
+                    let _ = answered.wait_for(|allowed| asked < *allowed).await;
                     let _ = write_message(&mut *send.lock().await, answer).await;
                 });
             }

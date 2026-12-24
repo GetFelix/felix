@@ -69,7 +69,10 @@ pub struct ReconnectPolicy {
     /// picking one silently turns a client that recovers from a failover into
     /// one that does not.
     ///
-    /// A caller that knows its own latency budget should set it.
+    /// A caller that knows its own latency budget should set it. A publish
+    /// ends by it: one still waiting for the broker's answer then fails with
+    /// an error [`crate::outcome_unknown`] accepts. Every other call, and an
+    /// idempotent producer, checks it between attempts.
     pub deadline: Option<Duration>,
 }
 

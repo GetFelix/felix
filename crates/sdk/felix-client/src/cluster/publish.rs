@@ -448,6 +448,9 @@ impl Client {
                 w.learned.then_some((w.shards, w.routing))
             }
         };
+        if expired(deadline) {
+            return Err(too_late("finding where to send the batch"));
+        }
         if let Some((owner, node_id)) = routed {
             let sent = publish_once_to(&owner, shard, payload, routing.clone(), ack, width.clone());
             let err = match until(deadline, sent).await {
