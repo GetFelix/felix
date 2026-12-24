@@ -149,4 +149,22 @@ async fn a_503_unavailable_is_not_retried() {
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// A control plane before 0.8 requires `consistency` on a stream create and
+/// refuses one without it in plain text, which has to reach the user.
+#[tokio::test]
+async fn an_older_control_planes_missing_field_refusal_is_shown() {
+    let (base, _) = scripted(vec![(
+        "422 Unprocessable Entity",
+        "Failed to deserialize the JSON body into the target type: missing field `consistency`",
+    )])
+    .await;
+    let err = api(base)
+        .post("/v1/streams", &[], Some(&json!({})))
+        .await
+        .expect_err("refused");
+    let shown = format!("{err:#}");
+    assert!(shown.contains("422"), "{shown}");
+    assert!(shown.contains("missing field `consistency`"), "{shown}");
+}
+
 mod live;
