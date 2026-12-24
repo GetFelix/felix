@@ -12,7 +12,7 @@ use felix_broker::{Broker, DiskRoom, StorageGuard};
 use felix_storage::disk_space::DiskSpace;
 use tokio_util::sync::CancellationToken;
 
-use crate::observability::storage_refusals;
+use crate::observability::storage_refusals::Refusals;
 
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// How often a disk that stays low is logged again.
@@ -34,7 +34,8 @@ const LOW: &str = "felix_storage_disk_low";
 /// to give.
 pub(super) fn start(broker: &Broker, reserve: u64, stop: &CancellationToken) -> Result<()> {
     let guard = broker.storage_guard();
-    guard.observe_refusals(storage_refusals::record);
+    let refusals = Refusals::default();
+    guard.observe_refusals(move |tenant, limit| refusals.record(tenant, limit));
     let Some(storage) = broker.durable_storage() else {
         return Ok(());
     };
@@ -43,11 +44,12 @@ pub(super) fn start(broker: &Broker, reserve: u64, stop: &CancellationToken) -> 
     match DiskSpace::of(&root) {
         Ok(space) => {
             ensure!(
-                lifts_at(reserve) <= space.total,
-                "FELIX_DISK_RESERVE_BYTES is {reserve}, but the volume of {} holds {} bytes, so \
-                 this broker would refuse every write. Set a smaller reserve",
+                can_lift(reserve, space),
+                "FELIX_DISK_RESERVE_BYTES is {reserve}, so a refusal ends once {} bytes are free, \
+                 but the volume of {} has at most {} for this broker. Set a smaller reserve",
+                lifts_at(reserve),
                 root.display(),
-                space.total,
+                space.usable,
             );
             watch.saw(space);
         }
@@ -165,6 +167,12 @@ fn warn_below(total: u64) -> u64 {
 /// began, because other tenants' writes would otherwise make it flap.
 fn lifts_at(threshold: u64) -> u64 {
     threshold.saturating_add(threshold / 4)
+}
+
+/// Whether a refusal below `reserve` can end: some space is kept for root, so
+/// the broker never sees the whole volume free.
+fn can_lift(reserve: u64, space: DiskSpace) -> bool {
+    lifts_at(reserve) <= space.usable
 }
 
 /// How much room `free` bytes leave of `reserve`, given what the last look

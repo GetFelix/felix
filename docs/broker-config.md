@@ -307,7 +307,7 @@ FELIX_DISK_RESERVE_BYTES=5368709120
 
 | Free space | On the shards this broker leads |
 | --- | --- |
-| Below the reserve | Publishes, atomic commits, cache puts and counter adds are refused, and so are a group seek, redrive, configure and create. |
+| Below the reserve | Publishes, atomic commits, cache puts and counter adds are refused, and so are a group seek, redrive, configure and create. A create of a group that is there already, or a configure to the setting it has, writes nothing and passes. |
 | Below half of the reserve | Group polls, discards and deletes are refused too, for every tenant: each writes to a log. |
 
 Everything else goes on: reads, trims, stream deletes, cache deletes, and the
@@ -320,9 +320,10 @@ Each refusal ends once a quarter more than its line is free: 1.25 times the
 reserve for new data, 0.625 times for polls. So keep the reserve below 0.8 of
 the free space that retention leaves, or the broker never takes writes again
 after the first refusal. It must also cover what the broker writes in a second
-or two, and what it still writes afterwards. A broker does not start with a
-reserve so large that the refusal could never end, or when it cannot read the
-free space it was told to guard.
+or two, and what it still writes afterwards. A broker does not start when 1.25
+times the reserve is more than it could ever have free: the size of the volume
+less what the filesystem keeps for root, 5% by default on ext4. Nor does it
+start when it cannot read the free space it was told to guard.
 
 Two limits:
 

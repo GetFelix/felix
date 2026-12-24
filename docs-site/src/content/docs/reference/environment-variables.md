@@ -2169,7 +2169,8 @@ broker that ignored the setting would delete the only copy of each segment.
 **Description**: Free space to keep on the volume of
 `FELIX_DURABLE_STORAGE_DIR`. While less is free, the broker refuses new data on
 the shards it leads: publishes, commits, cache puts, counter adds, and group
-seeks, redrives, configures and creates. Below half of it, group polls, discards
+seeks, redrives, configures and creates. A create of a group that is there
+already passes, so a consumer can restart. Below half of it, group polls, discards
 and deletes are refused too, for every tenant. Clients get `overloaded` with
 reason `disk_low`. Reads, trims, deletes of streams and cache entries, and acks
 go on.
@@ -2187,7 +2188,8 @@ export FELIX_DISK_RESERVE_BYTES="5368709120"  # 5 GiB
 **Note**: The broker takes new data again once 1.25 times the reserve is free.
 Set the reserve below 0.8 of the free space that retention leaves, or the
 refusal never ends. A broker does not start when 1.25 times the reserve is more
-than the volume holds.
+than the volume holds, less what the filesystem keeps for root (5% by default on
+ext4).
 
 **Note**: Without a reserve a disk can fill up and stop the broker's shards. A
 later release will refuse by default. The reserve covers only the shards this

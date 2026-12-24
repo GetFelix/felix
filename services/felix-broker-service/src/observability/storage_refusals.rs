@@ -2,10 +2,13 @@
 //! low disk.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use felix_broker::StorageLimit;
+use metrics::Counter;
 use parking_lot::Mutex;
 
 use super::tenants;
@@ -17,44 +20,126 @@ const REFUSED_TOTAL: &str = "felix_tenant_storage_refused_total";
 /// logged once and then at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
-/// Count a refusal of `tenant`'s request, and log it when it is due.
-pub(crate) fn record(tenant: &str, limit: StorageLimit) {
-    static LOGGED: OnceLock<Mutex<Logged>> = OnceLock::new();
+/// The tenants refused in the last [`LOG_EVERY`] or so.
+///
+/// A tenant already here is counted without a lock. Publishers that wait for
+/// no answer are refused at their full rate, on many read loops at once.
+pub(crate) struct Refusals {
+    started: Instant,
+    tenants: ArcSwap<HashMap<Arc<str>, Arc<Refused>>>,
+    /// Held to replace `tenants`.
+    adding: Mutex<()>,
+}
 
-    metrics::counter!(
-        REFUSED_TOTAL,
-        "tenant_id" => tenants::label(tenant),
-        "scope" => limit.as_str()
-    )
-    .increment(1);
-    let logged = LOGGED.get_or_init(Mutex::default);
-    if logged.lock().due(tenant, Instant::now()) {
-        tracing::warn!(tenant_id = %tenant, scope = limit.as_str(), "refusing new data: {limit}");
+struct Refused {
+    /// By [`StorageLimit`]. Made at the first refusal, so a scope that refused
+    /// nothing has no series.
+    counters: [OnceLock<Counters>; 3],
+    /// When it was last logged, in milliseconds since [`Refusals::started`].
+    logged: AtomicU64,
+}
+
+struct Counters {
+    refused: Counter,
+    /// `felix_tenant_metrics_overflow_total`, for a tenant with no label of
+    /// its own.
+    overflow: Option<Counter>,
+}
+
+impl Default for Refusals {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            tenants: ArcSwap::default(),
+            adding: Mutex::new(()),
+        }
     }
 }
 
-/// When each tenant was last logged, for the last [`LOG_EVERY`].
-#[derive(Default)]
-struct Logged {
-    at: HashMap<String, Instant>,
-    pruned: Option<Instant>,
-}
+impl Refusals {
+    /// Count a refusal of `tenant`'s request, and log it when it is due.
+    pub(crate) fn record(&self, tenant: &str, limit: StorageLimit) {
+        if self.record_at(tenant, limit, Instant::now()) {
+            tracing::warn!(tenant_id = %tenant, scope = limit.as_str(), "refusing new data: {limit}");
+        }
+    }
 
-impl Logged {
-    fn due(&mut self, tenant: &str, now: Instant) -> bool {
-        let recent = |at: &Instant| now.saturating_duration_since(*at) < LOG_EVERY;
-        if self.at.get(tenant).is_some_and(recent) {
-            return false;
+    /// Count one refusal. Returns whether to log it.
+    fn record_at(&self, tenant: &str, limit: StorageLimit, now: Instant) -> bool {
+        let now = millis(now.saturating_duration_since(self.started));
+        if let Some(refused) = self.tenants.load().get(tenant) {
+            refused.count(tenant, limit);
+            return refused.log_is_due(now);
         }
-        // At most once a period, so many tenants do not make each refusal
-        // walk the map.
-        if !self.pruned.as_ref().is_some_and(recent) {
-            self.at.retain(|_, at| recent(at));
-            self.pruned = Some(now);
+        self.add(tenant, limit, now)
+    }
+
+    fn add(&self, tenant: &str, limit: StorageLimit, now: u64) -> bool {
+        let _adding = self.adding.lock();
+        let tenants = self.tenants.load();
+        // Another thread may have added it meanwhile.
+        if let Some(refused) = tenants.get(tenant) {
+            refused.count(tenant, limit);
+            return refused.log_is_due(now);
         }
-        self.at.insert(tenant.to_owned(), now);
+        let refused = Refused {
+            counters: Default::default(),
+            logged: AtomicU64::new(now),
+        };
+        refused.count(tenant, limit);
+        // One that is still refused is logged once a period, so an older one
+        // has stopped.
+        let mut kept: HashMap<_, _> = tenants
+            .iter()
+            .filter(|(_, refused)| !due(refused.logged.load(Ordering::Relaxed), now))
+            .map(|(tenant, refused)| (Arc::clone(tenant), Arc::clone(refused)))
+            .collect();
+        kept.insert(Arc::from(tenant), Arc::new(refused));
+        self.tenants.store(Arc::new(kept));
         true
     }
+}
+
+impl Refused {
+    fn count(&self, tenant: &str, limit: StorageLimit) {
+        let counters = &self.counters[limit as usize];
+        if let Some(counters) = counters.get() {
+            counters.refused.increment(1);
+            if let Some(overflow) = &counters.overflow {
+                overflow.increment(1);
+            }
+            return;
+        }
+        // Counts in the overflow total itself, when it answers that label.
+        let label = tenants::label(tenant);
+        let overflow = (&*label == tenants::OVERFLOW_LABEL)
+            .then(|| metrics::counter!(tenants::OVERFLOW_TOTAL));
+        let refused = metrics::counter!(
+            REFUSED_TOTAL,
+            "tenant_id" => label,
+            "scope" => limit.as_str()
+        );
+        refused.increment(1);
+        let _ = counters.set(Counters { refused, overflow });
+    }
+
+    /// Whether the last log line is [`LOG_EVERY`] old. True for one caller.
+    fn log_is_due(&self, now: u64) -> bool {
+        let logged = self.logged.load(Ordering::Relaxed);
+        due(logged, now)
+            && self
+                .logged
+                .compare_exchange(logged, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+}
+
+fn due(logged: u64, now: u64) -> bool {
+    now.saturating_sub(logged) >= millis(LOG_EVERY)
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

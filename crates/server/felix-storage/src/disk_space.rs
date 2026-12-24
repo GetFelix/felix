@@ -9,6 +9,10 @@ pub struct DiskSpace {
     /// What this process may still write. Blocks kept back for root are not
     /// in it.
     pub free: u64,
+    /// The most `free` can be, with every file gone: the volume less what it
+    /// keeps back for root. Too high while less than that part is free, since
+    /// the filesystem then reports only what is left of it.
+    pub usable: u64,
     pub total: u64,
 }
 
@@ -35,15 +39,24 @@ fn read(dir: &Path) -> io::Result<DiskSpace> {
     let stat = unsafe { stat.assume_init() };
     // The field widths differ between platforms.
     #[allow(clippy::unnecessary_cast)]
-    let (block, free, total) = (
+    let (block, total, root_free, free) = (
         stat.f_frsize as u64,
-        stat.f_bavail as u64,
         stat.f_blocks as u64,
+        stat.f_bfree as u64,
+        stat.f_bavail as u64,
     );
-    Ok(DiskSpace {
+    Ok(from_blocks(block, total, root_free, free))
+}
+
+/// From the counts of `statvfs`, `root_free` being what root may still write.
+#[cfg(unix)]
+fn from_blocks(block: u64, total: u64, root_free: u64, free: u64) -> DiskSpace {
+    let kept_for_root = root_free.saturating_sub(free);
+    DiskSpace {
         free: free.saturating_mul(block),
+        usable: total.saturating_sub(kept_for_root).saturating_mul(block),
         total: total.saturating_mul(block),
-    })
+    }
 }
 
 #[cfg(not(unix))]

@@ -11,6 +11,7 @@ fn watch(reserve: u64) -> Watch {
 fn space(free: u64) -> DiskSpace {
     DiskSpace {
         free,
+        usable: 95 * GIB,
         total: 100 * GIB,
     }
 }
@@ -61,6 +62,25 @@ fn the_warning_is_at_a_twentieth_of_the_volume_and_at_most_five_gibibytes() {
     assert_eq!(warn_below(1000 * GIB), 5 * GIB);
 }
 
+/// The refusal ends on what the broker may write, which never reaches the
+/// volume's size when some of it is kept for root.
+#[test]
+fn a_reserve_has_to_leave_a_way_out_of_the_refusal() {
+    let mut watch = watch(76 * GIB);
+    let empty = space(95 * GIB);
+    assert!(can_lift(76 * GIB, empty));
+    watch.saw(space(0));
+    watch.saw(empty);
+    assert_eq!(watch.guard.disk_room(), DiskRoom::Enough);
+
+    // 1.25 times this fits the volume, and never what is free.
+    let mut watch = self::watch(77 * GIB);
+    assert!(lifts_at(77 * GIB) < empty.total && !can_lift(77 * GIB, empty));
+    watch.saw(space(0));
+    watch.saw(empty);
+    assert_eq!(watch.guard.disk_room(), DiskRoom::Low);
+}
+
 #[tokio::test]
 async fn a_reserve_larger_than_the_volume_does_not_start() {
     let dir = tempfile::tempdir().expect("dir");
@@ -91,8 +111,8 @@ async fn a_start_on_a_low_disk_refuses_from_the_first_write() {
     let broker = durable_broker(dir.path());
     let space = DiskSpace::of(dir.path()).expect("space");
     // Above what is free, and small enough for the volume.
-    let reserve = space.free + (space.total - space.free) / 4;
-    if lifts_at(reserve) > space.total {
+    let reserve = space.free + (space.usable - space.free) / 4;
+    if !can_lift(reserve, space) {
         return;
     }
     let stop = CancellationToken::new();
