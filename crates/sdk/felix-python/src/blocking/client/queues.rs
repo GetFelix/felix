@@ -11,7 +11,6 @@ use crate::args::{non_negative_duration, owned4, parse_required_start, positive_
 use crate::blocking::ShardedGroupHandle;
 use crate::errors::to_py_err;
 use crate::group_admin::{GroupInfo, GroupPosition};
-use crate::parked_polls::{DEFAULT_CLAIM, PollKey};
 use crate::runtime::block_on;
 use crate::types::{GroupRecord, OwnedGroupRecord};
 
@@ -24,9 +23,6 @@ impl Client {
     /// for this group right now. `wait=0` polls without blocking, which spins
     /// if you loop on it — prefer a few seconds so the broker holds the
     /// request open instead.
-    ///
-    /// A poll that Ctrl+C interrupted stays with the broker, and the next call
-    /// for the same group, consumer and `max_records` picks up its answer.
     #[pyo3(signature = (tenant_id, namespace, stream, shard, group, *, max_records=32, wait=5.0, consumer=None, reclaim=false, visibility=None))]
     fn group_poll(
         &self,
@@ -52,23 +48,7 @@ impl Client {
                 .map(|seconds| positive_duration(seconds, "visibility"))
                 .transpose()?,
         };
-        let key = PollKey {
-            tenant_id: tenant_id.clone(),
-            namespace: namespace.clone(),
-            stream: stream.clone(),
-            shard,
-            group: group.clone(),
-            consumer: options
-                .member
-                .as_ref()
-                .map(|member| member.consumer.clone()),
-            max_records,
-        };
-        let keep = options
-            .wait
-            .max(options.visibility.unwrap_or(DEFAULT_CLAIM));
-        let polls = Arc::clone(&self.polls);
-        let poll = polls.poll(key, keep, async move {
+        let records = block_on(py, async move {
             inner
                 .group_poll_with(
                     &tenant_id,
@@ -80,8 +60,8 @@ impl Client {
                     &options,
                 )
                 .await
-        });
-        let records = block_on(py, async move { poll.await.map_err(to_py_err) })?;
+                .map_err(to_py_err)
+        })?;
         records
             .into_iter()
             .map(|record| {

@@ -50,6 +50,35 @@ def stall():
 
 def heal():
     link("/heal", {})
+
+def blocked(call, *args, then=lambda: say("waiting"), **kwargs):
+    # Makes `call`, and runs `then` only once the main thread has sat on that one
+    # instruction for half a second, which is to say inside it.
+    frame, returned = sys._getframe(), threading.Event()
+
+    def watch():
+        main, seen, still = threading.main_thread().ident, None, 0
+        while not returned.wait(0.05):
+            top = sys._current_frames()[main]
+            at = top.f_lasti if top is frame else None
+            still = still + 1 if at is not None and at == seen else 0
+            seen = at
+            if still == 10:
+                then()
+                return
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        return call(*args, **kwargs)
+    finally:
+        returned.set()
+
+async def blocked_await(awaitable):
+    task = asyncio.ensure_future(awaitable)
+    done, _ = await asyncio.wait({task}, timeout=0.5)
+    assert not done, task
+    say("waiting")
+    return await task
 """
 
 # Generous for a loaded runner. The wait itself notices within about 50 ms.
@@ -67,7 +96,7 @@ def _run(script, fixture):
 
 
 def _interrupt(script, fixture=None, *, signals=1):
-    """Run `script`, interrupting it each time it says `waiting`."""
+    """Run `script`, interrupting it each time it says `waiting`, `signals` times."""
     child = subprocess.Popen(
         [sys.executable, "-c", PREAMBLE + textwrap.dedent(script), json.dumps(fixture or {})],
         stdout=subprocess.PIPE,
@@ -77,13 +106,12 @@ def _interrupt(script, fixture=None, *, signals=1):
     # Kills a child that ignores the signal, which ends the read below.
     watchdog = threading.Timer(60, child.kill)
     watchdog.start()
-    output, sent, latencies = [], None, []
+    output, sent, latencies, expected = [], None, [], signals
     try:
         for line in child.stdout:
             output.append(line)
             if line.strip() == "waiting" and signals:
                 signals -= 1
-                time.sleep(0.5)  # into the wait
                 sent = time.monotonic()
                 child.send_signal(signal.SIGINT)
             elif line.strip() == "interrupted":
@@ -94,7 +122,7 @@ def _interrupt(script, fixture=None, *, signals=1):
         child.kill()
     log = "".join(output)
     assert status == 0, f"the child ended with {status}:\n{log}"
-    assert latencies and max(latencies) < PROMPT, f"{latencies}:\n{log}"
+    assert len(latencies) == expected and max(latencies) < PROMPT, f"{latencies}:\n{log}"
 
 
 @pytest.fixture
@@ -109,10 +137,9 @@ def silent_server():
 def test_ctrl_c_ends_a_blocking_connect(silent_server):
     _interrupt(
         f"""
-        say("waiting")
         try:
-            felix.Client("{silent_server}", tenant_id="t", token="x",
-                         tuning=felix.ClientTuning(connect_timeout=600))
+            blocked(felix.Client, "{silent_server}", tenant_id="t", token="x",
+                    tuning=felix.ClientTuning(connect_timeout=600))
         except KeyboardInterrupt:
             say("interrupted")
         """
@@ -123,10 +150,9 @@ def test_ctrl_c_ends_an_asyncio_connect(silent_server):
     _interrupt(
         f"""
         async def main():
-            say("waiting")
-            await felix.AsyncClient.connect(
+            await blocked_await(felix.AsyncClient.connect(
                 "{silent_server}", tenant_id="t", token="x",
-                tuning=felix.ClientTuning(connect_timeout=600))
+                tuning=felix.ClientTuning(connect_timeout=600)))
 
         try:
             asyncio.run(main())
@@ -150,9 +176,8 @@ def test_a_record_that_arrives_as_ctrl_c_does_is_read_next(fixture):
         with connect() as client, client.subscribe(*scope()) as events:
             signal.signal(signal.SIGINT, publish_then_interrupt)
             try:
-                say("waiting")
-                for event in events:
-                    raise AssertionError(f"nothing was published yet: {event.payload}")
+                event = blocked(events.next_event)
+                raise AssertionError(f"nothing was published yet: {event}")
             except KeyboardInterrupt:
                 say("interrupted")
             event = events.next_event(timeout=10)
@@ -168,8 +193,7 @@ def test_ctrl_c_ends_a_with_block_on_an_idle_subscription(fixture):
         """
         try:
             with connect() as client, client.subscribe(*scope()) as events:
-                say("waiting")
-                events.next_event()
+                blocked(events.next_event)
         except KeyboardInterrupt:
             say("interrupted")
         assert events.closed
@@ -186,8 +210,7 @@ def test_ctrl_c_ends_an_asyncio_subscription(fixture):
                 fixture["addrs"], tenant_id=fixture["tenant_id"],
                 token=fixture["token"], ca_file=fixture["ca_file"])
             async with await client.subscribe(*scope()) as events:
-                say("waiting")
-                await events.next_event()
+                await blocked_await(events.next_event())
 
         try:
             asyncio.run(main())
@@ -218,40 +241,46 @@ def read(**options):
 """
 
 
-def test_polls_interrupted_again_and_again_use_up_no_attempts(fixture):
-    # A claim this short would let polls left behind use up every attempt.
+def test_an_interrupted_group_poll_keeps_its_claim_and_nacks_nothing(fixture):
+    # Several polls are left at the broker. A nack from one would be claimed by
+    # the next at once, round and round until the record was dead-lettered.
     _interrupt(
         GROUP_PREAMBLE
         + """
-for _ in range(8):
+for _ in range(3):
     try:
-        say("waiting")
-        client.group_poll(*scope(), 0, group, wait=30.0, visibility=1.0)
+        blocked(client.group_poll, *scope(), 0, group, wait=10.0, visibility=12.0)
     except KeyboardInterrupt:
         say("interrupted")
 publish()
-time.sleep(3)
-record = read(wait=1.0, visibility=30.0)
-assert record.attempts == 1, record.attempts
+time.sleep(1)
+assert client.group_poll(*scope(), 0, group, wait=0.5) == [], "handed back early"
+assert client.group_dead_letters(*scope(), 0, group) == []
+record = read(wait=1.0)
+assert record.attempts == 2, record.attempts
 """,
         fixture,
-        signals=8,
+        signals=3,
     )
 
 
 def test_a_handler_that_returns_lets_a_group_poll_go_on(fixture):
+    # Only the handler publishes, so the poll gets a record only if the handler
+    # ran while it was still waiting.
     child = GROUP_PREAMBLE + """
-seen = []
+order = []
+publisher = connect()
 
 def publish_and_return(signum, frame):
-    seen.append(signum)
+    order.append("handler")
     publisher.publish(*scope(), group.encode(), ack="per_message")
 
-publisher = connect()
 signal.signal(signal.SIGINT, publish_and_return)
-threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT)).start()
-records = client.group_poll(*scope(), 0, group, wait=30.0)
-assert seen and [record.payload for record in records] == [group.encode()], records
+records = blocked(client.group_poll, *scope(), 0, group, wait=30.0,
+                  then=lambda: os.kill(os.getpid(), signal.SIGINT))
+order.append("returned")
+assert order == ["handler", "returned"], order
+assert [record.payload for record in records] == [group.encode()], records
 """
     _run(child, fixture)
 
@@ -293,8 +322,7 @@ def test_ctrl_c_ends_a_publish_that_cannot_finish(linked):
             client.publish(*scope("link_stream"), b"before", ack="per_message")
             stall()
             try:
-                say("waiting")
-                client.publish(*scope("link_stream"), b"stalled", ack="per_message")
+                blocked(client.publish, *scope("link_stream"), b"stalled", ack="per_message")
             except KeyboardInterrupt:
                 say("interrupted")
             heal()
@@ -313,8 +341,7 @@ def test_ctrl_c_leaves_a_handed_answer_and_a_producer_to_close(linked):
             stall()
             handed = producer.hand_off_batch(*scope("link_stream"), [b"stalled"])
             try:
-                say("waiting")
-                handed.offset()
+                blocked(handed.offset)
             except KeyboardInterrupt:
                 say("interrupted")
             heal()

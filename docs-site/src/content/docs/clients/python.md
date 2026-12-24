@@ -287,20 +287,22 @@ Ctrl+C interrupts a blocking `Client` call: on the main thread the call raises
 `KeyboardInterrupt` within about 100 ms, and `with` blocks close as they do for
 any exception. Your own signal handlers run during the wait too: one that
 returns lets the call go on, and one that raises ends it the same way. A handler
-can close a subscription the call is reading. It must not call `positions()` or
-`resume_offsets()` on the handle being read, or any method of a producer that is
-closing or waiting on a full queue: those wait for the interrupted call, which
-cannot go on until the handler returns. Set a flag in the handler, or raise. Calls on
-other threads are not interrupted, because Python runs signal handlers on the
-main thread only; `close()` a subscription or watch to wake its reader.
+can close a subscription the call is reading. It must not call `next_event()`,
+`recv()`, `positions()` or `resume_offsets()` on the handle being read,
+`offset()` or `done()` on the `Handed` being awaited, or any method of a producer
+that is closing or waiting on a full queue: those wait for the interrupted call,
+which cannot go on until the handler returns. Set a flag in the handler, or
+raise.
+
+Calls on other threads are not interrupted, because Python runs signal handlers
+on the main thread only; `close()` a subscription or watch to wake its reader.
 
 What an interrupted call leaves behind:
 
 | Call | After `KeyboardInterrupt` |
 | --- | --- |
 | `next_event`, `recv`, iteration | The handle stays usable and the next call returns what this one would have. |
-| `group_poll` | The request stays with the broker, and the next `group_poll` for the same group, consumer and `max_records` picks up its answer. Records nobody picks up return when the claim lapses. |
-| A sharded group's `poll` | Records it claimed return when the claim lapses. |
+| `group_poll`, a sharded group's `poll` | Nothing is nacked. A record the broker claimed for the request is held until its visibility timeout, which uses one delivery attempt. |
 | Publishes, commits, cache and counter writes, settles | Outcome unknown, as after a timeout: it may have been applied, and sending it again may apply it twice. |
 | `handed.offset()`, `handed.done()` | The answer is still there to read. |
 | `producer.close()`, leaving `with client.producer()` | The close carries on, and a second close waits for it. |
@@ -314,8 +316,7 @@ during an outage can be a long time. Press Ctrl+C again to stop waiting.
 
 `AsyncClient` waits in asyncio. `asyncio.run` turns Ctrl+C into a cancellation of
 your task and then raises `KeyboardInterrupt`, and a cancelled call leaves things
-as the table says, except that a cancelled `group_poll` is not picked up: what it
-claims returns when the claim lapses.
+as the table says.
 
 ## Connecting
 

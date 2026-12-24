@@ -34,7 +34,6 @@ mod group_admin;
 mod handed;
 mod headers;
 mod inspect;
-mod parked_polls;
 mod producer;
 mod runtime;
 mod sharded_cache_watch;
