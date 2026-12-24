@@ -395,8 +395,9 @@ impl Roll {
         self.load.progress().await;
     }
 
-    /// Every broker that serves reads itself holds every acknowledged record
-    /// from the floor on, once, and they agree.
+    /// A resume from the floor on each of `nodes` holds every acknowledged
+    /// record once, and they agree. A resume, because a history page is only
+    /// served by the leader.
     async fn replicas_hold_everything(&self, nodes: &[String], what: &str) {
         let floor = self.load.floor.load(Ordering::SeqCst);
         let mut first: Option<BTreeMap<u64, String>> = None;
@@ -406,33 +407,14 @@ impl Roll {
             let top = due.keys().next_back().copied().unwrap_or(floor);
             let deadline = Instant::now() + WAIT;
             let held = loop {
-                let mut held = BTreeMap::new();
-                let mut from = floor;
-                let conn = self.cluster.client_on(node).await.expect("connect");
-                loop {
-                    match page(&ids(&self.cluster), &conn, from, STUCK).await {
-                        Answer::Served(records) if !records.is_empty() => {
-                            from = records.last().expect("records").0 + 1;
-                            held.extend(records);
-                        }
-                        Answer::Served(_) => break,
-                        other => {
-                            println!("upgrade:   {node} mid-replay: {}", other.short());
-                            break;
-                        }
-                    }
-                    if from > top {
-                        break;
+                match replay(&self.cluster, node, floor, top).await {
+                    Ok(held) => break held,
+                    Err(why) => {
+                        assert!(Instant::now() < deadline, "{what}: {node}: {why}");
+                        println!("upgrade:   {node} replay again: {why}");
                     }
                 }
-                if held.keys().next_back().is_some_and(|last| *last >= top) {
-                    break held;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "{what}: {node} never reached {top}"
-                );
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
             };
             for (offset, payload) in due.range(floor..) {
                 assert_eq!(
@@ -454,6 +436,47 @@ impl Roll {
             first = Some(held);
         }
     }
+}
+
+/// Everything a resume at `from` on `node` delivers, through offset `top`.
+async fn replay(
+    cluster: &Cluster,
+    node: &str,
+    from: u64,
+    top: u64,
+) -> Result<BTreeMap<u64, String>, String> {
+    let (tenant, namespace) = ids(cluster);
+    let conn = cluster
+        .client_on(node)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let mut subscription = conn
+        .subscribe_from(
+            &tenant,
+            &namespace,
+            STREAM,
+            Some(StartPosition::Offset(from)),
+        )
+        .await
+        .map_err(|e| Answer::of_error(&e).short())?;
+    let mut held = BTreeMap::new();
+    while held.keys().next_back().is_none_or(|last| *last < top) {
+        let event = match tokio::time::timeout(STUCK, subscription.next_event()).await {
+            Ok(Ok(Some(event))) => event,
+            other => {
+                let why = match other {
+                    Err(_) => "nothing came".to_string(),
+                    Ok(Err(err)) => format!("{err:#}"),
+                    Ok(Ok(_)) => "the subscription ended".to_string(),
+                };
+                return Err(format!("stopped after {} records: {why}", held.len()));
+            }
+        };
+        let offset = event.offset.ok_or("an event without an offset")?;
+        let payload = String::from_utf8_lossy(&event.payload).into_owned();
+        assert_eq!(held.insert(offset, payload), None, "{node}: {offset} twice");
+    }
+    Ok(held)
 }
 
 async fn trim_to(cluster: &Cluster, before: u64) {
@@ -531,7 +554,10 @@ fn report(seen: &Seen) {
                 .iter()
                 .filter(|p| &p.node == node && p.kind == kind);
             for Probe { at, answer, .. } in probes {
-                if let Answer::Served(_) = answer {
+                // Only the leader serves a history page, so a follower's
+                // redirect for one is not a refusal.
+                let redirected = kind == "history" && matches!(answer, Answer::Redirect(_));
+                if redirected || matches!(answer, Answer::Served(_)) {
                     if let Some((from, why)) = run.take() {
                         println!(
                             "upgrade: {node} {kind} not served t={from:.2}..{at:.2} ({:.2}s): {why:?}",
@@ -607,6 +633,9 @@ fn check(seen: &Seen, floor: u64) {
         ..
     } in &seen.probes
     {
+        if let Answer::Redirect(to) = answer {
+            assert_ne!(to, node, "t={at:.2} {node} redirected to itself");
+        }
         // Every member had the first trim before the load began.
         assert!(
             !answer.below(floor),
