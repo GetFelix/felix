@@ -293,8 +293,9 @@ impl Client {
     /// This ends publishing through this client, as [`Publisher::finish`]
     /// does for one broker: later publishes fail. Every broker is finished
     /// even when one fails, and the first failure is returned. A replaced
-    /// connection that could not be flushed, such as one to a broker that
-    /// died, fails this call and later ones: its records may be lost.
+    /// connection that cannot be flushed, such as one to a broker that died,
+    /// fails this call and later ones if it ever sent an `AckMode::None`
+    /// publish. The outcome of those records is then unknown.
     ///
     /// [`Publisher::finish`]: crate::Publisher::finish
     pub async fn finish(&self) -> Result<()> {
