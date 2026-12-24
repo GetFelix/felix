@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798101095110,
+  "lastUpdate": 1798104751996,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89908,6 +89908,58 @@ window.BENCHMARK_DATA = {
             "range": "3530.66",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 839828.44\nmean: 839656.04\nstdev: 3530.66\ncv: 0.42%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7b39c14f2f5f1f4ff59385d64b1db02185c3fadc",
+          "message": "release: build the Linux libfelix against glibc 2.28 (#4137)\n\nFixes #4134\n\nThe Linux `libfelix` linked against the build runner's glibc and needed 2.38.\n\n- The release archives and the `Felix.Client` natives (`release.yml`) are now built through zig against glibc 2.28, as the Node addon is.\n- Packaging and `release.yml` fail if `libfelix.so` needs anything newer than 2.28. Each Linux archive is also linked both ways and run on AlmaLinux 8, which covers the static library.\n- New CI job: links the C archive on Debian 12 and AlmaLinux 8, and loads the NuGet package on Debian 12.\n- The C and C# docs name the oldest supported glibc. There is no Go page on main yet.\n\nThe new glibc check rejects the released v0.8.0 `libfelix.so` (2.38).\n\n\nSpec-Unaffected: build and packaging of the C library only, no runtime behaviour changes",
+          "timestamp": "2026-12-24T09:04:01Z",
+          "tree_id": "b6b903037269382b26a2db4e8f3eedbc3baba073",
+          "url": "https://github.com/GetFelix/felix/commit/7b39c14f2f5f1f4ff59385d64b1db02185c3fadc"
+        },
+        "date": 1798104751344,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 441640.55,
+            "range": "22562.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 441640.55\nmean: 436030.73\nstdev: 22562.97\ncv: 5.17%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 441640.55,
+            "range": "22562.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 441640.55\nmean: 436030.73\nstdev: 22562.97\ncv: 5.17%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 101651.1,
+            "range": "838.87",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 101651.10\nmean: 101410.77\nstdev: 838.87\ncv: 0.83%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1016510.99,
+            "range": "8388.75",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1016510.99\nmean: 1014107.67\nstdev: 8388.75\ncv: 0.83%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
