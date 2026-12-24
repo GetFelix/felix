@@ -11,13 +11,13 @@ use openraft::async_runtime::watch::WatchReceiver;
 use super::*;
 
 /// One data root per broker.
-struct Roots {
-    dir: TempDir,
-    roots: HashMap<&'static str, CopyRoot>,
+pub(super) struct Roots {
+    pub(super) dir: TempDir,
+    pub(super) roots: HashMap<&'static str, CopyRoot>,
 }
 
 impl Roots {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempdir().expect("dir");
         let mut roots = HashMap::new();
         for (n, broker) in BROKERS.iter().enumerate() {
@@ -58,7 +58,7 @@ impl Roots {
         self.roots.insert(broker, Self::start(&root, id));
     }
 
-    fn shard_dir(&self, broker: &str) -> std::path::PathBuf {
+    pub(super) fn shard_dir(&self, broker: &str) -> std::path::PathBuf {
         self.dir.path().join(broker).join("shards").join("0")
     }
 }

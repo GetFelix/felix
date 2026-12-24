@@ -1406,8 +1406,8 @@ at its first broker registration (see `docs/control-plane.md`, "Fleet
 features"); a cluster upgraded from an older release waits for the
 operator. A control plane that no broker registers with (brokers without
 `FELIX_NODE_ID`) never finalizes it, so there the create is refused with `409`
-("Deleted names" in `docs/control-plane.md`). It starts at offset 0 with
-no records, no idempotent producer state, no consumer-group positions and no
+("Deleted names" in `docs/control-plane.md`). It starts with a new log: no
+records, no idempotent producer state, no consumer-group positions and no
 dead letters, on every broker, including one that was down for the delete.
 
 **A delete answers once the old groups cannot commit.** Each broker closes
@@ -1451,6 +1451,10 @@ answer `204`, so no write to the deleted incarnation is acknowledged after
 it, at any ack level or fsync mode. A minority member still open cannot win an
 election or commit, as both need votes or acknowledgements from the stopped
 majority.
+Reads can outlast the answer briefly: a leader that has not applied the delete
+may serve the old records until its lease (`FELIX_SHARD_RAFT_LEASE_MS`, 1.5
+seconds by default) runs out, and its followers with it. After that every read
+needs a majority that no longer answers.
 
 If the fence is not complete within 20 seconds the delete answers `503`
 `deleting`. The stream is deleted, but its name is held: a create of it

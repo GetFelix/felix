@@ -9,11 +9,19 @@
 //! the GIL for the duration. Without that a blocking publish would stall every
 //! other Python thread in the process, which is exactly the behaviour that
 //! makes people distrust native extensions.
+
+use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use tokio::runtime::Runtime;
+use tokio::runtime::{Handle, Runtime};
+
+/// How long a call on the main thread waits before it looks for a signal.
+const SIGNAL_TICK: Duration = Duration::from_millis(50);
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
@@ -32,11 +40,91 @@ pub(crate) fn runtime() -> PyResult<&'static Runtime> {
 }
 
 /// Run a future to completion with the GIL released.
+///
+/// On the main thread a signal handler that raises, as Ctrl+C's does, ends the
+/// wait and drops the future. A future that must not be dropped half way goes
+/// through [`finish_if_dropped`].
 pub(crate) fn block_on<F, T>(py: Python<'_>, future: F) -> PyResult<T>
 where
-    F: std::future::Future<Output = PyResult<T>> + Send,
+    F: Future<Output = PyResult<T>> + Send,
     T: Send,
 {
     let runtime = runtime()?;
-    py.detach(|| runtime.block_on(future))
+    // Only the main thread runs signal handlers. The others never take the GIL
+    // back mid-wait, which also keeps daemon threads out of the interpreter
+    // while it shuts down.
+    if !on_main_thread(py)? {
+        return py.detach(|| runtime.block_on(future));
+    }
+    // Declared first, so it outlives the future it has to drop.
+    let _entered;
+    let mut future = std::pin::pin!(future);
+    loop {
+        let waiting = future.as_mut();
+        // A future that is ready on its first poll never arms the timer.
+        let waited = py.detach(|| {
+            runtime.block_on(async { tokio::time::timeout(SIGNAL_TICK, waiting).await })
+        });
+        if let Ok(output) = waited {
+            return output;
+        }
+        if let Err(raised) = py.check_signals() {
+            _entered = runtime.enter();
+            return Err(raised);
+        }
+    }
 }
+
+/// Whether this is the thread Python runs signal handlers on. Asked once per thread.
+fn on_main_thread(py: Python<'_>) -> PyResult<bool> {
+    thread_local!(static MAIN: Cell<Option<bool>> = const { Cell::new(None) });
+    if let Some(main) = MAIN.get() {
+        return Ok(main);
+    }
+    let threading = py.import("threading")?;
+    let main = threading
+        .call_method0("current_thread")?
+        .is(&threading.call_method0("main_thread")?);
+    MAIN.set(Some(main));
+    Ok(main)
+}
+
+/// `future`, except that dropping it unfinished (an interrupted call, a
+/// cancelled asyncio task) leaves it running on the runtime.
+pub(crate) async fn finish_if_dropped<F>(future: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut guard = Unfinished {
+        runtime: Handle::current(),
+        future: Some(Box::pin(future)),
+    };
+    let output = guard.future.as_mut().expect("set above").await;
+    guard.future = None;
+    output
+}
+
+struct Unfinished<F>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    runtime: Handle,
+    future: Option<Pin<Box<F>>>,
+}
+
+impl<F> Drop for Unfinished<F>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn drop(&mut self) {
+        if let Some(future) = self.future.take() {
+            self.runtime.spawn(future);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

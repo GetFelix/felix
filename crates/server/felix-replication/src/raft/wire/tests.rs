@@ -225,6 +225,7 @@ fn every_request() -> Vec<RaftRequest> {
             }))
         },
         request(Request::ReadIndex),
+        request(Request::ReadPoint),
         request(Request::BasePull {
             from: member("c"),
             start: 12,
@@ -288,6 +289,10 @@ fn every_reply() -> Vec<Result<RaftReply, Refused>> {
         Ok(RaftReply(Reply::Written)),
         Ok(RaftReply(Reply::ReadIndex { index: Some(42) })),
         Ok(RaftReply(Reply::ReadIndex { index: None })),
+        Ok(RaftReply(Reply::ReadPoint {
+            point: Some(ReadPoint { index: 42, end: 40 }),
+        })),
+        Ok(RaftReply(Reply::ReadPoint { point: None })),
         Ok(RaftReply(Reply::Base {
             floor: 3,
             entries: some_entries(),
@@ -386,6 +391,10 @@ fn every_reply_reads_back_as_written() {
                 Ok(RaftReply(Reply::ReadIndex { index: b })),
             ) => assert_eq!(a, b),
             (
+                Ok(RaftReply(Reply::ReadPoint { point: a })),
+                Ok(RaftReply(Reply::ReadPoint { point: b })),
+            ) => assert_eq!(a, b),
+            (
                 Ok(RaftReply(Reply::Base {
                     floor: a,
                     entries: x,
@@ -439,6 +448,27 @@ fn a_read_index_reads_back_under_its_tags() {
     unknown[1] = 9;
     let refused = decode_request(Bytes::from(unknown)).expect_err("an unknown request tag");
     assert_eq!(refused.to_string(), "9 is not a Raft request");
+}
+
+/// A read point goes as request tag 12 with no body, and its answer as tag
+/// 11 with an optional entry index and the offset it ends at.
+#[test]
+fn a_read_point_reads_back_under_its_tags() {
+    let asked = encode_request(&request(Request::ReadPoint)).expect("encode");
+    assert_eq!(&asked[..2], &[LAYOUT, 12]);
+    assert!(matches!(
+        decode_request(asked).expect("decode").body,
+        Request::ReadPoint
+    ));
+
+    let point = Some(ReadPoint { index: 9, end: 7 });
+    let answer = encode_reply(&Ok(RaftReply(Reply::ReadPoint { point })));
+    let mut expected = vec![LAYOUT, 11, 1];
+    expected.extend_from_slice(&9u64.to_be_bytes());
+    expected.extend_from_slice(&7u64.to_be_bytes());
+    assert_eq!(&answer[..], expected);
+    let none = encode_reply(&Ok(RaftReply(Reply::ReadPoint { point: None })));
+    assert_eq!(&none[..], &[LAYOUT, 11, 0]);
 }
 
 /// The layout is pinned: a vote, byte by byte.
@@ -1479,12 +1509,17 @@ fn encodings_match_their_golden_digest() {
             *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
+    // Added since the digest was taken, and pinned by their own test.
+    let mut requests = every_request();
+    requests.retain(|request| !matches!(request.body, Request::ReadPoint));
+    let mut replies = every_reply();
+    replies.retain(|reply| !matches!(reply, Ok(RaftReply(Reply::ReadPoint { .. }))));
     let mut hash = 0xcbf2_9ce4_8422_2325;
-    for written in every_request() {
-        fnv(&mut hash, &encode_request(&written).expect("encode"));
+    for written in &requests {
+        fnv(&mut hash, &encode_request(written).expect("encode"));
     }
-    for written in every_reply() {
-        fnv(&mut hash, &encode_reply(&written));
+    for written in &replies {
+        fnv(&mut hash, &encode_reply(written));
     }
     let beats: Vec<RaftRequest> = every_request()
         .into_iter()
@@ -1495,7 +1530,7 @@ fn encodings_match_their_golden_digest() {
         &mut hash,
         &encode_beats(&beats, Duration::from_micros(250)).expect("encode"),
     );
-    fnv(&mut hash, &encode_beats_reply(&every_reply()));
+    fnv(&mut hash, &encode_beats_reply(&replies));
     assert_eq!(hash, 0x2adf_199a_34f4_8b4c, "digest {hash:#018x}");
 }
 
@@ -1658,7 +1693,15 @@ fn a_malformed_batch_entry_is_refused() {
 #[test]
 fn the_control_listener_carries_heartbeats_and_votes_only() {
     let body = |tag| [LAYOUT, tag, 0, 0, 0, 0];
-    for tag in [APPEND, VOTE, PRE_VOTE, TRANSFER_LEADER, READ_INDEX, BEATS] {
+    for tag in [
+        APPEND,
+        VOTE,
+        PRE_VOTE,
+        TRANSFER_LEADER,
+        READ_INDEX,
+        READ_POINT,
+        BEATS,
+    ] {
         assert!(for_control_listener(&body(tag)), "tag {tag}");
     }
     for tag in [APPEND_ENTRIES, SNAPSHOT, WRITTEN, WATCHED, BASE_PULL] {

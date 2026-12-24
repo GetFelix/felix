@@ -1052,6 +1052,9 @@ in-memory stream). It is sent only to a client that offered
 It describes that broker's configuration and is no receipt for your publish:
 `quorum` with `periodic` means a majority has the record written, not synced. `Connection::stream_ack_durability` reads it.
 
+In 0.8.0 `copies` is `leader` for every durable stream, a replicated `Quorum` one
+included ([#4004](https://github.com/GetFelix/felix/issues/4004)).
+
 ### Cache shards
 
 ```json

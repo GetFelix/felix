@@ -1,10 +1,9 @@
 # Per-shard Raft
 
-This page is the design for track 4 of the one-engine plan (issue #2167):
-every shard runs one Raft group, through openraft, behind the engine
-interface. Raft is the only shard engine (#2259), and the identity checks
-and the re-form command below are built. The decisions
-it rests on are in
+This page is the design for track 4 of the one-engine plan (issue #2167): every
+shard runs one Raft group, through openraft, behind the engine interface. Raft
+is the only shard engine (#2259), and the identity checks and the re-form
+command below are built. The decisions it rests on are in
 [`replication-engine.md`](replication-engine.md), which this page calls "the
 engine page". Read its "Decisions" first.
 
@@ -145,13 +144,12 @@ cannot tell a broker that lost one shard's directory from one that lost
 nothing. An empty shard directory has no copy id, so the member made there
 is new to Raft whatever the storage id says.
 
-Every Raft request names the member id it is for, and a copy refuses one
-that names another id, an older copy id of its own broker included. Without
-that, a wiped copy would answer a vote request sent to the id it replaced,
-from an empty log (`FelixRaftPlacementAnswerAnyId.cfg`). The refusal names
-the copy id the broker does hold for the group, which is how the broker
-that forms a group learns the others' copy ids. It answers nothing else:
-no vote, no log position.
+Every Raft request names the member id it is for, and a copy refuses one that
+names another id, an older copy id of its own broker included. Without that, a
+wiped copy would answer a vote request sent to the id it replaced, from an
+empty log (`FelixRaftPlacementAnswerAnyId.cfg`). The refusal names the copy id
+the broker does hold for the group, which is how the broker that forms a group
+learns the others' copy ids. It answers nothing else: no vote, no log position.
 
 A member with a new id has never voted. It joins as a learner and the old
 member is removed by a membership change. This is the rule issue #1331 asks
@@ -214,12 +212,11 @@ three outcomes:
   A hold acts on evidence, never on silence.
 - **Passed:** otherwise, including a root with no marks yet.
 
-A broker whose machine rebooted has no witness, and neither has any start
-on a host with no witness directory (anything but Linux with `/dev/shm`).
-Its root is judged on the control plane's copy, so it holds while the
-control plane is down or has none. Brokers that stayed up are not
-affected, so failover with the control plane down still works. What waits
-is the restarted broker's own vote.
+A broker whose machine rebooted has no witness, and neither has any start on a
+host with no witness directory (anything but Linux with `/dev/shm`). Its root
+is judged on the control plane's copy, so it holds while the control plane is
+down or has none. Brokers that stayed up are not affected, so failover with the
+control plane down still works. What waits is the restarted broker's own vote.
 
 > `crates/testing/felix-cluster/tests/raft_shards/reform.rs`,
 > `a_restored_data_directory_never_votes`: a follower's data directory put
@@ -300,16 +297,15 @@ hold never lets a copy vote twice, and the rotation gives up only what
 the root could not prove. Ending such a hold without an operator is
 tracked in #2542.
 
-When the gate finds a root behind while the broker runs, it rotates the
-storage id, logs that it is stopping, and stops the broker, as the
-deferred restore check does for a restored directory. This run registered
-under the old id and its copies stop being trusted with the rotation, so it
-must not go on serving. A clean stop is recorded under the
-new id, so the restart keeps it instead of rotating again. The restart
-registers under the new id, which the control plane treats as a replaced
-directory, and every Raft copy on the root rejoins as a new member. A
-root found under any id other than the one the run registered, as a
-rotation that failed after writing the id leaves it, stops the broker the
+When the gate finds a root behind while the broker runs, it rotates the storage
+id, logs that it is stopping, and stops the broker, as the deferred restore
+check does for a restored directory. This run registered under the old id and
+its copies stop being trusted with the rotation, so it must not go on serving.
+A clean stop is recorded under the new id, so the restart keeps it instead of
+rotating again. The restart registers under the new id, which the control plane
+treats as a replaced directory, and every Raft copy on the root rejoins as a
+new member. A root found under any id other than the one the run registered, as
+a rotation that failed after writing the id leaves it, stops the broker the
 same way and never opens.
 
 **The root sequence.** The incarnation and the run token change once per
@@ -572,27 +568,26 @@ seconds at most (see below):
   last mark write. The witness holds the sequence the copy holds, so the
   gate passes it ("The root sequence").
 
-Anything older is caught: the next batch raises the mark above the copy's
-log and the root's sequence above the copy's, so a restored directory
-rotates and a restored root fails the gate. A member that opens marks what
-it recovered at once (`RaftLog::mark_recovered`), so an idle copy after a
-restart does not keep an old mark. A batch write that fails stops the
-root's mark log: from then on every shard on the root fails its appends and
-votes until the disk takes writes again, rather than let the log run ahead
-of a mark that no longer moves. Then the mark log is rewritten from its
-synced marks and the stopped members open again ("A member that stops on a
-storage error"). A write that hangs is not a failure. Once the
-marks are five intervals old, appends on the root's batched shards wait
-until a batch is written, then go on; nothing fails and nothing restarts.
-The age is checked once an interval, so no acknowledged entry is more than
-about six seconds ahead of its mark. While the write hangs, a vote waits on
-the same mark writer, so votes wait too rather than fail.
-`felix_storage_raft_log_mark_age_seconds` shows how far behind the marks
-are, and a warning is logged each second they are more than one interval
-behind. A planned stop writes one last batch per data root after the
-members close, waiting at most five seconds in all, so the marks end at the
-flushed logs. A failed exact mark write fails the same way as a batch. Wipes, lost roots and crashes
-do not depend on the log mark at all. The design accepts this residual
+Anything older is caught: the next batch raises the mark above the copy's log
+and the root's sequence above the copy's, so a restored directory rotates and a
+restored root fails the gate. A member that opens marks what it recovered at
+once (`RaftLog::mark_recovered`), so an idle copy after a restart does not keep
+an old mark. A batch write that fails stops the root's mark log: from then on
+every shard on the root fails its appends and votes until the disk takes writes
+again, rather than let the log run ahead of a mark that no longer moves. Then
+the mark log is rewritten from its synced marks and the stopped members open
+again ("A member that stops on a storage error"). A write that hangs is not a
+failure. Once the marks are five intervals old, appends on the root's batched
+shards wait until a batch is written, then go on; nothing fails and nothing
+restarts. The age is checked once an interval, so no acknowledged entry is more
+than about six seconds ahead of its mark. While the write hangs, a vote waits
+on the same mark writer, so votes wait too rather than fail.
+`felix_storage_raft_log_mark_age_seconds` shows how far behind the marks are,
+and a warning is logged each second they are more than one interval behind. A
+planned stop writes one last batch per data root after the members close,
+waiting at most five seconds in all, so the marks end at the flushed logs. A
+failed exact mark write fails the same way as a batch. Wipes, lost roots and
+crashes do not depend on the log mark at all. The design accepts this residual
 (Questions, 11); restoring one shard directory is unsupported.
 
 `Config::allow_log_reversion` stays off for shard groups. It lets a voter
@@ -1030,15 +1025,16 @@ Across real brokers: two of three `periodic` brokers lose power while the
 leader's process is killed, and an RF 2 shard loses its only other copy to
 a wipe. Each group stays closed and acknowledges nothing until `plan` and
 `apply` re-form it, and the new epoch's voters then serve every
-acknowledged record at its offset and give out no offset twice. Only the
-voters are checked, since a stream learner cannot catch up across the
-re-form yet (#3005).
+acknowledged record at its offset and give out no offset twice. These two
+tests check only the voters, not that the new epoch's learners catch up.
 
 > `crates/testing/felix-cluster/tests/raft_shards/reform.rs`,
 > `a_group_whose_relaxed_followers_lose_power_re_forms_with_every_ack`,
 > `a_group_whose_only_other_copy_was_lost_re_forms_from_the_copy_left`.
 
-**A restore from a backup point is a re-form.** A whole-cluster restore
+**A restore from a backup point is a re-form.** Every control-plane member
+runs 0.8.0 or later for the whole restore, since a re-form writes its epoch's target
+only at metadata level 64. A whole-cluster restore
 rotates every broker's storage id, so every Raft copy comes back with a new
 copy id and no vote, and the shard does not form again (#2620). The restore
 runs as a re-form from the backup point rather than as a separate
@@ -1079,7 +1075,9 @@ mechanism:
 - `felix-broker restore-point` rotates the storage id and cuts each
   restored leader copy back to the point. The point is an offset, so the
   cut ends at the last entry that starts at it, keeping blanks that take no
-  offset there, and a point inside an entry is refused. The checks made
+  offset there, and a point inside an entry is refused. A trim written after
+  the point and before the next record takes no offset either, so it is kept
+  and applies (#4112). The checks made
   before the copy is opened compare offsets: a snapshot or purged id that
   ends past the point refuses it. The ones that need an index run on the
   opened log. The copy's saved commit is set to the cut index (one past the
@@ -1093,8 +1091,8 @@ mechanism:
   leader copy as the only copy holding the base and every other broker as
   empty, so the plan re-forms from the restored copy. It is marked: the
   votes of the rotated copies are unknown, so applying it needs
-  `--accept-loss`, and what it loses is exactly what was acknowledged after
-  the point. A shard the point does not name, names at another incarnation,
+  `--accept-loss`, and what it loses is what was acknowledged after the
+  point, plus whatever such a trim removed. A shard the point does not name, names at another incarnation,
   or whose base does not end at the point's offset is blocked with the
   reason: below the point the base would drop acknowledged records, above
   it keep ones the point left out. The base is chosen by index and the
@@ -2244,25 +2242,23 @@ openraft admits or refuses it whole. The term check and the write lease
 either appended in full, at consecutive indexes, or not at all. No other
 write can land between two of its records.
 
-A batch can still end up written in part after it was appended. If the
-leader stops before the call commits, the next leader may hold only the
-start of it. It commits that start and discards the rest, so the cut is a
-prefix of the call. openraft answers each discarded record with
-`LogEntryDiscarded`. The publisher is told only some of the batch was
-written, which is an unknown outcome like any other: the written records
-may commit. Only the broker core learns where the last of
-them ends: `RaftShard::publish` hands it to the broker to move the stream's
-offsets, and the publisher gets the bare error, as a `RaftShard::propose`
-caller does. The batch is not delivered live on the leader, whose
-subscribers see its offsets as a drop. The stream's offsets move past the
-written records that are already committed, so a reader resuming at one
-of them is sent to the log for it instead of joining live above it. They
-move no further: an uncommitted record can be cut, and the next leader
-can commit a different one at the same offset. On a broker that no
-longer leads, the offsets do not move at all, and its subscribers get
-whatever commits there from the log, which is the only place a follower
-delivers from. The same holds for a batch that was written whole and then
-lost its acknowledgement.
+A batch can still end up written in part after it was appended. If the leader
+stops before the call commits, the next leader may hold only the start of it.
+It commits that start and discards the rest, so the cut is a prefix of the
+call. openraft answers each discarded record with `LogEntryDiscarded`. The
+publisher is told only some of the batch was written, which is an unknown
+outcome like any other: the written records may commit. Only the broker core
+learns where the last of them ends: `RaftShard::publish` hands it to the broker
+to move the stream's offsets, and the publisher gets the bare error, as a
+`RaftShard::propose` caller does. The batch is not delivered live on the
+leader, whose subscribers see its offsets as a drop. The stream's offsets move
+past the written records that are already committed, so a reader resuming at
+one of them is sent to the log for it instead of joining live above it. They
+move no further: an uncommitted record can be cut, and the next leader can
+commit a different one at the same offset. On a broker that no longer leads,
+the offsets do not move at all, and its subscribers get whatever commits there
+from the log, which is the only place a follower delivers from. The same holds
+for a batch that was written whole and then lost its acknowledgement.
 
 A caller that names no term (`None`) gets the same call with
 `WriteOption::default()`, which takes any term. The broker always names
@@ -2340,7 +2336,9 @@ After `propose` returns, a `Leader` write is acknowledged at once if
 An answer given on the lease is given before the commit outcome is known.
 If this broker then stops leading before the batch commits, the publisher
 has been told and the batch may be gone: a later leader that never held it
-replaces it. That is the `Leader` level's contract on Raft. Such a publisher never hears of an unknown outcome, because it was
+replaces it. With two voters it is lost only if the old leader itself loses
+the entry, since the other cannot be elected without its vote. That is the
+`Leader` level's contract on Raft. Such a publisher never hears of an unknown outcome, because it was
 already answered. A publisher that needs the outcome uses a `Quorum`
 stream.
 
@@ -3948,24 +3946,21 @@ has to survive the restart. Dropping is enough, because a candidate asks
 again at its next timeout.
 
 A member with no vote on disk has never taken a message, and is not held
-(below). Two more promised nobody, and stand at once, but they still grant
-no other candidate a vote until the hold ends. One whose stored vote is
-its own committed vote led when it stopped. Every message that names a
-later term saves that term's vote before it is answered, so this member
-took none, and no follower can have promised it anything it would now
-break. openraft has it stand for the next term as it starts
-(`enable_leader_restore`), and its followers grant the vote of the leader
-they follow. The second is a sole voter: a promise binds nobody else. The
-member's newest set must name it as the only voter, and the committed set
-must name no other. While a change down to one voter is not committed,
-the other voters still follow a leader, and the member is held. A learner
-beside a sole voter is held.
-The model lifts only the campaign side for these two (`HoldSkipped` in
-`Elect`). Its `MayGrant` has no such exemption: a restarted member grants
-only the leader its stored vote names, which for a member that led is
-itself.
-`FelixRaftLeaseRestoreLed.cfg` and `FelixRaftLeaseRestoreSingle.cfg`
-check both.
+(below). Two more promised nobody, and stand at once, but they still grant no
+other candidate a vote until the hold ends. One whose stored vote is its own
+committed vote led when it stopped. Every message that names a later term saves
+that term's vote before it is answered, so this member took none, and no
+follower can have promised it anything it would now break. openraft has it
+stand for the next term as it starts (`enable_leader_restore`), and its
+followers grant the vote of the leader they follow. The second is a sole voter:
+a promise binds nobody else. The member's newest set must name it as the only
+voter, and the committed set must name no other. While a change down to one
+voter is not committed, the other voters still follow a leader, and the member
+is held. A learner beside a sole voter is held. The model lifts only the
+campaign side for these two (`HoldSkipped` in `Elect`). Its `MayGrant` has no
+such exemption: a restarted member grants only the leader its stored vote
+names, which for a member that led is itself. `FelixRaftLeaseRestoreLed.cfg`
+and `FelixRaftLeaseRestoreSingle.cfg` check both.
 
 **A held member grants the leader it followed.** When every member
 restarts together, the old leader stands at once and its followers are
@@ -4832,27 +4827,25 @@ to, as above (#3105).
 > `services/felix-broker-service/src/shards/routing/tests.rs`,
 > `kafka_metadata_names_the_elected_leader_a_forward_cannot_reach`.
 
-A Kafka produce goes to the shard's leader and is
-proposed to its group. A plain batch is one proposal. An idempotent
-producer numbers records, not batches, so each record is stored as a
-one-record idempotent batch at its own sequence. A re-send finds the records the log holds,
-writes only the rest, and is answered with the first arrival's offsets. A
-request's records for a partition are checked and proposed together, as one
-proposal under one producer turn, so they share a drain instead of taking a
-round trip each. The entries are the ones a proposal per record would
-write: a leader change that cuts them leaves whole one-record batches, and
-the re-send finishes the rest. A produce cancelled while it waits for its
-turn has proposed nothing. The
-sequence errors (`OUT_OF_ORDER_SEQUENCE_NUMBER`, `UNKNOWN_PRODUCER_ID`,
-`DUPLICATE_SEQUENCE_NUMBER`) follow Kafka's own rules. The answer waits for what the
-stream's level asks for, as any Raft publish does, so `acks=1` on a `Quorum`
-stream is answered at the commit, never weaker.
-Kafka keys and headers are stored once the cluster finalizes
-`raft_record_headers`. Before that a produce whose records carry any is
-refused with `INVALID_RECORD`, before the tenant's quota is charged and
-with nothing written, as a native publish with headers is refused, and
-counted in `felix_kafka_produce_refused_total`; a produce without them is
-written.
+A Kafka produce goes to the shard's leader and is proposed to its group. A
+plain batch is one proposal. An idempotent producer numbers records, not
+batches, so each record is stored as a one-record idempotent batch at its own
+sequence. A re-send finds the records the log holds, writes only the rest, and
+is answered with the first arrival's offsets. A request's records for a
+partition are checked and proposed together, as one proposal under one producer
+turn, so they share a drain instead of taking a round trip each. The entries
+are the ones a proposal per record would write: a leader change that cuts them
+leaves whole one-record batches, and the re-send finishes the rest. A produce
+cancelled while it waits for its turn has proposed nothing. The sequence errors
+(`OUT_OF_ORDER_SEQUENCE_NUMBER`, `UNKNOWN_PRODUCER_ID`,
+`DUPLICATE_SEQUENCE_NUMBER`) follow Kafka's own rules. The answer waits for
+what the stream's level asks for, as any Raft publish does, so `acks=1` on a
+`Quorum` stream is answered at the commit, never weaker. Kafka keys and headers
+are stored once the cluster finalizes `raft_record_headers`. Before that a
+produce whose records carry any is refused with `INVALID_RECORD`, before the
+tenant's quota is charged and with nothing written, as a native publish with
+headers is refused, and counted in `felix_kafka_produce_refused_total`; a
+produce without them is written.
 
 An MQTT connection's messages are written as idempotent batches, and each is answered at its commit. A broker that runs Raft shards
 gives each message of a connection's batch a producer sequence of its own, the way
@@ -4867,28 +4860,26 @@ would cost a turn per message and keep a 64-message window slow. If the proposal
 its outcome unknown, the messages are settled in order: each is sent again
 on its own and answered from whichever log holds it by then.
 
-A broker that does not lead the group, whether or not it holds a copy,
-forwards the whole batch to the leader in one forward, `RecordSequencedForwardPublish`, which marks each
-message as its own batch at the next sequence, and the leader proposes them
-in one proposal, so the batch again costs one commit round trip
-plus the forward. That needs a leader that offers
-`RECORD_SEQUENCED_FORWARDS`; to any other, each message is forwarded on its
-own under its sequence. A forward
-that fails partway is answered as a lost leadership, and the sender sends
-each message again on its own, answered from the log. Until
-the cluster finalizes `raft_record_headers` an MQTT message, which always
-carries headers, is refused `record_headers_disabled`. While the shard has
-no leader (an election), the broker waits for
-one within the forward budget, as dispatch waits for a shard
-that is not ready, rather than refusing the message `not_owner`. So does a
-broker that still names a leader that has died, or one elected that has not
-opened its term: the forward fails with nothing written and is sent again
-until the next leader takes it or the budget is spent. A refusal
-that waiting cannot change, such as an anonymous connection's message for
-a shard led elsewhere or a leader in a region this broker cannot forward to, is answered at once. If a message partway through a
-batch fails, the messages before it are acknowledged and only it and the
-ones after it get the refusal, or the closed connection when their outcome
-is unknown.
+A broker that does not lead the group, whether or not it holds a copy, forwards
+the whole batch to the leader in one forward, `RecordSequencedForwardPublish`,
+which marks each message as its own batch at the next sequence, and the leader
+proposes them in one proposal, so the batch again costs one commit round trip
+plus the forward. That needs a leader that offers `RECORD_SEQUENCED_FORWARDS`;
+to any other, each message is forwarded on its own under its sequence. A
+forward that fails partway is answered as a lost leadership, and the sender
+sends each message again on its own, answered from the log. Until the cluster
+finalizes `raft_record_headers` an MQTT message, which always carries headers,
+is refused `record_headers_disabled`. While the shard has no leader (an
+election), the broker waits for one within the forward budget, as dispatch
+waits for a shard that is not ready, rather than refusing the message
+`not_owner`. So does a broker that still names a leader that has died, or one
+elected that has not opened its term: the forward fails with nothing written
+and is sent again until the next leader takes it or the budget is spent. A
+refusal that waiting cannot change, such as an anonymous connection's message
+for a shard led elsewhere or a leader in a region this broker cannot forward
+to, is answered at once. If a message partway through a batch fails, the
+messages before it are acknowledged and only it and the ones after it get the
+refusal, or the closed connection when their outcome is unknown.
 
 > `services/felix-broker-service/src/serving/kafka/tests.rs`,
 > `a_produce_to_a_raft_shard_lands_once`;
@@ -5142,30 +5133,26 @@ of a record off its offset, logging an error and counting it in
 `felix_broker_raft_conditional_backstop_blanks_total`, which should stay
 zero. Followers copy what the leader stored.
 
-A conditional publish may carry several records. A cluster takes such a
-batch once its fleet finalizes `raft_batch_entries`, as every new 0.8
-cluster does; until then it is
-refused with nothing written. A lone broker takes it from the start. The
-batch is one batch entry ("Batch entries") with one precondition, decided
-once at its base offset, so it is appended and committed whole or not at
-all, and every reader sees all of it or none. A refused batch consumes no
+A conditional publish may carry several records. A cluster takes such a batch
+once its fleet finalizes `raft_batch_entries`, as every new 0.8 cluster does;
+until then it is refused with nothing written. A lone broker takes it from the
+start. The batch is one batch entry ("Batch entries") with one precondition,
+decided once at its base offset, so it is appended and committed whole or not
+at all, and every reader sees all of it or none. A refused batch consumes no
 offset. A batch with no record is refused. Like a plain Raft publish, a
-`publish_if` keeps the publisher id on the entry when the publisher
-features are finalized, and stores none otherwise ("Publishers and record
-headers").
+`publish_if` keeps the publisher id on the entry when the publisher features
+are finalized, and stores none otherwise ("Publishers and record headers").
 
-A conditional publish of one record needs no fleet setting. On disk the
-leader writes only
-a plain record, and followers copy that, so a member on an older
+A conditional publish of one record needs no fleet setting. On disk the leader
+writes only a plain record, and followers copy that, so a member on an older
 build replicates a conditional publish's outcome like any other entry and a
-downgraded broker reads the log. The conditional entry also has its own
-tag, 5, in the Raft wire's entry payloads (`docs/internal-protocol.md`).
-The layout stays 5, so heartbeats, votes and every other append are
-byte-identical to an older build's. openraft never sends the tag at this
-pin, since it replicates from storage, so it is defence-in-depth: should a
-leader ever send the command itself, a member built before it refuses the
-entry by its tag instead of storing the record unconditionally at whatever
-offset it lands.
+downgraded broker reads the log. The conditional entry also has its own tag, 5,
+in the Raft wire's entry payloads (`docs/internal-protocol.md`). The layout
+stays 5, so heartbeats, votes and every other append are byte-identical to an
+older build's. openraft never sends the tag at this pin, since it replicates
+from storage, so it is defence-in-depth: should a leader ever send the command
+itself, a member built before it refuses the entry by its tag instead of
+storing the record unconditionally at whatever offset it lands.
 
 `FelixRaftCond.tla` checks the rule: a kept record is always at its
 expected offset, at most one publish naming an offset is kept, members
@@ -5235,27 +5222,28 @@ answer a trim that its followers synced before it did. So the floor check of
 leader's log holds to apply, as a read does; a lower trim checked in that
 gap would otherwise be written below a floor the client was already given.
 
-Where only the leader serves readers, once a trim is answered no reader
-is served below its floor. A Raft follower serves
-from its own log, which may not hold a trim the leader has already
-answered, and so may a leader cut off from a successor that trimmed: it
-never heard the later term, so in its own view it still leads. So before
-a follower serves a resume from an offset or from `earliest`, a cursor
-subscribe, a tail subscribe, a history page or a stream read, it asks the
-leader for a read index (the `ReadIndex` peer message) and waits until it
-has applied that index. The leader answers with the larger of its commit index (after
-a majority confirms it still leads) and one past the last write it
-answered once a majority had written it: the same value `confirm_read`
-waits for. Every trim
-answered before the read began is then committed in the follower's log,
-so its floor applies there. A tail subscribe asks too, with or without
-event offsets: it starts at the follower's committed tail, which can be
-below a floor it has not received, and the records between would reach
-the subscriber live. Once the index is applied the tail is past the trim,
-so past its floor. A tail subscriber then starts at that committed tail
-(and never below the floor): a log pass already running, or one held up
-by another subscriber, may still be delivering what the member applied
-below it, and the subscriber drops those records.
+Where only the leader serves readers, once a trim is answered no reader is
+served below its floor. A Raft follower serves from its own log, which may not
+hold a trim the leader has already answered, and so may a leader cut off from a
+successor that trimmed: it never heard the later term, so in its own view it
+still leads. So before a follower serves a resume from an offset or from
+`earliest`, a cursor subscribe, a tail subscribe, a history page or a stream
+read, it asks the leader for a read index (the `ReadPoint` peer message) and
+waits until it has applied that entry. The leader answers with the later of its
+commit index (after a majority confirms it still leads) and the last write it
+answered once a majority had written it: the same value `confirm_read` waits
+for. It names the entry's index and the offset the entry ends at, and the
+follower waits for both. The offset alone is not enough: past the offset-rule
+marker a trim takes no offset, so a follower that lacks the trim already stands
+at the offset where it ends. Every trim answered before the read began is then
+committed in the follower's log, so its floor applies there. A tail subscribe
+asks too, with or without event offsets: it starts at the follower's committed
+tail, which can be below a floor it has not received, and the records between
+would reach the subscriber live. Once the index is applied the tail is past the
+trim, so past its floor. A tail subscriber then starts at that committed tail
+(and never below the floor): a log pass already running, or one held up by
+another subscriber, may still be delivering what the member applied below it,
+and the subscriber drops those records.
 
 The leader needs a read index of its own before the same reads, a Kafka
 fetch below its tail included, but not before a tail subscribe. While its
@@ -5305,10 +5293,14 @@ so it waits for the fleet feature `raft_follower_read` (a lone broker has
 it from the start). Until then a follower refuses such a read with
 `NotReadable::OnLeader`, which the subscribe handler answers with a
 redirect to the leader when it knows one and with `shard_unavailable`
-(`not_ready`) otherwise.
+(`not_ready`) otherwise. It does the same while its leader's broker does
+not offer `RAFT_READ_POINT`, as 0.8.0 does not: during a rolling upgrade
+the leader serves those reads. A follower that still runs 0.8.0 can serve
+a read below a trim's floor until it applies the trim.
 
 > `services/felix-broker-service/src/shards/raft/tests/trim.rs`,
 > `a_follower_without_the_trim_is_not_read_below_it_after_the_answer`,
+> `a_follower_without_a_trim_that_takes_no_offset_is_not_read_below_it`,
 > `a_follower_holding_the_trim_is_not_read_below_it_after_the_answer`,
 > `a_reachable_follower_holding_an_uncommitted_trim_holds_reads_below_it`,
 > `a_follower_cut_off_from_its_leader_refuses_offset_reads_as_retryable` and
@@ -5316,6 +5308,9 @@ redirect to the leader when it knows one and with `shard_unavailable`
 > `a_tail_read_on_a_follower_behind_a_trim_starts_at_or_above_its_floor`,
 > `a_deposed_leader_that_missed_the_trim_is_not_read_below_it` and
 > `a_resume_redirected_before_the_finalize_is_not_served_by_a_deposed_leader`;
+> `crates/server/felix-replication/src/raft/tests/read.rs`,
+> `a_read_waits_for_an_entry_that_takes_no_offset` and
+> `a_follower_of_a_leader_without_read_points_leaves_the_read_to_it`;
 > `services/felix-broker-service/src/serving/quic/handlers/subscribe/tests/handle_subscribe.rs`,
 > `a_follower_resume_before_raft_follower_read_redirects_to_its_leader` and
 > `a_follower_with_no_leader_answers_on_leader_as_not_ready`.
@@ -5364,10 +5359,15 @@ model's leader cap ranges
 over live members the same way, and the design passes without the cap
 (`FelixRaftStreamPurgeNoCap.cfg`): the cap only saves sending a snapshot.
 
+A purge is not a log entry and no read waits for one. What keeps a follower
+that still holds the purged records from serving them is the trim that set the
+floor, which its read barrier waits for (see "Head trims").
+
 > `services/felix-broker-service/src/shards/raft/tests/purge.rs`,
 > `a_member_behind_a_purge_installs_the_snapshot_and_keeps_the_floor`,
 > `a_leader_keeps_the_log_a_lagging_member_needs`,
-> `a_leader_purges_past_a_member_that_stopped_answering` and
+> `a_leader_purges_past_a_member_that_stopped_answering`,
+> `a_follower_without_the_trim_is_not_read_below_the_leaders_purge` and
 > `a_member_back_after_a_purge_leads_with_no_record_lost_or_offset_reused`
 
 On the leader the trim reaches the replay ring in its entry's turn and
@@ -5380,6 +5380,15 @@ Every member writes the data directory's `head-trimmed` marker before its
 log stores a trim record, the leader's append and a follower's copy alike,
 so a copy holding a trim refuses to join a fleet that has not finalized
 `head_trim` (`felix_storage::run_state::head_trimmed`).
+
+openraft appends on the group's core, the task that sends its heartbeats, so
+the marker is synced before the entry reaches openraft: the leader's proposer
+writes it before the write call, and a follower writes it before it hands over
+an append. A slow disk then delays that write or that append, and the core
+keeps running. The log still writes a missing marker itself before it stores
+the entry. The `record-headers` and `encrypted-storage` markers are written
+the same way, and a sealing log also writes `encrypted-storage` when its group
+opens.
 
 A trim entry has its own tag, 6, in the Raft wire's entry payloads, and
 openraft does send it: leaders replicate entries read back from their log,
@@ -5403,6 +5412,11 @@ condition is `FelixRaftCond.tla`'s, decided at the entry's final index.
 > `a_trim_holds_after_a_restart`,
 > `a_trim_is_refused_until_raft_head_trim_is_finalized` and
 > `a_follower_holding_the_trim_is_not_read_below_it_after_the_answer`;
+> `crates/server/felix-replication/src/raft/tests/marker_stall.rs`,
+> `a_slow_head_trim_marker_keeps_the_leader` and
+> `a_slow_record_headers_marker_keeps_the_leader`;
+> `crates/server/felix-storage/src/raft_log/tests/marker_crashes.rs`,
+> `a_cut_never_leaves_a_marked_entry_without_its_marker`;
 > `services/felix-broker-service/src/shards/write/tests.rs`,
 > `a_trim_that_does_not_commit_in_time_is_a_trim_timeout`;
 > `services/felix-broker-service/src/serving/quic/streams/tests/raft_publish_if.rs`,
@@ -6359,28 +6373,26 @@ A leader hands over only when all of these hold:
 > `crates/server/felix-replication/src/raft/tests/driver.rs`,
 > `a_leader_no_majority_answers_asks_no_placement_transfer`.
 
-The transfer closes the shard for the term first (the lease is given up).
-It then waits, up to the shortest election timeout, until the target holds
-the whole log and the leader has applied all of it, and only then asks
-openraft. Publishes in that window are told the shard is not ready. The
-refusal is retryable and nothing was written, so the client sends every
-publish kind again under its reconnect policy (a plain one too, since
-nothing of it was applied); a hand-over that outlasts the policy returns the
-refusal. A write in flight when the hand-over began is answered by its
-commit if it commits before the hand-over, which the wait for the apply
-lets the old leader see. Two cases still end in `leadership_lost` (outcome
-unknown). A batch already queued for openraft can be appended in the short
-window after the leader's last check and before it asks for the transfer.
-And if the wait runs out first, the transfer is asked anyway, since the
-term cannot open again, with writes still in flight. Such a write may
-commit under the new leader, which the old one cannot confirm, or be
-truncated by it; either way the publisher is told the outcome is unknown,
+The transfer closes the shard for the term first (the lease is given up). It
+then waits, up to the shortest election timeout, until the target holds the
+whole log and the leader has applied all of it, and only then asks openraft.
+Publishes in that window are told the shard is not ready. The refusal is
+retryable and nothing was written, so the client sends every publish kind again
+under its reconnect policy (a plain one too, since nothing of it was applied);
+a hand-over that outlasts the policy returns the refusal. A write in flight
+when the hand-over began is answered by its commit if it commits before the
+hand-over, which the wait for the apply lets the old leader see. Two cases
+still end in `leadership_lost` (outcome unknown). A batch already queued for
+openraft can be appended in the short window after the leader's last check and
+before it asks for the transfer. And if the wait runs out first, the transfer
+is asked anyway, since the term cannot open again, with writes still in flight.
+Such a write may commit under the new leader, which the old one cannot confirm,
+or be truncated by it; either way the publisher is told the outcome is unknown,
 and a plain publish returns that rather than risk a duplicate. A write is
-acknowledged only when its entry committed in the term that wrote it,
-never for one that did not. A transfer a membership step asks for (a move off the leader)
-waits the same way. The target campaigns while the other followers still
-hear the old leader, so their pre-vote check lets a transfer target
-through.
+acknowledged only when its entry committed in the term that wrote it, never for
+one that did not. A transfer a membership step asks for (a move off the leader)
+waits the same way. The target campaigns while the other followers still hear
+the old leader, so their pre-vote check lets a transfer target through.
 
 A planned move answers no publish with a final refusal. Publishers
 writing while the leader's seat moves to another broker and back see only
@@ -8457,11 +8469,11 @@ before `save_vote` returns in every mode.
 
 | Change | Where | Test |
 |---|---|---|
-| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:417` `rotates_on_crash`, `run_state.rs:183` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
+| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:460` `rotates_on_crash`, `run_state.rs:183` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:158` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:186` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:532` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
-| Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:261` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
+| Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:262` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
 | The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |

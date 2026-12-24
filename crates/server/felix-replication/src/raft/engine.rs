@@ -558,7 +558,10 @@ impl RaftShard {
         let Ok(group) = self.held() else {
             return Ok(None);
         };
-        group.read_barrier().await?;
+        group
+            .read_barrier()
+            .await
+            .map_err(|refused| refused.why())?;
         Ok(self.cache_watch_point(keep))
     }
 

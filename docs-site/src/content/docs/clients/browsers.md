@@ -241,7 +241,7 @@ docker run -p 8787:8787 \
   -e GATEWAY_FELIX_BROKERS=felix-broker:5000 \
   -e GATEWAY_FELIX_CONTROL_PLANE=https://felix-controlplane:8443 \
   -v "$PWD/scope.toml:/etc/felix-gateway/scope.toml:ro" \
-  ghcr.io/getfelix/felix-gateway:0.8.0
+  ghcr.io/getfelix/felix-gateway:<version>
 ```
 
 With Podman the arguments are the same. On an SELinux host, relabel the
@@ -255,11 +255,16 @@ podman run -p 8787:8787 \
   -e GATEWAY_FELIX_BROKERS=felix-broker:5000 \
   -e GATEWAY_FELIX_CONTROL_PLANE=https://felix-controlplane:8443 \
   -v "$PWD/scope.toml:/etc/felix-gateway/scope.toml:ro,Z" \
-  ghcr.io/getfelix/felix-gateway:0.8.0
+  ghcr.io/getfelix/felix-gateway:<version>
 ```
 
-The gateway is versioned on its own, apart from Felix. Release 0.8.0 is
-tested against Felix 0.6.2.
+The gateway is versioned on its own, apart from Felix. Felix 0.8 needs a
+[gateway release](https://github.com/GetFelix/felix-gateway/releases) newer than
+0.11.0: put its number in place of `<version>`, without a `v`. If 0.11.0 is still the
+newest one, the release you need is not out yet
+([felix-gateway#89](https://github.com/GetFelix/felix-gateway/issues/89)). 0.11.0
+connects, but a subscribe from an offset delivers nothing, and brokers refuse 0.10 and
+older at the handshake.
 
 If the brokers use a certificate from a private CA, mount it and set
 `GATEWAY_FELIX_CA_FILE`; set `GATEWAY_FELIX_SERVER_NAME` to the name the

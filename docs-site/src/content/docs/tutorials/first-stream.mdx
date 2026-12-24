@@ -680,30 +680,30 @@ Build `first-stream.c` as the [C section](#c) below shows, then run it from that
 After `publish`, the program prints:
 
 ```text
-published event 1 at offset 1
-published event 2 at offset 2
-published event 3 at offset 3
+published event 1 at offset 2
+published event 2 at offset 3
+published event 3 at offset 4
 ```
 
 Your offsets may start somewhere else. A new stream's first record is often
-not at offset 0, because a leader writes a marker of its own first. After
+not at offset 0, because Felix writes entries of its own to the log first. After
 `read`, it prints:
 
 ```text
-offset 1: event 1
-offset 2: event 2
-offset 3: event 3
+offset 2: event 1
+offset 3: event 2
+offset 4: event 3
 nothing new for 3 seconds, stopping
 ```
 
 Run `read` again and it prints only the idle line, because `checkpoint`
-holds 3 and the reader asked to start at 4. Run `publish` and then `read` again, and
+holds 4 and the reader asked to start at 5. Run `publish` and then `read` again, and
 only the new records appear:
 
 ```text
-offset 4: event 1
-offset 5: event 2
-offset 6: event 3
+offset 5: event 1
+offset 6: event 2
+offset 7: event 3
 nothing new for 3 seconds, stopping
 ```
 

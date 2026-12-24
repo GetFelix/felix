@@ -101,7 +101,7 @@ flowchart TB
   subscriber registry, fanout, cache index, consumer groups.
 - **`felix-storage`** writes the durable log to disk as append-only segments.
   See [Durable Storage](/architecture/durable-storage/).
-- **`felix-replication`** replicates each shard's log. On `main` a durable
+- **`felix-replication`** replicates each shard's log. A durable
   shard is one Raft group, whose commit is the majority a `Quorum` write
   waits for.
 - **`felix-client`** is the Rust SDK: publisher, subscription, and cache APIs
@@ -144,7 +144,13 @@ keeps heartbeating.
 Today: TLS 1.3 on every connection, OIDC token exchange at the control plane,
 tenant-scoped tokens, RBAC enforced at the broker, and mutually authenticated
 broker-to-broker QUIC once `FELIX_INTERNAL_TLS_CERT`, `_KEY` and `_CA` are set.
-Not yet: end-to-end payload encryption, encryption at rest, audit logging.
+The control plane keeps an [audit log](/security/audit-log/) of its own
+changes and refused requests.
+From 0.9, not released yet, brokers can encrypt durable shards at rest. It is
+off by default, and needs a
+[root key](/reference/environment-variables/#felix_encryption_root_key_file) on
+the brokers and the control plane and an encryption key for each tenant.
+Not yet: end-to-end payload encryption, audit logging of data access.
 Details in [Security](/security/).
 
 ## Running it

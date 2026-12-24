@@ -28,13 +28,15 @@ against a broker run on Linux x64 only.
 ## Install
 
 ```bash
-dotnet add package Felix.Client --version 0.7.3
+dotnet add package Felix.Client --version 0.8.0
 ```
 
-This page describes the 0.7 API. Earlier releases lack some of it, so install 0.7.0 or later.
+This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install
+0.8.0 or later.
 
 The package carries the native library for each row above, built for glibc, and finds it
-automatically. Alpine and other musl systems get a clear error; build `felix-capi` yourself
+automatically. On Linux it needs glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
+Releases up to 0.8.0 need glibc 2.38. Alpine and other musl systems get a clear error; build `felix-capi` yourself
 and set `FELIX_NATIVE_LIB`, as below.
 
 ## Building the native library yourself
@@ -242,7 +244,10 @@ record's offset.
 
 A publish with `AckMode.None` completes once the record is queued, and disposing the
 client drops what is still in the queue. Await `FlushAsync()` first. It completes once
-everything queued has been written, and ends publishing through that client.
+everything queued has been written, and ends publishing through that client. It
+fails if a connection the client had replaced, and that ever sent such a publish,
+cannot be flushed, such as one to a broker that died, even long after. The outcome
+of those records is then unknown: they may have been delivered.
 
 `ReadAsync(timeout)` returns the next event, or null if the timeout passes; the
 subscription stays usable and nothing is lost. Enumerating it with `await foreach`
@@ -841,8 +846,12 @@ await producer.PublishBatchesAsync("t1", "default", "orders", [[payloadA, payloa
   under consecutive sequences, to shard 0.
 - A failure other than a broker refusal leaves the batch in doubt: the sequence has not advanced and
   the batch may have landed. **Call again with the same payloads and key** to settle it. A different
-  batch is refused without being sent until then. A cancel after the batch was handed over fails with
-  `OutcomeUnknown` and the batch is still sent, so settle it the same way.
+  batch is refused without being sent until then.
+- A cancel after the batch was handed over fails with `OutcomeUnknown` too, but the producer goes on with
+  that batch. **Do not send it again**: it would be a new batch, written as well. If it ends in doubt the
+  producer settles it itself before the shard's next batch. If the next call is instead refused with a
+  `FelixException` of status `Error` saying "failed without a definite answer", send the cancelled batch
+  again then.
 - The producer retries inside a call. If one attempt may have landed and the next is refused, the call
   fails with `OutcomeUnknown`, and the next call fails with the refusal. The batch may still be in the log.
 - A refusal (for example, the shard forgot the producer) ends the producer on that stream and the
@@ -900,7 +909,7 @@ foreach (var handed in pending)
 - The batch is sent whether or not the answer is read, and disposing the `Handed` does not stop it. A wait still
   pending when the `Handed` is disposed fails with `OutcomeUnknown`.
 - A cancel before the producer's task has the batch stops it. After, the batch is still sent, and the call (or the
-  wait for its answer) fails with `OutcomeUnknown`: settle it as above.
+  wait for its answer) fails with `OutcomeUnknown`. Do not hand it off again.
 - A closed producer fails the hand-off with `Closed`.
 
 ## Record headers

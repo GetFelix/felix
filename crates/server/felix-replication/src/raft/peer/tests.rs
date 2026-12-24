@@ -1298,6 +1298,43 @@ async fn a_base_pull_goes_only_to_a_peer_that_offered_it() {
     assert_eq!(newer.bodies.lock().len(), 1);
 }
 
+/// A follower's read point goes only to a leader that offered
+/// `RAFT_READ_POINT`. One that has not is never asked, and the refusal says
+/// so, so the read goes to the leader.
+#[tokio::test]
+async fn a_read_point_goes_only_to_a_peer_that_offered_it() {
+    let book = Book::default();
+    book.lock()
+        .insert("b".into(), "127.0.0.1:1".parse().expect("addr"));
+    let ask = || {
+        let mut request = heartbeat_for(0, "b");
+        request.body = Request::ReadPoint;
+        request
+    };
+
+    let older = Arc::new(Recording {
+        offered: PeerCapabilities::RAFT.union(PeerCapabilities::RAFT_BASE_PULL),
+        bodies: Default::default(),
+    });
+    let transport = PeerTransport::new(Arc::clone(&older), self::book(&book));
+    assert!(matches!(
+        transport.send(ask()).await,
+        Err(Refused::Predates(_))
+    ));
+    assert!(older.bodies.lock().is_empty());
+
+    let newer = Arc::new(Recording {
+        offered: PeerCapabilities::RAFT.union(PeerCapabilities::RAFT_READ_POINT),
+        bodies: Default::default(),
+    });
+    let transport = PeerTransport::new(Arc::clone(&newer), self::book(&book));
+    assert!(matches!(
+        transport.send(ask()).await,
+        Err(Refused::NoSuchMember(_))
+    ));
+    assert_eq!(newer.bodies.lock().len(), 1);
+}
+
 /// Heartbeats together cross a real listener, which offers `RAFT_BEATS`
 /// with `RAFT` and answers each for its own group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

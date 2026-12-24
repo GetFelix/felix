@@ -19,7 +19,8 @@ messages to Felix and ships its own browser client.
 npm install felix-client
 ```
 
-This page describes the 0.7 API. Earlier releases lack some of it, so install 0.7.0 or later.
+This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install
+0.8.0 or later.
 
 The binary ships as one package per platform, declared as optional
 dependencies, so npm fetches only the one your machine needs. Nothing is
@@ -533,9 +534,10 @@ await producer.publishBatches("t1", "default", "orders", [
   have been appended before.
 - Abandoning a promise does not cancel the send. Once a call has handed its
   batch to the producer, the batch is sent and answered whether or not anyone waits.
-  Racing a call against a timeout leaves the batch in doubt when the timeout
-  wins, so settle it with the same call before sending anything else on that
-  shard.
+  When a timeout wins a race against a call, the batch may still land, so do
+  not send it again yet: a batch that already landed would be written twice.
+  Keep the promise, and send the same batch again only if it rejects with
+  something other than `PublishRefusedError`.
 - Calls reach the broker in the order they were made. Await each call when order
   matters; calls started together, as with `Promise.all`, have no order between
   them.

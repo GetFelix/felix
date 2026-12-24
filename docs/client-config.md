@@ -129,7 +129,11 @@ only under heavy stream load (see "Cluster Client Connections").
     Publishes still waiting for an ack then fail and are unconfirmed: they may
     or may not have been committed, so resend them (at least once). Buffered
     `AckMode::None` data is lost. `Client::finish` finishes brokers
-    together, so the total is about one timeout. Default: 60 s.
+    together, the connections it has replaced included, so the total is about
+    one timeout. It also fails, on this and every later call, if a
+    replaced connection could not be flushed and had ever sent an
+    `AckMode::None` publish, however long before. The outcome of those
+    records is then unknown: they may have been delivered. Default: 60 s.
 - `publish_shard_streams` (env: `FELIX_PUB_SHARD_STREAMS`)
   - Most publish streams a client opens per broker for one shard each,
     beside the pool. Default: `4`. `0` turns them off. The first

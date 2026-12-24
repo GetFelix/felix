@@ -365,7 +365,8 @@ impl PeerServer {
     /// Answer peers' Raft messages with `raft`, and offer
     /// [`PeerCapabilities::RAFT`] so they send them, with
     /// [`PeerCapabilities::RAFT_BEATS`] for heartbeats sent together and
-    /// [`PeerCapabilities::RAFT_BASE_PULL`] for a re-formed stream's base. A
+    /// [`PeerCapabilities::RAFT_BASE_PULL`] for a re-formed stream's base,
+    /// and [`PeerCapabilities::RAFT_READ_POINT`] for followers' reads. A
     /// caller that offers [`PeerCapabilities::RAFT_LAYOUTS`] is told the
     /// layouts `raft` reads.
     pub fn with_raft(mut self, raft: Arc<dyn RaftHandler>) -> Self {
@@ -373,7 +374,8 @@ impl PeerServer {
             .capabilities
             .union(PeerCapabilities::RAFT)
             .union(PeerCapabilities::RAFT_BEATS)
-            .union(PeerCapabilities::RAFT_BASE_PULL);
+            .union(PeerCapabilities::RAFT_BASE_PULL)
+            .union(PeerCapabilities::RAFT_READ_POINT);
         self.raft = Some(raft);
         self
     }
