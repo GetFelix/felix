@@ -253,7 +253,10 @@ impl Broker {
                 durable,
                 metadata.consistency,
             );
-            let state = Arc::new(state.of_incarnation(metadata.incarnation));
+            let state = state
+                .of_tenant(&key.tenant_id)
+                .of_incarnation(metadata.incarnation);
+            let state = Arc::new(state);
             self.bind_reads(&state, &topic);
             self.hydrate_durable_stream(&state).await?;
 

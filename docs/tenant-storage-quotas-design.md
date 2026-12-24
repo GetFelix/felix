@@ -45,8 +45,8 @@ Four terms used below:
 
 - A tenant's publish *rate* can be capped per broker, from that broker's
   environment (`limits/tenant_rate.rs:61` `try_admit`). QUIC publishes over it
-  are refused (`handlers/publish/ingress.rs:388`); Kafka and MQTT are slowed
-  (`serving/kafka.rs:363` `charge`, `mqtt/writes.rs:151` `charge`). It counts
+  are refused (`handlers/publish/ingress.rs:397`); Kafka and MQTT are slowed
+  (`serving/kafka.rs:363` `charge`, `mqtt/writes.rs:153` `charge`). It counts
   payload bytes only. The broker that takes the publish charges it, and the
   owner of a forwarded one does not. A conditional publish and an atomic
   commit are charged the same way (`serving/commit_ops.rs:193`
@@ -441,14 +441,14 @@ Two things in `propose` need care:
   unchecked.
 - An atomic commit stops trims while it is in flight, from just before it is
   proposed. A refused one lifts that again when it is dropped
-  (`stream/state.rs:254` `drop`), so a refusal does not take away the tenant's
+  (`stream/state.rs:256` `drop`), so a refusal does not take away the tenant's
   way to free space.
 
 The check cannot sit higher up, in `shards/write.rs`. Whether an idempotent
 batch is new is known only below it.
 
 An idempotent batch the log already holds is answered `Held` before `propose`
-is reached (`publish/proposed.rs:361` `Held`). So a producer that lost its
+is reached (`publish/proposed.rs:366` `Held`). So a producer that lost its
 answer still gets it from a full tenant.
 
 The worker merges queued publishes to one stream into one proposal
@@ -459,9 +459,9 @@ one it was merged with; it is safe to send again.
 **Forwarded publishes.** The owner decides, and answers with one of two new
 internal codes: `StorageQuota` or `DiskLow`, on the next two free numbers, 16
 and 17 today. The owner turns a refusal it has no code for into `Unavailable`
-(`shards/write.rs:473` `peer_code`), which the ingress broker sends again until
+(`shards/write.rs:475` `peer_code`), which the ingress broker sends again until
 its deadline. An older broker fails to decode an unknown code
-(`internal/error_code.rs:73` `from_u16`), so the code waits for the fleet
+(`internal/error_code.rs:83` `from_u16`), so the code waits for the fleet
 feature below. Neither code is retryable between brokers. Before the feature is
 finalized the owner answers `Unavailable`, which is true, since nothing was
 written, but costs the re-sends.
@@ -469,7 +469,7 @@ written, but costs the re-sends.
 **Kafka and MQTT** go through the same broker functions, so they are enforced
 by the same rows. They still need their own mapping, or the refusal is answered
 wrongly. MQTT turns any broker error it does not name into an unknown outcome
-(`mqtt/writes.rs:746` `claim_failure`), and a forwarded refusal it does not
+(`mqtt/writes.rs:769` `claim_failure`), and a forwarded refusal it does not
 name into "not the owner".
 
 **Decided:** the refusal is a new `BrokerError`, `StorageRefused`, that says
@@ -540,7 +540,9 @@ around the quota: a seek to the start and a new round of acks writes entries
 without publishing anything.
 
 **Decided:** while the tenant or namespace is full, a leader refuses `seek`,
-`redrive`, `configure` and an explicit group create. Everything a poll, an ack,
+`redrive`, `configure` and an explicit group create. A create of a group that
+exists and a configure to the setting in force write nothing and pass, since
+consumers make them on every start. Everything a poll, an ack,
 a nack, a claim extension, a dead letter, a discard, a group delete or a
 planned transfer writes is accepted.
 
@@ -569,7 +571,7 @@ takes a claim or proposes anything. One poll can write a group's first advance,
 a dead letter, attempt counts and a durable claim, so refusing one of those
 entries would fail the poll halfway. A poll that has started, or is parked
 waiting for records, always finishes. A planned transfer writes what its leader
-holds in memory (`queue/raft.rs:1258` `flush_shard`), and is never refused. A
+holds in memory (`queue/raft.rs:1268` `flush_shard`), and is never refused. A
 refused poll answers the quota error below, the same as a refused publish.
 
 Without the allowance the accepted entries have no bound. A client can poll
@@ -602,7 +604,7 @@ follows the class, and one that predates the reason still sees
 `retry_after` is right because nothing was applied and the same request can
 succeed later without the client changing it, once retention or a trim frees
 space. That is the difference from `cache_full`, which is `fatal`
-(`quic/client_error.rs:97`). `overloaded` was rejected because it reads as a
+(`quic/client_error.rs:102`). `overloaded` was rejected because it reads as a
 passing burst, and dashboards already treat it as one.
 
 The Rust client returns a hint longer than `max_backoff` (2 s by default,
@@ -622,7 +624,7 @@ and a named exception where the client has named ones.
 The idempotent producer needs no protocol change, but it does need a client
 change. A quota refusal writes nothing and takes no sequence. Today the Rust
 client only knows that about `stale_width`
-(`publish/idempotent.rs:1211` `refused_unapplied`). Any other refused batch is
+(`publish/idempotent.rs:1226` `refused_unapplied`). Any other refused batch is
 left in doubt, and the producer will not send a different batch on that shard
 until the same one is answered or the call to abandon it is made. A full tenant
 may stay full for a long time.
@@ -639,7 +641,7 @@ when all of these hold:
 
 The client already reads all of these as "nothing was written" for the second
 condition: their retry class is not `outcome_unknown`
-(`publish/idempotent.rs:1202` `applied_nothing`). What it lacks is the step
+(`publish/idempotent.rs:1216` `applied_nothing`). What it lacks is the step
 that frees the sequence.
 
 Then the next call may send a different batch under that sequence. In every
@@ -652,7 +654,7 @@ When several batches are unanswered, the producer keeps them all, and the next
 call must send the same batches again or abandon them.
 
 The change is in the Rust client's producer. Widening `refused_unapplied`
-(`publish/idempotent.rs:1211` `refused_unapplied`) is not enough. The cluster
+(`publish/idempotent.rs:1226` `refused_unapplied`) is not enough. The cluster
 path calls it only for `stale_width`. A quota or `disk_low` refusal leaves by
 one of two other exits: an answer that is not retried, or retries that run out
 or are given up because the wait is too long. Both exits must call it with

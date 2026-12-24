@@ -17,6 +17,7 @@ fn defaults_cap_connections_and_set_no_quota() {
     assert_eq!(config.max_connections_per_ip, 512);
     assert!(!config.any_quota());
     assert_eq!(config.tenant_metrics_max, 100);
+    assert_eq!(config.disk_reserve_bytes, 0);
 }
 
 #[test]
@@ -27,6 +28,7 @@ fn every_setting_is_read() {
         ("FELIX_TENANT_PUBLISH_MSGS_PER_SEC", "1000"),
         ("FELIX_TENANT_PUBLISH_BURST_MS", "250"),
         ("FELIX_TENANT_METRICS_MAX", "5"),
+        ("FELIX_DISK_RESERVE_BYTES", "5368709120"),
         (
             "FELIX_TENANT_PUBLISH_QUOTAS",
             " acme:10485760:5000 , free:0:0,urn:org:x:1:2",
@@ -36,6 +38,7 @@ fn every_setting_is_read() {
     assert_eq!(config.max_connections_per_ip, 8);
     assert_eq!(config.tenant_publish_burst_ms, 250);
     assert_eq!(config.tenant_metrics_max, 5);
+    assert_eq!(config.disk_reserve_bytes, 5 << 30);
     assert_eq!(
         config.quota_for("other"),
         TenantQuota {

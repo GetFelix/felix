@@ -199,6 +199,15 @@ async fn enqueue(
     // refusal at the claim would reach no one. It is checked now instead.
     if job.response.is_none() {
         fence_now(publish_ctx, &job.target)?;
+        // Advisory: the write is asked again when it is proposed. This saves
+        // the queue space, and tells a client that only hears of the enqueue.
+        if let Err(refused) = storage_now(publish_ctx, tenant, &job.target) {
+            if job.acked_on_enqueue {
+                return Err(refused.into());
+            }
+            t_counter!("felix_broker_ingress_dropped_total").increment(1);
+            return Ok(Enqueued::Dropped);
+        }
     }
 
     let messages = job.payloads.len() as u64;
@@ -541,6 +550,22 @@ fn fence_now(publish_ctx: &PublishContext, target: &PublishTarget) -> Result<()>
         PublishTarget::Resolved { shard, .. } | PublishTarget::Idempotent { shard, .. } => Ok(
             crate::shards::lifecycle::fence::enter(publish_ctx.ingress.as_deref(), shard.as_ref())?,
         ),
+        _ => Ok(()),
+    }
+}
+
+/// Whether this broker takes new data for a local durable write. The owner
+/// decides for a forward, and an in-memory stream writes nothing to the disk.
+fn storage_now(
+    publish_ctx: &PublishContext,
+    tenant: &str,
+    target: &PublishTarget,
+) -> felix_broker::Result<()> {
+    match (target, publish_ctx.engine.storage_guard()) {
+        (
+            PublishTarget::Resolved { handle, .. } | PublishTarget::Idempotent { handle, .. },
+            Some(guard),
+        ) if handle.is_durable() => guard.admit_write(tenant),
         _ => Ok(()),
     }
 }

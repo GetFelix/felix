@@ -35,10 +35,10 @@ openraft with only `WriteOption::expect_leader`
 The broker learns the outcome from where the batch landed. Once it is
 committed, `finish` compares the first offset with `expected` and answers
 `offset_mismatch` with the offset after the blank
-(`crates/server/felix-broker/src/broker/publish/proposed.rs:791` `missed`,
+(`crates/server/felix-broker/src/broker/publish/proposed.rs:796` `missed`,
 `:891` `mismatch`). A conditional answer always waits for the commit, at
 every ack level
-(`crates/server/felix-broker/src/broker/publish/proposed.rs:260` `answer_early`).
+(`crates/server/felix-broker/src/broker/publish/proposed.rs:265` `answer_early`).
 
 **What a refusal costs.** One Raft entry per record, stored as a blank and
 fsynced like any other; one offset per record, which readers skip as
@@ -126,7 +126,7 @@ By the previous section this is not an approximation: the precondition holds
 if and only if the write would land at `X`. It cannot refuse a write that
 would have landed at its offset, and it cannot admit one that would not.
 The term is always known: every served route admits a conditional write at a
-term (`services/felix-broker-service/src/shards/engine.rs:70` `raft_term`).
+term (`services/felix-broker-service/src/shards/engine.rs:79` `raft_term`).
 A write expecting `X = 0` has no `X - 1` to name, and a writable leader's
 log is never empty (it holds at least its blank), so it is refused without
 proposing, with the leader's tail.
@@ -178,12 +178,12 @@ change:
   An `OffsetMismatch` with no written end would fall to `unwritten` and be
   answered after its turn, behind earlier batches. It gets its own arm next
   to `NotAppended`, so it is answered before its turn
-  (`crates/server/felix-broker/src/broker/publish/proposed.rs:817` `refuse`).
+  (`crates/server/felix-broker/src/broker/publish/proposed.rs:822` `refuse`).
 - `finish` holds every failed batch as a gap
-  (`crates/server/felix-broker/src/broker/publish/proposed.rs:874` `gap`),
+  (`crates/server/felix-broker/src/broker/publish/proposed.rs:879` `gap`),
   and releasing a gap restarts the replay ring
   (`crates/server/felix-broker/src/broker/publish/completion.rs:745` `restart_ring`,
-  `crates/server/felix-broker/src/stream/state.rs:423` `clear`). A gap is
+  `crates/server/felix-broker/src/stream/state.rs:432` `clear`). A gap is
   for an unknown outcome. Today a mismatch is held as a blank, which keeps
   the ring
   (`crates/server/felix-broker/src/stream/committed.rs:460` `blank`). Held
@@ -325,7 +325,7 @@ step 4's PR, which already changes how a conditional is decided.
 **Can a `publish_ok` go out for a condition that did not hold?** No. A kept
 record still has to commit, and `finish` still compares the committed first
 offset with `expected` before it answers ok
-(`crates/server/felix-broker/src/broker/publish/proposed.rs:791` `missed`).
+(`crates/server/felix-broker/src/broker/publish/proposed.rs:796` `missed`).
 That check does not change. Behind it, the leader's append keeps `blank_at`,
 so even a precondition that matched wrongly would store a blank, not a
 record off its offset. Three independent checks would have to fail.

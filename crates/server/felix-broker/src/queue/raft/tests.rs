@@ -392,7 +392,7 @@ impl Fixture {
     async fn durable(&self, group: &str) {
         let set = self
             .groups
-            .configure(&key(group), ClaimsSetting::Durable, later())
+            .configure(&key(group), ClaimsSetting::Durable, later(), || Ok(()))
             .await
             .expect("configure");
         assert_eq!(set, ClaimsSetting::Durable);
@@ -451,7 +451,7 @@ async fn skipped_records_propose_nothing() {
     }
     publish(&fx.log, 1).await;
     fx.groups
-        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("seek");
     assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![50]);
@@ -493,7 +493,7 @@ async fn a_dropped_advance_retires_the_tracker() {
     let fx = fixture(5);
     publish(&fx.log, 3).await;
     fx.groups
-        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("seek");
     assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
@@ -524,7 +524,7 @@ async fn a_delete_elsewhere_keeps_a_new_groups_claims() {
     let fx = fixture(5);
     publish(&fx.log, 3).await;
     fx.groups
-        .seek(&key(OTHER), 0, false, DEFAULT_CLAIMS, later())
+        .seek(&key(OTHER), 0, false, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("other");
     assert_eq!(fx.poll(G, 3).await.expect("poll"), vec![0, 1, 2]);
@@ -702,7 +702,7 @@ async fn a_seek_back_over_a_dead_letter_delivers_it_again_after_a_leader_change(
     }
     assert_eq!(fx.cursor(G), Some(10));
     fx.groups
-        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("seek");
     fx.fake().new_term();
@@ -723,7 +723,7 @@ async fn if_new_on_an_existing_group_proposes_nothing() {
     let before = fx.fake().written().len();
     let seek = fx
         .groups
-        .seek(&key(G), 2, true, DEFAULT_CLAIMS, later())
+        .seek(&key(G), 2, true, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("seek");
     assert_eq!(
@@ -749,7 +749,7 @@ async fn if_new_on_an_existing_group_proposes_nothing() {
         5,
     );
     let seek = successor
-        .seek(&key(G), 2, true, DEFAULT_CLAIMS, later())
+        .seek(&key(G), 2, true, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("seek");
     assert_eq!(
@@ -762,7 +762,7 @@ async fn if_new_on_an_existing_group_proposes_nothing() {
     assert!(successor.consensus().written().is_empty());
     let seek = fx
         .groups
-        .seek(&key(OTHER), 2, true, DEFAULT_CLAIMS, later())
+        .seek(&key(OTHER), 2, true, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("new");
     assert_eq!(
@@ -891,7 +891,7 @@ async fn a_seek_takes_the_tables_token() {
     publish(&fx.log, 2).await;
     fx.set(|s| s.fold_term = Some(7));
     fx.groups
-        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("seek");
     assert_eq!(fx.poll(G, 1).await.expect("poll"), vec![0]);
@@ -906,7 +906,7 @@ async fn a_poll_racing_another_delete_retries() {
     let fx = fixture(5);
     publish(&fx.log, 2).await;
     fx.groups
-        .seek(&key(OTHER), 0, false, DEFAULT_CLAIMS, later())
+        .seek(&key(OTHER), 0, false, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("other");
     fx.set(|s| {
@@ -2210,7 +2210,7 @@ async fn a_refused_seek_or_delete_keeps_the_leader_held_claims() {
     fx.set(|s| s.refuse_next = true);
     assert!(
         fx.groups
-            .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
+            .seek(&key(G), 0, false, DEFAULT_CLAIMS, later(), || Ok(()))
             .await
             .is_err()
     );
@@ -2239,7 +2239,7 @@ async fn a_seek_answered_unsettled_retires_the_tracker_when_it_applies() {
     fx.set(|s| s.stalled = true);
     let sought = fx
         .groups
-        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later(), || Ok(()))
         .await;
     assert!(
         matches!(sought, Err(BrokerError::WriteUnsettled { .. })),
@@ -2391,7 +2391,8 @@ async fn a_poll_and_an_extension_wait_for_a_switch_to_durable() {
         (proposed, early, proposals)
     };
     let (set, records, extension, (proposed, early, at_open)) = tokio::join!(
-        fx.groups.configure(&k, ClaimsSetting::Durable, later()),
+        fx.groups
+            .configure(&k, ClaimsSetting::Durable, later(), || Ok(())),
         poll,
         extend,
         gate,
@@ -2941,7 +2942,7 @@ async fn a_claims_setting_survives_seek_and_delete() {
     assert_eq!(describe(G).await, DEFAULT_CLAIMS);
     let set = fx
         .groups
-        .configure(&key(G), ClaimsSetting::Durable, later())
+        .configure(&key(G), ClaimsSetting::Durable, later(), || Ok(()))
         .await
         .expect("configure");
     assert_eq!(set, ClaimsSetting::Durable);
@@ -2956,14 +2957,14 @@ async fn a_claims_setting_survives_seek_and_delete() {
     // The same setting again writes nothing.
     let before = fx.fake().written().len();
     fx.groups
-        .configure(&key(G), ClaimsSetting::Durable, later())
+        .configure(&key(G), ClaimsSetting::Durable, later(), || Ok(()))
         .await
         .expect("configure again");
     assert_eq!(fx.fake().written().len(), before);
 
     assert_eq!(fx.poll(G, 2).await.expect("poll"), vec![0, 1]);
     fx.groups
-        .seek(&key(G), 2, false, DEFAULT_CLAIMS, later())
+        .seek(&key(G), 2, false, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("seek");
     assert_eq!(describe(G).await, ClaimsSetting::Durable);
@@ -2971,7 +2972,7 @@ async fn a_claims_setting_survives_seek_and_delete() {
     assert_eq!(describe(G).await, ClaimsSetting::Durable);
 
     fx.groups
-        .configure(&key(G), ClaimsSetting::Leader, later())
+        .configure(&key(G), ClaimsSetting::Leader, later(), || Ok(()))
         .await
         .expect("configure leader");
     assert_eq!(describe(G).await, ClaimsSetting::Leader);
@@ -3235,7 +3236,14 @@ async fn an_existing_group_keeps_its_setting_for_any_client() {
         .expect("poll");
     assert_eq!(polled, vec![1]);
     fx.groups
-        .seek(&key(G), 0, false, ClaimsSetting::Durable, later())
+        .seek(
+            &key(G),
+            0,
+            false,
+            ClaimsSetting::Durable,
+            later(),
+            || Ok(()),
+        )
         .await
         .expect("seek");
     let after = fx.fake().state.lock().proposals[before..].to_vec();
@@ -3256,7 +3264,14 @@ async fn a_seek_that_creates_a_group_records_its_setting() {
     let fx = fixture(5);
     publish(&fx.log, 2).await;
     fx.groups
-        .seek(&key(G), 1, false, ClaimsSetting::Durable, later())
+        .seek(
+            &key(G),
+            1,
+            false,
+            ClaimsSetting::Durable,
+            later(),
+            || Ok(()),
+        )
         .await
         .expect("seek");
     let proposals = fx.fake().state.lock().proposals.clone();

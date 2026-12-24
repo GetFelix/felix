@@ -301,12 +301,50 @@ async fn the_owners_refusals_reach_the_client() {
             WriteError::Refused(Refusal::NotOwner),
             1,
         ),
+        (
+            refused(ErrorCode::StorageQuota),
+            WriteError::Refused(Refusal::StorageQuota),
+            1,
+        ),
+        (
+            refused(ErrorCode::DiskLow),
+            WriteError::Refused(Refusal::DiskLow),
+            1,
+        ),
     ] {
         let owner = ScriptedOwner::new([answer]);
         let (writes, _broker, _dir) = forwarding(&owner, Duration::from_secs(2)).await;
         let result = writes.write(batch(0, 41, &["plant/a"])).await;
         assert_eq!(result, Err(expected));
         assert_eq!(owner.sent().len(), sends);
+    }
+}
+
+/// **A refusal for lack of storage ends the write**, also for a batch whose
+/// records are otherwise sent again one by one. One that follows a lost
+/// answer says nothing about the send that was lost.
+#[tokio::test]
+async fn a_storage_refusal_of_a_whole_batch_is_not_sent_again_by_record() {
+    use crate::shards::raft::tests as fixture;
+    use crate::shards::routing::EngineShards;
+
+    let quota = || refused(ErrorCode::StorageQuota);
+    for (answers, expected, sends) in [
+        (vec![quota()], WriteError::Refused(Refusal::StorageQuota), 1),
+        (
+            vec![lost(), quota()],
+            WriteError::OutcomeUnknown("forward_unanswered"),
+            2,
+        ),
+    ] {
+        let owner = ScriptedOwner::new(answers);
+        let (writes, broker, _dir) = forwarding(&owner, Duration::from_secs(10)).await;
+        let shards = fixture::shards(&broker);
+        writes.engine().set_raft(Arc::clone(&shards));
+        let result = writes.write(batch(0, 41, &["plant/a", "plant/b"])).await;
+        assert_eq!(result, Err(expected));
+        assert_eq!(owner.sent().len(), sends);
+        EngineShards::shutdown(&*shards).await;
     }
 }
 

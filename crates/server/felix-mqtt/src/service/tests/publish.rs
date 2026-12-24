@@ -471,6 +471,31 @@ async fn a_broker_without_record_headers_refuses_with_a_reason() {
     );
 }
 
+/// **A refusal for lack of storage is `quota exceeded`**, one of the reasons a
+/// PUBACK may carry, and its text says whether the tenant or the broker is
+/// out of room.
+#[tokio::test(start_paused = true)]
+async fn a_storage_refusal_is_told_as_quota_exceeded() {
+    for (refusal, reason) in [
+        (Refusal::StorageQuota, "storage_quota"),
+        (Refusal::DiskLow, "disk_low"),
+    ] {
+        let writes = FakeWrites::new();
+        writes.fail_with(Err(WriteError::Refused(refusal)));
+        let mut h = connected_with(Version::V5, Settings::default(), writes).await;
+        h.client
+            .send(
+                Packet::Publish(publish(QoS::AtLeastOnce, Some(2))),
+                Version::V5,
+            )
+            .await;
+        let ack = puback(h.client.recv().await);
+        assert_eq!(ack.reason, ReasonCode::QuotaExceeded);
+        let told = ack.properties.reason_string.as_ref();
+        assert_eq!(told.map(|s| s.as_str()), Some(reason));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stream_that_is_gone_is_told_with_a_reason_a_puback_may_carry() {
     let writes = FakeWrites::new();

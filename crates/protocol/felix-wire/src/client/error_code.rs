@@ -346,6 +346,19 @@ pub mod limit_reason {
     /// frame was not read, and the stream it came on is closed.
     /// `ErrorDetail::limit_bytes` is the limit.
     pub const FRAME_TOO_LARGE: &str = "frame_too_large";
+    /// The tenant is at its storage quota. Nothing was written. Sent with
+    /// `retry_after`: the same request can succeed once the tenant trims,
+    /// deletes or expires data.
+    pub const STORAGE_QUOTA: &str = "storage_quota";
+    /// [`STORAGE_QUOTA`] for the quota of one namespace.
+    pub const NAMESPACE_STORAGE_QUOTA: &str = "namespace_storage_quota";
+}
+
+/// The `reason` values `overloaded` carries that a client acts on.
+pub mod overloaded_reason {
+    /// The broker's disk is below the reserve its operator set, so it takes
+    /// no new data. Nothing was written.
+    pub const DISK_LOW: &str = "disk_low";
 }
 
 /// The `reason` values `shard_unavailable` carries.

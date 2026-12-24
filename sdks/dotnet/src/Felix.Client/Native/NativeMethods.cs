@@ -1072,14 +1072,17 @@ internal static unsafe partial class NativeMethods
             return null;
         }
 
-        return new BrokerErrorDetails(
-            Utf8(native.Code) ?? string.Empty,
-            (RetryClass)native.Retry,
-            // Capped, since a TimeSpan holds less than the wire's 64 bits of milliseconds.
-            native.HasRetryAfter != 0 ? TimeSpan.FromMilliseconds(Math.Min(native.RetryAfterMs, int.MaxValue)) : null,
-            Utf8(native.Reason),
-            native.HasLimit != 0 ? unchecked((long)native.LimitBytes) : null);
+        return Details(native);
     }
+
+    /// <summary>A copy of <paramref name="native"/> that outlives the next native call.</summary>
+    internal static BrokerErrorDetails Details(in NativeBrokerError native) => new(
+        Utf8(native.Code) ?? string.Empty,
+        (RetryClass)native.Retry,
+        // Capped, since a TimeSpan holds less than the wire's 64 bits of milliseconds.
+        native.HasRetryAfter != 0 ? TimeSpan.FromMilliseconds(Math.Min(native.RetryAfterMs, int.MaxValue)) : null,
+        Utf8(native.Reason),
+        native.HasLimit != 0 ? unchecked((long)native.LimitBytes) : null);
 
     /// <summary>The first dropped offset, when the last failure on this thread was a lag.</summary>
     internal static long? LastLag()

@@ -87,7 +87,7 @@ async fn hold_claims(member: &Member, claims: ClaimsSetting) {
         let set = member
             .shards
             .groups()
-            .configure(&group_key(), claims, soon())
+            .configure(&group_key(), claims, soon(), || Ok(()))
             .await
             .expect("configure");
         assert_eq!(set, claims);
@@ -117,8 +117,26 @@ async fn a_planned_move_mid_claim_keeps_leader_held_claims() {
     leader_change_mid_claim(ClaimsSetting::Leader, true).await;
 }
 
+/// **A planned move writes its claims whatever the disk has left.** Refused,
+/// it would hand every record out again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_planned_move_on_a_low_disk_keeps_leader_held_claims() {
+    leader_change(
+        ClaimsSetting::Leader,
+        true,
+        felix_broker::DiskRoom::HalfGone,
+    )
+    .await;
+}
+
 /// `kept`: whether the new leader still holds the claims.
 async fn leader_change_mid_claim(claims: ClaimsSetting, kept: bool) {
+    leader_change(claims, kept, felix_broker::DiskRoom::Enough).await;
+}
+
+/// [`leader_change_mid_claim`] with `room` left on every member's disk from
+/// the move on.
+async fn leader_change(claims: ClaimsSetting, kept: bool, room: felix_broker::DiskRoom) {
     let (_net, members, leader) = trio().await;
     let orders = key("orders", 0);
     assert_eq!(members[leader].name, "broker-a");
@@ -145,6 +163,9 @@ async fn leader_change_mid_claim(claims: ClaimsSetting, kept: bool) {
     );
     assert_eq!(members[leader].shards.groups().tracked(), 1);
 
+    for member in &members {
+        member.broker.storage_guard().set_disk_room(room);
+    }
     move_leader(&members, 2).await;
     until("the old leader lets go of its term", || {
         members[leader].shards.leading(&orders).is_none()

@@ -20,7 +20,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::Context;
-use felix_broker::{Broker, StreamLog};
+use felix_broker::{Broker, StorageGuard, StreamLog};
 use felix_common::fleet::{self, FleetGate};
 use felix_common::random::{HashMap, HashSet};
 use felix_replication::engine::{TermHook, TermStart};
@@ -323,7 +323,7 @@ impl RaftShards {
             (s.visibility, s.max_attempts)
         });
         let mut groups = groups::Groups::new(
-            groups::OnRaft::new(runtime.clone()),
+            groups::OnRaft::new(runtime.clone(), Arc::clone(broker.storage_guard())),
             visibility,
             max_attempts,
         );
@@ -466,6 +466,11 @@ impl RaftShards {
     /// Whether this broker holds a member of `shard`.
     pub(crate) fn holds(&self, shard: &ShardKey) -> bool {
         self.runtime.holds(shard)
+    }
+
+    /// What refuses new data on this broker.
+    pub(crate) fn storage_guard(&self) -> &StorageGuard {
+        self.broker.storage_guard()
     }
 
     /// This broker's member of `shard`, looked up once for a publish.

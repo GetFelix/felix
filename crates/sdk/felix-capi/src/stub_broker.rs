@@ -189,6 +189,10 @@ async fn serve(
                     publish_window: None,
                 }
             }
+            Message::ProducerInit { request_id } => Message::ProducerInitOk {
+                request_id,
+                producer_id: 1,
+            },
             Message::StreamShards { request_id, .. } => Message::StreamShardsView {
                 shards: match state.script.subscribe {
                     OnSubscribe::Trimmed { .. } => TRIMMED_SHARDS,

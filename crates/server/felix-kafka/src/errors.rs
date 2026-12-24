@@ -6,7 +6,7 @@
 //! `UNKNOWN_TOPIC_OR_PARTITION` makes it report the topic as missing, and the
 //! sequence errors steer an idempotent producer.
 
-use felix_broker::BrokerError;
+use felix_broker::{BrokerError, StorageLimit};
 use kafka_protocol::ResponseError;
 
 /// The Kafka error for a broker error met while reading or writing a
@@ -34,7 +34,16 @@ pub(crate) fn from_broker(err: &BrokerError) -> ResponseError {
         | BrokerError::OpenFileLimit(_)
         | BrokerError::GenerationBelowFloor { .. }
         | BrokerError::WriterUnknown(_)
-        | BrokerError::DurableStorageNotConfigured { .. } => ResponseError::KafkaStorageError,
+        | BrokerError::DurableStorageNotConfigured { .. }
+        // Retried until the client's delivery timeout, by when the operator
+        // may have made room.
+        | BrokerError::StorageRefused {
+            limit: StorageLimit::Disk,
+        } => ResponseError::KafkaStorageError,
+        // Not retried: the tenant has to free space first.
+        BrokerError::StorageRefused {
+            limit: StorageLimit::Tenant | StorageLimit::Namespace,
+        } => ResponseError::PolicyViolation,
         // An idempotent producer's refusals, as librdkafka reads them. A
         // gap is fatal to the producer, since something it believes written
         // is not. An unknown producer makes it take a new id and start its

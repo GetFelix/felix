@@ -82,7 +82,7 @@ as plain methods of `StreamEngine` and `RaftEngine`:
 | --- | --- | --- | --- |
 | `engine::TermHook` | `engine/host.rs:30` `TermHook` | `Leading`, `services/felix-broker-service/src/shards/raft.rs` | Gets the broker ready before a term is served, and lets the term go after |
 
-`StreamEngine` (`services/felix-broker-service/src/shards/engine.rs:22`)
+`StreamEngine` (`services/felix-broker-service/src/shards/engine.rs:23`)
 holds the Raft group runtime and answers the broker's `ReadBounds` trait
 through `CommittedReads`. The Raft engine itself is `raft::RaftEngine`
 (`raft/engine.rs`).
@@ -121,7 +121,7 @@ memory or on a standalone broker without durable storage, has no follower to
 wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:835` `check_acknowledgeable`
-- MQTT: `serving/mqtt/writes.rs:528` `check_acknowledgeable`
+- MQTT: `serving/mqtt/writes.rs:543` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:334` `check_acknowledgeable`
 - Forwarded writes: `serving/forward/owner.rs:303` `check_acknowledgeable`
 

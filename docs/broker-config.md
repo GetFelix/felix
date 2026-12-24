@@ -290,6 +290,49 @@ FELIX_TENANT_PUBLISH_QUOTAS=acme:209715200:20000,batch:0:0
   and `felix_tenant_publish_throttled_total`, labelled by tenant up to
   `FELIX_TENANT_METRICS_MAX` distinct tenants.
 
+## Disk reserve
+
+A broker checks the free space on the volume of `FELIX_DURABLE_STORAGE_DIR`
+once a second. Below 5% of the volume or 5 GiB, whichever is smaller, it logs a
+warning and sets `felix_storage_disk_low` to 1. By default that is all it does,
+and a disk that then fills up stops the broker's shards.
+
+`FELIX_DISK_RESERVE_BYTES` (environment only, unset by default) also makes it
+refuse new data before that:
+
+```bash
+# Refuse new data once less than 5 GiB is free.
+FELIX_DISK_RESERVE_BYTES=5368709120
+```
+
+| Free space | On the shards this broker leads |
+| --- | --- |
+| Below the reserve | Publishes, atomic commits, cache puts and counter adds are refused, and so are a group seek, redrive, configure and create. A create of a group that is there already, or a configure to the setting it has, writes nothing and passes. |
+| Below half of the reserve | Group polls, discards and deletes are refused too, for every tenant: each writes to a log. |
+
+Everything else goes on: reads, trims, stream deletes, cache deletes, and the
+acks, nacks and claim extensions of records already handed out. In-memory
+streams and caches are not checked. Nothing of a refused request is written.
+QUIC clients get `overloaded` with reason `disk_low`, Kafka producers
+`KAFKA_STORAGE_ERROR`, and MQTT 5 clients a `PUBACK` with reason 0x97.
+
+Each refusal ends once a quarter more than its line is free: 1.25 times the
+reserve for new data, 0.625 times for polls. So keep the reserve below 0.8 of
+the free space that retention leaves, or the broker never takes writes again
+after the first refusal. It must also cover what the broker writes in a second
+or two, and what it still writes afterwards. A broker does not start when 1.25
+times the reserve is more than it could ever have free: the size of the volume
+less what the filesystem keeps for root, 5% by default on ext4. Nor does it
+start when it cannot read the free space it was told to guard.
+
+Two limits:
+
+- A broker judges its own disk and nobody else's. A follower always appends
+  what its leader sends, so a shard led from a broker with room can still fill
+  this one.
+- The writes that go on, a follower's appends above all, use the reserve. The
+  smaller it is, the sooner they can use it up.
+
 ## Notes
 
 - All byte values are raw bytes; use powers of two for MiB values (e.g., 1048576 = 1 MiB).

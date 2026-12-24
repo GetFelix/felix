@@ -51,6 +51,7 @@ use crate::cache::CacheWatchHub;
 use crate::durable::DurableStorage;
 use crate::error::{BrokerError, Result};
 use crate::queue::GroupSettings;
+use crate::storage_guard::StorageGuard;
 use crate::stream::{QueueBytes, RingBytes, StreamState, SubQueuePolicy};
 use keys::{CacheKey, NamespaceKey, StreamKey, TopicKey};
 
@@ -233,6 +234,8 @@ pub struct Broker {
     /// Whether subscribers are offered the headers stored with records, once
     /// the node says. Unset offers none.
     record_headers_read: std::sync::OnceLock<NodeGate>,
+    /// Whether this broker takes new data. See [`Broker::storage_guard`].
+    storage_guard: Arc<StorageGuard>,
 }
 
 /// A yes or no the node decides at startup and may change its answer to
@@ -320,7 +323,14 @@ impl Broker {
             record_publishers: std::sync::OnceLock::new(),
             record_headers: std::sync::OnceLock::new(),
             record_headers_read: std::sync::OnceLock::new(),
+            storage_guard: Arc::default(),
         }
+    }
+
+    /// What refuses new data on this broker. The node keeps it current;
+    /// every durable write a shard's leader starts asks it.
+    pub fn storage_guard(&self) -> &Arc<StorageGuard> {
+        &self.storage_guard
     }
 
     /// Store each durable record's publisher whenever `gate` says so.

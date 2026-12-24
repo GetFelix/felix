@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use felix_broker::DiskRoom;
 use felix_wire::{ErrorCode, RetryClass};
 
 use super::*;
@@ -311,8 +312,10 @@ fn each_failure_has_one_answer_per_protocol() {
     ];
     for (failed, client, (plain, sequenced)) in table {
         let named = format!("{failed:?}");
-        assert_eq!(failed.peer_code(false), plain, "{named}");
-        assert_eq!(failed.peer_code(true), sequenced, "{named}");
+        for storage_codes in [false, true] {
+            assert_eq!(failed.peer_code(false, storage_codes), plain, "{named}");
+            assert_eq!(failed.peer_code(true, storage_codes), sequenced, "{named}");
+        }
         let text = failed.to_string();
         let answered = failed.client_error();
         assert_eq!(
@@ -341,4 +344,106 @@ fn a_trim_that_does_not_commit_in_time_is_a_trim_timeout() {
         "{failed:?}"
     );
     assert_eq!(failed.client_error().code(), &ErrorCode::Unacknowledged);
+}
+
+/// **A low disk refuses every kind of write before it has any effect**: no
+/// proposal, no offset and no sequence. A batch the log already holds is
+/// still answered, and a trim still passes, on the client's path and on
+/// retention's, a refused commit included, which would otherwise block it.
+#[tokio::test]
+async fn a_low_disk_refuses_every_write_but_a_trim() {
+    let leading = Leading::start().await;
+    let written = leading.write(plain(&[b"a", b"b", b"c"])).await;
+    let (first, last) = written.expect("written").offsets.expect("offsets");
+    let held = leading.idempotent(0, &["held"]).await;
+    let held = leading.write(held).await.expect("written");
+    let guard = leading.broker.storage_guard();
+    guard.set_disk_room(DiskRoom::Low);
+
+    let (before, tail) = (leading.proposals(), leading.tail().await);
+    let mut kinds = leading.every_kind().await;
+    kinds.retain(|(kind, _)| !matches!(*kind, "empty" | "idempotent"));
+    kinds.push(("idempotent", leading.idempotent(1, &["next"]).await));
+    kinds.push(("commit at an offset", commit(Some(tail))));
+    for (kind, write) in kinds {
+        let refused = leading.write(write).await;
+        assert!(
+            matches!(
+                refused,
+                Err(WriteFailure::Broker(BrokerError::StorageRefused {
+                    limit: StorageLimit::Disk
+                }))
+            ),
+            "{kind}: {refused:?}"
+        );
+    }
+    assert_eq!(leading.proposals(), before, "something was proposed");
+    assert_eq!(leading.tail().await, tail, "something took an offset");
+
+    let again = leading.idempotent(0, &["held"]).await;
+    let again = leading.write(again).await.expect("the log holds it");
+    assert_eq!((again.offsets, again.duplicate), (held.offsets, true));
+
+    let trim = head_trim(first + 1, tail);
+    let at = leading.at(leading.term);
+    let trimmed = leading.engine.trim(&leading.orders, at, trim).await;
+    assert_eq!(trimmed.expect("a client's trim").oldest, first + 1);
+    let raft = leading.shards.shard_for(&leading.orders).expect("a member");
+    let trimmed = raft
+        .trim_below(
+            &leading.broker,
+            &leading.handle,
+            Some(leading.term),
+            last,
+            Bytes::from_static(b"retention"),
+            AckAt::Written,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("proposed")
+        .complete()
+        .await;
+    assert_eq!(trimmed.expect("retention's trim").oldest, last);
+
+    guard.set_disk_room(DiskRoom::Enough);
+    let next = leading.idempotent(1, &["another batch"]).await;
+    let next = leading.write(next).await.expect("the sequence was free");
+    assert!(!next.duplicate);
+    leading.stop().await;
+}
+
+/// **A peer is told why only once it can decode it.** Before the fleet has
+/// finalized `storage_refusals` the refusal is `Unavailable`, which it sends
+/// again; after, a code it does not.
+#[test]
+fn a_storage_refusal_has_a_code_of_its_own_once_the_fleet_knows_it() {
+    use StorageLimit::{Disk, Namespace, Tenant};
+    for (limit, code, client, reason) in [
+        (
+            Tenant,
+            PeerCode::StorageQuota,
+            ErrorCode::LimitExceeded,
+            "storage_quota",
+        ),
+        (
+            Namespace,
+            PeerCode::StorageQuota,
+            ErrorCode::LimitExceeded,
+            "namespace_storage_quota",
+        ),
+        (Disk, PeerCode::DiskLow, ErrorCode::Overloaded, "disk_low"),
+    ] {
+        let refused = WriteFailure::Broker(BrokerError::StorageRefused { limit });
+        for sequenced in [false, true] {
+            assert_eq!(refused.peer_code(sequenced, false), PeerCode::Unavailable);
+            assert_eq!(refused.peer_code(sequenced, true), code);
+        }
+        assert!(!code.is_retryable());
+        let answered = refused.client_error();
+        assert_eq!(answered.code(), &client);
+        assert_eq!(answered.retry(), RetryClass::RetryAfter);
+        let detail = answered.detail().expect("a detail");
+        assert_eq!(detail.reason.as_deref(), Some(reason));
+        assert_eq!(detail.retry_after_ms, Some(30_000));
+    }
 }

@@ -1015,28 +1015,45 @@ mod on_raft {
         let unexpected = || NotServed::Unexpected("Sum(3)".to_string());
         let full = || NotServed::Full("sessions".to_string());
 
-        assert_eq!(raft_cache_code(&lost(), true), ErrorCode::LeadershipLost);
         assert_eq!(
-            raft_cache_code(&timed_out(), true),
+            raft_cache_code(&lost(), true, false),
+            ErrorCode::LeadershipLost
+        );
+        assert_eq!(
+            raft_cache_code(&timed_out(), true, false),
             ErrorCode::StorageFailed
         );
         assert_eq!(
-            raft_cache_code(&unexpected(), true),
+            raft_cache_code(&unexpected(), true, false),
             ErrorCode::StorageFailed
         );
         assert_eq!(
-            raft_cache_code(&not_appended(), true),
+            raft_cache_code(&not_appended(), true, false),
             ErrorCode::Unavailable
         );
         assert_eq!(
-            raft_cache_code(&not_leading(), true),
+            raft_cache_code(&not_leading(), true, false),
             ErrorCode::Unavailable
         );
-        assert_eq!(raft_cache_code(&full(), true), ErrorCode::CacheFull);
+        assert_eq!(raft_cache_code(&full(), true, false), ErrorCode::CacheFull);
         let too_large = NotServed::Commit(CommitError::TooLarge { bytes: 2, max: 1 });
-        assert_eq!(raft_cache_code(&too_large, true), ErrorCode::TooLarge);
+        assert_eq!(
+            raft_cache_code(&too_large, true, false),
+            ErrorCode::TooLarge
+        );
+        for (limit, code) in [
+            (felix_broker::StorageLimit::Tenant, ErrorCode::StorageQuota),
+            (felix_broker::StorageLimit::Disk, ErrorCode::DiskLow),
+        ] {
+            let refused = NotServed::Storage(limit);
+            assert_eq!(raft_cache_code(&refused, true, true), code);
+            assert_eq!(
+                raft_cache_code(&refused, true, false),
+                ErrorCode::Unavailable
+            );
+        }
         for read in [lost(), timed_out(), unexpected(), not_leading()] {
-            assert_eq!(raft_cache_code(&read, false), ErrorCode::Unavailable);
+            assert_eq!(raft_cache_code(&read, false, false), ErrorCode::Unavailable);
         }
     }
 
@@ -1305,6 +1322,10 @@ mod on_raft {
 
     impl Owner {
         async fn new() -> Self {
+            Self::in_fleet(fixture::no_fleet()).await
+        }
+
+        async fn in_fleet(fleet: Arc<felix_common::fleet::FleetGate>) -> Self {
             let root = tempfile::tempdir().expect("tempdir");
             let broker = fixture::broker(root.path()).await;
             let shards = fixture::batched_shards(&broker);
@@ -1313,7 +1334,7 @@ mod on_raft {
             fixture::take_formed(&shards, assigned).await;
             fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
             let (router, ingress) = fixture::routes(&shards);
-            let engine = Arc::new(StreamEngine::new(Some(ingress)));
+            let engine = Arc::new(StreamEngine::new(Some(ingress)).with_fleet(fleet));
             engine.set_raft(Arc::clone(&shards));
             let handler = ForwardingHandler::new(
                 Arc::clone(&broker),
@@ -1379,6 +1400,34 @@ mod on_raft {
                 err.detail
             }
             other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// **An owner with a low disk refuses a forward, in a code of its own
+    /// only once the whole fleet can decode it.** Until then it is
+    /// `Unavailable`. Either way nothing is written.
+    #[tokio::test]
+    async fn a_low_disk_is_told_to_the_forwarder_once_the_fleet_knows_the_code() {
+        use felix_common::fleet::{FleetGate, IMPLEMENTED};
+        let all = || IMPLEMENTED.iter().map(|feature| feature.name());
+        let finalized = Arc::new(FleetGate::seeded(all(), all()));
+        for (fleet, expected) in [
+            (fixture::no_fleet(), ErrorCode::Unavailable),
+            (finalized, ErrorCode::DiskLow),
+        ] {
+            let owner = Owner::in_fleet(fleet).await;
+            let (zero, _) = offsets(owner.send(0, &[b"a"]).await);
+            let guard = owner.broker.storage_guard();
+            guard.set_disk_room(felix_broker::DiskRoom::Low);
+            match owner.send(1, &[b"b"]).await {
+                InternalMessage::ForwardPublishError(err) => assert_eq!(err.code, expected),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+            assert_eq!(offsets(owner.send(0, &[b"a"]).await), (zero, zero));
+            guard.set_disk_room(felix_broker::DiskRoom::Enough);
+            let next = offsets(owner.send(1, &[b"c"]).await);
+            assert_eq!(next, (zero + 1, zero + 1), "the refusal took something");
+            EngineShards::shutdown(&*owner.shards).await;
         }
     }
 

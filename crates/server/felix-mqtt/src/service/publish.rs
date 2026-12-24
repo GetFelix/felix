@@ -442,6 +442,8 @@ fn describe(refusal: Refusal) -> (ReasonCode, &'static str) {
         Refusal::NotAuthorized => (NOT_AUTHORIZED.reason, NOT_AUTHORIZED.label),
         // 0x95 is not allowed on a PUBACK.
         Refusal::TooLarge => (ReasonCode::ImplementationSpecificError, "record_too_large"),
+        Refusal::StorageQuota => (ReasonCode::QuotaExceeded, "storage_quota"),
+        Refusal::DiskLow => (ReasonCode::QuotaExceeded, "disk_low"),
     }
 }
 
@@ -453,6 +455,12 @@ fn refusal_hint(refusal: Refusal, credential: bool) -> &'static str {
              cannot be written; connect with a tenant token or to the shard's leader"
         }
         (Refusal::NotOwner, true) => "this broker does not lead the shard and could not forward",
+        (Refusal::StorageQuota, _) => {
+            "the tenant or namespace is at its storage quota: trim or delete data, or raise it"
+        }
+        (Refusal::DiskLow, _) => {
+            "the leader's disk is below FELIX_DISK_RESERVE_BYTES: free space on it"
+        }
         _ => "the broker refused the write",
     }
 }

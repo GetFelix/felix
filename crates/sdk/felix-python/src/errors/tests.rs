@@ -185,3 +185,33 @@ fn a_cursor_error_keeps_where_to_resume() {
     assert_eq!((cursor.requested, cursor.available), (3, 9));
     assert_eq!(cursor.trim_headers.as_deref(), Some(&b"who"[..]));
 }
+
+/// A refusal for want of storage applied nothing, so it is never
+/// `OutcomeUnknown`, and it keeps the reason and wait a caller acts on.
+#[test]
+fn a_storage_refusal_keeps_its_reason_and_wait() {
+    use felix_wire::{ErrorCode, ErrorDetail};
+    for (code, reason, kind) in [
+        (ErrorCode::LimitExceeded, "storage_quota", Kind::Generic),
+        (
+            ErrorCode::LimitExceeded,
+            "namespace_storage_quota",
+            Kind::Generic,
+        ),
+        (ErrorCode::Overloaded, "disk_low", Kind::Overloaded),
+    ] {
+        let mut refusal =
+            felix_client::BrokerError::new(code.clone(), RetryClass::RetryAfter, "refused");
+        refusal.detail = Some(ErrorDetail {
+            reason: Some(reason.to_string()),
+            retry_after_ms: Some(30_000),
+            ..ErrorDetail::default()
+        });
+        let classified = classify(&anyhow::Error::new(refusal).context("publish to orders"));
+        assert_eq!(classified.kind, kind, "{reason}");
+        assert_eq!(classified.code.as_deref(), Some(code.as_str()));
+        assert_eq!(classified.retry, Some("retry_after"));
+        assert_eq!(classified.reason.as_deref(), Some(reason));
+        assert_eq!(classified.retry_after_ms, Some(30_000));
+    }
+}

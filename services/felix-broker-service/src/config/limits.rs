@@ -33,6 +33,10 @@ pub struct LimitsConfig {
     /// Distinct tenants that get their own `tenant` label on the per-tenant
     /// metrics; later ones are counted under `_overflow`.
     pub tenant_metrics_max: usize,
+    /// Free space, in bytes, the broker keeps on the volume of its durable
+    /// storage: below it, the shards it leads refuse new data. `0` only
+    /// warns.
+    pub disk_reserve_bytes: u64,
 }
 
 /// A tenant's publish rate. `0` in either field leaves that dimension
@@ -57,6 +61,7 @@ impl Default for LimitsConfig {
             tenant_publish_overrides: BTreeMap::new(),
             tenant_publish_burst_ms: DEFAULT_TENANT_PUBLISH_BURST_MS,
             tenant_metrics_max: DEFAULT_TENANT_METRICS_MAX,
+            disk_reserve_bytes: 0,
         }
     }
 }
@@ -112,6 +117,7 @@ impl LimitsConfig {
                 "FELIX_TENANT_METRICS_MAX",
                 defaults.tenant_metrics_max as u64,
             )? as usize,
+            disk_reserve_bytes: number("FELIX_DISK_RESERVE_BYTES", defaults.disk_reserve_bytes)?,
         })
     }
 

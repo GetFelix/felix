@@ -206,3 +206,40 @@ fn a_refused_header_is_an_invalid_argument() {
     let err = anyhow::Error::new(felix_client::RecordHeadersError::EmptyName);
     assert!(encode(&err).starts_with(KIND_INVALID));
 }
+
+/// A refusal for want of storage applied nothing, so it is never
+/// `FELIX_OUTCOME_UNKNOWN`, and it keeps the reason and wait a caller acts on.
+#[test]
+fn a_storage_refusal_keeps_its_reason_and_wait() {
+    use felix_wire::ErrorDetail;
+    for (code, reason, kind) in [
+        (ErrorCode::LimitExceeded, "storage_quota", KIND_GENERIC),
+        (
+            ErrorCode::LimitExceeded,
+            "namespace_storage_quota",
+            KIND_GENERIC,
+        ),
+        (ErrorCode::Overloaded, "disk_low", KIND_OVERLOADED),
+    ] {
+        let mut refusal =
+            felix_client::BrokerError::new(code.clone(), RetryClass::RetryAfter, "refused");
+        refusal.detail = Some(ErrorDetail {
+            reason: Some(reason.to_string()),
+            retry_after_ms: Some(30_000),
+            ..ErrorDetail::default()
+        });
+        let encoded = encode(&anyhow::Error::new(refusal).context("publish to orders"));
+        let (head, _) = encoded.split_once('\n').expect("a header line");
+        let (name, meta) = head.split_once(' ').expect("fields");
+        assert_eq!(name, kind, "{reason}");
+        let meta: serde_json::Value = serde_json::from_str(meta).expect("json");
+        assert_eq!(
+            meta,
+            serde_json::json!({
+                "code": code.as_str(),
+                "retry": "retry_after",
+                "detail": {"reason": reason, "retry_after_ms": 30_000},
+            })
+        );
+    }
+}

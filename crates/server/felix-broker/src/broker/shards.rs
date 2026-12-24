@@ -504,6 +504,7 @@ impl Broker {
             durable,
             metadata.consistency,
         )
+        .of_tenant(tenant_id)
         .of_incarnation(metadata.incarnation);
         if engine_log {
             state = state.on_engine_log();

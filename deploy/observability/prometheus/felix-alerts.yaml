@@ -154,6 +154,15 @@ groups:
           summary: "Broker {{ $labels.instance }} refused writes on a full disk"
           description: "Nothing was written by the refused writes. Free space, shorten retention or enlarge the volume."
           runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-brokers-disk-is-filling"
+      - alert: FelixStorageDiskLow
+        expr: felix_storage_disk_low == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Broker {{ $labels.instance }} is low on disk space"
+          description: "A full disk stops the broker's shards. Free space, shorten retention or enlarge the volume."
+          runbook_url: "https://docs.getfelix.dev/deployment/diagnosing/#a-brokers-disk-is-filling"
       - alert: FelixRetentionFailing
         expr: increase(felix_broker_raft_retention_trims_refused_total[30m]) > 0 or (felix_broker_raft_retention_trims_refused_total unless felix_broker_raft_retention_trims_refused_total offset 30m)
         labels:

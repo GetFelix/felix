@@ -257,6 +257,11 @@ pub unsafe extern "C" fn felix_client_idempotent_producer(
 /// "failed without a definite answer", send the cancelled batch again then.
 /// `felix_last_write_was_cancelled` tells such a cancel from a doubt.
 ///
+/// A batch refused because there is no room to store it (`limit_exceeded` with
+/// reason `storage_quota` or `namespace_storage_quota`, `overloaded` with
+/// `disk_low`) is not in doubt if that was the only answer it ever got: the
+/// next call may send a different batch.
+///
 /// A refusal by the broker (for example, the shard no longer knows this
 /// producer) ends the producer on that stream: every later call on it fails
 /// with the same reason, and its message says why. Start a new producer, or

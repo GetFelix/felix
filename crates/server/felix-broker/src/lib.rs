@@ -45,6 +45,7 @@ mod durable;
 mod error;
 mod handoff;
 mod queue;
+mod storage_guard;
 mod stream;
 mod telemetry;
 
@@ -91,3 +92,4 @@ pub use queue::{
 
 // Durability.
 pub use durable::{DurableStorage, StreamLog, append_time_now};
+pub use storage_guard::{DiskRoom, GroupRequest, StorageGuard, StorageLimit};

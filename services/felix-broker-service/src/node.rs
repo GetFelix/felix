@@ -21,6 +21,7 @@
 //! why.
 
 mod cluster;
+mod disk_guard;
 pub(crate) mod encryption;
 mod from_view;
 mod handoff;
@@ -533,6 +534,8 @@ where
         durable_storage,
         storage_id,
     } = startup::wire_broker(&config, stored, &cluster, &fleet, &engine).await?;
+    // Before any shard opens, so a start on a low disk takes no write first.
+    disk_guard::start(&broker, config.limits.disk_reserve_bytes, &sync_shutdown)?;
     // Before the catalog, the view or a peer registers a stream: one
     // registered earlier would have its shard 0 opened by the broker itself,
     // beside the log its Raft member opens.

@@ -437,10 +437,13 @@ impl ForwardingHandler {
                 ))
             }
             Err(failed) => {
-                let code = failed.peer_code(sequenced);
+                let code = failed.peer_code(sequenced, self.storage_codes());
                 metrics::record_served(match code {
                     // Nothing was written, so the requester may send it again.
-                    ErrorCode::Unavailable | ErrorCode::UnsupportedKind => metrics::OUTCOME_REFUSED,
+                    ErrorCode::Unavailable
+                    | ErrorCode::UnsupportedKind
+                    | ErrorCode::StorageQuota
+                    | ErrorCode::DiskLow => metrics::OUTCOME_REFUSED,
                     _ => metrics::OUTCOME_ERROR,
                 });
                 error(correlation_id, code, failed.to_string())
@@ -796,6 +799,7 @@ impl ForwardingHandler {
             return cache_error(correlation_id, ErrorCode::Unavailable, detail.to_string());
         };
         let applied = raft::apply_to(
+            self.engine.storage_guard(),
             raft.group(),
             key,
             term,
@@ -807,8 +811,14 @@ impl ForwardingHandler {
         let answered = match applied {
             Ok(answered) => answered,
             Err(not_served) => {
-                let code = raft_cache_code(&not_served, writes);
-                let refused = matches!(code, ErrorCode::CacheFull | ErrorCode::TooLarge);
+                let code = raft_cache_code(&not_served, writes, self.storage_codes());
+                let refused = matches!(
+                    code,
+                    ErrorCode::CacheFull
+                        | ErrorCode::TooLarge
+                        | ErrorCode::StorageQuota
+                        | ErrorCode::DiskLow
+                );
                 metrics::record_served(if code.is_retryable() || refused {
                     metrics::OUTCOME_REFUSED
                 } else {
@@ -843,6 +853,12 @@ impl ForwardingHandler {
             value,
             outcome: answered.outcome,
         })
+    }
+
+    /// Whether every peer can decode the codes of a storage refusal.
+    fn storage_codes(&self) -> bool {
+        self.engine
+            .fleet_supports(felix_common::fleet::STORAGE_REFUSALS)
     }
 
     /// What a lease token would grant the caller of `op`, or the refusal.
@@ -1262,9 +1278,13 @@ fn cache_error(correlation_id: u64, code: ErrorCode, detail: String) -> Internal
 fn raft_cache_code(
     not_served: &crate::serving::cache_routing::raft::NotServed,
     writes: bool,
+    storage_codes: bool,
 ) -> ErrorCode {
     use crate::serving::cache_routing::raft::NotServed;
     match not_served {
+        NotServed::Storage(limit) if storage_codes => crate::shards::write::storage_code(*limit),
+        // Asked again until the fleet knows the codes: nothing was written.
+        NotServed::Storage(_) => ErrorCode::Unavailable,
         NotServed::Refused(_) | NotServed::Commit(CommitError::NotAppended { .. }) => {
             ErrorCode::Unavailable
         }
