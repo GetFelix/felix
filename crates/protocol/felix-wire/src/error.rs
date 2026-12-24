@@ -18,6 +18,12 @@ pub enum Error {
     UnknownExtension(u32),
     #[error("invalid record headers: {0}")]
     InvalidRecordHeaders(&'static str),
+    #[error("unsupported binary operation {0:#04x}")]
+    UnknownOperation(u8),
+    #[error("unsupported flags {flags:#04x} on binary operation {op:#04x}")]
+    UnknownOperationFlags { op: u8, flags: u8 },
+    #[error("invalid binary operation: {0}")]
+    InvalidOperation(&'static str),
     #[error("incomplete frame")]
     Incomplete,
     #[error("failed to serialize message")]

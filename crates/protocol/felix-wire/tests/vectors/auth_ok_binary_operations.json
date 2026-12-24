@@ -1,0 +1,7 @@
+{
+  "name": "auth_ok_binary_operations",
+  "payload_json": "{\"type\":\"auth_ok\",\"server_flags\":65535,\"server_flags_ext\":7}",
+  "payload_hex": "7b2274797065223a22617574685f6f6b222c227365727665725f666c616773223a36353533352c227365727665725f666c6167735f657874223a377d",
+  "frame_hex": "464c5831000100000000003c7b2274797065223a22617574685f6f6b222c227365727665725f666c616773223a36353533352c227365727665725f666c6167735f657874223a377d",
+  "note": "Sent only to a client that offered EXT_BINARY_OP (4). No broker answers it yet."
+}

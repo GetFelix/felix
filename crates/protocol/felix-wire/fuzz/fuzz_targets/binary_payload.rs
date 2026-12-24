@@ -12,7 +12,7 @@ use libfuzzer_sys::fuzz_target;
 
 use felix_wire::binary;
 use felix_wire::{
-    EXT_RECORD_HEADERS, FLAG_BINARY_EVENT_BATCH, FLAG_BINARY_EVENT_BATCH_SHARED,
+    EXT_BINARY_OP, EXT_RECORD_HEADERS, FLAG_BINARY_EVENT_BATCH, FLAG_BINARY_EVENT_BATCH_SHARED,
     FLAG_BINARY_PUBLISH_ACK, FLAG_BINARY_PUBLISH_ACK_OFFSET, FLAG_BINARY_PUBLISH_ACK_OWNER,
     FLAG_BINARY_PUBLISH_ACKED, FLAG_BINARY_PUBLISH_BATCH, FLAG_BINARY_PUBLISH_KEYED,
     FLAG_EVENT_BATCH_OFFSETS, FLAG_EVENT_BATCH_TIMESTAMPS, FLAG_EXTENDED, Frame, RecordHeaders,
@@ -66,6 +66,15 @@ fuzz_target!(|data: &[u8]| {
         } else {
             data.to_vec()
         };
+        if flags & FLAG_EXTENDED != 0 {
+            // A binary operation's bit is known, but not on a batch.
+            let body = [EXT_BINARY_OP.to_be_bytes().as_slice(), data].concat();
+            let frame = Frame::new(flags, Bytes::from(body)).expect("a frame this size");
+            assert!(binary::decode_publish_batch(&frame).is_err());
+            assert!(binary::decode_acked_publish_batch(&frame).is_err());
+            assert!(binary::decode_event_batch(&frame).is_err());
+            assert!(binary::decode_shared_event_batch(&frame).is_err());
+        }
         let Ok(frame) = Frame::new(flags, Bytes::from(body)) else {
             continue;
         };

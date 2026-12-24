@@ -55,6 +55,7 @@ The class column is the usual one. When the broker sends the class `outcome_unkn
 | `feature_not_enabled` | `fatal` | `BrokerError` | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
 | `stream_has_commits` | `fatal` | `BrokerError` | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
 | `below_baseline` | `fatal` | `BrokerError` | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
+| `stale_identity` | `fatal` | `BrokerError` | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
 | a code from a newer broker | the class sent | `BrokerError` with the unknown code | `FelixError` | `Error` | `FELIX_STATUS_ERROR` |
 
 In Rust every row is a `BrokerError` with `code`, `retry` and `detail`. Recover it with `err.downcast_ref::<BrokerError>()`. In Python and TypeScript every exception carries `code`, `retry` and `detail`, so you can read the broker's code even when the class is generic. C# has them on `FelixException.Broker`, and C from `felix_last_broker_error`.

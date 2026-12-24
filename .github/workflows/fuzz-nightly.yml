@@ -57,6 +57,7 @@ jobs:
           - { target: frame, dir: crates/protocol/felix-wire/fuzz }
           - { target: internal_message, dir: crates/protocol/felix-wire/fuzz }
           - { target: binary_payload, dir: crates/protocol/felix-wire/fuzz }
+          - { target: binary_op, dir: crates/protocol/felix-wire/fuzz }
           - { target: client_message, dir: crates/protocol/felix-wire/fuzz }
           - { target: record_headers, dir: crates/protocol/felix-wire/fuzz }
           - { target: mqtt_packet, dir: crates/protocol/felix-mqtt-wire/fuzz }

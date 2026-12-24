@@ -162,9 +162,10 @@ pub const FLAG_EVENT_BATCH_TIMESTAMPS: u16 = 0x4000;
 ///
 /// The last free flag bit, so it opens a second word instead of taking another
 /// layout bit: each bit of the extension word, from [`KNOWN_EXT_FLAGS`], changes
-/// the payload the way a flag does. Valid only on a binary publish batch, an
-/// acked publish batch or an event batch (per-subscriber or shared); a word of
-/// zero, or one with a bit this version does not know, is rejected.
+/// the payload the way a flag does. Valid on a binary publish batch, an acked
+/// publish batch or an event batch (per-subscriber or shared), and with no other
+/// flag when the word is exactly [`EXT_BINARY_OP`]. A word of zero, or one with
+/// a bit the frame kind does not have, is rejected.
 ///
 /// Not in [`KNOWN_FLAGS`], so a peer that has no extension to offer advertises
 /// what it always did, and not in [`ORIGINAL_V1_FLAGS`]. Set on a frame only
@@ -192,7 +193,20 @@ pub const EXT_RECORD_HEADERS: u32 = 0x0000_0001;
 /// batch; an event batch carrying it is refused.
 pub const EXT_PUBLISH_SHARD: u32 = 0x0000_0002;
 
-/// Every extension bit this version implements.
+/// Extension bit: the frame is a cache, counter or consumer group operation, in
+/// the layout of [`binary::OpRequest`](crate::binary::OpRequest) and
+/// [`binary::OpAnswer`](crate::binary::OpAnswer).
+///
+/// Set only alone in the word, on a frame whose only flag is `FLAG_EXTENDED`. No
+/// broker serves it yet, so it is not in [`KNOWN_EXT_FLAGS`] and nothing may
+/// offer or answer it.
+pub const EXT_BINARY_OP: u32 = 0x0000_0004;
+
+/// The extension bits a publish or event batch may carry. A batch with any
+/// other bit is refused, even one defined for another kind of frame.
+pub(crate) const BATCH_EXT_FLAGS: u32 = EXT_RECORD_HEADERS | EXT_PUBLISH_SHARD;
+
+/// Every extension bit this version offers and serves.
 pub const KNOWN_EXT_FLAGS: u32 = EXT_RECORD_HEADERS | EXT_PUBLISH_SHARD;
 
 /// Every flag bit this version understands, apart from [`FLAG_EXTENDED`].

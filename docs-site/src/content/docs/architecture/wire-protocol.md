@@ -121,7 +121,7 @@ Bit field for optional features:
 | 12  | 0x1000 | A successful ack ends with the offset of the batch's first record; offered by a client, it also adds `offset` to `publish_ok` (modifier on bit 4) |
 | 13  | 0x2000 | Event batch carries the principal that published its events (modifier on bits 1/2) |
 | 14  | 0x4000 | Each event in the batch is preceded by its record's append time (modifier on bits 1/2) |
-| 15  | 0x8000 | The payload starts with a `u32` extension word (modifier on bits 0, 1 and 2) |
+| 15  | 0x8000 | The payload starts with a `u32` extension word (modifier on bits 0, 1 and 2; alone, a [binary operation](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#binary-operations), which nothing serves yet) |
 
 Receivers must reject a frame carrying a flag bit they do not recognise. These
 bits select how the payload is parsed, so ignoring an unknown one would
@@ -598,8 +598,8 @@ A request failed.
 `invalid_request`, `shard_unavailable`, `not_leader`, `quorum_timeout`,
 `leadership_lost`, `unacknowledged`, `overloaded`, `limit_exceeded`,
 `draining`, `internal`, `storage`, `stale_claim`, `revoked`,
-`stale_width`, `feature_not_enabled`, `stream_has_commits` or
-`below_baseline`. A client must
+`stale_width`, `feature_not_enabled`, `stream_has_commits`,
+`below_baseline` or `stale_identity`, which no broker sends yet. A client must
 accept a code it does not know. An `error` can also be the last frame on a
 subscription's or cache watch's event stream, as when the credential it was
 opened with is revoked. `retry` says what the client may do next: send again, wait

@@ -24,6 +24,10 @@ Files:
 - `auth_ok.json` / `.hex` (the broker's capability advertisement)
 - `auth_extended_features.json` (extended feature bits offered on the auth handshake)
 - `auth_ok_extended_features.json` (extended feature bits in the broker's answer)
+- `binary_operations.json` (every binary cache, counter and group request and
+  answer, with and without its optional fields; flags `0x8000`)
+- `auth_binary_operations.json` and `auth_ok_binary_operations.json` (the offer
+  and answer of `EXT_BINARY_OP`, which no client or broker sends yet)
 
 Each JSON file describes:
 - message type and fields
@@ -37,6 +41,9 @@ Vectors carry an optional `kind` field selecting how they are validated:
 - `binary_publish_batch_headers` — a publish batch with `FLAG_EXTENDED` and record headers blocks
 - `binary_publish_batch_shard` — a publish batch with `FLAG_EXTENDED` and a named shard (`EXT_PUBLISH_SHARD`)
 - `binary_publish_ack` — the binary publish acknowledgement
+- `binary_operations` — a list of binary operation frames under `operations`,
+  each with its `direction`, `op`, `op_flags`, `fields` and `frame_hex`. There is
+  no top-level payload
 
 Binary vectors also carry `flags`, plus the decoded field values so a client can
 check its decoder as well as its encoder. A publish vector carrying `key_utf8`

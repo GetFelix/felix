@@ -51,6 +51,7 @@ The class is the default the broker sends. `Number` is the `u16` a binary publis
 | `feature_not_enabled` | 18 | `fatal` | The request needs a fleet feature that has not been finalized. `detail.reason` names it. Nothing was applied. | A head trim on a cluster that has not finalized `head_trim` (`detail.reason` `head_trim`), or a publish with record headers to a single broker run with `FELIX_RECORD_HEADERS=false` (`detail.reason` `record_headers`). A publish with headers forwarded to an owner that predates them, or that has not yet seen the finalize, is refused the same way. | For a head trim, finalize the feature (`felixctl features finalize head_trim`) once every broker is upgraded. It keeps failing until then. |
 | `stream_has_commits` | 19 | `fatal` | The stream holds atomic commits, whose state lives in the records a trim would remove. Nothing was written. | A head trim on a stream that has taken a `commit`, or has one in flight. | Once a commit has landed the refusal is permanent, so do not trim that stream. If none has, try again after the one in flight is answered. Retention does not trim a Raft shard that holds a commit either. |
 | `below_baseline` | 20 | `fatal` | The `auth` did not offer the whole 0.8 baseline. Nothing was applied and the stream is closed. | A client or SDK built for 0.7 or earlier, or one that offers no capabilities. | Upgrade the client to 0.8. The message names the missing bits. |
+| `stale_identity` | 21 | `fatal` | The cache or group the request expected was deleted, and the one here now was created after it under the same name. Nothing was applied. | No broker sends it yet. It is for binary cache and group requests, which say which cache or group they mean. | Read the cache again, or poll the group again, and act on what comes back. |
 
 A code this client does not know is kept as an unknown code with its retry class. `0` is never sent as a number.
 
@@ -144,6 +145,7 @@ All clients pick the exception class from the code, except that an `outcome_unkn
 | `feature_not_enabled` | `BrokerError` | `FelixError` | `FelixError` | `FELIX_STATUS_ERROR` (`Error`) |
 | `stream_has_commits` | `BrokerError` | `FelixError` | `FelixError` | `FELIX_STATUS_ERROR` (`Error`) |
 | `below_baseline` | `BrokerError` | `FelixError` | `FelixError` | `FELIX_STATUS_ERROR` (`Error`) |
+| `stale_identity` | `BrokerError` | `FelixError` | `FelixError` | `FELIX_STATUS_ERROR` (`Error`) |
 
 A few errors come from the client rather than the broker and have no code:
 

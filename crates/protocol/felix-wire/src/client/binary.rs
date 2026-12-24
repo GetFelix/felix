@@ -5,6 +5,7 @@
 
 mod acked_publish;
 mod event_batch;
+mod operation;
 mod publish;
 mod publish_ack;
 
@@ -23,6 +24,11 @@ pub use event_batch::{
     encode_shared_event_batch_bytes_with_meta, encode_shared_event_batch_bytes_with_offset,
     encode_shared_event_batch_bytes_with_skip, peek_event_batch_base_offset,
 };
+pub use operation::{
+    CacheChange, CacheName, ExpectedVersion, GroupName, Identity, OpAnswer, OpRequest,
+    PutCondition, decode_op_answer, decode_op_request, encode_op_answer, encode_op_request,
+    peek_op_request_id,
+};
 pub use publish::{
     EncodeStats, PublishBatch, decode_publish_batch, encode_publish_batch,
     encode_publish_batch_bytes, encode_publish_batch_bytes_from_bytes,
@@ -38,7 +44,7 @@ pub use publish_ack::{
 
 use bytes::{Buf, Bytes};
 
-use crate::client::flags::{FLAG_EXTENDED, KNOWN_EXT_FLAGS};
+use crate::client::flags::{BATCH_EXT_FLAGS, FLAG_EXTENDED};
 use crate::client::record_headers::RecordHeaders;
 use crate::error::{Error, Result};
 
@@ -81,9 +87,9 @@ fn checked_payload_count(count: usize, remaining: usize, min_record_len: usize) 
 
 const EXTENSION_LEN: usize = 4;
 
-// The extension word a `FLAG_EXTENDED` frame starts with, consumed from `buf`.
-// Zero when the frame is not extended. A word of zero or with a bit this
-// version does not know is refused: it would be read as a layout it is not.
+// The extension word a `FLAG_EXTENDED` batch starts with, consumed from `buf`.
+// Zero when the frame is not extended. A word of zero or with a bit no batch
+// has is refused: it would be read as a layout it is not.
 fn take_extension(flags: u16, buf: &mut Bytes) -> Result<u32> {
     if flags & FLAG_EXTENDED == 0 {
         return Ok(0);
@@ -92,7 +98,7 @@ fn take_extension(flags: u16, buf: &mut Bytes) -> Result<u32> {
         return Err(Error::Incomplete);
     }
     let ext = buf.get_u32();
-    if ext == 0 || ext & !KNOWN_EXT_FLAGS != 0 {
+    if ext == 0 || ext & !BATCH_EXT_FLAGS != 0 {
         return Err(Error::UnknownExtension(ext));
     }
     Ok(ext)

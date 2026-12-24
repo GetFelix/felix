@@ -30,11 +30,11 @@ use bytes::Bytes;
 use felix_wire::binary;
 use felix_wire::internal::{InternalHeader, InternalMessage, Kind};
 use felix_wire::{
-    AckMode, FLAG_BINARY_EVENT_BATCH, FLAG_BINARY_EVENT_BATCH_SHARED, FLAG_BINARY_PUBLISH_ACK,
-    FLAG_BINARY_PUBLISH_ACK_OFFSET, FLAG_BINARY_PUBLISH_ACK_OWNER, FLAG_BINARY_PUBLISH_ACKED,
-    FLAG_BINARY_PUBLISH_BATCH, FLAG_BINARY_PUBLISH_KEYED, FLAG_EVENT_BATCH_OFFSETS,
-    FLAG_EVENT_BATCH_TIMESTAMPS, FLAG_EXTENDED, Frame, FrameHeader, KNOWN_FLAGS, MAGIC, Message,
-    RecordHeaders, VERSION, has_unknown_flags,
+    AckMode, EXT_BINARY_OP, FLAG_BINARY_EVENT_BATCH, FLAG_BINARY_EVENT_BATCH_SHARED,
+    FLAG_BINARY_PUBLISH_ACK, FLAG_BINARY_PUBLISH_ACK_OFFSET, FLAG_BINARY_PUBLISH_ACK_OWNER,
+    FLAG_BINARY_PUBLISH_ACKED, FLAG_BINARY_PUBLISH_BATCH, FLAG_BINARY_PUBLISH_KEYED,
+    FLAG_EVENT_BATCH_OFFSETS, FLAG_EVENT_BATCH_TIMESTAMPS, FLAG_EXTENDED, Frame, FrameHeader,
+    KNOWN_FLAGS, MAGIC, Message, RecordHeaders, VERSION, has_unknown_flags,
 };
 
 /// xorshift64*. Deterministic and dependency-free, so a failing seed printed in
@@ -503,5 +503,62 @@ fn a_control_message_survives_the_round_trip_it_is_dispatched_on() {
             message,
             "seed {seed}: a control message changed meaning across a round trip",
         );
+    }
+}
+
+/// The properties `fuzz_targets/binary_op.rs` asserts, for one body.
+fn check_operation(body: &[u8], seed: u64) {
+    let payload = [EXT_BINARY_OP.to_be_bytes().as_slice(), body].concat();
+    let frame = Frame::new(FLAG_EXTENDED, Bytes::from(payload)).expect("frame");
+    let request = binary::decode_op_request(&frame);
+    let answer = binary::decode_op_answer(&frame);
+    assert!(request.is_err() || answer.is_err(), "seed {seed}: both");
+    if let Ok((id, request)) = request {
+        let written = binary::encode_op_request(id, &request).expect("re-encode");
+        assert_eq!(written, frame.encode(), "seed {seed}: {request:?}");
+    }
+    if let Ok((id, answer)) = answer {
+        let written = binary::encode_op_answer(id, &answer).expect("re-encode");
+        assert_eq!(written.len(), frame.encode().len(), "seed {seed}");
+        let again = Frame::decode(written.clone()).expect("a frame");
+        let (_, reread) = binary::decode_op_answer(&again).expect("decode what was encoded");
+        let rewritten = binary::encode_op_answer(id, &reread).expect("re-encode");
+        assert_eq!(rewritten, written, "seed {seed}: {answer:?}");
+    }
+}
+
+#[test]
+fn a_binary_operation_decodes_to_exactly_what_was_on_the_wire_or_not_at_all() {
+    let vectors = std::fs::read_to_string("tests/vectors/binary_operations.json").expect("read");
+    let vectors: serde_json::Value = serde_json::from_str(&vectors).expect("json");
+    let bodies: Vec<Vec<u8>> = vectors["operations"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .map(|vector| {
+            let hex = vector["frame_hex"].as_str().expect("frame_hex");
+            // Past the frame header and the extension word.
+            (32..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex"))
+                .collect()
+        })
+        .collect();
+
+    for seed in 0..20_000u64 {
+        let mut rng = Rng::new(seed);
+        // Damage to a good frame gets past the header; noise rarely does.
+        let mut body = bodies[rng.below(bodies.len())].clone();
+        for _ in 0..rng.below(4) {
+            let at = rng.below(body.len());
+            match rng.below(4) {
+                0 => body[at] = rng.next_u64() as u8,
+                1 => body[at] ^= 1 << rng.below(8),
+                2 => body.truncate(at.max(1)),
+                _ => body.extend(rng.bytes_below(8)),
+            }
+        }
+        check_operation(&body, seed);
+        check_operation(&rng.bytes_below(96), seed);
     }
 }

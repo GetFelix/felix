@@ -48,6 +48,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "binary_op"
+path = "fuzz_targets/binary_op.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "client_message"
 path = "fuzz_targets/client_message.rs"
 test = false

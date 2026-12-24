@@ -25,6 +25,7 @@ fn every_code_maps_to_a_class_that_matches_its_retry_class() {
         ("feature_not_enabled", Kind::Generic),
         ("stream_has_commits", Kind::Generic),
         ("below_baseline", Kind::Generic),
+        ("stale_identity", Kind::Generic),
     ];
     assert_eq!(expected.len(), ErrorCode::ALL.len(), "a code is unmapped");
     for code in ErrorCode::ALL {

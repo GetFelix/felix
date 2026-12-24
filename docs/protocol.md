@@ -95,7 +95,7 @@ Field definitions:
   | `0x1000` | `BINARY_PUBLISH_ACK_OFFSET` | Modifier on `0x0010`: a successful ack ends with the offset of the batch's first record. Offered by a client, it also lets `publish_ok` carry `offset` |
   | `0x2000` | `EVENT_BATCH_PUBLISHER` | Modifier on `0x0002` or `0x0004`: the batch carries the principal that published its events. See [Event batch publisher](#event-batch-publisher) |
   | `0x4000` | `EVENT_BATCH_TIMESTAMPS` | Modifier on `0x0002` or `0x0004`: each event is preceded by its record's append time. See [Event batch timestamps](#event-batch-timestamps) |
-  | `0x8000` | `EXTENDED` | Modifier on `0x0001`, `0x0002` or `0x0004`: the payload starts with a `u32` extension word. See [Extended frames and record headers](#extended-frames-and-record-headers) |
+  | `0x8000` | `EXTENDED` | Modifier on `0x0001`, `0x0002` or `0x0004`: the payload starts with a `u32` extension word. See [Extended frames and record headers](#extended-frames-and-record-headers). Alone, it marks a [binary operation](#binary-operations), which nothing serves yet |
 
   Because these bits change how the payload is parsed, a receiver MUST reject a
   frame carrying any bit it does not recognise rather than masking it off (see
@@ -2593,6 +2593,7 @@ client MUST act on the class it received, not on this table.
 | `feature_not_enabled` | `fatal` | 18 | The request needs a fleet feature that has not been finalized. `detail.reason` names it. Nothing was applied. | A `trim_before` before the fleet finalizes `head_trim`, or `raft_head_trim` for a shard on Raft (`detail.reason` = `head_trim` for both). It keeps failing until an operator finalizes the feature. Only a client that offered `FEATURE_HEAD_TRIM` can get it. Also, with `detail.reason` = `record_headers`, a publish that carries record headers to a single broker whose `FELIX_RECORD_HEADERS` switch is off, or that is forwarded to an owner that predates headers or has not yet seen the finalize, or, for a shard on Raft, before the fleet finalizes `raft_record_headers`: [what the broker does with headers](#what-the-broker-does-with-headers). |
 | `stream_has_commits` | `fatal` | 19 | The stream holds atomic commits, whose state lives in the records a trim would remove. Nothing was written. | A `trim_before` on such a stream, or while a commit is in flight. Permanent once a commit has landed; if none has, try again after the one in flight is answered. Only a client that offered `FEATURE_HEAD_TRIM` can get it. |
 | `below_baseline` | `fatal` | 20 | The `auth` did not offer the whole [0.8 baseline](#08-baseline). Nothing was applied and the stream is closed. | An `auth` missing a baseline flag or feature, or carrying no `client_flags`. Sent before the credential is checked. The `message` names the missing bits. |
+| `stale_identity` | `fatal` | 21 | The cache or group the request expected was deleted, and the one here now was created after it. Nothing was applied. | Not sent yet. It answers a [binary operation](#binary-operations) that carries an expected identity. |
 
 `Number` is the `u16` the binary ack carries. `0` is never sent.
 
@@ -3049,7 +3050,8 @@ later than the leader's by the replication delay.
 ## Extended frames and record headers
 
 The extension word carries two layout changes: record headers, below, and a
-[named shard](#naming-a-shard-in-a-binary-batch) on a publish batch.
+[named shard](#naming-a-shard-in-a-binary-batch) on a publish batch. A third bit
+marks a [binary operation](#binary-operations), which is not a batch.
 
 A record can carry a key and headers: named byte values, such as a trace id or a
 content type, that travel with the record but are not part of its payload. The
@@ -3068,13 +3070,15 @@ that word selects a layout change, the way a flag does:
 | --- | --- | --- |
 | `0x0000_0001` | `EXT_RECORD_HEADERS` | Each record is preceded by a record headers block |
 | `0x0000_0002` | `EXT_PUBLISH_SHARD` | A binary publish batch names its shard. See [Naming a shard in a binary batch](#naming-a-shard-in-a-binary-batch) |
+| `0x0000_0004` | `EXT_BINARY_OP` | The frame is a cache, counter or group operation. Not served yet. See [Binary operations](#binary-operations) |
 
 `EXTENDED` is valid only on a binary publish batch (`0x0001`, with or without
 `0x0008`), a per-subscriber event batch (`0x0002`) and a shared event batch
-(`0x0004`). A receiver MUST reject it on any other frame, including a JSON
-message and a publish ack. It MUST also reject an extension word of zero and one
-with a bit it does not know, for the same reason as an unknown flag bit: the word
-changes how the rest of the payload is read.
+(`0x0004`), and with no other flag when the word is exactly `EXT_BINARY_OP`. A
+receiver MUST reject it on any other frame, including a JSON message and a
+publish ack. It MUST also reject an extension word of zero and one with a bit
+that frame does not have, such as `EXT_BINARY_OP` on a batch, for the same reason
+as an unknown flag bit: the word changes how the rest of the payload is read.
 
 ### Negotiating it
 
@@ -3251,6 +3255,163 @@ message names `raft_record_headers`. Nothing is written.
 A retried idempotent batch is matched on its payloads, as before; its headers
 are not part of that check, so a re-send with different headers is matched to
 the batch already stored and the new headers are not kept.
+
+## Binary operations
+
+> **Not served yet.** `felix-wire` can encode and decode these frames, but no
+> broker answers `EXT_BINARY_OP` and no client offers it. A broker refuses such a
+> frame as it refuses any frame flag that was not negotiated.
+
+Cache, counter and consumer group requests have a binary form that does the same
+as the JSON form in fewer bytes: a value is not base64, and no field name is
+sent. A frame carries one request, one answer, or the changes of a cache watch.
+
+A binary operation has the flags `0x8000` (`EXTENDED`) and nothing else, and the
+extension word `0x0000_0004` (`EXT_BINARY_OP`) and nothing else. Integers are
+big-endian:
+
+```text
+u32 magic, u16 version, u16 flags = 0x8000, u32 length     the 12-byte header
+u32 extension word = 0x00000004
+u8  op
+u8  op_flags
+u64 request_id
+...  body, to the end of the frame
+```
+
+An answer repeats the request's `request_id`.
+
+Below, `str16` is a `u16` length and that many bytes of UTF-8. Keys are UTF-8
+too. A field in brackets is there only when its flag is set in `op_flags`, and
+fields come in the order listed. Every request body starts with its names:
+
+```text
+cache:  str16 tenant, str16 namespace, str16 cache
+group:  str16 tenant, str16 namespace, str16 stream, u32 shard, str16 group
+```
+
+With flag `0x80` the expected identity follows the names, as a `u8` length and 1
+to 64 bytes. It is the identity a broker gave the client with an earlier answer,
+and names the cache or group that answer came from. If the cache or group was
+deleted and created again since, the broker applies nothing and answers
+[`stale_identity`](#error-codes). A client sends it back as it came and reads
+nothing into it.
+
+### Binary requests
+
+| Op | Request | Names | Flags | Body after the names and identity |
+| --- | --- | --- | --- | --- |
+| `0x10` | `cache_put`, `cache_put_if` | cache | `0x01` ttl, `0x02` if absent, `0x04` if version, `0x08` lease token, `0x80` identity | [`u64` ttl_ms], [`u64` version], `u32` key length, key, then the value to the end |
+| `0x11` | `cache_get` | cache | none | the key, to the end |
+| `0x12` | `cache_delete`, `cache_delete_if` | cache | `0x04` if version, `0x80` identity | [`u64` version], then the key to the end |
+| `0x13` | `counter_add` | cache | none | `i64` delta, then the key to the end |
+| `0x14` | `counter_get` | cache | none | the key, to the end |
+| `0x20` | `group_poll` | group | `0x01` consumer, `0x02` reclaim, `0x04` visibility | `u32` max_records, `u64` wait_ms, [`u8` length, consumer], [`u64` visibility_ms] |
+| `0x21` | `group_ack` | group | `0x80` identity | `u64` offset |
+| `0x22` | `group_nack` | group | `0x01` delay, `0x02` attempts, `0x80` identity | `u64` offset, [`u64` delay_ms], [`u32` attempts] |
+| `0x23` | `group_extend` | group | `0x80` identity | `u64` offset, `u32` attempts, `u64` extend_ms |
+| `0x24` | `group_dead_letter` | group | `0x80` identity | `u64` offset |
+
+A cache put or delete may carry an identity only with "if version". "If absent"
+and "if version" exclude each other, and "lease token" needs one of them.
+
+### Binary answers
+
+| Op | Answer | Flags | Body |
+| --- | --- | --- | --- |
+| `0x80` | ok | none | empty |
+| `0x82` | cache value | `0x01` found, `0x02` version, `0x04` identity | [`u64` version], [`u8` length, identity], then the value to the end when found |
+| `0x83` | condition result | `0x01` applied, `0x02` version, `0x04` lease, `0x08` lease refused, `0x10` identity | [`u64` version], [`u8` length, identity], [`u64` expires_at, `str16` token], [`str16` reason] |
+| `0x84` | counter value | `0x01` present | [`i64` value] |
+| `0x85` | group records | `0x01` identity, `0x02` term | [`u8` length, identity], [`u64` term], `u32` count, records |
+| `0x86` | group extended | none | `u64` visible_ms |
+| `0x8E` | not leader | none | `str16` node_id, `str16` addr (empty when not known), `u64` generation |
+| `0x8F` | error | none | `u16` code, `u8` retry class, `str16` message, `str16` reason, `u64` retry_after_ms, `u64` limit_bytes |
+| `0x90` | cache changes | none | `u32` count, changes. The request id is the subscription id |
+
+A missing key has "found" clear. A present key with an empty value has it set
+and no bytes after it.
+
+The code and retry class of an error are the numbers in [Error codes](#error-codes).
+An empty reason, and zero in `retry_after_ms` or `limit_bytes`, mean the field is
+absent.
+
+One record of a group records answer:
+
+```text
+u8  flags            0x01 skipped, 0x02 publisher, 0x04 timestamp
+u64 offset
+u32 attempts
+[u64 skipped_before, u8 skip_reason]
+[str16 publisher]
+[u64 timestamp_micros]
+u32 payload length, payload
+```
+
+One change of a cache changes frame:
+
+```text
+u8  flags            0x01 value (clear is a delete), 0x02 expires, 0x04 skipped
+u64 offset
+[u64 expires_at_millis]
+[u64 skipped_before, u8 skip_reason]
+u32 key length, key
+[u32 value length, value]
+```
+
+The [skip reasons](#skip-reasons) are those of an event batch.
+
+### What a decoder refuses
+
+These come from a stranger, so a receiver MUST refuse:
+
+- a frame with another flag beside `0x8000`, or another bit in the word
+- an op it does not know, and an answer where a request belongs
+- a bit in `op_flags`, or in a record's or change's flags, that is not listed
+  above, and flags that exclude each other
+- a length or count larger than the bytes left can hold, checked before anything
+  is allocated for it. A record takes at least 17 bytes and a change 13
+- bytes left after a body whose end is fixed
+- text that is not UTF-8, an identity of 0 or over 64 bytes, and a skipped count
+  of 0
+
+An error code, retry class or skip reason it does not know is not refused. They
+do not change the layout, and are read as in the other frames.
+
+### Binary operation examples
+
+A put of `hi` under `board-42/cursor/7` in cache `boards`, namespace `canvas`,
+tenant `acme`, with request id 1042, is 71 bytes:
+
+```text
+464c5831 0001 8000 0000003b          header: flags 0x8000, length 59
+00000004                             extension word: EXT_BINARY_OP
+10 00 0000000000000412               cache put, no flags, request 1042
+0004 61636d65                        "acme"
+0006 63616e766173                    "canvas"
+0006 626f61726473                    "boards"
+00000011                             key length 17
+626f6172642d34322f637572736f722f37   "board-42/cursor/7"
+6869                                 "hi"
+```
+
+A poll of group `workers` on shard 0 of stream `jobs`, namespace `default`, for
+up to 32 records with a one-second wait, is 72 bytes:
+
+```text
+464c5831 0001 8000 0000003c          header: flags 0x8000, length 60
+00000004                             extension word: EXT_BINARY_OP
+20 00 0000000000000412               group poll, no flags, request 1042
+0004 61636d65                        "acme"
+0007 64656661756c74                  "default"
+0004 6a6f6273                        "jobs"
+00000000                             shard 0
+0007 776f726b657273                  "workers"
+00000020 00000000000003e8            max_records 32, wait_ms 1000
+```
+
+These two and one of every other request and answer are in the
+[test vectors](#test-vectors), in `binary_operations.json`.
 
 ## ALPN
 

@@ -78,13 +78,18 @@ pub enum ErrorCode {
     /// older than the broker serves. The message names the missing bits. See
     /// [`crate::CLIENT_BASELINE_FLAGS`].
     BelowBaseline,
+    /// The cache or consumer group the request expected was deleted, and the
+    /// one here now was created after it under the same name. Nothing was
+    /// applied. Only a binary operation can carry what it expects, so no broker
+    /// sends this yet.
+    StaleIdentity,
     /// A code this version does not know. Its retry class still applies.
     Unknown(String),
 }
 
 impl ErrorCode {
     /// Every code this version defines, for tables and checks.
-    pub const ALL: [ErrorCode; 20] = [
+    pub const ALL: [ErrorCode; 21] = [
         ErrorCode::Unauthenticated,
         ErrorCode::Forbidden,
         ErrorCode::NotFound,
@@ -105,6 +110,7 @@ impl ErrorCode {
         ErrorCode::FeatureNotEnabled,
         ErrorCode::StreamHasCommits,
         ErrorCode::BelowBaseline,
+        ErrorCode::StaleIdentity,
     ];
 
     /// The wire name.
@@ -130,6 +136,7 @@ impl ErrorCode {
             ErrorCode::FeatureNotEnabled => "feature_not_enabled",
             ErrorCode::StreamHasCommits => "stream_has_commits",
             ErrorCode::BelowBaseline => "below_baseline",
+            ErrorCode::StaleIdentity => "stale_identity",
             ErrorCode::Unknown(name) => name,
         }
     }
@@ -167,6 +174,7 @@ impl ErrorCode {
             ErrorCode::FeatureNotEnabled => 18,
             ErrorCode::StreamHasCommits => 19,
             ErrorCode::BelowBaseline => 20,
+            ErrorCode::StaleIdentity => 21,
             ErrorCode::Unknown(_) => 0,
         }
     }
@@ -191,7 +199,8 @@ impl ErrorCode {
             | ErrorCode::Revoked
             | ErrorCode::FeatureNotEnabled
             | ErrorCode::StreamHasCommits
-            | ErrorCode::BelowBaseline => RetryClass::Fatal,
+            | ErrorCode::BelowBaseline
+            | ErrorCode::StaleIdentity => RetryClass::Fatal,
             // The group has no claim to settle, and once the record goes out
             // again a resent ack would settle the new holder's.
             ErrorCode::StaleClaim => RetryClass::Fatal,

@@ -435,7 +435,7 @@ and accept plaintext.
 Two new bits, both offered and answered on `auth` like the others, and
 neither in `ORIGINAL_V1_FLAGS` or the 0.8 baseline:
 
-- `EXT_SEALED_BATCH`, the next free bit of the extension word (`0x0000_0004`
+- `EXT_SEALED_BATCH`, the next free bit of the extension word (`0x0000_0008`
   as this is written). It changes the publish batch's layout, so it is an
   extension bit, not a feature.
 - `FEATURE_SEALED_STREAMS`, the next free bit of the second feature word. It

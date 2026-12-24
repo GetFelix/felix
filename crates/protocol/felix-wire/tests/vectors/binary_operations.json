@@ -1,0 +1,540 @@
+{
+  "name": "binary_operations",
+  "kind": "binary_operations",
+  "flags": 32768,
+  "operations": [
+    {
+      "name": "cache_put",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 16,
+      "op_flags": 0,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "canvas",
+        "cache": "boards",
+        "key": "board-42/cursor/7",
+        "value_utf8": "hi"
+      },
+      "frame_hex": "464c5831000180000000003b0000000410000000000000000412000461636d65000663616e7661730006626f6172647300000011626f6172642d34322f637572736f722f376869"
+    },
+    {
+      "name": "cache_put_zero_ttl",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 16,
+      "op_flags": 1,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "canvas",
+        "cache": "boards",
+        "key": "board-42/cursor/7",
+        "value_utf8": "",
+        "ttl_ms": 0
+      },
+      "note": "A ttl of zero is not an absent one, and an empty value is a value.",
+      "frame_hex": "464c583100018000000000410000000410010000000000000412000461636d65000663616e7661730006626f61726473000000000000000000000011626f6172642d34322f637572736f722f37"
+    },
+    {
+      "name": "cache_put_if_absent",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 16,
+      "op_flags": 11,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "canvas",
+        "cache": "boards",
+        "key": "board-42/cursor/7",
+        "value_utf8": "hi",
+        "ttl_ms": 30000,
+        "condition": "absent",
+        "lease_token": true
+      },
+      "frame_hex": "464c5831000180000000004300000004100b0000000000000412000461636d65000663616e7661730006626f61726473000000000000753000000011626f6172642d34322f637572736f722f376869"
+    },
+    {
+      "name": "cache_put_if_version",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 16,
+      "op_flags": 141,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "canvas",
+        "cache": "boards",
+        "key": "board-42/cursor/7",
+        "value_utf8": "hi",
+        "ttl_ms": 30000,
+        "condition": {
+          "version": 7
+        },
+        "identity_hex": "1122334455667788",
+        "lease_token": true
+      },
+      "frame_hex": "464c5831000180000000005400000004108d0000000000000412000461636d65000663616e7661730006626f617264730811223344556677880000000000007530000000000000000700000011626f6172642d34322f637572736f722f376869"
+    },
+    {
+      "name": "cache_get",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 17,
+      "op_flags": 0,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "canvas",
+        "cache": "boards",
+        "key": "board-42/cursor/7"
+      },
+      "frame_hex": "464c583100018000000000350000000411000000000000000412000461636d65000663616e7661730006626f61726473626f6172642d34322f637572736f722f37"
+    },
+    {
+      "name": "cache_delete",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 18,
+      "op_flags": 0,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "canvas",
+        "cache": "boards",
+        "key": "board-42/cursor/7"
+      },
+      "frame_hex": "464c583100018000000000350000000412000000000000000412000461636d65000663616e7661730006626f61726473626f6172642d34322f637572736f722f37"
+    },
+    {
+      "name": "cache_delete_if_version",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 18,
+      "op_flags": 132,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "canvas",
+        "cache": "boards",
+        "key": "board-42/cursor/7",
+        "version": 7,
+        "identity_hex": "1122334455667788"
+      },
+      "frame_hex": "464c583100018000000000460000000412840000000000000412000461636d65000663616e7661730006626f617264730811223344556677880000000000000007626f6172642d34322f637572736f722f37"
+    },
+    {
+      "name": "counter_add",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 19,
+      "op_flags": 0,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "canvas",
+        "cache": "boards",
+        "key": "board-42/cursor/7",
+        "delta": -3
+      },
+      "frame_hex": "464c5831000180000000003d0000000413000000000000000412000461636d65000663616e7661730006626f61726473fffffffffffffffd626f6172642d34322f637572736f722f37"
+    },
+    {
+      "name": "counter_get",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 20,
+      "op_flags": 0,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "canvas",
+        "cache": "boards",
+        "key": "board-42/cursor/7"
+      },
+      "frame_hex": "464c583100018000000000350000000414000000000000000412000461636d65000663616e7661730006626f61726473626f6172642d34322f637572736f722f37"
+    },
+    {
+      "name": "group_poll",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 32,
+      "op_flags": 0,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "default",
+        "stream": "jobs",
+        "shard": 0,
+        "group": "workers",
+        "max_records": 32,
+        "wait_ms": 1000
+      },
+      "frame_hex": "464c5831000180000000003c0000000420000000000000000412000461636d65000764656661756c7400046a6f6273000000000007776f726b6572730000002000000000000003e8"
+    },
+    {
+      "name": "group_poll_named",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 32,
+      "op_flags": 7,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "default",
+        "stream": "jobs",
+        "shard": 0,
+        "group": "workers",
+        "max_records": 32,
+        "wait_ms": 1000,
+        "consumer": "worker-1",
+        "reclaim": true,
+        "visibility_ms": 300000
+      },
+      "frame_hex": "464c5831000180000000004d0000000420070000000000000412000461636d65000764656661756c7400046a6f6273000000000007776f726b6572730000002000000000000003e808776f726b65722d3100000000000493e0"
+    },
+    {
+      "name": "group_ack",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 33,
+      "op_flags": 0,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "default",
+        "stream": "jobs",
+        "shard": 0,
+        "group": "workers",
+        "offset": 10423
+      },
+      "frame_hex": "464c583100018000000000380000000421000000000000000412000461636d65000764656661756c7400046a6f6273000000000007776f726b65727300000000000028b7"
+    },
+    {
+      "name": "group_ack_identity",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 33,
+      "op_flags": 128,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "default",
+        "stream": "jobs",
+        "shard": 0,
+        "group": "workers",
+        "offset": 10423,
+        "identity_hex": "11223344556677880000000000000003000000000000002901"
+      },
+      "frame_hex": "464c583100018000000000520000000421800000000000000412000461636d65000764656661756c7400046a6f6273000000000007776f726b657273191122334455667788000000000000000300000000000000290100000000000028b7"
+    },
+    {
+      "name": "group_nack",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 34,
+      "op_flags": 0,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "default",
+        "stream": "jobs",
+        "shard": 0,
+        "group": "workers",
+        "offset": 10423
+      },
+      "frame_hex": "464c583100018000000000380000000422000000000000000412000461636d65000764656661756c7400046a6f6273000000000007776f726b65727300000000000028b7"
+    },
+    {
+      "name": "group_nack_delayed",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 34,
+      "op_flags": 131,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "default",
+        "stream": "jobs",
+        "shard": 0,
+        "group": "workers",
+        "offset": 10423,
+        "delay_ms": 5000,
+        "attempts": 2,
+        "identity_hex": "11223344556677880000000000000003000000000000002901"
+      },
+      "frame_hex": "464c5831000180000000005e0000000422830000000000000412000461636d65000764656661756c7400046a6f6273000000000007776f726b657273191122334455667788000000000000000300000000000000290100000000000028b7000000000000138800000002"
+    },
+    {
+      "name": "group_extend",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 35,
+      "op_flags": 128,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "default",
+        "stream": "jobs",
+        "shard": 0,
+        "group": "workers",
+        "offset": 10423,
+        "attempts": 2,
+        "extend_ms": 60000,
+        "identity_hex": "11223344556677880000000000000003000000000000002901"
+      },
+      "frame_hex": "464c5831000180000000005e0000000423800000000000000412000461636d65000764656661756c7400046a6f6273000000000007776f726b657273191122334455667788000000000000000300000000000000290100000000000028b700000002000000000000ea60"
+    },
+    {
+      "name": "group_dead_letter",
+      "direction": "request",
+      "request_id": 1042,
+      "op": 36,
+      "op_flags": 0,
+      "fields": {
+        "tenant_id": "acme",
+        "namespace": "default",
+        "stream": "jobs",
+        "shard": 0,
+        "group": "workers",
+        "offset": 10423
+      },
+      "frame_hex": "464c583100018000000000380000000424000000000000000412000461636d65000764656661756c7400046a6f6273000000000007776f726b65727300000000000028b7"
+    },
+    {
+      "name": "ok",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 128,
+      "op_flags": 0,
+      "fields": {},
+      "frame_hex": "464c5831000180000000000e0000000480000000000000000412"
+    },
+    {
+      "name": "cache_value",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 130,
+      "op_flags": 7,
+      "fields": {
+        "value_utf8": "hi",
+        "version": 7,
+        "identity_hex": "1122334455667788"
+      },
+      "frame_hex": "464c58310001800000000021000000048207000000000000041200000000000000070811223344556677886869"
+    },
+    {
+      "name": "cache_value_empty",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 130,
+      "op_flags": 1,
+      "fields": {
+        "value_utf8": ""
+      },
+      "note": "A present empty value: found is set.",
+      "frame_hex": "464c5831000180000000000e0000000482010000000000000412"
+    },
+    {
+      "name": "cache_value_missing",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 130,
+      "op_flags": 0,
+      "fields": {
+        "value_utf8": null
+      },
+      "note": "No such key: found is clear.",
+      "frame_hex": "464c5831000180000000000e0000000482000000000000000412"
+    },
+    {
+      "name": "condition_result",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 131,
+      "op_flags": 23,
+      "fields": {
+        "applied": true,
+        "version": 8,
+        "identity_hex": "1122334455667788",
+        "lease_token": {
+          "expires_at": 1893456000,
+          "token": "lease.token"
+        }
+      },
+      "frame_hex": "464c58310001800000000034000000048317000000000000041200000000000000080811223344556677880000000070dbd880000b6c656173652e746f6b656e"
+    },
+    {
+      "name": "condition_result_refused",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 131,
+      "op_flags": 18,
+      "fields": {
+        "applied": false,
+        "version": 9,
+        "identity_hex": "1122334455667788"
+      },
+      "frame_hex": "464c5831000180000000001f00000004831200000000000004120000000000000009081122334455667788"
+    },
+    {
+      "name": "condition_result_no_lease",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 131,
+      "op_flags": 11,
+      "fields": {
+        "applied": true,
+        "version": 8,
+        "lease_refused": "not_granted"
+      },
+      "frame_hex": "464c5831000180000000002300000004830b00000000000004120000000000000008000b6e6f745f6772616e746564"
+    },
+    {
+      "name": "counter_value",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 132,
+      "op_flags": 1,
+      "fields": {
+        "value": -3
+      },
+      "frame_hex": "464c583100018000000000160000000484010000000000000412fffffffffffffffd"
+    },
+    {
+      "name": "counter_value_missing",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 132,
+      "op_flags": 0,
+      "fields": {
+        "value": null
+      },
+      "frame_hex": "464c5831000180000000000e0000000484000000000000000412"
+    },
+    {
+      "name": "group_records_empty",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 133,
+      "op_flags": 0,
+      "fields": {
+        "records": []
+      },
+      "frame_hex": "464c58310001800000000012000000048500000000000000041200000000"
+    },
+    {
+      "name": "group_records",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 133,
+      "op_flags": 3,
+      "fields": {
+        "identity_hex": "11223344556677880000000000000003000000000000002901",
+        "term": 5,
+        "records": [
+          {
+            "offset": 10423,
+            "attempts": 1,
+            "payload_utf8": "one"
+          },
+          {
+            "offset": 10427,
+            "attempts": 2,
+            "skipped_before": 3,
+            "skipped_reason": "lost_in_reform",
+            "publisher": "alice",
+            "timestamp_micros": 1766448000000000,
+            "payload_utf8": "two"
+          }
+        ]
+      },
+      "frame_hex": "464c58310001800000000074000000048503000000000000041219112233445566778800000000000000030000000000000029010000000000000005000000020000000000000028b700000001000000036f6e650700000000000028bb000000020000000000000003010005616c69636500064693398de0000000000374776f"
+    },
+    {
+      "name": "group_extended",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 134,
+      "op_flags": 0,
+      "fields": {
+        "visible_ms": 60000
+      },
+      "frame_hex": "464c583100018000000000160000000486000000000000000412000000000000ea60"
+    },
+    {
+      "name": "not_leader",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 142,
+      "op_flags": 0,
+      "fields": {
+        "node_id": "broker-b",
+        "addr": "10.0.0.5:5000",
+        "generation": 7
+      },
+      "frame_hex": "464c5831000180000000002f000000048e000000000000000412000862726f6b65722d62000d31302e302e302e353a353030300000000000000007"
+    },
+    {
+      "name": "not_leader_no_addr",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 142,
+      "op_flags": 0,
+      "fields": {
+        "node_id": "broker-b",
+        "addr": null,
+        "generation": 7
+      },
+      "frame_hex": "464c58310001800000000022000000048e000000000000000412000862726f6b65722d6200000000000000000007"
+    },
+    {
+      "name": "error",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 143,
+      "op_flags": 0,
+      "fields": {
+        "message": "another cache",
+        "code": "stale_identity",
+        "retry": "fatal"
+      },
+      "frame_hex": "464c58310001800000000032000000048f000000000000000412001505000d616e6f74686572206361636865000000000000000000000000000000000000"
+    },
+    {
+      "name": "error_detail",
+      "direction": "answer",
+      "request_id": 1042,
+      "op": 143,
+      "op_flags": 0,
+      "fields": {
+        "message": "moving",
+        "code": "shard_unavailable",
+        "retry": "retry",
+        "detail": {
+          "reason": "moving",
+          "retry_after_ms": 250,
+          "limit_bytes": 16777216
+        }
+      },
+      "frame_hex": "464c58310001800000000031000000048f00000000000000041200050100066d6f76696e6700066d6f76696e6700000000000000fa0000000001000000"
+    },
+    {
+      "name": "cache_changes",
+      "direction": "answer",
+      "request_id": 12,
+      "op": 144,
+      "op_flags": 0,
+      "fields": {
+        "changes": [
+          {
+            "key": "board-42/cursor/7",
+            "value_utf8": "hi",
+            "offset": 100
+          },
+          {
+            "key": "board-42/cursor/7",
+            "value_utf8": null,
+            "offset": 101
+          },
+          {
+            "key": "board-42/cursor/7",
+            "value_utf8": "",
+            "offset": 105,
+            "expires_at_millis": 1893456000000,
+            "skipped_before": 3,
+            "skipped_reason": "removed"
+          }
+        ]
+      },
+      "note": "The request id is the subscription id.",
+      "frame_hex": "464c58310001800000000087000000049000000000000000000c0000000301000000000000006400000011626f6172642d34322f637572736f722f3700000002686900000000000000006500000011626f6172642d34322f637572736f722f37070000000000000069000001b8dac5b40000000000000000030000000011626f6172642d34322f637572736f722f3700000000"
+    }
+  ]
+}

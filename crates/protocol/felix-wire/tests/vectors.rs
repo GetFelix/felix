@@ -20,6 +20,10 @@ fn vectors_match_frame_encoding() {
         }
         let contents = fs::read_to_string(&path).expect("read vector");
         let value: serde_json::Value = serde_json::from_str(&contents).expect("json");
+        // Many frames in one file, checked by `operation_vectors.rs`.
+        if value["kind"] == "binary_operations" {
+            continue;
+        }
         let payload_hex = value["payload_hex"].as_str().expect("payload_hex");
         let frame_hex = value["frame_hex"].as_str().expect("frame_hex");
         let payload = hex_to_bytes(payload_hex);
