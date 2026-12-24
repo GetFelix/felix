@@ -419,9 +419,18 @@ impl Stamper {
     }
 }
 
+/// What a batch's entries hold that the data root keeps a marker for. Noted
+/// as the batch is split, so the proposer reads no command for it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Holds {
+    trim: bool,
+    headers: bool,
+}
+
 /// A batch on its way to the group.
 pub(crate) struct Proposal {
     commands: Vec<Command>,
+    holds: Holds,
     /// A cache shard's batch: what each command is once it is stamped.
     /// Empty for a stream's.
     unstamped: Vec<Unstamped>,
@@ -552,7 +561,8 @@ pub(crate) fn split(batch: Batch, whole: bool) -> Result<(Proposal, Waiting), Co
     // Each record stores the publisher; the last takes it, so a batch of
     // one copies nothing.
     let mut publisher = publisher;
-    let commands = records
+    let mut headers = false;
+    let commands: Vec<Command> = records
         .into_iter()
         .zip(0u64..)
         .map(|(record, index)| {
@@ -561,6 +571,7 @@ pub(crate) fn split(batch: Batch, whole: bool) -> Result<(Proposal, Waiting), Co
                 false => publisher.clone(),
             };
             bytes += record.payload.len() + record.headers.as_ref().map_or(0, Bytes::len);
+            headers |= record.headers.is_some();
             Command {
                 offset_rule: false,
                 packed: 0,
@@ -582,7 +593,12 @@ pub(crate) fn split(batch: Batch, whole: bool) -> Result<(Proposal, Waiting), Co
             }
         })
         .collect();
-    queued(commands, Vec::new(), term, bytes, ack)
+    let (mut proposal, waiting) = queued(commands, Vec::new(), term, bytes, ack)?;
+    proposal.holds = Holds {
+        trim: trim.is_some(),
+        headers,
+    };
+    Ok((proposal, waiting))
 }
 
 /// A batch's records packed for one entry, with what the proposer counts
@@ -794,6 +810,7 @@ fn queued(
         Proposal {
             commands,
             unstamped,
+            holds: Holds::default(),
             term,
             bytes,
             records,
@@ -842,6 +859,8 @@ pub(super) struct Drain {
     pub(super) one_entry: bool,
     /// When the first batch, the oldest, was queued.
     pub(super) queued: tokio::time::Instant,
+    /// [`Holds`] of any of the batches.
+    pub(super) holds: Holds,
 }
 
 /// A drain's call as the publish task carries it to the write.
@@ -883,6 +902,7 @@ pub(super) fn drain(
     let queued = first.queued;
     let mut bytes = first.bytes;
     let mut records = first.records;
+    let mut holds = first.holds;
     let mut commands = first.commands;
     let mut unstamped = first.unstamped;
     let mut answers = vec![(commands.len(), first.answer)];
@@ -900,6 +920,8 @@ pub(super) fn drain(
             break;
         }
         bytes += next.bytes;
+        holds.trim |= next.holds.trim;
+        holds.headers |= next.holds.headers;
         records += next.records;
         answers.push((next.commands.len(), next.answer));
         commands.extend(next.commands);
@@ -914,6 +936,7 @@ pub(super) fn drain(
         bytes,
         one_entry,
         queued,
+        holds,
     }
 }
 
@@ -960,6 +983,7 @@ pub(crate) async fn run(
             bytes,
             one_entry,
             queued,
+            holds,
         } = drain(first, &mut queue, &mut held);
         // One word across the waits below, which every group's task keeps.
         let call = match (expected, one_entry) {
@@ -984,15 +1008,12 @@ pub(crate) async fn run(
             }
             continue;
         }
-        let leading = leads(&raft);
         // The append writes these markers on the Raft core if nothing has,
-        // and a slow sync there stops the heartbeats (#4103).
-        if (leading || term.is_some())
+        // and a slow sync there stops the heartbeats (#4103). Whatever the
+        // metrics say about leading: they lag a member just elected.
+        if log.raft_log.marks_due(holds.trim, holds.headers)
             && until_stopped(
-                Box::pin(log.raft_log.mark_ahead(
-                    commands.iter().any(|command| command.trim.is_some()),
-                    commands.iter().any(|command| command.headers.is_some()),
-                )),
+                Box::pin(log.raft_log.mark_ahead(holds.trim, holds.headers)),
                 &stop,
             )
             .await
@@ -1000,6 +1021,7 @@ pub(crate) async fn run(
         {
             return;
         }
+        let leading = leads(&raft);
         if leading {
             pace.wrote();
             // Held or paced here, off the Raft core, so the core keeps

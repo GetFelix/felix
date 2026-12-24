@@ -318,6 +318,16 @@ impl<K, S: RaftStore> Shared<K, S> {
 }
 
 impl<C, K, S: RaftStore> RaftLog<C, K, S> {
+    /// Whether [`Self::mark_ahead`] has a marker to write for entries that
+    /// hold `trim` and `headers`. Cheap enough to ask before every append.
+    pub fn marks_due(&self, trim: bool, headers: bool) -> bool {
+        use std::sync::atomic::Ordering;
+        let shared = &self.shared;
+        shared.marking.get().is_some()
+            && ((trim && !shared.trim_marked.load(Ordering::Acquire))
+                || (headers && !shared.headers_marked.load(Ordering::Acquire)))
+    }
+
     /// Write the data root's markers an append is about to need, so the
     /// append finds them there and openraft's core does not wait on their
     /// sync. `trim` and `headers` say what the entries hold. Call before
