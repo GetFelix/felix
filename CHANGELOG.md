@@ -13,11 +13,30 @@ for what the current release guarantees.
 
 ## [0.8.0] - 2026-12-23
 
-Every durable shard is now a Raft group, on one storage engine. There is no
-upgrade from 0.7: start a new cluster on empty data directories. Read the
+Every durable shard is now a Raft group, on one storage engine. 0.8.0 also
+contains everything in its previews, listed in their sections below. Read the
 [release notes](https://github.com/GetFelix/felix/blob/v0.8.0/docs/releases/v0.8.0.md)
 and [Upgrading to 0.8](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/)
 first.
+
+Breaking changes for someone coming from 0.7.3:
+
+- There is no upgrade. 0.8 cannot read 0.7 data, so start a new cluster on empty
+  data directories
+  ([data directories](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/#what-08-does-with-a-07-data-directory)).
+- 0.7 clients cannot connect to 0.8 brokers, and 0.8 clients cannot connect to
+  0.7 brokers ([moving to 0.8](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/#moving-to-08)).
+- The Postgres backend is gone. The control plane runs as a Raft group
+  ([moving to 0.8](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/#moving-to-08)).
+- Every 0.7 token is refused, so brokers and clients need new ones
+  ([moving to 0.8](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/#moving-to-08)).
+- The Helm chart refuses the values of a 0.7.3 release
+  ([moving to 0.8](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/#moving-to-08)).
+- `FELIX_DURABLE_OFFLOAD_DIR`, `FELIX_SHARD_ENGINE=hybrid` and the Postgres
+  settings stop a process from starting
+  ([retired settings](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/#retired-settings)).
+- A create that names no consistency now gets `Quorum` for a durable stream and a
+  cache ([streams on `Leader`](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/#streams-on-leader)).
 
 ### Added
 - `felixctl data restore-point --check DIR` reads a copy just made and names
@@ -8689,7 +8708,8 @@ isolation, ephemeral cache, tenant/namespace/stream registries, RBAC and Felix
 token authorization, a control plane with a Postgres-backed store, a Rust client
 SDK, and a protocol conformance runner.
 
-[Unreleased]: https://github.com/GetFelix/felix/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/GetFelix/felix/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/GetFelix/felix/compare/v0.7.3...v0.8.0
 [0.7.3]: https://github.com/GetFelix/felix/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/GetFelix/felix/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/GetFelix/felix/compare/v0.7.0...v0.7.1
