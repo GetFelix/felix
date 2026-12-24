@@ -3,13 +3,17 @@
 //! Whoever asks first starts a task that makes it, so giving up on the wait
 //! does not stop the work. The rest wait, and are let go **together**, once the
 //! first has seen the outcome. Publishes made one after another wait here for
-//! their writer. Let go one by one, the first would still be queued when a
-//! later one found the value ready, and be passed by it. A first caller that
-//! nobody polls any more holds the rest up for no longer than twice [`GRACE`].
+//! their writer. Let go one by one while newcomers take the value freely, the
+//! first would still be queued when a later one found it ready, and be passed
+//! by it.
+//!
+//! A first caller that nobody polls any more holds the rest up for no longer
+//! than twice [`GRACE`]. They then go one at a time in the order they came,
+//! each handing the turn on, and newcomers join the back.
 
 use std::future::Future;
 use std::pin::pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -27,6 +31,15 @@ pub(crate) struct Once<T> {
     /// One permit, held while the value is being made. Closed once the value
     /// may be used, which wakes everybody waiting for the permit at once.
     turn: Arc<Semaphore>,
+    line: Mutex<Line>,
+}
+
+#[derive(Default)]
+struct Line {
+    /// The maker's permit, from the start of the work until it is given up.
+    held: Option<OwnedSemaphorePermit>,
+    /// When a waiting caller last handed the turn on.
+    moved: Option<Instant>,
 }
 
 /// Why [`Once::get_or_make`] has no value.
@@ -45,13 +58,14 @@ pub(crate) struct Making<T: Send + Sync + 'static>(JoinHandle<Result<Turn<T>>>);
 /// value, or by its task if it failed or nobody is left to take the value.
 struct Turn<T> {
     once: Arc<Once<T>>,
-    _permit: OwnedSemaphorePermit,
 }
 
 impl<T> Drop for Turn<T> {
     fn drop(&mut self) {
+        // Gone if the others stopped waiting for this turn to end.
+        let held = self.once.line().held.take();
         // Without a value the permit goes to the next caller, who tries again.
-        if self.once.value.get().is_some() {
+        if held.is_some() && self.once.value.get().is_some() {
             self.once.turn.close();
         }
     }
@@ -62,6 +76,7 @@ impl<T> Default for Once<T> {
         Self {
             value: OnceLock::new(),
             turn: Arc::new(Semaphore::new(1)),
+            line: Mutex::default(),
         }
     }
 }
@@ -96,11 +111,43 @@ impl<T> Once<T> {
         let mut was_there = false;
         loop {
             match tokio::time::timeout(GRACE, turn.as_mut()).await {
-                Ok(turn) => return turn.ok(),
+                Ok(Ok(permit)) if self.value.get().is_none() => return Some(permit),
+                Ok(Ok(permit)) => {
+                    self.hand_on(permit);
+                    return None;
+                }
+                Ok(Err(_)) => return None,
                 // There for all of the last `GRACE`, and still not taken.
-                Err(_) if was_there => self.turn.close(),
+                Err(_) if was_there => self.pass_the_stalled(),
                 Err(_) => was_there = self.value.get().is_some(),
             }
+        }
+    }
+
+    fn line(&self) -> MutexGuard<'_, Line> {
+        self.line.lock().expect("once line poisoned")
+    }
+
+    /// Give the turn to whoever is next, and close once nobody is.
+    fn hand_on(&self, permit: OwnedSemaphorePermit) {
+        self.line().moved = Some(Instant::now());
+        drop(permit);
+        // A dropped permit goes straight to a waiter if there is one.
+        if self.turn.available_permits() > 0 {
+            self.turn.close();
+        }
+    }
+
+    /// The value is there and somebody is not taking it.
+    fn pass_the_stalled(&self) {
+        let mut line = self.line();
+        if let Some(permit) = line.held.take() {
+            drop(line);
+            self.hand_on(permit);
+        } else if line.moved.is_none_or(|at| at.elapsed() >= GRACE) {
+            // A second caller nobody polls. Its place in line can't be
+            // skipped, so let everybody go.
+            self.turn.close();
         }
     }
 }
@@ -127,9 +174,9 @@ impl<T: Clone + Send + Sync + 'static> Once<T> {
             // The value is there.
             Some(None) => {}
             Some(Some(permit)) => {
+                self.line().held = Some(permit);
                 let turn = Turn {
                     once: Arc::clone(self),
-                    _permit: permit,
                 };
                 let work = make(Arc::clone(self));
                 let mut making = tokio::spawn(async move { work.await.map(|()| turn) });

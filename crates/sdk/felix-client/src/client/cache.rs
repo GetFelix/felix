@@ -439,7 +439,7 @@ impl Connection {
 /// the request fails with nothing sent.
 ///
 /// Tries that fail for want of a token are up to 30 s apart, and a `Client`
-/// does not reconnect for them. So the request has one worker try at once, and
+/// does not reconnect for them. So the request has one worker try early, and
 /// waits for that. It costs a call to the token source, like any stream open.
 async fn with_stream<'a>(
     workers: &'a [CacheWorker],

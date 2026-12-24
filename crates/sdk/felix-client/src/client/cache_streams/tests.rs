@@ -139,7 +139,7 @@ async fn the_tries_end_with_the_connection_and_with_the_client() {
     assert_eq!(opened, None);
 }
 
-/// **A worker between two tries can be told to try now.**
+/// **A worker between two tries can be told to try early.**
 #[tokio::test(start_paused = true)]
 async fn a_wait_between_tries_can_be_cut_short() {
     let (_tx, mut rx) = mpsc::channel(1);
@@ -168,5 +168,5 @@ async fn a_wait_between_tries_can_be_cut_short() {
         try_now.notify_one();
     });
     assert_eq!(opened, Some(2));
-    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(started.elapsed(), NUDGE_GAP);
 }

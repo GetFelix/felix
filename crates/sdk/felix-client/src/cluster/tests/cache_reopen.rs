@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use felix_wire::Message;
@@ -239,5 +239,37 @@ async fn a_client_is_back_as_soon_as_its_tokens_are() -> Result<()> {
     tokens.down.store(false, Ordering::SeqCst);
     put().await?;
     assert_eq!(broker.accepted_connections(), connections);
+    Ok(())
+}
+
+/// **Requests don't turn a failing token source into a busy loop.** A worker
+/// they hurry along still leaves a gap between its tries.
+#[tokio::test]
+#[serial_test::serial]
+async fn steady_requests_do_not_hammer_a_failing_token_source() -> Result<()> {
+    let it = fixture(1, TEST_LIMIT).await?;
+    it.tokens.down.store(true, Ordering::SeqCst);
+    it.end_a_stream().await;
+    it.until(|state| matches!(state, StreamState::Down(_)))
+        .await;
+
+    let calls = it.tokens.calls.load(Ordering::SeqCst);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(1) {
+        it.put(1).await.expect_err("no token");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Five gaps fit in the second, with room for a try at each end.
+    let calls = it.tokens.calls.load(Ordering::SeqCst) - calls;
+    assert!(calls <= 7, "{calls} calls");
+
+    it.tokens.down.store(false, Ordering::SeqCst);
+    let back = Instant::now();
+    it.put(1).await?;
+    assert!(
+        back.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        back.elapsed()
+    );
     Ok(())
 }

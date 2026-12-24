@@ -149,3 +149,59 @@ async fn a_first_caller_left_alone_is_passed() {
     assert_eq!(once.get(), Some(&7));
     assert_eq!(poll(&mut first), Poll::Ready(Some(7)));
 }
+
+/// **Callers let go past a stalled first one keep the order they came in**,
+/// though a later one is polled sooner and its wait runs out sooner.
+#[tokio::test(start_paused = true)]
+async fn the_passed_over_go_in_the_order_they_came() {
+    let once = Arc::new(Once::default());
+    let (made, making) = oneshot::channel();
+    let mut first = ask(&once, making);
+    assert!(poll(&mut first).is_pending());
+    let mut waiting = [0, 500, 600].map(|after| {
+        let once = Arc::clone(&once);
+        Some(Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            wait(&once).await
+        }))
+    });
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(made.send(Ok(7)).is_ok());
+    });
+
+    let mut order = Vec::new();
+    std::future::poll_fn(|cx| {
+        // The latest comer is polled first.
+        for (came, asked) in waiting.iter_mut().enumerate().rev() {
+            let Some(pending) = asked else { continue };
+            if pending.as_mut().poll(cx).is_ready() {
+                order.push(came);
+                *asked = None;
+            }
+        }
+        if order.len() == 3 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    assert_eq!(order, [0, 1, 2]);
+}
+
+/// **Nor does a second caller nobody polls hold the rest up for good.**
+#[tokio::test(start_paused = true)]
+async fn two_callers_left_alone_are_passed() {
+    let once = Arc::new(Once::default());
+    let (made, making) = oneshot::channel();
+    let mut first = ask(&once, making);
+    let (mut second, third) = (wait(&once), wait(&once));
+    assert!(poll(&mut first).is_pending());
+    assert!(poll(&mut second).is_pending());
+
+    assert!(made.send(Ok(7)).is_ok());
+    until_set(&once).await;
+    let third = tokio::time::timeout(GRACE * 4, third).await;
+    assert_eq!(third.expect("held up for good").ok(), Some(7));
+}
