@@ -1380,14 +1380,17 @@ impl InMemoryStore {
 
     pub(crate) async fn all_tenant_encryption_keys(
         &self,
-    ) -> std::collections::BTreeMap<String, crate::model::TenantEncryptionKeys> {
+    ) -> (
+        std::collections::BTreeMap<String, crate::model::TenantEncryptionKeys>,
+        u64,
+    ) {
         encryption_keys::all(self).await
     }
 
     pub(crate) async fn encrypting_tenants(
         &self,
         tenants: &std::collections::BTreeSet<&str>,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, u64) {
         encryption_keys::encrypting(self, tenants).await
     }
 

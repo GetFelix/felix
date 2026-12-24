@@ -605,7 +605,7 @@ pub(crate) async fn stream_snapshot(
         .stream_tombstones()
         .await
         .map_err(|err| api_internal("failed to load stream tombstones", &err))?;
-    let encrypting_tenants = encrypting_tenants(
+    let (encrypting_tenants, encrypting_tenants_seq) = encrypting_tenants(
         &state,
         snapshot
             .items
@@ -615,6 +615,7 @@ pub(crate) async fn stream_snapshot(
     .await?;
     Ok(Json(StreamSnapshotResponse {
         encrypting_tenants,
+        encrypting_tenants_seq,
         items: snapshot.items,
         next_seq: snapshot.next_seq,
         tombstones,
@@ -648,7 +649,7 @@ pub(crate) async fn stream_changes(
         .stream_changes(since)
         .await
         .map_err(|err| api_internal("failed to load stream changes", &err))?;
-    let encrypting_tenants = encrypting_tenants(
+    let (encrypting_tenants, encrypting_tenants_seq) = encrypting_tenants(
         &state,
         changes
             .items
@@ -658,6 +659,7 @@ pub(crate) async fn stream_changes(
     .await?;
     Ok(Json(StreamChangesResponse {
         encrypting_tenants,
+        encrypting_tenants_seq,
         items: changes.items,
         next_seq: changes.next_seq,
         group_id: crate::api::identity::group_id(&state).await?,
