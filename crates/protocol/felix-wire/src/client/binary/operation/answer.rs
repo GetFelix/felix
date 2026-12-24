@@ -124,7 +124,8 @@ pub struct CacheChange {
 ///
 /// Zero in `retry_after_ms` or `limit_bytes`, an empty `reason` and an empty
 /// `addr` read back as absent. Fails on text longer than its length field
-/// holds, and on a record whose `term` is not the answer's.
+/// holds, on a record whose `term` is not the answer's, and on a lease token
+/// that was both given and refused.
 pub fn encode_op_answer(request_id: u64, answer: &OpAnswer) -> Result<Bytes> {
     let body = match answer {
         OpAnswer::Ok => Writer::new(OK, 0, request_id, 0),
@@ -151,6 +152,9 @@ pub fn encode_op_answer(request_id: u64, answer: &OpAnswer) -> Result<Bytes> {
             lease_token,
             lease_refused,
         } => {
+            if lease_token.is_some() && lease_refused.is_some() {
+                return Err(LEASE_BOTH_WAYS);
+            }
             let flags = flag(RESULT_APPLIED, *applied)
                 | flag(HAS_VERSION, version.is_some())
                 | flag(RESULT_IDENTITY, identity.is_some())
@@ -287,6 +291,9 @@ pub fn decode_op_answer(frame: &Frame) -> Result<(u64, OpAnswer)> {
                     | RESULT_LEASE_REFUSED
                     | RESULT_IDENTITY,
             )?;
+            if head.has(RESULT_LEASE) && head.has(RESULT_LEASE_REFUSED) {
+                return Err(LEASE_BOTH_WAYS);
+            }
             OpAnswer::CacheConditionResult {
                 applied: head.has(RESULT_APPLIED),
                 version: when(head.has(HAS_VERSION), || body.u64())?,
@@ -352,6 +359,8 @@ pub fn decode_op_answer(frame: &Frame) -> Result<(u64, OpAnswer)> {
     body.finish()?;
     Ok((head.request_id, answer))
 }
+
+const LEASE_BOTH_WAYS: Error = Error::InvalidOperation("a lease token was both given and refused");
 
 fn write_version(body: &mut Writer, version: Option<u64>, identity: Option<&Identity>) {
     if let Some(version) = version {

@@ -557,6 +557,32 @@ fn contradictory_put_and_delete_flags_are_refused() {
     ));
 }
 
+/// A client told both would not know whether it holds the lease.
+#[test]
+fn a_lease_both_given_and_refused_is_refused() {
+    const WHY: &str = "a lease token was both given and refused";
+    // An expiry, a token and a reason, so only the flags are at fault.
+    let body = [&[0; 8][..], &[0, 1, b't'], &[0, 1, b'r']].concat();
+    for others in [0x00, 0x01] {
+        let decode = |flags: u8| decode_op_answer(&raw(&op(0x83, others | flags, &body)));
+        assert!(is_invalid(decode(0x0c), WHY));
+    }
+    decode_op_answer(&raw(&op(0x83, 0x05, &body[..11]))).unwrap();
+    decode_op_answer(&raw(&op(0x83, 0x09, &body[11..]))).unwrap();
+
+    let both = OpAnswer::CacheConditionResult {
+        applied: true,
+        version: None,
+        identity: None,
+        lease_token: Some(LeaseToken {
+            token: "t".to_string(),
+            expires_at: 1,
+        }),
+        lease_refused: Some("r".to_string()),
+    };
+    assert!(is_invalid(encode_op_answer(1, &both), WHY));
+}
+
 /// Cut anywhere, a body is refused or, where it runs to the end of the frame,
 /// reads as the shorter one it now is.
 #[test]

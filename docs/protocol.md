@@ -3330,7 +3330,8 @@ and "if version" exclude each other, and "lease token" needs one of them.
 | `0x90` | cache changes | none | `u32` count, changes. The request id is the subscription id |
 
 A missing key has "found" clear. A present key with an empty value has it set
-and no bytes after it.
+and no bytes after it. In a condition result, "lease" and "lease refused"
+exclude each other.
 
 The code and retry class of an error are the numbers in [Error codes](#error-codes).
 An empty reason, and zero in `retry_after_ms` or `limit_bytes`, mean the field is
