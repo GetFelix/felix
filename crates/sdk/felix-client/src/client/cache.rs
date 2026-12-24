@@ -3,12 +3,15 @@
 //! Each goes to one of the client's cache workers, round-robin; see
 //! `crate::cache` for how a worker carries it.
 
+use std::future::Future;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use felix_wire::{CacheCondition, Message};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::Connection;
@@ -279,10 +282,12 @@ impl Connection {
             .opened
             .get_or_try_init(|| self.open_cache_workers())
             .await?;
-        let give_up = Instant::now() + STREAM_WAIT;
+        // Spent only while waiting for a stream, not in a worker's queue.
+        let mut patience = STREAM_WAIT;
         let mut message = message;
         loop {
-            let worker = self.cache_worker(workers, give_up).await?;
+            let turn = self.cache_worker_rr.fetch_add(1, Ordering::Relaxed);
+            let worker = with_stream(workers, turn, &mut patience).await?;
             let (response, answer) = if is_write(&message) {
                 answer::for_write(STOPPED)
             } else {
@@ -394,56 +399,9 @@ impl Connection {
         .await
     }
 
-    /// The next worker, round-robin, that has a stream.
-    ///
-    /// When none has, a worker still on its first try at another is waited for
-    /// until `give_up`: that is a round trip or two. Past it, or when every
-    /// worker's tries are failing, the request fails with nothing sent.
-    async fn cache_worker<'a>(
-        &self,
-        workers: &'a [CacheWorker],
-        give_up: Instant,
-    ) -> Result<&'a CacheWorker> {
-        let start = self.cache_worker_rr.fetch_add(1, Ordering::Relaxed) % workers.len();
-        let in_turn = || workers[start..].iter().chain(&workers[..start]);
-        loop {
-            let mut reopening = None;
-            let mut down = None;
-            for worker in in_turn() {
-                // A worker whose task was dropped never said it stopped.
-                if worker.tx.is_closed() {
-                    continue;
-                }
-                // Cloned so a change after this look is one `changed` reports.
-                let mut stream = worker.stream.clone();
-                let state = stream.borrow_and_update().clone();
-                match state {
-                    StreamState::Open => return Ok(worker),
-                    StreamState::Reopening => {
-                        reopening.get_or_insert(stream);
-                    }
-                    StreamState::Down(why) => {
-                        down.get_or_insert(why);
-                    }
-                    StreamState::Stopped => {}
-                }
-            }
-            if let Some(mut stream) = reopening {
-                match tokio::time::timeout_at(give_up, stream.changed()).await {
-                    Ok(_) => continue,
-                    Err(_) => return Err(no_cache_stream("still opening another", None)),
-                }
-            }
-            return Err(match down {
-                Some(why) => no_cache_stream(&format!("{why:#}"), why.downcast_ref().cloned()),
-                None => no_cache_stream("the connection to the broker was lost", None),
-            });
-        }
-    }
-
     /// Each open cache worker's stream state.
     #[cfg(test)]
-    pub(crate) fn cache_streams(&self) -> Vec<tokio::sync::watch::Receiver<StreamState>> {
+    pub(crate) fn cache_streams(&self) -> Vec<watch::Receiver<StreamState>> {
         let workers = self.cache_workers.opened.get();
         let workers = workers.map(Vec::as_slice).unwrap_or_default();
         workers.iter().map(|worker| worker.stream.clone()).collect()
@@ -468,6 +426,75 @@ impl Connection {
         }
         Ok(workers)
     }
+}
+
+/// The first of `workers` that has a stream, starting from the one whose
+/// `turn` it is.
+///
+/// When none has, and some worker is still on its first try at another, the
+/// first to get one is waited for, for as long as `patience` lasts: that is
+/// a round trip or two. Past it, or when every worker's tries are failing,
+/// the request fails with nothing sent.
+async fn with_stream<'a>(
+    workers: &'a [CacheWorker],
+    turn: usize,
+    patience: &mut Duration,
+) -> Result<&'a CacheWorker> {
+    let start = turn % workers.len();
+    let in_turn = || workers[start..].iter().chain(&workers[..start]);
+    loop {
+        let mut waiting = Vec::new();
+        let mut reopening = false;
+        let mut down = None;
+        for worker in in_turn() {
+            // A worker whose task was dropped never said it stopped.
+            if worker.tx.is_closed() {
+                continue;
+            }
+            // Cloned so a change after this look is one `changed` reports.
+            let mut stream = worker.stream.clone();
+            let state = stream.borrow_and_update().clone();
+            match state {
+                StreamState::Open => return Ok(worker),
+                StreamState::Reopening => reopening = true,
+                StreamState::Down(why) => {
+                    down.get_or_insert(why);
+                }
+                StreamState::Stopped => continue,
+            }
+            waiting.push(stream);
+        }
+        if reopening {
+            let since = Instant::now();
+            let changed = tokio::time::timeout(*patience, any_changed(waiting)).await;
+            *patience = patience.saturating_sub(since.elapsed());
+            if changed.is_ok() {
+                continue;
+            }
+        }
+        return Err(match down {
+            Some(why) => no_cache_stream(&format!("{why:#}"), why.downcast_ref().cloned()),
+            None if reopening => no_cache_stream("still opening another", None),
+            None => no_cache_stream("the connection to the broker was lost", None),
+        });
+    }
+}
+
+/// Wait until one of `streams` changes state.
+async fn any_changed(mut streams: Vec<watch::Receiver<StreamState>>) {
+    let mut changes: Vec<_> = streams
+        .iter_mut()
+        .map(|stream| Box::pin(stream.changed()))
+        .collect();
+    std::future::poll_fn(|cx| {
+        for change in &mut changes {
+            if change.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+        }
+        Poll::Pending
+    })
+    .await;
 }
 
 /// The error for a request no cache worker can take. An authentication failure
@@ -508,3 +535,6 @@ impl CacheWorkers {
         self.on_demand > 0
     }
 }
+
+#[cfg(test)]
+mod tests;

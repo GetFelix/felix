@@ -82,6 +82,7 @@ async fn a_request_is_handed_back_while_the_open_hangs() {
     );
     let err = tokio::select! {
         _ = hung => panic!("nothing was opened"),
+        _ = tokio::time::sleep(Duration::from_secs(60)) => panic!("the request was kept"),
         answer = answer => answer.expect_err("not sent"),
     };
     assert!(!crate::outcome_unknown(&err), "{err:#}");
@@ -117,14 +118,16 @@ async fn the_tries_end_with_the_connection_and_with_the_client() {
     assert_eq!(tries.get(), 3);
 
     drop(tx);
-    let opened: Option<()> = reopen(
+    let ended = reopen(
         || async { anyhow::bail!("refused") },
         std::future::pending::<()>(),
         &state,
         &mut rx,
         &counts,
         0,
-    )
-    .await;
+    );
+    let opened: Option<()> = tokio::time::timeout(Duration::from_secs(3600), ended)
+        .await
+        .expect("still trying for a client that is gone");
     assert_eq!(opened, None);
 }

@@ -121,14 +121,14 @@ async fn a_worker_outlives_a_failed_reopen() -> Result<()> {
 #[serial_test::serial]
 async fn an_unanswered_reopen_is_given_up() -> Result<()> {
     let it = fixture(1, Duration::from_millis(500)).await?;
-    it.broker.ignore_auth(true);
+    it.broker.hold_auth(true);
     it.end_a_stream().await;
     it.until(|state| matches!(state, StreamState::Down(_)))
         .await;
     let err = it.put(1).await.expect_err("no stream to send it on");
     assert!(!outcome_unknown(&err), "{err:#}");
 
-    it.broker.ignore_auth(false);
+    it.broker.hold_auth(false);
     it.until(|state| matches!(state, StreamState::Open)).await;
     it.put(1).await
 }
@@ -161,4 +161,28 @@ async fn a_write_in_doubt_is_not_handed_to_another_worker() -> Result<()> {
     assert!(outcome_unknown(&err), "{err:#}");
     assert_eq!(it.broker.cache_requests(), 1);
     Ok(())
+}
+
+/// **Time spent in a worker's queue is not time spent waiting for a stream.**
+/// A request handed back after a long queue still waits for the reopen.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_request_that_queued_for_long_waits_for_the_reopen() -> Result<()> {
+    let it = fixture(1, TEST_LIMIT).await?;
+    it.broker.hold_cache(true);
+    it.broker.leave_cache_unanswered();
+    let (first, second, ()) = tokio::join!(it.put(1), it.put(1), async {
+        // Both are queued by now, one behind the other.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::time::resume();
+        it.broker.hold_auth(true);
+        it.broker.hold_cache(false);
+        it.until(|state| matches!(state, StreamState::Reopening))
+            .await;
+        it.broker.answer_cache();
+        it.broker.hold_auth(false);
+    });
+    assert!(outcome_unknown(&first.expect_err("no answer")));
+    second
 }

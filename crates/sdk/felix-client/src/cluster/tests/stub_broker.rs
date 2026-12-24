@@ -72,6 +72,7 @@ pub(super) struct StubBroker {
     pub(super) addr: SocketAddr,
     seen: Seen,
     connections: Arc<Mutex<Vec<QuicConnection>>>,
+    accepted: Arc<tokio::sync::watch::Sender<usize>>,
     /// Refuse every new connection, as an address nothing listens on does.
     refusing: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
@@ -123,7 +124,9 @@ impl StubBroker {
         let script: Script = Arc::new(script);
         let connections = Arc::new(Mutex::new(Vec::new()));
         let counts = seen.clone();
-        let accepted = Arc::clone(&connections);
+        let kept = Arc::clone(&connections);
+        let accepted = Arc::new(tokio::sync::watch::channel(0).0);
+        let count = Arc::clone(&accepted);
         let refusing = Arc::new(AtomicBool::new(false));
         let refuse = Arc::clone(&refusing);
         let task = tokio::spawn(async move {
@@ -135,7 +138,8 @@ impl StubBroker {
                 let Ok(connection) = incoming.accept().await else {
                     continue;
                 };
-                accepted.lock().unwrap().push(connection.clone());
+                kept.lock().unwrap().push(connection.clone());
+                count.send_modify(|count| *count += 1);
                 let script = Arc::clone(&script);
                 let counts = counts.clone();
                 tokio::spawn(async move {
@@ -151,6 +155,7 @@ impl StubBroker {
             addr,
             seen,
             connections,
+            accepted,
             refusing,
             task,
         })
@@ -242,9 +247,33 @@ impl StubBroker {
         self.seen.cache_unanswered.store(true, Ordering::SeqCst);
     }
 
-    /// Leave the `Auth` of each stream opened while this is set unanswered.
-    pub(super) fn ignore_auth(&self, ignored: bool) {
-        self.seen.auth_ignored.store(ignored, Ordering::SeqCst);
+    /// Undo [`Self::leave_cache_unanswered`].
+    pub(super) fn answer_cache(&self) {
+        self.seen.cache_unanswered.store(false, Ordering::SeqCst);
+    }
+
+    /// While this is set, keep a stream that is to be dropped by
+    /// [`Self::leave_cache_unanswered`].
+    pub(super) fn hold_cache(&self, held: bool) {
+        self.seen.cache_held.send_replace(held);
+    }
+
+    /// Hold the answer to every `Auth` while this is set.
+    pub(super) fn hold_auth(&self, held: bool) {
+        self.seen.auth_held.send_replace(held);
+    }
+
+    /// Close each publish stream in place of its next answer, leaving the
+    /// connection up.
+    pub(super) fn end_publish_streams(&self, ended: bool) {
+        self.seen.publishes_ended.store(ended, Ordering::SeqCst);
+    }
+
+    /// Wait until it has accepted `count` connections.
+    pub(super) async fn until_accepted(&self, count: usize) {
+        let mut accepted = self.accepted.subscribe();
+        let reached = accepted.wait_for(|accepted| *accepted >= count);
+        reached.await.expect("the stub stopped");
     }
 
     /// Refuse a larger frame from now on without reading it, and stop reading
@@ -428,7 +457,10 @@ struct Seen {
     record_headers: Arc<AtomicBool>,
     /// Take each cache request, then drop its stream without an answer.
     cache_unanswered: Arc<AtomicBool>,
-    auth_ignored: Arc<AtomicBool>,
+    cache_held: Arc<tokio::sync::watch::Sender<bool>>,
+    /// True while `Auth` answers are held back.
+    auth_held: Arc<tokio::sync::watch::Sender<bool>>,
+    publishes_ended: Arc<AtomicBool>,
     /// The largest frame it reads.
     frame_limit: Arc<AtomicUsize>,
     /// The record headers blocks of each acked batch, in arrival order.
@@ -472,7 +504,9 @@ impl Default for Seen {
             ack_durability: Arc::default(),
             record_headers: Arc::default(),
             cache_unanswered: Arc::default(),
-            auth_ignored: Arc::default(),
+            cache_held: Arc::new(tokio::sync::watch::channel(false).0),
+            auth_held: Arc::new(tokio::sync::watch::channel(false).0),
+            publishes_ended: Arc::default(),
             frame_limit: Arc::new(AtomicUsize::new(crate::config::DEFAULT_MAX_FRAME_BYTES)),
             blocks: Arc::default(),
             offers: Arc::default(),
@@ -598,6 +632,9 @@ async fn serve_stream(
             }
             let mut held = seen.acks_held.subscribe();
             held.wait_for(|held| !held).await?;
+            if seen.publishes_ended.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             let mut send = send.lock().await;
             match script(id) {
                 refusal @ Message::PublishRefused { .. } => {
@@ -624,9 +661,8 @@ async fn serve_stream(
                 ..
             } => {
                 seen.tokens.lock().unwrap().push(token);
-                if seen.auth_ignored.load(Ordering::SeqCst) {
-                    continue;
-                }
+                let mut held = seen.auth_held.subscribe();
+                held.wait_for(|held| !held).await?;
                 seen.offers
                     .lock()
                     .unwrap()
@@ -842,6 +878,8 @@ async fn serve_stream(
                 if seen.cache_unanswered.load(Ordering::SeqCst) =>
             {
                 seen.cache_requests.fetch_add(1, Ordering::SeqCst);
+                let mut held = seen.cache_held.subscribe();
+                held.wait_for(|held| !held).await?;
                 return Err(anyhow::anyhow!("stub drops the stream"));
             }
             // The script's error is the answer; anything else is success.
