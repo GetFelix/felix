@@ -550,15 +550,16 @@ func TestShutdownIsBoundedByItsContext(t *testing.T) {
 			defer calls.Wait()
 			defer p.Close()
 			if tc.pending {
-				started := make(chan struct{})
+				before := libraryObjects()
 				calls.Go(func() {
-					close(started)
 					if _, err := p.Publish(context.WithoutCancel(t.Context()), hang, nil); !errors.Is(err, ErrClosed) {
 						t.Error(err)
 					}
 				})
-				<-started
-				time.Sleep(2 * time.Millisecond)
+				// Its token and the call. The end is for when before had a call on its way out.
+				for end := time.Now().Add(time.Second); libraryObjects() < before+2 && time.Now().Before(end); {
+					time.Sleep(time.Millisecond)
+				}
 			} else {
 				handed, err := p.HandOffBatch(t.Context(), hang, [][]byte{nil})
 				if err != nil {
@@ -584,7 +585,8 @@ func TestShutdownAlwaysStopsTheProducer(t *testing.T) {
 	noLeaks(t)
 	c := connect(t)
 	defer c.Close()
-	for i := range 2000 {
+	// Windows sleeps for so long that the fake gets through few rounds there.
+	for i, end := 0, time.Now().Add(5*time.Second); i < 2000 && time.Now().Before(end); i++ {
 		p := openProducer(t, c)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()

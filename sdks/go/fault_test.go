@@ -63,6 +63,9 @@ func loadFaults(t *testing.T) *fixture {
 	return f
 }
 
+// Without connections kept for later, which noLeaks would count.
+var control = http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
 func (f *fixture) post(t *testing.T, path, body string) (status int, answer []byte) {
 	t.Helper()
 	// Not t.Context(), which is over when a test cleans up.
@@ -71,7 +74,7 @@ func (f *fixture) post(t *testing.T, path, body string) (status int, answer []by
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, f.ControlURL+path, strings.NewReader(body))
 	must(t, err)
 	request.Header.Set("Content-Type", "application/json")
-	response, err := http.DefaultClient.Do(request)
+	response, err := control.Do(request)
 	must(t, err)
 	defer response.Body.Close()
 	answer, err = io.ReadAll(response.Body)
@@ -426,7 +429,7 @@ func TestFixtureAnOldBrokerIsRefused(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "0.8 baseline") {
 		t.Errorf("got %v", err)
 	}
-	response, err := http.Get(f.ControlURL + "/no-commit/requests")
+	response, err := control.Get(f.ControlURL + "/no-commit/requests")
 	must(t, err)
 	defer response.Body.Close()
 	if requests, err := io.ReadAll(response.Body); err != nil || string(bytes.TrimSpace(requests)) != "0" {

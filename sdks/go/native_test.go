@@ -286,9 +286,12 @@ func TestFixtureResumeAndRange(t *testing.T) {
 	if ev := next(t, subscribeShard(t, stream, StartAt(first+2))); offsetOf(t, ev) != first+2 || string(ev.Payload) != "r2" {
 		t.Errorf("resumed at %d with %q", offsetOf(t, ev), ev.Payload)
 	}
+	// The log's first offsets can hold no record.
 	oldest := subscribeShard(t, stream, StartEarliest())
-	if start, ok := oldest.StartOffset(); !ok || start > first || offsetOf(t, next(t, oldest)) != start {
+	if start, ok := oldest.StartOffset(); !ok || start > first {
 		t.Errorf("earliest is %d, %v", start, ok)
+	} else if at := offsetOf(t, next(t, oldest)); at < start || at > first {
+		t.Errorf("earliest is %d, and its first record is at %d", start, at)
 	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -607,7 +610,7 @@ func TestFixtureGroup(t *testing.T) {
 	if position, err := operator.SeekShard(ctx, 0, StartAt(first)); err != nil || position.Offset != first {
 		t.Fatal(position, err)
 	}
-	info, err := operator.DescribeShard(ctx, 0)
+	info, err := group.DescribeShard(ctx, 0)
 	if at, ok := info.Committed(); err != nil || !ok || at != first {
 		t.Fatal(info, err)
 	}
@@ -624,7 +627,7 @@ func TestFixtureGroup(t *testing.T) {
 			t.Fatal(existed, err)
 		}
 	}
-	info, err = operator.DescribeShard(ctx, 0)
+	info, err = group.DescribeShard(ctx, 0)
 	if at, ok := info.Committed(); err != nil || ok || info.InFlight != 0 {
 		t.Fatal(at, info, err)
 	}

@@ -152,7 +152,8 @@ type GroupInfo struct {
 func (i GroupInfo) Committed() (offset uint64, ok bool) { return i.committed.N, i.committed.Valid }
 
 // Describe reports where the group stands, by shard number. It fails when one
-// shard cannot answer. [Group.DescribeShard] asks a single one.
+// shard cannot answer. [Group.DescribeShard] asks a single one. It needs the
+// permission to consume the stream: group.manage alone is not enough.
 func (g *Group) Describe(ctx context.Context) ([]GroupInfo, error) {
 	return g.describe(ctx, "describe "+g.label, nil)
 }

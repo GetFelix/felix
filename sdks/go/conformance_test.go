@@ -190,7 +190,7 @@ func TestEveryScenarioIsCoveredOrPending(t *testing.T) {
 	}
 	tagged := scenarioTags(t)
 	known := map[string]bool{}
-	for _, m := range regexp.MustCompile(`(?m)^id = "(.+)"$`).FindAllStringSubmatch(string(catalogue), -1) {
+	for _, m := range regexp.MustCompile(`(?m)^id = "(.+)"$`).FindAllStringSubmatch(strings.ReplaceAll(string(catalogue), "\r\n", "\n"), -1) {
 		id := m[1]
 		known[id] = true
 		_, waits := pending[id]

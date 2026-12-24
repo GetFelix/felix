@@ -335,11 +335,8 @@ func TestFixtureOffsetForTime(t *testing.T) {
 	noLeaks(t)
 	ctx := within(t)
 	_, stream := loadFixture(t).connect(t)
-	oldest, ok := subscribeShard(t, stream, StartEarliest()).StartOffset()
-	if !ok {
-		t.Fatal("the stream has no oldest offset")
-	}
 	publish(t, stream, "before")
+	oldest := offsetOf(t, next(t, subscribeShard(t, stream, StartEarliest())))
 	time.Sleep(100 * time.Millisecond)
 	between := time.Now() // The brokers run on this machine's clock.
 	time.Sleep(100 * time.Millisecond)
@@ -387,7 +384,7 @@ func TestFixtureGroupOnEveryShard(t *testing.T) {
 	tails := place("creating it again", operator.Create, StartEarliest(), false)
 	place("seeking the start", operator.Seek, StartEarliest(), true)
 	place("seeking the end", operator.Seek, StartLatest(), true)
-	infos, err := operator.Describe(ctx)
+	infos, err := group.Describe(ctx)
 	if err != nil || len(infos) != int(count) {
 		t.Fatal(infos, err)
 	}
