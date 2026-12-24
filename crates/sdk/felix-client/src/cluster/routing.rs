@@ -7,7 +7,6 @@ use anyhow::Result;
 use bytes::Bytes;
 use tokio::time::Instant;
 
-use super::retry::finishing;
 use super::{Client, Owner, ShardKey, StreamKey};
 use crate::publish::Width;
 
@@ -41,21 +40,9 @@ impl Client {
         stream: &str,
         key: &Bytes,
     ) -> Option<(u32, Arc<Width>)> {
-        let Some(at) = deadline else {
-            let widths = &self.widths;
-            return Some(widths.shard_of(tenant_id, namespace, stream, key).await);
-        };
-        let widths = Arc::clone(&self.widths);
-        let (tenant_id, namespace, stream, key) = (
-            tenant_id.to_string(),
-            namespace.to_string(),
-            stream.to_string(),
-            key.clone(),
-        );
-        finishing(at, async move {
-            widths.shard_of(&tenant_id, &namespace, &stream, &key).await
-        })
-        .await
+        self.widths
+            .shard_of_by(deadline, tenant_id, namespace, stream, key)
+            .await
     }
 
     /// Drop the stream's width when a publish to it says the width may be

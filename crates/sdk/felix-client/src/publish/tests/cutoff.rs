@@ -6,13 +6,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use felix_wire::AckMode;
+use felix_wire::routing::ShardRouting;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::Instant;
 
 use super::{fake_worker, test_publish_permit};
 use crate::publish::admission::PublishAdmission;
 use crate::publish::writer::{PublishRequest, PublishWorker};
-use crate::publish::{AckOutcome, Cutoff, OpenWorker, PublishSharding, Publisher, PublisherInner};
+use crate::publish::{
+    AckOutcome, Cutoff, LearnWidth, OpenWorker, PublishSharding, Publisher, PublisherInner,
+};
 use crate::{answer, outcome_unknown};
 
 /// A publisher over `inner` cut off in a second, and where late failures go.
@@ -109,6 +112,76 @@ async fn a_late_failure_to_open_is_reported() {
     assert_nothing_sent(publish(&publisher).await);
     reported(&mut late).await;
     assert_eq!(opens.load(Ordering::SeqCst), 2);
+}
+
+/// **An open does not outlive `finish`.** Nothing would flush what its writer
+/// took, so the writer is dropped, and later publishes are refused.
+#[tokio::test(start_paused = true)]
+async fn an_open_left_running_is_dropped_by_finish() {
+    let gate = Arc::new(Semaphore::new(0));
+    let (opened, mut queues) = mpsc::unbounded_channel();
+    let open: OpenWorker = {
+        let gate = Arc::clone(&gate);
+        Arc::new(move |_| {
+            let (gate, opened) = (Arc::clone(&gate), opened.clone());
+            Box::pin(async move {
+                gate.acquire().await?.forget();
+                let (worker, queue) = stuck_worker(1);
+                let _ = opened.send(queue);
+                Ok(worker)
+            })
+        })
+    };
+    let (publisher, _late) = cut_off(over_shard_streams(open));
+    assert_nothing_sent(publish(&publisher).await);
+    let patient = publisher.clone().cut_off_by(None);
+    // One publish is still waiting for the open when the client is finished.
+    let waiting = tokio::time::timeout(Duration::from_secs(60), publish(&patient));
+    let (waiting, ()) = tokio::join!(waiting, async {
+        tokio::task::yield_now().await;
+        patient.finish().await.expect("finish");
+        gate.add_permits(1);
+    });
+    assert_nothing_sent(waiting.expect("opened another"));
+    let mut queue = queues.recv().await.expect("the open went on");
+    let left = tokio::time::timeout(Duration::from_secs(60), queue.recv()).await;
+    assert!(left.expect("the writer was kept").is_none());
+
+    // Not acknowledged, so an accepted one would be lost without a word.
+    let payload = vec![0; 32];
+    let sent = patient.publish("t", "ns", "orders", payload, AckMode::None);
+    sent.await.expect_err("the client is finished");
+}
+
+/// **The width question goes on**, so an answer slower than the deadline is
+/// asked for once.
+#[tokio::test(start_paused = true)]
+async fn a_width_question_outlives_the_publishes_waiting_for_it() {
+    let (gate, asked) = (Arc::new(Semaphore::new(0)), Arc::new(AtomicUsize::new(0)));
+    let learn: LearnWidth = {
+        let (gate, asked) = (Arc::clone(&gate), Arc::clone(&asked));
+        Arc::new(move |_, _, _| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            let gate = Arc::clone(&gate);
+            Box::pin(async move {
+                gate.acquire().await?.forget();
+                Ok((4, ShardRouting::Modulo))
+            })
+        })
+    };
+    let open: OpenWorker = Arc::new(|_| Box::pin(async { Ok(fake_worker()) }));
+    let pool = Arc::new(vec![fake_worker()]);
+    let (publisher, _late) = cut_off(PublisherInner::with_widths(pool, 4, open, learn));
+    for _ in 0..3 {
+        let routed = publisher.route("t", "ns", "orders", Some(b"k"), None).await;
+        let err = routed.err().expect("no width yet");
+        assert!(format!("{err:#}").contains("nothing was sent"), "{err:#}");
+    }
+    gate.add_permits(1);
+    let patient = publisher.cut_off_by(None);
+    let routed = patient.route("t", "ns", "orders", Some(b"k"), None).await;
+    routed.map(drop).expect("the width is known");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
 /// **A publish still waiting for room sent nothing**, in the budget or in the

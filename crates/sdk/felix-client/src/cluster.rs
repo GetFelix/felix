@@ -80,7 +80,7 @@ pub use sharded::{
 
 pub(crate) use follow::resume_position;
 pub(crate) use retry::{
-    Attempt, CutShort, Doubt, Doubts, Next, Pace, Retrying, expired, last_attempt,
+    Attempt, CutShort, Doubt, Doubts, Next, Pace, Retrying, expired, finishing, last_attempt,
     lost_only_a_listener, next_step, route_went_stale, too_late, until, wants_reconnect,
 };
 

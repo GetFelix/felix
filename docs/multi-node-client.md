@@ -533,10 +533,10 @@ by a deadline.
   room in the in-flight budget. A width request, a stream open, a connect or a
   reconnect the deadline interrupts goes on in the background, so the next call
   does not start it again. A broker that is only slow keeps its connection. One
-  that gives no answer for 30 s is replaced, as it is without a deadline. An
-  idempotent
-  producer and the other calls check the deadline between attempts, so they can
-  last one attempt longer.
+  that gives no answer for 30 s, to a publish or to the `Auth` that opens its
+  stream, is replaced, as it is without a deadline. An idempotent producer and
+  the other calls check the deadline between attempts, so they can last one
+  attempt longer.
 - **`deadline` is `None` by default, deliberately.** A deadline shorter than one
   attempt's own timeout prevents any retry at all: the first attempt spends the
   budget and the loop exits having tried once. Set it from your own latency

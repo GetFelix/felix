@@ -174,6 +174,7 @@ async fn round_robin_does_not_ask_the_width() {
         publisher
             .shard_of("t", "ns", "orders", Some(b"k"), None)
             .await
+            .expect("nothing to ask")
             .0,
         None
     );

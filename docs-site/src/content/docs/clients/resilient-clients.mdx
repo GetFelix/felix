@@ -14,8 +14,9 @@ application adds, in every language that has the API. The per-language pages
 are the reference for everything else.
 
 The examples read credentials from the environment or a file. They rely on
-the client's own timeouts (10 s to connect to a broker, 30 s for a publish
-acknowledgement, 30 s for a token fetch) and pass a cancellation token where
+the client's own timeouts (10 s to connect to a broker, 30 s for it
+to authenticate a stream, 30 s for a publish acknowledgement, 30 s for a token
+fetch) and pass a cancellation token where
 the client takes one. Names such as `handle`, `charge` and `checkpoint` stand
 for your own code.
 

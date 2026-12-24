@@ -37,6 +37,7 @@ use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use super::routing::{StreamKey, StreamKeyRef};
+use crate::cluster::finishing;
 
 /// How long a learned width is used before it is asked again, against a
 /// broker that checks declared widths. Bounds how long fire-and-forget keyed
@@ -191,6 +192,32 @@ impl StreamWidths {
         self.check_again_if_due(&entry, stream_key, &width);
         let shard = felix_wire::routing::shard_for_routing(width.routing, width.shards, Some(key));
         (shard, width)
+    }
+
+    /// [`Self::shard_of`], or `None` if the broker has not said by `deadline`.
+    /// The question stays open, so a later publish finds the answer.
+    pub(crate) async fn shard_of_by(
+        self: &Arc<Self>,
+        deadline: Option<Instant>,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        key: &[u8],
+    ) -> Option<(u32, Arc<Width>)> {
+        let Some(at) = deadline else {
+            return Some(self.shard_of(tenant_id, namespace, stream, key).await);
+        };
+        let widths = Arc::clone(self);
+        let (tenant_id, namespace, stream, key) = (
+            tenant_id.to_string(),
+            namespace.to_string(),
+            stream.to_string(),
+            key.to_vec(),
+        );
+        finishing(at, async move {
+            widths.shard_of(&tenant_id, &namespace, &stream, &key).await
+        })
+        .await
     }
 
     /// Drop what is kept for the stream, so its next keyed publish asks again.

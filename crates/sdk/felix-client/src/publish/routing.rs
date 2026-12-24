@@ -34,8 +34,10 @@ use bytes::Bytes;
 use hashbrown::HashMap;
 
 use super::Publisher;
+use super::cutoff::deadline;
 use super::widths::Width;
 use super::writer::PublishWorker;
+use crate::cluster::too_late;
 
 pub(super) const STREAM_SHARD_CACHE_CAPACITY: usize = 1024;
 
@@ -150,12 +152,8 @@ impl Publisher {
                 (Some(shard), Some(width))
             }
             _ => {
-                self.before_sending("asking for the stream's width", async {
-                    Ok(self
-                        .shard_of(tenant_id, namespace, stream, key, shard)
-                        .await)
-                })
-                .await?
+                self.shard_of(tenant_id, namespace, stream, key, shard)
+                    .await?
             }
         };
         let stream = StreamKeyRef::new(tenant_id, namespace, stream);
@@ -247,6 +245,10 @@ impl Publisher {
     /// idempotent producer included, gets its writer from the same kept
     /// width, so one key never has two writers however each caller worked
     /// its shard out. `None` sends a keyed publish to the pool.
+    ///
+    /// The publish can be cut off while its width is asked. The question
+    /// goes on, so one answered more slowly than the deadline is not asked
+    /// again by every publish.
     pub(super) async fn shard_of(
         &self,
         tenant_id: &str,
@@ -254,19 +256,23 @@ impl Publisher {
         stream: &str,
         key: Option<&[u8]>,
         shard: Option<u32>,
-    ) -> (Option<u32>, Option<Arc<Width>>) {
+    ) -> Result<(Option<u32>, Option<Arc<Width>>)> {
         let Some(key) = key else {
-            return (Some(0), None);
+            return Ok((Some(0), None));
         };
         if self.inner.sharding != PublishSharding::HashStream {
-            return (shard, None);
+            return Ok((shard, None));
         }
         match &self.inner.widths {
             Some(widths) => {
-                let (shard, width) = widths.shard_of(tenant_id, namespace, stream, key).await;
-                (Some(shard), Some(width))
+                let by = deadline(self.cutoff.as_ref());
+                let (shard, width) = widths
+                    .shard_of_by(by, tenant_id, namespace, stream, key)
+                    .await
+                    .ok_or_else(|| too_late("asking for the stream's width"))?;
+                Ok((Some(shard), Some(width)))
             }
-            None => (shard, None),
+            None => Ok((shard, None)),
         }
     }
 
@@ -318,7 +324,7 @@ impl Publisher {
             .pooled(index, self.cutoff.as_ref())
             .await?
             .map(Selected::Shard)
-            .ok_or_else(|| anyhow::anyhow!("this client's publish streams are finished"))
+            .ok_or_else(|| anyhow::anyhow!("publish pool is empty"))
     }
 
     fn pool_index(&self, stream: StreamKeyRef<'_>, worker_count: usize) -> usize {
