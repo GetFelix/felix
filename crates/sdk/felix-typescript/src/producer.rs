@@ -124,8 +124,8 @@ impl Producer {
     /// the same payloads and key to settle it; the leader answers a batch it
     /// holds without appending it. A different batch is rejected without being
     /// sent until then. A promise you stop waiting for does not cancel the
-    /// batch, which is then in doubt too. If the producer was refused after an
-    /// attempt that may have landed, this rejects with `OutcomeUnknownError`
+    /// batch, so do not send it again unless that promise rejects. If the
+    /// producer was refused after an attempt that may have landed, this rejects with `OutcomeUnknownError`
     /// and the next call rejects with the refusal.
     #[napi]
     pub async fn publish_batch(

@@ -167,8 +167,10 @@ pub(crate) fn write_file_bytes(root: &Path, name: &str, contents: &[u8]) -> Resu
 pub(crate) const RECOVER: &str = "If the control plane lost its volumes, restore its latest export \
      with `import` and restart the broker: an export with a group id brings that id back. An \
      export without one only lets the control plane adopt brokers that have no group record yet; a \
-     broker that already names another group needs an export carrying that group's id. Otherwise \
-     stop the broker, wipe its whole data directory and start it again";
+     broker that already names another group needs an export carrying that group's id. Only if \
+     nobody needs this broker's data, stop the broker, wipe its whole data directory and start it \
+     again: that deletes every stream, cache and counter copy it holds, and a shard with no other \
+     copy is lost for good";
 
 /// The refusal for a directory written under another group.
 pub(crate) fn other_group_message(stored: &str, current: &str) -> String {
@@ -179,13 +181,34 @@ pub(crate) fn other_group_message(stored: &str, current: &str) -> String {
     )
 }
 
-/// The refusal for a directory that holds data and names no group.
-pub(crate) fn unrecorded_message(current: &str) -> String {
+/// The refusal for a directory at `root` that holds data and names no group.
+/// A restore that left the record out ends here, so with shard data present
+/// the advice starts with putting the file back.
+pub(crate) fn unrecorded_message(root: &Path, current: &str) -> String {
+    let path = root.join(FILE_NAME);
+    let path = path.display();
+    let put_back = if holds_shards(root) {
+        format!(
+            "The directory holds shard data: first copy {FILE_NAME} from this broker's backup or \
+             its old data directory to {path}, and start the broker again. "
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "the data directory holds data but records no control-plane metadata group, and the \
-         control plane is group {current}, which recorded its id on an empty catalog; this data \
-         may belong to a catalog that no longer exists. {RECOVER}: {UPGRADES}"
+        "the data directory holds data but records no control-plane metadata group ({path} is \
+         missing), and the control plane is group {current}, which recorded its id on an empty \
+         catalog; this data may belong to a catalog that no longer exists. {put_back}{RECOVER}: \
+         {UPGRADES}"
     )
+}
+
+/// Whether any shard directory is under `root`. One that cannot be listed
+/// counts, so the advice errs towards keeping the data.
+fn holds_shards(root: &Path) -> bool {
+    felix_storage::inspect::find_shards(root).map_or(true, |shards| {
+        shards.iter().any(|shard| shard.name != "lost+found")
+    })
 }
 
 /// The refusal for a broker whose engine is not the cluster's, naming what
@@ -196,7 +219,8 @@ pub(crate) fn engine_message(own: &str, cluster: &str) -> String {
          FELIX_DURABLE_STORAGE_DIR"
     } else {
         "the hybrid engine was removed and no broker of this build joins a cluster formed for \
-         it; start every control-plane member and broker again on an empty data directory"
+         it; start every control-plane member and broker again on an empty data directory, which \
+         loses the cluster's metadata and every stream, cache and counter it holds"
     };
     format!("this broker runs shard engine {own} but the cluster was formed with {cluster}; {fix}")
 }
@@ -328,7 +352,7 @@ pub(crate) fn admit(
             Ok(Some(current.to_owned()))
         }
         Verdict::Other { stored } => anyhow::bail!(other_group_message(&stored, current)),
-        Verdict::Unrecorded => anyhow::bail!(unrecorded_message(current)),
+        Verdict::Unrecorded => anyhow::bail!(unrecorded_message(root, current)),
     }
 }
 

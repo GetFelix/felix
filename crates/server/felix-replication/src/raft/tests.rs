@@ -40,6 +40,7 @@ mod groups;
 mod idempotent;
 mod identity;
 mod lease;
+mod marker_stall;
 mod membership;
 mod offset_rule;
 mod pipeline;

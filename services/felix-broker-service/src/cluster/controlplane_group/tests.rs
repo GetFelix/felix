@@ -142,6 +142,38 @@ fn a_directory_with_data_and_no_record_is_refused_not_adopted() {
     assert_eq!(read(dir.path()).expect("read"), None);
 }
 
+/// A restore that left the record out: the refusal names the file and where
+/// it goes, and says to copy it back before it offers the wipe.
+#[test]
+fn a_missing_record_beside_shard_data_is_named_and_copied_back_first() {
+    let dir = used();
+    std::fs::create_dir(dir.path().join("t1_ns_orders_0")).expect("shard");
+    let err = admit(dir.path(), &identity(Some("g-1"), "hybrid")).expect_err("refused");
+    let text = err.to_string();
+    let file = dir.path().join("controlplane_group");
+    assert!(text.contains(&file.display().to_string()), "{text}");
+    let copy = text
+        .find("first copy controlplane_group from this broker's backup")
+        .expect("says to copy the file back");
+    let wipe = text.find("wipe its whole data directory").expect("wipe");
+    assert!(copy < wipe, "{text}");
+    assert!(
+        text.contains("deletes every stream, cache and counter"),
+        "{text}"
+    );
+}
+
+/// With no shard data there is nothing to protect, but the file is still named.
+#[test]
+fn a_missing_record_with_no_shard_data_is_still_named() {
+    let dir = used();
+    let err = admit(dir.path(), &identity(Some("g-1"), "hybrid")).expect_err("refused");
+    let text = err.to_string();
+    let file = dir.path().join("controlplane_group");
+    assert!(text.contains(&file.display().to_string()), "{text}");
+    assert!(!text.contains("first copy"), "{text}");
+}
+
 /// A refusal tells the operator to restore the control plane's export before
 /// wiping anything.
 fn restore_comes_before_wipe(text: &str) {
