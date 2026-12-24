@@ -12,6 +12,11 @@
      wide-cancelled as wide-partial, but no answer comes before a cancel, and
                     the other shards' answers are lost
      doubt          a producer's first batch is written, and its answer is lost
+     held...        a producer's first batch is written, and the call or hand-off
+                    does not end before a cancel. The producer goes on.
+     held-lost...   the same, and the producer gets no answer either. It settles
+                    that batch itself, at the second try.
+     dropped        the wait for a hand-off's answer ends as if never started
    A record with a key or headers is stored as "payload|key|name=value|...", so
    that a test can see what arrived. */
 
@@ -224,10 +229,14 @@ typedef struct {
     size_t doubted_len;
     uint64_t offset; /* Where that batch went. */
     bool lost;       /* "doubt" has lost an answer already. */
+    bool held;       /* "held" has held a batch already. */
+    int resends;     /* How many of the batch nobody waits for are to come. */
 } numbered;
 struct FelixProducer {
     fake_object o;
     atomic_bool closed;
+    atomic_int calls;   /* In progress, without a close. */
+    atomic_bool busy;   /* Has a batch that never ends. */
     numbered streams[16];
 };
 
@@ -247,6 +256,9 @@ struct FelixHanded {
 typedef struct {
     fake_job job;
     enum { BATCH, BATCHES, ABANDON, CLOSE, OPEN } call;
+    bool closed; /* The producer was, before this call. */
+    bool taken;  /* The producer has the batch, so a cancel comes too late. */
+    int64_t deadline; /* Of a CLOSE in microseconds, or negative. */
     uint8_t *sent; /* The key and the payloads. */
     size_t key_len, *lens, count;
     FelixPublishCallback offset;
@@ -274,6 +286,10 @@ static answer send_numbered(FelixProducer *p, producer_job *j) {
         free(n->doubted), n->doubted = NULL;
         return (answer){FELIX_STATUS_OK, NULL, true, n->offset};
     }
+    if (n->resends && --n->resends)
+        return (answer){FELIX_STATUS_CONNECTION,
+                        "an earlier batch on this shard, whose caller stopped waiting, is still in "
+                        "doubt and was re-sent without an answer, so this one was not sent", false, 0};
     uint32_t shard = fake_shard_of(stream, j->sent, j->key_len);
     uint64_t offset = append_all(stream, shard, j->sent + j->key_len, j->lens, j->count);
     if (!strcmp(stream, "doubt") && !n->lost) {
@@ -282,6 +298,34 @@ static answer send_numbered(FelixProducer *p, producer_job *j) {
         return (answer){FELIX_STATUS_OUTCOME_UNKNOWN, "the answer was lost", false, 0};
     }
     return (answer){FELIX_STATUS_OK, NULL, true, offset};
+}
+/* Whether a batch for "held" goes on being held. */
+static bool hold(FelixProducer *p, producer_job *j) {
+    const char *stream = j->job.name;
+    if (strncmp(stream, "held", 4) || j->taken || j->call == ABANDON) return j->taken;
+    fake_lock();
+    numbered *n = numbered_of(p, stream);
+    if (!n->held) {
+        send_numbered(p, j);
+        n->held = j->taken = true;
+        if (!strncmp(stream, "held-lost", 9)) n->resends = 2;
+    }
+    fake_unlock();
+    return j->taken;
+}
+/* Whether a close is over, with its answer. */
+static bool close_step(FelixProducer *p, producer_job *j, answer *a) {
+    bool late = j->deadline >= 0 && fake_now_us() >= j->deadline;
+    if (fake_cancelled(&j->job)) {
+        a->status = FELIX_STATUS_CANCELLED;
+    } else if (atomic_load(&p->calls)) {
+        if (!late) return false;
+        *a = (answer){FELIX_STATUS_TIMEOUT, "the producer still had calls pending, so it was stopped", false, 0};
+    } else if (atomic_load(&p->busy)) {
+        if (!late) return false;
+        *a = (answer){FELIX_STATUS_ERROR, "the producer had not finished, so it was stopped", false, 0};
+    }
+    return true;
 }
 static bool producer_step(fake_job *job) {
     producer_job *j = (producer_job *)job;
@@ -293,16 +337,23 @@ static bool producer_step(fake_job *job) {
     }
     FelixProducer *p = (FelixProducer *)job->handle;
     answer a = {.status = FELIX_STATUS_OK};
-    bool closed = j->call == CLOSE ? atomic_exchange(&p->closed, true) : atomic_load(&p->closed);
-    if (closed) {
+    bool ended = false; /* By a cancel. */
+    if (j->closed) {
         a = (answer){FELIX_STATUS_CLOSED, "the producer is closed", false, 0};
-    } else if (j->handed && fake_cancelled(job)) {
-        a.status = FELIX_STATUS_CANCELLED;
+    } else if (j->call == CLOSE) {
+        if (!close_step(p, j, &a)) return false;
+    } else if (fake_cancelled(job)) {
+        ended = true;
+        bool sent = j->taken || (!j->handed && !strcmp(job->name, "hang"));
+        a.status = sent ? FELIX_STATUS_OUTCOME_UNKNOWN : FELIX_STATUS_CANCELLED;
+        if (sent) a.message = "the write was cancelled after it may have been sent";
+    } else if (hold(p, j)) {
+        return false;
     } else if (j->handed && !strcmp(job->name, "hang")) {
-        /* The producer has it, and no answer comes. */
+        atomic_store(&p->busy, true); /* The producer has it, and no answer comes. */
     } else if (!fake_outcome(job, true, &a.status, &a.message)) {
         return false;
-    } else if (a.status == FELIX_STATUS_OK && j->call != CLOSE) {
+    } else if (a.status == FELIX_STATUS_OK) {
         fake_lock();
         if (j->call == ABANDON) {
             numbered *n = numbered_of(p, job->name);
@@ -313,8 +364,9 @@ static bool producer_step(fake_job *job) {
         }
         fake_unlock();
     }
+    if (j->call != CLOSE) atomic_fetch_sub(&p->calls, 1);
     if (j->handed) {
-        bool given = !closed && a.status != FELIX_STATUS_CANCELLED;
+        bool given = !j->closed && !ended;
         FelixHanded *h = NULL;
         if (given) {
             h = fake_object_new(sizeof *h);
@@ -335,6 +387,7 @@ static FelixStatus start_producer(const void *handle, int call, const char *stre
                                   const uint8_t *key, size_t key_len,
                                   const FelixCancelToken *cancel, producer_job callbacks,
                                   void *user_data) {
+    FelixProducer *p = call == OPEN ? NULL : (FelixProducer *)handle;
     fake_enter(handle);
     producer_job *j = fake_job_new(sizeof *j, producer_step, handle, cancel, stream, user_data);
     j->call = call;
@@ -345,6 +398,9 @@ static FelixStatus start_producer(const void *handle, int call, const char *stre
     if (key_len) memcpy(j->sent, key, key_len);
     if (len) memcpy(j->sent + key_len, data, len);
     j->lens = fake_copy(lens, count * sizeof *lens), j->count = count;
+    if (p) j->closed = call == CLOSE ? atomic_exchange(&p->closed, true) : atomic_load(&p->closed);
+    if (p && call != CLOSE) atomic_fetch_add(&p->calls, 1);
+    j->deadline = callbacks.deadline;
     FelixStatus status = fake_start(j);
     fake_leave(handle);
     return status;
@@ -420,9 +476,9 @@ FelixStatus felix_producer_hand_off_abandon(const FelixProducer *producer, const
 FelixStatus felix_producer_close(const FelixProducer *producer, int64_t timeout_ms,
                                  const FelixCancelToken *cancel, FelixDoneCallback callback,
                                  void *user_data) {
-    if (timeout_ms >= 0) fake_die("the binding never gives a timeout");
-    return start_producer(producer, CLOSE, "", NULL, NULL, 0, NULL, 0, cancel, ANSWER(done),
-                          user_data);
+    producer_job close = {.done = callback, .deadline = -1};
+    if (timeout_ms >= 0) close.deadline = fake_now_us() + timeout_ms * 1000;
+    return start_producer(producer, CLOSE, "", NULL, NULL, 0, NULL, 0, cancel, close, user_data);
 }
 static FelixStatus read_id(const FelixProducer *producer, const char *stream, uint64_t *out) {
     fake_enter(producer);
@@ -463,6 +519,8 @@ static bool answer_step(fake_job *job) {
         a = (answer){FELIX_STATUS_OUTCOME_UNKNOWN, "the wait for the answer ended", false, 0};
     else if (!strcmp(h->stream, "hang"))
         return false;
+    else if (!strcmp(h->stream, "dropped"))
+        a = (answer){.status = FELIX_STATUS_CANCELLED};
     if (j->offset)
         j->offset(job->user_data, a.status, a.message, a.has_offset, a.offset);
     else

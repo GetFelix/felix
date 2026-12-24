@@ -31,3 +31,5 @@ func noLeaks(t *testing.T) {
 		t.Errorf("leaked: held %+v, library objects %d, goroutines %d -> %d\n%s", held, fake, before, goroutines, stacks.String())
 	})
 }
+
+func second[T any](_ T, err error) error { return err }

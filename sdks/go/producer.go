@@ -16,6 +16,12 @@ import (
 // been written. Publish the same payloads with the same key again to settle it.
 // Until then the producer refuses any other batch for that shard.
 //
+// It is different when the caller ends the wait, and the error matches the
+// context's error or [ErrClosed] too. With [ErrCanceled] nothing was sent. With
+// [ErrOutcomeUnknown] the producer goes on with the batch, so do not publish it
+// again: that would be a new batch, written as well. If its answer is lost, the
+// producer settles it before the shard's next batch.
+//
 // When the broker refuses a batch, for example because it no longer knows this
 // producer, every later publish to that stream fails with the same reason.
 // Decide whether the last batch was written, then open another producer or call
@@ -128,7 +134,7 @@ func (p *Producer) PublishBatch(ctx context.Context, s *Stream, payloads [][]byt
 // PublishBatches sends several batches to shard 0, in flight together when the
 // broker allows it. After an error the batches the broker did not acknowledge
 // are all in doubt. Call again with the same batches to settle them: only those
-// are sent.
+// are sent. A call that ctx ended is not to be repeated, as for [Producer].
 func (p *Producer) PublishBatches(ctx context.Context, s *Stream, batches [][][]byte) error {
 	op := "publish batches once to " + s.label
 	if err := p.beginBatches(op, s, batches); err != nil {
@@ -160,8 +166,9 @@ func (p *Producer) Abandon(ctx context.Context, s *Stream) error {
 // Batches handed off one after another are sent in that order, so one goroutine
 // can keep several in flight.
 //
-// The batch is sent whether or not the answer is read. An error that matches
-// [ErrOutcomeUnknown] means the producer may have it, so it is in doubt.
+// The batch is sent whether or not the answer is read. HandOffBatch waits while
+// the producer's queue is full. When ctx ends that wait, an error that matches
+// [ErrOutcomeUnknown] means that the producer can have the batch and may send it.
 func (p *Producer) HandOffBatch(ctx context.Context, s *Stream, payloads [][]byte, opts ...ProducerPublishOption) (*Handed, error) {
 	op := "hand off a batch for " + s.label
 	key, err := p.begin(op, s, opts, len(payloads))
@@ -193,10 +200,19 @@ func (p *Producer) HandOffAbandon(ctx context.Context, s *Stream) (*Handed, erro
 	return newHanded(op, handed, failure)
 }
 
-// Shutdown waits until everything the producer was given has been answered, and
-// stops it. Calls on it then return an error that matches [ErrClosed]. When ctx
-// ends first the producer is stopped all the same, and what it was given may
-// still be sent. Call Close afterwards in every case.
+// Shutdown refuses new calls with an error that matches [ErrClosed], waits until
+// everything the producer was given has been answered, and stops it. Call Close
+// afterwards in every case.
+//
+// ctx bounds the wait. When it ends first, the error matches [ErrOutcomeUnknown]
+// and the context's error, and any batch without an answer is in doubt for good:
+//   - At ctx's deadline the producer is stopped. A batch already sent can still
+//     be written, and the others are not sent. If a call on the producer was
+//     still in progress, its batches can be sent too.
+//   - When ctx is cancelled the producer goes on with what it has, and nobody
+//     hears the outcome.
+//
+// To find out what was written, read the stream.
 func (p *Producer) Shutdown(ctx context.Context) error {
 	if failure := p.native.Finish(ctx); failure != nil {
 		return producerError("shut down a producer", failure)
@@ -238,8 +254,8 @@ func newHanded(op string, handed *native.Handed, failure *native.Failure) (*Hand
 // the place of the batch's first record, and for the others it has no offset.
 //
 // The answer is lost when ctx ends while Wait is waiting. The error then matches
-// [ErrOutcomeUnknown], and the batch is in doubt. Later calls return the same as
-// the first.
+// [ErrOutcomeUnknown], and the producer goes on with the batch: do not send it
+// again. Later calls return the same as the first.
 func (h *Handed) Wait(ctx context.Context) (PublishResult, error) {
 	select {
 	case h.turn <- struct{}{}:
@@ -254,7 +270,7 @@ func (h *Handed) Wait(ctx context.Context) (PublishResult, error) {
 	if failure != nil {
 		err := producerError(h.op, failure)
 		if errors.Is(err, ErrCanceled) {
-			return PublishResult{}, err // The library was not asked, so the answer is still there.
+			return PublishResult{}, err // Only when the library was not asked. The answer is still there.
 		}
 		h.err = err
 	}

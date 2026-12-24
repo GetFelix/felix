@@ -221,7 +221,6 @@ func TestPublishesThatMakeNoSenseAreRefused(t *testing.T) {
 	}
 }
 
-func second[T any](_ T, err error) error        { return err }
 func third[T, U any](_ T, _ U, err error) error { return err }
 
 func openProducer(t *testing.T, c *Client) *Producer {
@@ -240,15 +239,7 @@ func TestProducerSettlesABatchInDoubt(t *testing.T) {
 	p := openProducer(t, c)
 	defer p.Close()
 	s := c.Stream("t", "n", "doubt")
-	tail := func() uint64 {
-		offset, _, err := s.PublishIf(t.Context(), [][]byte{nil}, 1<<40)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return offset
-	}
-
-	before := tail()
+	before := tailOf(t, s)
 	if _, err := p.Publish(t.Context(), s, []byte("once"), WithKey([]byte("k"))); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatal(err)
 	}
@@ -265,8 +256,84 @@ func TestProducerSettlesABatchInDoubt(t *testing.T) {
 	if offset, ok := result.Offset(); err != nil || !ok || offset != before {
 		t.Fatal(offset, ok, err)
 	}
-	if after := tail(); after != before+1 {
+	if after := tailOf(t, s); after != before+1 {
 		t.Fatalf("the shard grew from %d to %d", before, after)
+	}
+}
+
+// tailOf is the next offset of a shard, asked with a condition that is not met.
+func tailOf(t *testing.T, s *Stream) uint64 {
+	t.Helper()
+	offset, written, err := s.PublishIf(t.Context(), [][]byte{nil}, 1<<40)
+	if err != nil || written {
+		t.Fatal(offset, written, err)
+	}
+	return offset
+}
+
+// cancelSent starts a publish of one record, ends it once the producer has
+// written the record, and returns its error.
+func cancelSent(t *testing.T, s *Stream, publish func(context.Context) error) error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	before, ended := tailOf(t, s), make(chan error, 1)
+	go func() { ended <- publish(ctx) }()
+	for tailOf(t, s) == before {
+		select {
+		case err := <-ended:
+			t.Fatalf("the publish ended by itself: %v", err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	return <-ended
+}
+
+func TestAProducerGoesOnWithACancelledBatch(t *testing.T) {
+	batch := [][]byte{[]byte("a")}
+	for name, start := range map[string]func(context.Context, *Producer, *Stream) error{
+		"publish":  func(ctx context.Context, p *Producer, s *Stream) error { return second(p.PublishBatch(ctx, s, batch)) },
+		"hand off": func(ctx context.Context, p *Producer, s *Stream) error { return second(p.HandOffBatch(ctx, s, batch)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			noLeaks(t)
+			c := connect(t)
+			defer c.Close()
+			p := openProducer(t, c)
+			defer p.Close()
+
+			// Nothing is in doubt afterwards: another batch is taken, and the same one
+			// again is a new one.
+			s := c.Stream("t", "n", fresh("held"))
+			err := cancelSent(t, s, func(ctx context.Context) error { return start(ctx, p, s) })
+			if !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			for _, text := range []string{"b", "a"} {
+				if _, err := p.Publish(t.Context(), s, []byte(text)); err != nil {
+					t.Fatal(text, err)
+				}
+			}
+			if got := payloads(t, s, 0, 3); !slices.Equal(got, []string{"a", "b", "a"}) {
+				t.Errorf("the stream has %q", got)
+			}
+
+			// The producer settles a batch whose answer it lost too.
+			s = c.Stream("t", "n", fresh("held-lost"))
+			if err := cancelSent(t, s, func(ctx context.Context) error { return start(ctx, p, s) }); !errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatal(err)
+			}
+			if _, err := p.Publish(t.Context(), s, []byte("b")); !errors.Is(err, ErrConnection) || !strings.Contains(err.Error(), "this one was not sent") {
+				t.Fatal(err)
+			}
+			if _, err := p.Publish(t.Context(), s, []byte("b")); err != nil {
+				t.Fatal(err)
+			}
+			if got := payloads(t, s, 0, 2); !slices.Equal(got, []string{"a", "b"}) || tailOf(t, s) != 2 {
+				t.Errorf("the stream has %q", got)
+			}
+		})
 	}
 }
 
@@ -378,6 +445,17 @@ func TestAHandedAnswerIsLostWithItsWait(t *testing.T) {
 		t.Fatal(again)
 	}
 
+	// The library can drop a wait it took, and has no answer for the next.
+	handed, err = p.HandOffBatch(t.Context(), c.Stream("t", "n", "dropped"), [][]byte{nil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := handed.Wait(t.Context()); !errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrCanceled) {
+			t.Fatal(err)
+		}
+	}
+
 	// Closing ends a wait in progress.
 	handed, err = p.HandOffBatch(t.Context(), c.Stream("t", "n", "hang"), [][]byte{nil})
 	if err != nil {
@@ -410,6 +488,74 @@ func TestShutdownStopsAProducer(t *testing.T) {
 			!strings.Contains(err.Error(), "closed") {
 			t.Errorf("%s: got %v", name, err)
 		}
+	}
+}
+
+func TestShutdownIsBoundedByItsContext(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	hang := c.Stream("t", "n", "hang")
+	soon := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(t.Context(), 5*time.Millisecond)
+	}
+	cancelled := func() (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		time.AfterFunc(5*time.Millisecond, cancel)
+		return ctx, cancel
+	}
+	ended := func(limit time.Duration) func() (context.Context, context.CancelFunc) {
+		return func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
+			cancel()
+			return ctx, cancel
+		}
+	}
+	for name, tc := range map[string]struct {
+		wait    func() (context.Context, context.CancelFunc)
+		pending bool // A publish is in progress, as opposed to handed off.
+		ends    error
+		says    string
+	}{
+		// The words are the library's own: it kept the deadline, and stopped.
+		"a deadline":                 {soon, false, context.DeadlineExceeded, "had not finished, so it was stopped"},
+		"a deadline during a call":   {soon, true, context.DeadlineExceeded, "had calls pending, so it was stopped"},
+		"a cancel":                   {cancelled, false, context.Canceled, ""},
+		"a deadline that is over":    {ended(0), false, context.DeadlineExceeded, "so it was stopped"},
+		"a context cancelled before": {ended(time.Hour), false, context.Canceled, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := openProducer(t, c)
+			var calls sync.WaitGroup
+			defer calls.Wait()
+			defer p.Close()
+			if tc.pending {
+				started := make(chan struct{})
+				calls.Go(func() {
+					close(started)
+					if _, err := p.Publish(context.WithoutCancel(t.Context()), hang, nil); !errors.Is(err, ErrClosed) {
+						t.Error(err)
+					}
+				})
+				<-started
+				time.Sleep(2 * time.Millisecond)
+			} else {
+				handed, err := p.HandOffBatch(t.Context(), hang, [][]byte{nil})
+				if err != nil {
+					t.Fatal(err)
+				}
+				handed.Close()
+			}
+			ctx, cancel := tc.wait()
+			defer cancel()
+			err := p.Shutdown(ctx)
+			if !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, tc.ends) || !strings.Contains(err.Error(), tc.says) {
+				t.Error(err)
+			}
+			if _, err := p.Publish(t.Context(), hang, nil); !errors.Is(err, ErrClosed) {
+				t.Error("the producer takes calls:", err)
+			}
+		})
 	}
 }
 

@@ -50,6 +50,7 @@ void *fake_job_new(size_t size, bool (*step)(fake_job *), const void *handle,
                    const FelixCancelToken *cancel, const char *name, void *user_data);
 FelixStatus fake_start(void *job);
 bool fake_cancelled(const fake_job *job);
+int64_t fake_now_us(void);
 
 /* How a call ends by the name it is on. Returns false while it has to wait. A
    write cancelled while it waits is FELIX_STATUS_OUTCOME_UNKNOWN. Sets the

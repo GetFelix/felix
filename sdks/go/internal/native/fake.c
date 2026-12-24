@@ -22,6 +22,12 @@ static void nap(long micros) {
     nanosleep(&t, NULL);
 }
 
+int64_t fake_now_us(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
+
 void *fake_alloc(size_t size) {
     void *p = calloc(1, size);
     if (!p) fake_die("out of memory");

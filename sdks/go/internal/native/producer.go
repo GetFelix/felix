@@ -5,6 +5,8 @@ import "C"
 
 import (
 	"context"
+	"errors"
+	"time"
 	"unsafe"
 )
 
@@ -105,11 +107,37 @@ func (p *Producer) Abandon(ctx context.Context, name *StreamName) *Failure {
 }
 
 // Finish waits for what the producer was given and stops it. The handle still
-// has to be closed.
+// has to be closed. The failure has a Context when ctx ended the wait.
 func (p *Producer) Finish(ctx context.Context) *Failure {
-	_, failure := invoke[struct{}](ctx, p.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
-		return C.felixgo_producer_close((*C.FelixProducer)(ptr), cancel, call, err)
+	// The library keeps the deadline itself, because only then does it stop what
+	// the producer still has to send. A cancel leaves the producer to it. So this
+	// waits for the library to notice the deadline, and passes on other cancels.
+	deadline, bounded := ctx.Deadline()
+	limit := C.int64_t(-1)
+	if bounded {
+		limit = C.int64_t(max(0, (time.Until(deadline)+time.Millisecond-1)/time.Millisecond))
+	}
+	wait, cancelWait := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelWait()
+	stop := context.AfterFunc(ctx, func() {
+		if !bounded || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			cancelWait()
+		}
 	})
+	defer stop()
+
+	// Not ctx: a producer is stopped even if ctx has already ended.
+	_, failure := invoke[struct{}](wait, p.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
+		return C.felixgo_producer_close((*C.FelixProducer)(ptr), limit, cancel, call, err)
+	})
+	switch {
+	case failure == nil || failure.Status == C.FELIX_STATUS_CLOSED || failure.HandleClosed:
+	case failure.Context != nil:
+		failure.Status, failure.Context = StatusOutcomeUnknown, ctx.Err()
+	case failure.Status == C.FELIX_STATUS_TIMEOUT, bounded && !time.Now().Before(deadline):
+		// A producer that is stopped has no status of its own for that.
+		failure.Status, failure.Context = StatusOutcomeUnknown, context.DeadlineExceeded
+	}
 	return failure
 }
 
@@ -154,14 +182,23 @@ func felixgoOnHanded(call C.uintptr_t, err *C.felixgo_error, handed *C.FelixHand
 }
 
 // Wait reads the answer. The library gives it once, so the caller does not
-// call Wait again after one that reached the library.
-func (h *Handed) Wait(ctx context.Context) (Offset, *Failure) {
+// call Wait again after one that reached the library. StatusCancelled means that
+// this one did not.
+func (h *Handed) Wait(ctx context.Context) (offset Offset, failure *Failure) {
+	asked := false
 	start := func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
-		return C.felixgo_handed_wait(C.bool(h.offset), (*C.FelixHanded)(ptr), cancel, call, err)
+		status := C.felixgo_handed_wait(C.bool(h.offset), (*C.FelixHanded)(ptr), cancel, call, err)
+		asked = status == C.FELIX_STATUS_OK
+		return status
 	}
 	if h.offset {
-		return invoke[Offset](ctx, h.Handle, start)
+		offset, failure = invoke[Offset](ctx, h.Handle, start)
+	} else {
+		_, failure = invoke[struct{}](ctx, h.Handle, start)
 	}
-	_, failure := invoke[struct{}](ctx, h.Handle, start)
-	return Offset{}, failure
+	if asked && failure != nil && failure.Status == StatusCancelled {
+		// The library dropped the wait, and the answer with it.
+		failure.Status = StatusOutcomeUnknown
+	}
+	return offset, failure
 }

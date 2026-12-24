@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"math"
+	mathrand "math/rand/v2"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -157,6 +159,92 @@ func TestFixtureProducer(t *testing.T) {
 	}
 }
 
+func TestFixtureProducerGoesOnAfterACancel(t *testing.T) {
+	noLeaks(t)
+	ctx := within(t)
+	c, stream := loadFixture(t).connect(t)
+	producer, err := c.OpenProducer(ctx)
+	must(t, err)
+	defer producer.Close()
+	sub := subscribeShard(t, stream)
+	run := rand.Text()
+
+	// Cancels a publish, a hand-off and the wait for one, each at any moment.
+	const unknown, accepted, unsent = "unknown", "accepted", "unsent"
+	outcomes, sent := map[string]string{}, []string{}
+	try := func(kind string, call func(ctx context.Context, batch [][]byte) error) {
+		text := fmt.Sprintf("%s %04d %s", run, len(sent), kind)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		time.AfterFunc(time.Duration(mathrand.IntN(2000))*time.Microsecond, cancel)
+		err := call(ctx, [][]byte{[]byte(text)})
+		sent = append(sent, text)
+		switch {
+		case err == nil:
+			outcomes[text] = accepted
+		case errors.Is(err, ErrOutcomeUnknown) && errors.Is(err, context.Canceled):
+			outcomes[text] = unknown
+		case errors.Is(err, ErrCanceled):
+			outcomes[text] = unsent
+		default:
+			t.Fatalf("%s: %v", text, err)
+		}
+	}
+	for range 60 {
+		try("publish", func(ctx context.Context, batch [][]byte) error {
+			return second(producer.PublishBatch(ctx, stream, batch))
+		})
+		try("hand off", func(ctx context.Context, batch [][]byte) error {
+			handed, err := producer.HandOffBatch(ctx, stream, batch)
+			if err == nil {
+				handed.Close()
+			}
+			return err
+		})
+		try("wait", func(waiting context.Context, batch [][]byte) error {
+			handed, err := producer.HandOffBatch(ctx, stream, batch)
+			must(t, err)
+			defer handed.Close()
+			if _, err = handed.Wait(waiting); errors.Is(err, ErrCanceled) {
+				return nil // The producer has it, and Wait was not asked yet.
+			}
+			return err
+		})
+	}
+	// The numbering survived, or the broker would refuse this one.
+	_, err = producer.Publish(ctx, stream, []byte(run+" last"))
+	must(t, err)
+
+	landed, order := map[string]bool{}, 0
+	for {
+		text := string(next(t, sub).Payload)
+		if text == run+" last" {
+			break
+		}
+		if !strings.HasPrefix(text, run) {
+			continue
+		}
+		at := slices.Index(sent, text)
+		if landed[text] || at < order || outcomes[text] == unsent {
+			t.Errorf("%q landed out of turn, twice or after an error that says it was not sent", text)
+		}
+		landed[text], order = true, at
+	}
+	cancelledAndLanded := map[string]bool{}
+	for text, outcome := range outcomes {
+		kind := text[len(run)+6:]
+		if (outcome == accepted || kind == "wait") && !landed[text] {
+			t.Errorf("%q was given to the producer and did not land", text)
+		}
+		if outcome == unknown && landed[text] {
+			cancelledAndLanded[kind] = true
+		}
+	}
+	if !cancelledAndLanded["publish"] || !cancelledAndLanded["wait"] {
+		t.Errorf("no cancel came between the hand-over and the answer: %v", cancelledAndLanded)
+	}
+}
+
 func TestFixtureIdentity(t *testing.T) {
 	noLeaks(t)
 	ctx := within(t)
@@ -256,6 +344,11 @@ func TestFixtureTrim(t *testing.T) {
 	done, err := stream.TrimBefore(ctx, 0, tail-1, tail, []byte("who"))
 	if at, ok := done.Offset(); err != nil || !done.Trimmed || done.Oldest != tail-1 || !ok || at != tail {
 		t.Fatal(done, err)
+	}
+	// As after a lost answer: the floor is in force already.
+	again, err := stream.TrimBefore(ctx, 0, tail-1, tail, []byte("who"))
+	if _, wrote := again.Offset(); err != nil || !again.Trimmed || again.Oldest != tail-1 || wrote {
+		t.Error(again, err)
 	}
 	_, err = stream.ReadShard(ctx, 0, tail-2)
 	var e *Error

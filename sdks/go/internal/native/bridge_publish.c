@@ -135,10 +135,10 @@ FelixStatus felixgo_producer_abandon(bool hand_off, const FelixProducer *produce
     return felixgo_started(status, error);
 }
 
-FelixStatus felixgo_producer_close(const FelixProducer *producer, const FelixCancelToken *cancel,
-                                   uintptr_t call, felixgo_error *error) {
-    return felixgo_started(felix_producer_close(producer, -1, cancel, on_done, (void *)call),
-                           error);
+FelixStatus felixgo_producer_close(const FelixProducer *producer, int64_t timeout_ms,
+                                   const FelixCancelToken *cancel, uintptr_t call,
+                                   felixgo_error *error) {
+    return felixgo_started(felix_producer_close(producer, timeout_ms, cancel, on_done, (void *)call), error);
 }
 
 FelixStatus felixgo_handed_wait(bool offset, const FelixHanded *handed,
