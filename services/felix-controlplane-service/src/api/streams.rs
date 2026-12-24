@@ -158,21 +158,26 @@ pub(crate) async fn short_of_brokers(state: &AppState, stream: &Stream) -> Vec<S
     let Ok(nodes) = state.store.list_nodes().await else {
         return Vec::new();
     };
-    short_warning(stream, durable_hosts(&nodes))
+    let tenant = std::collections::BTreeSet::from([stream.tenant_id.as_str()]);
+    let Ok((encrypting, _)) = state.store.encrypting_tenants(&tenant).await else {
+        return Vec::new();
+    };
+    short_warning(stream, durable_hosts(&nodes, !encrypting.is_empty()))
         .into_iter()
         .collect()
 }
 
 /// The brokers placement may give a durable shard's copy: live, not
-/// internal, and with durable storage. Draining, down and departed nodes are
-/// not placed on.
-pub(crate) fn durable_hosts(nodes: &[crate::model::Node]) -> usize {
+/// internal, with durable storage and, if the tenant is `encrypting`, with an
+/// encryption root key. Draining, down and departed nodes are not placed on.
+pub(crate) fn durable_hosts(nodes: &[crate::model::Node], encrypting: bool) -> usize {
     nodes
         .iter()
         .filter(|node| {
             node.status.lifecycle == NodeLifecycle::Live
                 && !node.spec.is_internal()
                 && node.spec.has_durable_storage()
+                && (!encrypting || node.has_encryption_root_key())
         })
         .count()
 }

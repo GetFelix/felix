@@ -17,7 +17,9 @@
 //! answer leaves it out: that is as likely a control plane restored from an
 //! older export. The exception is a tenant named after a deletion this broker
 //! saw, which a member that lags may still list. A later answer without it
-//! takes that name back.
+//! takes that name back. A deletion while this broker was down is not seen, so
+//! that tenant stays refused, also if it was made again without a key
+//! (`docs/encryption-at-rest-design.md`, "A broker without a root key").
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

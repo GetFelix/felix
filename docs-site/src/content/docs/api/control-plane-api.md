@@ -324,15 +324,20 @@ sealed form.
   encryption on: a stream or cache created after this answers is encrypted
   from its first segment, once every broker and control-plane member is on 0.9
   and `encrypted_storage` is finalized. A durable broker without a root key
-  opens no shard of the tenant from then on, so give every broker the root key
-  first. These shards are still written in the clear:
+  opens no shard of the tenant from then on and is given no new one, so give
+  enough brokers for the replication factor the root key first, and better all
+  of them. These shards are still written in the clear:
   - a shard that opens on a broker before its heartbeat has told it that
     `encrypted_storage` is finalized
   - a shard that was already open, or that was assigned before the key was
     added and opens before the broker's next key refresh that lists the key.
     That is normally one `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`, and longer on a
     broker that cannot reach the control plane, or is answered by a member that
-    lags.
+    lags ([#4123](https://github.com/GetFelix/felix/issues/4123))
+  - a shard on a broker without a root key that was down when the key was added
+    and then starts from its saved view while the control plane is away. It has
+    not heard of the key
+    ([#4124](https://github.com/GetFelix/felix/issues/4124)).
 
   Such a shard stays in the clear until it is next opened by a broker that has
   the root key, has heard the finalize and knows the tenant has a key.
@@ -464,7 +469,7 @@ A broker reports twenty-eight features: `generation_start`, `majority_ack`,
 `group_cursor_dependencies`, `cache_incarnations`, `head_trim`,
 `raft_head_trim`, `record_headers`, `raft_record_headers`,
 `raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
-`raft_follower_read`, `raft_written_commit`, `raft_conditional_batches`, `raft_alone_reform`, `raft_abandon`, `raft_memory_shards`, `raft_snapshot_offsets`, `raft_reform_offsets`, `raft_batch_entries`, `raft_cache_batch_entries` and `encrypted_storage`. It also reports three capabilities that gate other finalizes: `fences_every_change`, `start_holders` and `non_voting`. The last two, like `peer_election`, are reports an operator cannot finalize.
+`raft_follower_read`, `raft_written_commit`, `raft_conditional_batches`, `raft_alone_reform`, `raft_abandon`, `raft_memory_shards`, `raft_snapshot_offsets`, `raft_reform_offsets`, `raft_batch_entries`, `raft_cache_batch_entries` and `encrypted_storage`. It also reports three capabilities that gate other finalizes: `fences_every_change`, `start_holders` and `non_voting`. The last two, like `peer_election`, are reports an operator cannot finalize. So is `encryption_root_key`, which a broker started with an encryption root key adds, and which decides where shards of a tenant with an encryption key are placed.
 Every feature but `publisher_principal`, `raft_written_commit`, `raft_batch_entries`, `raft_cache_batch_entries` and `encrypted_storage` is the 0.8 baseline: registration answers 409 `below_baseline`, before anything is finalized, for a broker that does not report all of them, since such a broker predates 0.8.
 `generation_start`, `majority_ack`, `lease_free_reads` and `fenced_caches` change nothing on a Raft shard. They stay reported and finalizable, and a new cluster finalizes them.
 Two more, `joint_fence` and `replica_election`, belonged to the 0.7 replica election, which is gone with the 0.7 replication protocol. No broker reports the capability they need, so the finalize is refused (see
@@ -646,7 +651,9 @@ operator move to a broker outside the allowed regions is refused with `409`
 and code `region_not_allowed`. A move to a broker registered with
 `FELIX_NODE_ROLE=internal` is refused with `409` and code `internal_node`.
 A move of a durable stream's or a cache's shard to a broker registered without
-durable storage is refused with `409` and code `no_durable_storage`.
+durable storage is refused with `409` and code `no_durable_storage`. If the
+tenant has an encryption key, a move to a broker without an encryption root key
+is refused with `409` and code `no_encryption_root_key`.
 `PATCH /v1/nodes/{id}` with `"internal": true|false` sets or clears that role and
 needs `node.manage` on `cluster:*`; `labels` edits never change it.
 

@@ -150,7 +150,7 @@ fence.
 
 `FELIX_INTERNAL_ELECTION` is retired with the hybrid: a broker reports an
 election feature of `false` whatever the variable says
-(`services/felix-broker-service/src/config/membership.rs:178` `FELIX_INTERNAL_ELECTION`).
+(`services/felix-broker-service/src/config/membership.rs:179` `FELIX_INTERNAL_ELECTION`).
 
 ### 4. Membership change
 

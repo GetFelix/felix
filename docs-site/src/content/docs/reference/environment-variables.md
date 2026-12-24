@@ -2333,9 +2333,10 @@ encryption-root` subcommands need no node id either: they register nothing, and
 control plane, it opens no shard of a tenant that has an encryption key, rather
 than write it in the clear: clients get `shard_unavailable`, the log names the
 tenant, and `felix_tenant_keys_tenants_without_root_key` counts such tenants.
-Other tenants are served as usual. Shards already on disk stay as they are and
-open again after a restart with the root key. A shard that is open when its
-tenant gets its first key stays open, in the clear, until the broker closes it.
+Other tenants are served as usual. The control plane places no new shard of such
+a tenant on it. Shards already on disk stay as they are and open again after a
+restart with the root key. A shard that is open when its tenant gets its first
+key stays open, in the clear, until the broker closes it.
 Give every durable broker the root key before you add the first tenant key.
 
 **Example**:

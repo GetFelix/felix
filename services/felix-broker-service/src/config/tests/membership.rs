@@ -223,3 +223,29 @@ fn a_blank_node_id_does_not_satisfy_an_encrypting_broker() {
         .validate_encryption_has_a_node_id(true)
         .expect_err("a blank node id");
 }
+
+/// **A broker reports a root key only when it is configured with one**, from
+/// a file or a KMS: the control plane places an encrypting tenant's shards by
+/// this report.
+#[serial]
+#[test]
+fn a_broker_reports_a_root_key_only_when_it_has_one() {
+    let report = felix_common::fleet::ENCRYPTION_ROOT_KEY.name();
+    let reported = || {
+        let config = BrokerConfig::from_env().expect("config");
+        let features = config.membership.as_ref().expect("membership");
+        assert_eq!(features.features.contains(report), config.encrypts());
+        config.encrypts()
+    };
+    clear_felix_env();
+    unsafe {
+        env::set_var("FELIX_NODE_ID", "broker-a");
+        env::set_var("FELIX_NODE_ADVERTISE_ADDR", "10.0.0.4:7000");
+        env::set_var("FELIX_CONTROLPLANE_URL", "http://localhost:8443");
+        env::set_var("FELIX_NODE_TOKEN", "token");
+    }
+    assert!(!reported());
+    unsafe { env::set_var("FELIX_ENCRYPTION_ROOT_KEY_FILE", "/keys/root.key") };
+    assert!(reported());
+    clear_felix_env();
+}

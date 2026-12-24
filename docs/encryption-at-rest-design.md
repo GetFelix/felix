@@ -414,16 +414,34 @@ The code is in `cluster/tenant_keys/rootless.rs`.
   nothing must start and serve without an answer about keys, also with a
   control plane that has no such route. The cost is one gap: a tenant that got
   its first key while the broker was down is opened in the clear if the broker
-  then starts from its saved view with the control plane away.
+  then starts from its saved view with the control plane away
+  (#4124).
 - **Shards it already has.** A plaintext shard that is open when its tenant
   gets a key stays open and in the clear until it closes, as on a broker with a
-  root key. From then on it is refused. A sealed shard is refused, since its
+  root key (#4123). From then on it is refused. A sealed shard is refused, since its
   key is not held. Nothing on disk is changed, dropped or moved, and a restart
   with the root key opens both.
-- **A follower.** Its copy does not open, so the group runs without it: a group
-  of three with one such broker keeps its quorum and has no copy to spare, and
-  with two it stops. The leader's copy is not affected. Placement does not
-  avoid such a broker yet, so a new group placed on it first may not form.
+- **New shards go elsewhere.** A broker with a root key reports
+  `encryption_root_key` in the features it registers, and placement gives a
+  durable shard of a tenant that has a key only to brokers that report it. It
+  has to: a Raft group forms only once every member has opened its copy, so one
+  broker that refuses keeps the whole group from starting. With no such broker
+  the shard is not placed. With fewer than the replication factor it waits
+  unformed until one more reports the key. Both give the reason. An operator's
+  move onto a broker without the key is refused with
+  `no_encryption_root_key`. A shard placed before its tenant's first key, whose
+  group has no stored target yet, is placed again without such a broker.
+- **Groups that already have one.** A group formed before its tenant's first
+  key can have such a broker as a member, and keeps it. After the broker's next
+  restart its copy does not open and the group runs without it: a group of three
+  with one such broker keeps its quorum and has no copy to spare, and with two
+  it stops. The other copies are not affected.
+- **During an upgrade.** The report needs no metadata level. A control plane
+  before this ignores it and places as it did, and the broker still refuses.
+  A broker that predates the report counts as one without a root key, so new
+  shards of a tenant with a key wait until enough brokers are upgraded. The
+  report cannot be finalized, because that would lock out every broker without
+  a root key.
 - **How it shows.** One error in the log for each tenant, naming the setting
   that is missing, the gauge `felix_tenant_keys_tenants_without_root_key`, and
   `tenants_without_root_key` in `GET /encryption/tenant-keys`. Clients get
@@ -433,7 +451,11 @@ The code is in `cluster/tenant_keys/rootless.rs`.
   leaves the tenant out does not, as for a held key: the control plane may have
   been restored from an older export. A name that arrived after a deletion this
   broker saw may come from a member that lags, so a later answer without it
-  takes that one back.
+  takes that one back. So a tenant that was deleted while this broker was down,
+  and made again without a key, stays refused here, also after a restart: to
+  the broker that looks the same as a control plane that lost the key. The
+  tenant's new groups with this broker in them do not form. Give the broker the
+  root key, or delete the tenant and make it again while the broker runs.
 
 It sends no census, so the control plane counts it as `never_reported` and
 refuses every tenant key retire while it is registered.

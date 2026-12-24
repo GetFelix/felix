@@ -385,6 +385,14 @@ impl Node {
         }
         self.spec.validate()
     }
+
+    /// Whether the node's broker was started with an encryption root key, so
+    /// it can hold a tenant's keys. A broker that does not say has none.
+    pub fn has_encryption_root_key(&self) -> bool {
+        self.status
+            .features
+            .contains(felix_common::fleet::ENCRYPTION_ROOT_KEY.name())
+    }
 }
 
 /// Operator-settable changes to a node.

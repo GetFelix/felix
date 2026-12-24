@@ -43,6 +43,10 @@ pub struct MovePolicy {
     /// any region the allowlist bridges it to (`FELIX_REGION_BRIDGES`). A
     /// stream without one is placed anywhere.
     pub regions: Arc<RegionRouter<String>>,
+    /// Tenants with an encryption key. A copy of their durable shards goes
+    /// only to a node that reports an encryption root key. Not configuration:
+    /// each pass reads it from the store.
+    pub encrypting: Arc<BTreeSet<String>>,
 }
 
 impl Default for MovePolicy {
@@ -53,6 +57,7 @@ impl Default for MovePolicy {
             paused: false,
             departed: BTreeSet::new(),
             regions: Arc::new(RegionRouter::new(String::new())),
+            encrypting: Arc::default(),
         }
     }
 }

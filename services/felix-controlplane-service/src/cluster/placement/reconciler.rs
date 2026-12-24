@@ -260,6 +260,9 @@ pub struct PlacementRead {
     /// Nodes that left while their lease may still run, seen as draining in
     /// [`Self::nodes`].
     pub departed: std::collections::BTreeSet<String>,
+    /// Tenants of [`Self::streams`] and [`Self::caches`] with an encryption
+    /// key.
+    pub encrypting: std::collections::BTreeSet<String>,
 }
 
 impl PlacementRead {
@@ -280,6 +283,17 @@ impl PlacementRead {
         liveness: &crate::config::NodeLivenessConfig,
     ) -> crate::store::StoreResult<Self> {
         let (streams, caches, nodes, existing) = load(store).await?;
+        // After the catalog: a stream made after its tenant's key is never
+        // read without the key.
+        let encrypting = {
+            let tenants = streams
+                .iter()
+                .map(|stream| stream.tenant_id.as_str())
+                .chain(caches.iter().map(|cache| cache.tenant_id.as_str()))
+                .collect();
+            let (tenants, _) = store.encrypting_tenants(&tenants).await?;
+            tenants.into_iter().collect()
+        };
         // One instant for the whole pass, on the clock heartbeats are
         // stamped with.
         let enabled = store.enabled_fleet_features().await?;
@@ -295,6 +309,7 @@ impl PlacementRead {
             paused,
             enabled,
             departed,
+            encrypting,
         })
     }
 
@@ -303,6 +318,7 @@ impl PlacementRead {
         MovePolicy {
             paused: self.paused,
             departed: self.departed.clone(),
+            encrypting: std::sync::Arc::new(self.encrypting.clone()),
             ..policy
         }
     }
