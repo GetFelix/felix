@@ -321,6 +321,10 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::get(auth::revocation::principal_revocation_changes),
         )
         .route(
+            "/v1/tenants/{tenant_id}/principal-revocations/changes",
+            axum::routing::get(auth::revocation::tenant_principal_revocation_changes),
+        )
+        .route(
             "/v1/tenants/{tenant_id}/signing-keys",
             axum::routing::get(auth::signing_keys::list_signing_keys)
                 .post(auth::signing_keys::stage_signing_key),
