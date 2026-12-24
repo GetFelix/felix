@@ -897,9 +897,6 @@ impl Group {
         if let Some((marks, mode)) = marks {
             log.mark_with(marks, mode)?;
             log.mark_recovered().await?;
-            // For a new leader's own first entry, which no proposal or
-            // message carries.
-            log.mark_ahead(false, false).await;
         }
         let positions = log.positions();
         let (written_waiters, flushed_waiters) = (log.written_waiters(), log.flushed_waiters());

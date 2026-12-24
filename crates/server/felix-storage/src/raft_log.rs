@@ -334,9 +334,6 @@ impl<C, K, S: RaftStore> RaftLog<C, K, S> {
             if headers {
                 shared.mark_headers_stored().await?;
             }
-            if shared.log.seals() {
-                shared.mark_encrypted_storage().await?;
-            }
             io::Result::Ok(())
         };
         if let Err(err) = marked.await {
