@@ -21,71 +21,14 @@ import (
 // resultsEnv names the file that `felix-conformance verify` reads.
 const resultsEnv = "FELIX_CONFORMANCE_RESULTS"
 
-const (
-	noTest = "no Go test yet"
-	// These get their tests once the API they call has been reviewed.
-	inReview = "no Go test yet: its API is in review"
-)
-
 // pending is every scenario of the catalogue that no test covers, and why. They
-// are reported as skipped, so a required one here fails the verdict.
+// are reported as skipped, so a required one here would fail the verdict.
 var pending = map[string]string{
-	"reconnect.survives_broker_loss":                              noTest,
-	"reconnect.discovers_brokers_from_one_seed":                   inReview,
-	"reconnect.subscription_resumes_at_the_next_offset":           noTest,
-	"redirect.follows_to_the_shard_owner":                         inReview,
-	"redirect.carries_the_start_offset_through_every_hop":         inReview,
-	"redirect.is_not_reported_as_a_failure":                       inReview,
-	"retry.ambiguous_outcomes_are_not_silently_retried":           noTest,
-	"retry.idempotent_producers_re_send_ambiguous_outcomes":       inReview,
-	"retry.transport_failures_are_retried_against_another_broker": noTest,
-	"retry.deadline_bounds_an_operation":                          noTest,
-	"ack.none_does_not_wait_for_the_broker":                       noTest,
-	"ack.at_least_once_may_duplicate_and_says_so":                 inReview,
-	"ack.default_commits_durable":                                 noTest,
-	"ack.duplicate_reports_the_original_offset":                   inReview,
-	"ack.offset_negotiated":                                       noTest,
-	"error.bad_offset_is_typed":                                   inReview,
-	"error.shard_unavailable_is_retryable":                        noTest,
-	"error.quorum_timeout_is_outcome_unknown":                     noTest,
-	"client.concurrent_calls":                                     noTest,
-	"client.stream_deleted_is_reported":                           noTest,
-	"fault.publish_through_a_dropped_link":                        noTest,
-	"fault.publish_through_a_reset_link":                          noTest,
-	"fault.publish_through_a_stalled_link":                        noTest,
-	"fault.subscription_through_a_dropped_link":                   noTest,
-	"fault.subscription_through_a_reset_link":                     noTest,
-	"fault.subscription_through_a_stalled_link":                   noTest,
-	"fault.cache_through_a_reset_link":                            noTest,
-	"queue.group_configure_sets_claims":                           noTest,
-	"queue.group_nack_after_delays_redelivery":                    noTest,
-	"queue.group_stream_forms_cover_every_shard":                  noTest,
-	"watch.lag_is_reported_rather_than_silent":                    noTest,
-	"watch.sharded_prefix_covers_every_shard":                     noTest,
-	"sharded.reports_the_shard_count":                             inReview,
-	"sharded.a_lost_shard_is_surfaced":                            noTest,
-	"stream.offset_for_time_finds_the_first_record_at_or_after":   inReview,
-	"stream.read_returns_committed_pages":                         inReview,
-	"publish.records_land_on_their_keys_shards":                   inReview,
-	"publish_if.lands_at_the_expected_offset":                     inReview,
-	"publish_if.refused_with_the_tail":                            inReview,
-	"head_trim.lands_at_the_expected_offset":                      inReview,
-	"head_trim.refused_with_the_tail":                             inReview,
-	"head_trim.negotiated":                                        inReview,
-	"head_trim.requires_permission":                               inReview,
-	"commit.another_stream_is_refused":                            noTest,
-	"commit.exactly_one_event":                                    noTest,
-	"commit.negotiated":                                           noTest,
-	"explicit_shard.negotiated":                                   noTest,
-	"explicit_shard.commit_lands_on_the_named_shard":              noTest,
-	"explicit_shard.out_of_range_is_refused":                      noTest,
-	"token.lazy":                                                  inReview,
-	"token.single_flight":                                         inReview,
-	"token.refused_retry_once":                                    inReview,
-	"token.keep_valid_on_failure":                                 inReview,
-	"token.expiry_refresh":                                        inReview,
-	"token.failure_message":                                       inReview,
-	"token.timeout_joins":                                         inReview,
+	"ack.duplicate_reports_the_original_offset": "a producer numbers its batches itself, so no call sends one twice on purpose",
+	"ack.offset_negotiated":                     "libfelix always offers the flag",
+	"client.stream_deleted_is_reported":         "the fixture cannot delete a stream; the tests against the fake library cover it",
+	"queue.group_configure_sets_claims":         "the C ABI has no call for it",
+	"sharded.a_lost_shard_is_surfaced":          "the fixture cannot lose one shard alone; the tests against the fake library cover it",
 }
 
 var conformance conformanceResults
@@ -296,7 +239,7 @@ func scenarioTags(t *testing.T) map[string][]string {
 				if !ok {
 					return true
 				}
-				if f, ok := call.Fun.(*ast.Ident); !ok || f.Name != "scenario" {
+				if f, ok := call.Fun.(*ast.Ident); !ok || f.Name != "scenario" && f.Name != "linkScenario" {
 					return true
 				}
 				for _, arg := range call.Args[1:] {

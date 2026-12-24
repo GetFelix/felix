@@ -67,6 +67,11 @@ func TestFixtureHeaders(t *testing.T) {
 }
 
 func TestFixtureKeyedAndConditional(t *testing.T) {
+	scenario(t,
+		"publish.records_land_on_their_keys_shards",
+		"publish_if.lands_at_the_expected_offset",
+		"publish_if.refused_with_the_tail",
+	)
 	noLeaks(t)
 	ctx := within(t)
 	_, stream := loadFixture(t).connect(t)
@@ -76,7 +81,7 @@ func TestFixtureKeyedAndConditional(t *testing.T) {
 	run := rand.Text()
 	var records []KeyedRecord
 	var want []string
-	for i := range 6 {
+	for i := range 20 {
 		text := run + string(rune('a'+i))
 		want = append(want, text)
 		records = append(records, KeyedRecord{Key: []byte{'k', byte(i)}, Payload: []byte(text)})
@@ -91,10 +96,30 @@ func TestFixtureKeyedAndConditional(t *testing.T) {
 		}
 		at[want[i]] = offset
 	}
+	shardOf, last := map[string]uint32{}, map[uint32]uint64{}
 	for range want {
-		if ev := next(t, sub); at[string(ev.Payload)] != offsetOf(t, ev) {
+		ev := next(t, sub)
+		if at[string(ev.Payload)] != offsetOf(t, ev) {
 			t.Errorf("%s was not published at %d", ev.Payload, offsetOf(t, ev))
 		}
+		shardOf[string(ev.Payload)] = ev.Shard
+	}
+	for i, text := range want {
+		shard, offset := shardOf[text], at[text]
+		if before, ok := last[shard]; ok && offset <= before {
+			t.Errorf("shard %d has record %d at %d, after %d", shard, i, offset, before)
+		}
+		last[shard] = offset
+		// Its key alone goes to the same shard.
+		again, err := stream.Publish(ctx, nil, WithKey(records[i].Key))
+		must(t, err)
+		next, _ := again.Offset()
+		if page, err := stream.ReadShard(ctx, shard, next, WithMaxRecords(1)); err != nil || len(page.Records) != 1 || page.Records[0].Offset != next {
+			t.Errorf("the key of record %d is not on shard %d: %+v, %v", i, shard, page, err)
+		}
+	}
+	if len(last) < 2 {
+		t.Error("20 keys are all on one shard")
 	}
 
 	for _, where := range []ConditionalPublishOption{WithShard(0), WithKey([]byte(run))} {
@@ -327,6 +352,12 @@ func TestFixtureLease(t *testing.T) {
 }
 
 func TestFixtureTrim(t *testing.T) {
+	scenario(t,
+		"head_trim.lands_at_the_expected_offset",
+		"head_trim.refused_with_the_tail",
+		"head_trim.requires_permission",
+		"error.bad_offset_is_typed",
+	)
 	noLeaks(t)
 	ctx := within(t)
 	f := loadFixture(t)

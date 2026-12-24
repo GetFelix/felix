@@ -1238,7 +1238,7 @@ jobs:
     if: needs.changes.outputs.go == 'true' && (github.event_name != 'workflow_dispatch' || inputs.go_sdk)
     name: Go SDK (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -1338,10 +1338,12 @@ jobs:
           done
           [ -s "$work/fixture.json" ] || { cat "$work/fixture.log"; exit 1; }
           export FELIX_FIXTURE="$work/fixture.json"
+          export FELIX_CLUSTER_BIN="$PWD/target/debug/felix-cluster"
           cd sdks/go
           FELIX_CONFORMANCE_RESULTS="$GITHUB_WORKSPACE/go-conformance.json" \
-            go test -race -count=1 -v -run Fixture ./...
-          GOEXPERIMENT=cgocheck2 go test -count=1 -run Fixture ./...
+            go test -race -count=1 -v -timeout 25m -run Fixture ./...
+          # -short leaves out the tests that break the cluster.
+          GOEXPERIMENT=cgocheck2 go test -count=1 -short -run Fixture ./...
 
       # Gates like the C# verdict: a required scenario that failed, was skipped
       # or has no test fails the job.

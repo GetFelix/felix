@@ -97,6 +97,19 @@ type fixture struct {
 	LeaseCache        string   `json:"lease_cache"`
 	LeaseNodeToken    string   `json:"lease_node_token"`
 	LeaseKeys         []string `json:"lease_keys"`
+	OneShardCache     string   `json:"single_shard_cache"`
+	MutualTLSAddr     string   `json:"mtls_addr"`
+	ClientCertFile    string   `json:"client_cert_file"`
+	ClientKeyFile     string   `json:"client_key_file"`
+
+	// For fault_test.go.
+	ControlURL    string      `json:"control_url"`
+	LinkAddr      string      `json:"link_addr"`
+	LinkStream    string      `json:"link_stream"`
+	MovableStream string      `json:"movable_stream"`
+	QuorumStream  string      `json:"quorum_stream"`
+	OldBrokers    []string    `json:"no_commit_addrs"`
+	Faults        []linkFault `json:"faults"`
 }
 
 func loadFixture(t *testing.T) *fixture {
@@ -105,15 +118,18 @@ func loadFixture(t *testing.T) *fixture {
 	if path == "" {
 		t.Skip("FELIX_FIXTURE is not set; it names the fixture.json of `felix-cluster client-fixture`")
 	}
+	f, err := readFixture(path)
+	must(t, err)
+	return f
+}
+
+func readFixture(path string) (*fixture, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	f := new(fixture)
-	if err := json.Unmarshal(data, f); err != nil {
-		t.Fatal(err)
-	}
-	return f
+	return f, json.Unmarshal(data, f)
 }
 
 // connect opens a client with the fixture's token and the stream under test.
@@ -735,6 +751,7 @@ func TestFixtureWatch(t *testing.T) {
 		"watch.resumes_from_an_offset",
 		"watch.retained_delivers_state_before_changes",
 		"watch.sharded_retained_marks_state_complete",
+		"watch.sharded_prefix_covers_every_shard",
 	)
 	noLeaks(t)
 	ctx, f := within(t), loadFixture(t)
@@ -777,15 +794,23 @@ func TestFixtureWatch(t *testing.T) {
 	}
 	positions, err := watch.Positions()
 	must(t, err)
+	if shards, err := cache.Shards(ctx); err != nil || shards < 2 || len(positions) != int(shards) {
+		t.Errorf("%d shards, and where to resume is %v, %v", shards, positions, err)
+	}
 	watch.Close()
 	if _, err := cache.WatchPrefix(ctx, prefix, WithState(), ResumeWatch(positions)); !errors.Is(err, ErrInvalidArgument) {
 		t.Errorf("a watch with state and positions: got %v", err)
 	}
-	put(5, 8)
+	put(5, 25)
 	resumed, err := cache.WatchPrefix(ctx, prefix, ResumeWatch(positions))
 	must(t, err)
 	defer resumed.Close()
-	if got := read(resumed, 3); !slices.Equal(got, []string{"5", "6", "7"}) {
+	var missed []string
+	for i := 5; i < 25; i++ {
+		missed = append(missed, fmt.Sprint(i))
+	}
+	slices.Sort(missed)
+	if got := read(resumed, 20); !slices.Equal(got, missed) {
 		t.Fatal(got)
 	}
 
