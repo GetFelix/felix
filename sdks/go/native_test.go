@@ -49,6 +49,23 @@ func TestConnectFailures(t *testing.T) {
 	}
 }
 
+func TestAProviderWithNoBroker(t *testing.T) {
+	noLeaks(t)
+	for says, provider := range map[string]TokenProvider{
+		"":                    func(context.Context) (string, error) { return "not.a.token", nil },
+		"the vault is sealed": func(context.Context) (string, error) { return "", errors.New("the vault is sealed") },
+	} {
+		_, err := Connect(t.Context(), Config{
+			Addrs: []string{"127.0.0.1:9"}, Tenant: "t", TokenProvider: provider,
+			Reconnect: ReconnectConfig{Attempts: 1}, Tuning: Tuning{ConnectTimeout: 200 * time.Millisecond},
+		})
+		t.Log(err)
+		if err == nil || !strings.Contains(err.Error(), says) {
+			t.Errorf("got %v, want %q", err, says)
+		}
+	}
+}
+
 func TestContextEndsAConnect(t *testing.T) {
 	noLeaks(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)

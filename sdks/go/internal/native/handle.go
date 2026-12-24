@@ -1,6 +1,7 @@
 package native
 
 import (
+	"context"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -18,6 +19,8 @@ type handleState struct {
 	mu   sync.RWMutex
 	ptr  unsafe.Pointer // nil once closed
 	free func(unsafe.Pointer)
+	// tokens is held until ptr is freed, and is nil without a token provider.
+	tokens *TokenSource
 }
 
 func newHandle(ptr unsafe.Pointer, free func(unsafe.Pointer)) *Handle {
@@ -27,6 +30,25 @@ func newHandle(ptr unsafe.Pointer, free func(unsafe.Pointer)) *Handle {
 	// hold up every other cleanup in the program.
 	h.cleanup = runtime.AddCleanup(h, func(s *handleState) { go s.close() }, h.state)
 	return h
+}
+
+// open runs a call that makes a handle, on parent or on no handle when that is
+// nil. The new handle holds tokens from before the call, so that closing parent
+// meanwhile does not end a fetch that the new handle needs.
+func open(ctx context.Context, parent *Handle, tokens *TokenSource, start starter) (*Handle, *Failure) {
+	tokens.hold()
+	h, failure := invoke[*Handle](ctx, parent, start)
+	if failure != nil {
+		tokens.release()
+		return nil, failure
+	}
+	h.state.tokens = tokens
+	return h, nil
+}
+
+// openFrom is open for a handle that uses the tokens of the one it is made from.
+func openFrom(ctx context.Context, parent *Handle, start starter) (*Handle, *Failure) {
+	return open(ctx, parent, parent.state.tokens, start)
 }
 
 // Close frees the native object. Calls pending on it complete as cancelled.
@@ -44,6 +66,7 @@ func (s *handleState) close() {
 	// Outside the lock: no call can be inside or get in, and this can block.
 	if ptr != nil {
 		s.free(ptr)
+		s.tokens.release()
 		live.handles.Add(-1)
 	}
 }

@@ -62,7 +62,7 @@ static uint32_t shard_of(const char *name, const char *key) {
     return fake_shard_of(name, (const uint8_t *)key, strlen(key));
 }
 
-typedef enum { GET, GET_VERSIONED, DELETE, PUT, PUT_IF, DELETE_IF, ADD, COUNT } cache_call;
+typedef enum { GET, GET_VERSIONED, DELETE, PUT, PUT_IF, PUT_LEASE, DELETE_IF, ADD, COUNT } cache_call;
 typedef struct {
     fake_job job;
     cache_call call;
@@ -87,7 +87,7 @@ static bool cache_step(fake_job *job) {
     entry *e = worked ? lookup(m, j->key) : NULL;
     entry before = e ? *e : (entry){0};
     bool applied = worked;
-    if (j->call == PUT_IF) applied = worked && (j->condition == FELIX_IF_ABSENT ? !e : e && e->offset == j->version);
+    if (j->call == PUT_IF || j->call == PUT_LEASE) applied = worked && (j->condition == FELIX_IF_ABSENT ? !e : e && e->offset == j->version);
     if (j->call == DELETE_IF) applied = worked && e && e->offset == j->version;
     if (j->call == DELETE) applied = e != NULL;
     if (applied && j->call != GET && j->call != GET_VERSIONED && j->call != COUNT) {
@@ -112,6 +112,12 @@ static bool cache_step(fake_job *job) {
     case PUT_IF: case DELETE_IF:
         CALL(FelixConditionCallback, applied, after.has_value, after.offset);
         break;
+    case PUT_LEASE: {
+        bool minted = applied && strcmp(j->key, "no-lease");
+        CALL(FelixLeaseCallback, applied, after.has_value, after.offset, minted ? "lease-token" : NULL,
+             minted ? 1700000060 : 0, applied && !minted ? "no template names this key" : NULL);
+        break;
+    }
     case ADD: case COUNT:
         CALL(FelixCounterCallback, after.has_value, after.number);
         break;
@@ -154,6 +160,12 @@ FelixStatus felix_client_cache_put_if(ON, const uint8_t *value, size_t len, uint
                                       FelixCacheCondition kind, uint64_t version,
                                       THEN(FelixConditionCallback)) {
     CACHE_CALL(.call = PUT_IF, VALUE, .ttl = ttl_ms, .condition = kind, .version = version);
+}
+/* The broker makes no token for the key "no-lease". */
+FelixStatus felix_client_cache_put_if_lease(ON, const uint8_t *value, size_t len, uint64_t ttl_ms,
+                                            FelixCacheCondition kind, uint64_t version,
+                                            THEN(FelixLeaseCallback)) {
+    CACHE_CALL(.call = PUT_LEASE, VALUE, .ttl = ttl_ms, .condition = kind, .version = version);
 }
 FelixStatus felix_client_cache_delete_if(ON, uint64_t version, THEN(FelixConditionCallback)) {
     CACHE_CALL(.call = DELETE_IF, .version = version);

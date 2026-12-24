@@ -1,5 +1,6 @@
 //go:build felixfake
 
+#include "fake_identity.h"
 #include "fake_log.h"
 
 #include <stdio.h>
@@ -13,6 +14,8 @@
      ended     the same, closed by the broker
      cut       loses its connection after the first event, and recovers
      lag       a subscription falls behind after its first event
+     whoami    stores who published instead of the record
+     renew     a subscription asks the token provider for a token
    A subscription to every shard of these loses the shard after its first event:
      trimmed   the next two records were removed
      no-access the broker refuses the token
@@ -33,7 +36,7 @@ uint32_t fake_shard_of(const char *stream, const uint8_t *key, size_t key_len) {
     return sum % fake_shards(stream);
 }
 
-static struct { char name[64]; uint32_t shard; fake_log log; } logs[256];
+static struct { char name[64]; uint32_t shard; fake_log log; } logs[1024];
 
 fake_log *fake_log_of(const char *stream, uint32_t shard) {
     for (size_t i = 0; i < sizeof logs / sizeof *logs; i++) {
@@ -69,31 +72,25 @@ struct FelixClient {
     fake_object o;
     queued *queue; /* Published with FELIX_ACK_NONE, newest first. */
     bool finished;
+    char who[128];
+    fake_tokens *own, *shared; /* An identity shares its parent's connections. */
 };
-
-typedef struct { fake_job job; FelixConnectCallback callback; } connect_job;
-
-static bool connect_step(fake_job *job) {
-    FelixStatus status;
-    const char *message;
-    if (!fake_outcome(job, false, &status, &message)) return false;
-    FelixClient *client = status == FELIX_STATUS_OK ? fake_object_new(sizeof *client) : NULL;
-    ((connect_job *)job)->callback(job->user_data, status, message, client);
-    return true;
+FelixClient *fake_client_new(const char *who, fake_tokens *own, fake_tokens *shared) {
+    FelixClient *c = fake_object_new(sizeof *c);
+    snprintf(c->who, sizeof c->who, "%s", who);
+    /* What a connected client opens keeps its provider, an identity's does not. */
+    c->own = shared ? own : NULL, c->shared = shared ? shared : own;
+    return c;
 }
-FelixStatus felix_client_connect_with(const char *addrs, const char *tenant_id, const char *token,
-                                      const char *server_name, const char *ca_file,
-                                      const FelixConnectOptions *options,
-                                      const FelixCancelToken *cancel, FelixConnectCallback callback,
-                                      void *user_data) {
-    (void)server_name, (void)ca_file;
-    if (!addrs || !tenant_id || !token) return fake_refuse("an argument is null");
-    if (options->size != sizeof *options) return fake_refuse("options.size is wrong");
-    connect_job *j = fake_job_new(sizeof *j, connect_step, NULL, cancel, addrs, user_data);
-    j->callback = callback;
-    return fake_start(j);
+fake_tokens *fake_client_tokens(const FelixClient *client, bool own) {
+    return own && client->own ? client->own : client->shared;
 }
-void felix_client_free(FelixClient *client) { fake_free_handle(client); }
+
+void felix_client_free(FelixClient *client) {
+    fake_free_handle(client);
+    fake_tokens_drop(client->own);
+    fake_tokens_drop(client->shared);
+}
 
 typedef struct { fake_job job; FelixDoneCallback callback; } flush_job;
 
@@ -162,7 +159,9 @@ static bool publish_step(fake_job *job) {
             snprintf(q->stream, sizeof q->stream, "%s", job->name);
             client->queue = q;
         } else {
-            results[i].offset = fake_append(fake_log_of(job->name, j->shard), at, j->lens[i]);
+            bool who = is(job->name, "whoami");
+            results[i].offset = fake_append(fake_log_of(job->name, j->shard), who ? client->who : (void *)at,
+                                            who ? strlen(client->who) : j->lens[i]);
             results[i].has_offset = !in_memory(job->name);
         }
     }
@@ -323,6 +322,7 @@ struct FelixSubscription {
     bool has_end, failed;
     atomic_bool reading;
     atomic_int reason;
+    fake_tokens *tokens;
 };
 
 typedef struct {
@@ -330,6 +330,7 @@ typedef struct {
     FelixSubscription *sub;
     FelixStartKind start;
     FelixSubscribeCallback callback;
+    const FelixTokenReply *reply;
 } subscribe_job;
 
 static bool subscribe_step(fake_job *job) {
@@ -340,6 +341,9 @@ static bool subscribe_step(fake_job *job) {
     char text[64];
     static const uint8_t trim[] = "trimmed-by";
     if (!fake_outcome(job, false, &status, &message)) return false;
+    if (status == FELIX_STATUS_OK && is(s->stream, "renew") &&
+        !fake_token(fake_client_tokens((FelixClient *)job->handle, true), &j->reply, &status, &message))
+        return false;
     if (status == FELIX_STATUS_OK) {
         uint64_t tail = tail_of(s->stream, s->shard);
         s->start = s->next = start_of(s->stream, s->shard, j->start, s->next);
@@ -353,6 +357,7 @@ static bool subscribe_step(fake_job *job) {
         }
     }
     if (status != FELIX_STATUS_OK) {
+        fake_tokens_drop(s->tokens);
         fake_release(s);
         s = NULL;
     }
@@ -369,6 +374,7 @@ FelixStatus felix_client_subscribe_range(const FelixClient *client, const char *
     FelixSubscription *s = fake_object_new(sizeof *s);
     snprintf(s->stream, sizeof s->stream, "%s", stream);
     s->shard = shard, s->next = start_offset, s->end = end, s->has_end = end != UINT64_MAX;
+    s->tokens = fake_tokens_hold(client->shared);
     subscribe_job *j = fake_job_new(sizeof *j, subscribe_step, client, cancel, stream, user_data);
     j->sub = s, j->start = start_kind, j->callback = callback;
     FelixStatus status = fake_start(j);
@@ -382,7 +388,10 @@ FelixStatus felix_client_subscribe(const FelixClient *client, const char *tenant
     return felix_client_subscribe_range(client, tenant_id, ns, stream, shard, start_kind, start_offset,
                                         UINT64_MAX, cancel, callback, user_data);
 }
-void felix_subscription_free(FelixSubscription *subscription) { fake_free_handle(subscription); }
+void felix_subscription_free(FelixSubscription *subscription) {
+    fake_free_handle(subscription);
+    fake_tokens_drop(subscription->tokens);
+}
 
 typedef struct { fake_job job; FelixEventCallback callback; } next_job;
 

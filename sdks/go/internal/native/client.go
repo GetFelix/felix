@@ -40,8 +40,9 @@ type Config struct {
 // Client owns a connection to a cluster.
 type Client struct{ *Handle }
 
-// Connect opens a client.
-func Connect(ctx context.Context, cfg *Config) (*Client, *Failure) {
+// Connect opens a client. When tokens is not nil it renews the token, and
+// cfg.Token is only the first one, if any.
+func Connect(ctx context.Context, cfg *Config, tokens *TokenSource) (*Client, *Failure) {
 	var owned []unsafe.Pointer
 	defer func() {
 		for _, p := range owned {
@@ -98,8 +99,10 @@ func Connect(ctx context.Context, cfg *Config) (*Client, *Failure) {
 	addrs, tenant, token := str(cfg.Addrs), str(cfg.Tenant), str(cfg.Token)
 	serverName, caFile := str(cfg.ServerName), str(cfg.CAFile)
 
-	h, failure := invoke[*Handle](ctx, nil, func(_ unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
-		return C.felixgo_connect(addrs, tenant, token, serverName, caFile, &options, cancel, call, err)
+	h, failure := open(ctx, nil, tokens, func(_ unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
+		return tokens.lend(func(source C.uintptr_t) C.FelixStatus {
+			return C.felixgo_connect(addrs, tenant, token, serverName, caFile, &options, source, cancel, call, err)
+		})
 	})
 	if failure != nil {
 		return nil, failure

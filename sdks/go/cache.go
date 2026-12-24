@@ -106,19 +106,55 @@ func (c *Cache) PutIfVersion(ctx context.Context, key string, value []byte, ttl 
 }
 
 func (c *Cache) putIf(ctx context.Context, key string, value []byte, ttl time.Duration, version *uint64) (CacheWrite, error) {
-	op := "conditional put to " + c.label
-	if err := c.check(op, key); err != nil {
-		return CacheWrite{}, err
-	}
-	ttlMS, err := millis("the ttl", ttl)
+	op, ttlMS, err := c.checkPutIf(key, ttl)
 	if err != nil {
-		return CacheWrite{}, invalid(op, err.Error())
+		return CacheWrite{}, err
 	}
 	applied, failure := c.client.PutCacheIf(ctx, &c.name, key, value, ttlMS, version)
 	if failure != nil {
 		return CacheWrite{}, newError(op, failure)
 	}
 	return CacheWrite{applied.Applied, applied.Version}, nil
+}
+
+func (c *Cache) checkPutIf(key string, ttl time.Duration) (op string, ttlMS uint64, err error) {
+	op = "conditional put to " + c.label
+	if err := c.check(op, key); err != nil {
+		return op, 0, err
+	}
+	ttlMS, err = millis("the ttl", ttl)
+	if err != nil {
+		return op, 0, invalid(op, err.Error())
+	}
+	return op, ttlMS, nil
+}
+
+// PutIfAbsentLease is [Cache.PutIfAbsent] that also asks for a [Lease]. Whoever
+// writes the key holds the lease, and proves it with the token.
+func (c *Cache) PutIfAbsentLease(ctx context.Context, key string, value []byte, ttl time.Duration) (LeaseWrite, error) {
+	return c.putIfLease(ctx, key, value, ttl, nil)
+}
+
+// PutIfVersionLease is [Cache.PutIfVersion] that also asks for a [Lease]. To
+// renew a lease, write at the version it was taken at.
+func (c *Cache) PutIfVersionLease(ctx context.Context, key string, value []byte, ttl time.Duration, version uint64) (LeaseWrite, error) {
+	return c.putIfLease(ctx, key, value, ttl, &version)
+}
+
+func (c *Cache) putIfLease(ctx context.Context, key string, value []byte, ttl time.Duration, version *uint64) (LeaseWrite, error) {
+	op, ttlMS, err := c.checkPutIf(key, ttl)
+	if err != nil {
+		return LeaseWrite{}, err
+	}
+	leased, failure := c.client.PutCacheIfLease(ctx, &c.name, key, value, ttlMS, version)
+	if failure != nil {
+		return LeaseWrite{}, newError(op, failure)
+	}
+	write := LeaseWrite{CacheWrite: CacheWrite{leased.Applied.Applied, leased.Version}, Refused: leased.Refused}
+	if leased.Token != "" {
+		write.Lease = &Lease{Token: leased.Token, ExpiresAt: time.Unix(int64(leased.ExpiresAt), 0)}
+	}
+	return write, nil
 }
 
 // DeleteIfVersion removes key only if its entry is at version.

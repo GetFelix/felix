@@ -13,7 +13,7 @@ type Producer struct{ *Handle }
 
 // OpenProducer asks the broker for a producer id. The producer outlives c.
 func (c *Client) OpenProducer(ctx context.Context) (*Producer, *Failure) {
-	h, failure := invoke[*Handle](ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
+	h, failure := openFrom(ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
 		return C.felixgo_open_producer((*C.FelixClient)(ptr), cancel, call, err)
 	})
 	if failure != nil {
@@ -135,7 +135,7 @@ func (p *Producer) HandOffAbandon(ctx context.Context, name *StreamName) (*Hande
 }
 
 func (p *Producer) handOff(ctx context.Context, offset bool, start starter) (*Handed, *Failure) {
-	h, failure := invoke[*Handle](ctx, p.Handle, start)
+	h, failure := openFrom(ctx, p.Handle, start)
 	if failure != nil {
 		return nil, failure
 	}

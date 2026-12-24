@@ -75,6 +75,13 @@ static void on_condition(void *call, FelixStatus status, const char *message, bo
     felixgo_error error = felixgo_finished(status, message);
     felixgoOnCondition((uintptr_t)call, &error, applied, has_version, version);
 }
+static void on_lease(void *call, FelixStatus status, const char *message, bool applied,
+                     bool has_version, uint64_t version, const char *token, uint64_t expires_at,
+                     const char *refused) {
+    felixgo_error error = felixgo_finished(status, message);
+    felixgoOnLease((uintptr_t)call, &error, applied, has_version, version, (char *)token,
+                   expires_at, (char *)refused);
+}
 static void on_counter(void *call, FelixStatus status, const char *message, bool has_value,
                        int64_t value) {
     felixgo_error error = felixgo_finished(status, message);
@@ -113,6 +120,18 @@ FelixStatus felixgo_cache_put_if(const FelixClient *client, const char *tenant_i
     return felixgo_started(felix_client_cache_put_if(client, tenant_id, ns, cache, key, value, len,
                                                      ttl_ms, condition, version, cancel,
                                                      on_condition, (void *)call),
+                           error);
+}
+
+FelixStatus felixgo_cache_put_if_lease(const FelixClient *client, const char *tenant_id,
+                                       const char *ns, const char *cache, const char *key,
+                                       const uint8_t *value, size_t len, uint64_t ttl_ms,
+                                       FelixCacheCondition condition, uint64_t version,
+                                       const FelixCancelToken *cancel, uintptr_t call,
+                                       felixgo_error *error) {
+    return felixgo_started(felix_client_cache_put_if_lease(client, tenant_id, ns, cache, key, value,
+                                                           len, ttl_ms, condition, version, cancel,
+                                                           on_lease, (void *)call),
                            error);
 }
 

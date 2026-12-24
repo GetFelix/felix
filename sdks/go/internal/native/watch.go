@@ -32,7 +32,7 @@ func (c *Client) WatchPrefix(ctx context.Context, name *StreamName, prefix strin
 }
 
 func (c *Client) watch(ctx context.Context, start starter) (*Watch, *Failure) {
-	h, failure := invoke[*Handle](ctx, c.Handle, start)
+	h, failure := openFrom(ctx, c.Handle, start)
 	if failure != nil {
 		return nil, failure
 	}

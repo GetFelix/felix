@@ -220,7 +220,7 @@ type ShardedGroup struct{ *Handle }
 
 // OpenGroup opens a reader. It outlives c.
 func (c *Client) OpenGroup(ctx context.Context, name *GroupName) (*ShardedGroup, *Failure) {
-	h, failure := invoke[*Handle](ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
+	h, failure := openFrom(ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
 		tenant, ns, stream, group := name.pointers()
 		return C.felixgo_group_open((*C.FelixClient)(ptr), tenant, ns, stream, group, cancel, call, err)
 	})

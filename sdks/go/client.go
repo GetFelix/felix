@@ -18,7 +18,7 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, invalid("connect", err.Error())
 	}
-	c, failure := native.Connect(ctx, settings)
+	c, failure := native.Connect(ctx, settings, cfg.TokenProvider.source())
 	if failure != nil {
 		return nil, newError("connect", failure)
 	}

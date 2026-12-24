@@ -14,7 +14,7 @@ type ShardedSubscription struct{ *Handle }
 // SubscribeAll opens a subscription to every shard. Each entry of shards
 // begins at the offset beside it, and the other shards at start.
 func (c *Client) SubscribeAll(ctx context.Context, name *StreamName, shards []uint32, offsets []uint64, start int32) (*ShardedSubscription, *Failure) {
-	h, failure := invoke[*Handle](ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
+	h, failure := openFrom(ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
 		tenant, ns, stream := name.pointers()
 		return C.felixgo_subscribe_all((*C.FelixClient)(ptr), tenant, ns, stream,
 			(*C.uint32_t)(unsafe.SliceData(shards)), (*C.uint64_t)(unsafe.SliceData(offsets)),

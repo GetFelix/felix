@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GetFelix/felix/sdks/go/internal/native"
 )
@@ -83,11 +84,15 @@ func TestConfigIsChecked(t *testing.T) {
 
 func TestTheTokenIsNotPrinted(t *testing.T) {
 	const secret = "s3cret-token"
-	cfg := Config{Addrs: []string{"broker:5000"}, Tenant: "acme", Token: secret}
+	provider := func(context.Context) (string, error) { return secret, nil }
+	id := Identity{Tenant: "acme", Token: secret, TokenProvider: provider}
+	lease := Lease{Token: secret, ExpiresAt: time.Unix(1, 0)}
+	cfg := Config{Addrs: []string{"broker:5000"}, Tenant: "acme", Token: secret, TokenProvider: provider}
 	type service struct{ Felix Config }
 
 	var out bytes.Buffer
-	for _, value := range []any{cfg, &cfg, service{cfg}, &service{cfg}, []Config{cfg}} {
+	for _, value := range []any{cfg, &cfg, service{cfg}, &service{cfg}, []Config{cfg},
+		id, &id, []Identity{id}, lease, &lease, LeaseWrite{Lease: &lease}, []Lease{lease}} {
 		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q"} {
 			fmt.Fprintf(&out, verb+"\n", value)
 		}

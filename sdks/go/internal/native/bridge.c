@@ -30,11 +30,6 @@ felixgo_error felixgo_finished(FelixStatus status, const char *message) {
     return error;
 }
 
-static void on_connect(void *call, FelixStatus status, const char *message, FelixClient *client) {
-    felixgo_error error = felixgo_finished(status, message);
-    felixgoOnConnect((uintptr_t)call, &error, client);
-}
-
 static void on_publish(void *call, FelixStatus status, const char *message, bool has_offset,
                        uint64_t offset) {
     felixgo_error error = felixgo_finished(status, message);
@@ -77,15 +72,6 @@ static void on_shard_item(void *call, FelixStatus status, const char *message,
     if (lost) felix_last_shard_loss(&loss);
     felixgo_error error = felixgo_finished(lost ? loss.status : status, message);
     felixgoOnShardItem((uintptr_t)call, &error, kind, shard, event, lost ? &loss : NULL);
-}
-
-FelixStatus felixgo_connect(const char *addrs, const char *tenant_id, const char *token,
-                            const char *server_name, const char *ca_file,
-                            const FelixConnectOptions *options, const FelixCancelToken *cancel,
-                            uintptr_t call, felixgo_error *error) {
-    return felixgo_started(felix_client_connect_with(addrs, tenant_id, token, server_name, ca_file,
-                                             options, cancel, on_connect, (void *)call),
-                   error);
 }
 
 FelixStatus felixgo_publish(const FelixClient *client, const char *tenant_id, const char *ns,

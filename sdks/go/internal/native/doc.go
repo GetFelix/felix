@@ -26,6 +26,12 @@
 // what is only borrowed, close a channel and return. They never block, call
 // user code or call back into the library.
 //
+// Token providers. The library asks for a token in a callback, which starts a
+// goroutine to run the provider and returns. That goroutine answers the request
+// exactly once, also when the provider panics. The library holds a
+// [runtime/cgo.Handle] for the provider and gives it back in a callback, after
+// the client is freed and the last request is answered.
+//
 // Bytes. Go memory passed in is only read during the call, because the library
 // copies it before returning. Bytes coming out are copied into Go memory. An
 // event is owned by the read that received it, which copies it on the calling

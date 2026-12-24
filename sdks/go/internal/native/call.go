@@ -53,10 +53,13 @@ type BrokerError struct {
 // Counts of what the library or this package still holds, for leak tests.
 type Counts struct {
 	Handles, Calls, Tokens, Events int64
+	// Sources are the token providers the library may still call, and Fetches
+	// the calls of them that have not been answered.
+	Sources, Fetches int64
 }
 
 var live struct {
-	handles, calls, tokens, events atomic.Int64
+	handles, calls, tokens, events, sources, fetches atomic.Int64
 }
 
 // Live returns the current counts. All are zero once every handle is closed
@@ -67,6 +70,8 @@ func Live() Counts {
 		Calls:   live.calls.Load(),
 		Tokens:  live.tokens.Load(),
 		Events:  live.events.Load(),
+		Sources: live.sources.Load(),
+		Fetches: live.fetches.Load(),
 	}
 }
 

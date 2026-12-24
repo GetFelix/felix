@@ -11,8 +11,8 @@ import (
 	"github.com/GetFelix/felix/sdks/go/internal/native"
 )
 
-// Config says how to connect. Addrs, Tenant and Token are required, and the
-// zero value of everything else is the default.
+// Config says how to connect. Addrs, Tenant and either Token or TokenProvider are
+// required, and the zero value of everything else is the default.
 type Config struct {
 	// Addrs are brokers as host:port. One reachable broker is enough: the
 	// client discovers the rest of the cluster.
@@ -20,11 +20,15 @@ type Config struct {
 	// Tenant is the tenant the token belongs to.
 	Tenant string
 	// Token is a Felix token. The client cannot renew it: streams opened
-	// after it expires, including those a reconnect opens, are refused.
+	// after it expires, including those a reconnect opens, are refused. Set
+	// TokenProvider to outlive it. Token is then only the first one, and
+	// optional.
 	//
 	// Printing, logging or JSON-encoding a Config hides it. fmt cannot do so
 	// for a Config held in an unexported field of another struct.
 	Token string
+	// TokenProvider returns fresh tokens.
+	TokenProvider TokenProvider `json:"-"`
 
 	// ServerName is the name the broker's certificate must carry. The default
 	// is "localhost". TLS is always on and always verified.
@@ -75,6 +79,9 @@ const (
 	// then resubscribes and reads it again. On an in-memory stream the
 	// event is gone, and the subscription ends with [ErrDropped].
 	QueueDropNew QueuePolicy = 2
+	// QueueDropOld is meant to drop the oldest event. It does the same as
+	// QueueDropNew today.
+	QueueDropOld QueuePolicy = 3
 )
 
 // PublishSharding is how publishes spread over the client's publish streams.
@@ -134,9 +141,7 @@ type Tuning struct {
 type redacted Config
 
 func (cfg Config) redact() redacted {
-	if cfg.Token != "" {
-		cfg.Token = "[redacted]"
-	}
+	cfg.Token = redactToken(cfg.Token)
 	return redacted(cfg)
 }
 
@@ -158,14 +163,13 @@ func (cfg *Config) native() (*native.Config, error) {
 	if cfg.Tenant == "" {
 		return nil, fmt.Errorf("Config.Tenant is empty")
 	}
-	if cfg.Token == "" {
-		return nil, fmt.Errorf("Config.Token is empty")
+	if err := checkTokens("Config", cfg.Token, cfg.TokenProvider); err != nil {
+		return nil, err
 	}
 	addrs := strings.Join(cfg.Addrs, ",")
 	for _, text := range []struct{ what, value string }{
 		{"Config.Addrs", addrs},
 		{"Config.Tenant", cfg.Tenant},
-		{"Config.Token", cfg.Token},
 		{"Config.ServerName", cfg.ServerName},
 		{"Config.CAFile", cfg.CAFile},
 		{"Config.ClientCertFile", cfg.ClientCertFile},

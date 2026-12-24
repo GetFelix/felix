@@ -52,10 +52,17 @@ felixgo_error felixgo_finished(FelixStatus status, const char *message);
 /* The functions below start the call of the same name. `call` comes back in
    the callback. It is an integer so that Go never makes a pointer of it. */
 
+/* `tokens` is what felixgoOnTokenFetch is given, or 0 for a fixed token. */
 FelixStatus felixgo_connect(const char *addrs, const char *tenant_id, const char *token,
                             const char *server_name, const char *ca_file,
-                            const FelixConnectOptions *options, const FelixCancelToken *cancel,
-                            uintptr_t call, felixgo_error *error);
+                            const FelixConnectOptions *options, uintptr_t tokens,
+                            const FelixCancelToken *cancel, uintptr_t call, felixgo_error *error);
+
+/* Makes a client that acts as someone else over the connections of `client`. */
+FelixStatus felixgo_with_identity(const FelixClient *client, const char *tenant_id,
+                                  const char *token, uintptr_t tokens,
+                                  const FelixCancelToken *cancel, uintptr_t call,
+                                  felixgo_error *error);
 
 FelixStatus felixgo_publish(const FelixClient *client, const char *tenant_id, const char *ns,
                             const char *stream, const uint8_t *payload, size_t payload_len,
@@ -258,6 +265,13 @@ FelixStatus felixgo_cache_put_if(const FelixClient *client, const char *tenant_i
                                  size_t len, uint64_t ttl_ms, FelixCacheCondition condition,
                                  uint64_t version, const FelixCancelToken *cancel, uintptr_t call,
                                  felixgo_error *error);
+
+FelixStatus felixgo_cache_put_if_lease(const FelixClient *client, const char *tenant_id,
+                                       const char *ns, const char *cache, const char *key,
+                                       const uint8_t *value, size_t len, uint64_t ttl_ms,
+                                       FelixCacheCondition condition, uint64_t version,
+                                       const FelixCancelToken *cancel, uintptr_t call,
+                                       felixgo_error *error);
 
 FelixStatus felixgo_cache_delete_if(const FelixClient *client, const char *tenant_id,
                                     const char *ns, const char *cache, const char *key,

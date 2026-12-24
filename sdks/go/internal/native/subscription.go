@@ -22,7 +22,7 @@ type Range struct {
 
 // Subscribe opens a subscription. It outlives c.
 func (c *Client) Subscribe(ctx context.Context, name *StreamName, shard uint32, r Range) (*Subscription, *Failure) {
-	h, failure := invoke[*Handle](ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
+	h, failure := openFrom(ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
 		tenant, ns, stream := name.pointers()
 		return C.felixgo_subscribe((*C.FelixClient)(ptr), tenant, ns, stream, C.uint32_t(shard),
 			C.FelixStartKind(r.Start), C.uint64_t(r.Offset), C.bool(r.HasEnd), C.uint64_t(r.End),
