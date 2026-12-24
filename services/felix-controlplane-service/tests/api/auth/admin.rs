@@ -53,7 +53,22 @@ pub(super) async fn setup() -> (
     Arc<MetadataStore>,
     TenantSigningKeys,
 ) {
-    setup_with_root(None).await
+    setup_with(
+        None,
+        felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
+    )
+    .await
+}
+
+/// [`setup`], with change feeds answering `changes_limit` rows a page.
+pub(super) async fn setup_with_page(
+    changes_limit: u64,
+) -> (
+    axum::routing::RouterIntoService<Body, ()>,
+    Arc<MetadataStore>,
+    TenantSigningKeys,
+) {
+    setup_with(None, changes_limit).await
 }
 
 /// [`setup`], with the public half of an encryption root key configured.
@@ -64,8 +79,23 @@ pub(super) async fn setup_with_root(
     Arc<MetadataStore>,
     TenantSigningKeys,
 ) {
+    setup_with(
+        encryption_root,
+        felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
+    )
+    .await
+}
+
+async fn setup_with(
+    encryption_root: Option<Arc<dyn felix_keys::KeyCustody>>,
+    changes_limit: u64,
+) -> (
+    axum::routing::RouterIntoService<Body, ()>,
+    Arc<MetadataStore>,
+    TenantSigningKeys,
+) {
     let store = Arc::new(MetadataStore::in_memory(StoreConfig {
-        changes_limit: felix_controlplane_service::config::DEFAULT_CHANGES_LIMIT,
+        changes_limit,
         change_retention_max_rows: Some(
             felix_controlplane_service::config::DEFAULT_CHANGE_RETENTION_MAX_ROWS,
         ),

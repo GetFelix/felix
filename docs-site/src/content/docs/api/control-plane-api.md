@@ -275,6 +275,13 @@ tenant by hand. See [Revoking a principal](https://github.com/GetFelix/felix/blo
   `node.view:cluster:*`. The feed brokers poll: `{"items": [{"seq",
   "tenant_id", "principal_id", "revoked_at"}], "next_seq"}`, each principal
   once at its latest revocation, `principal_id` `*` for a whole tenant.
+- `GET /v1/tenants/{tenant_id}/principal-revocations/changes?since=<n>` ->
+  requires `rbac.view` on the whole tenant (`tenant:{tenant_id}`). The same
+  feed with only that tenant's rows. `next_seq` counts every tenant's
+  revocations, so a page can be empty while more follow: read on until
+  `next_seq` stops moving. Always continue from the `next_seq` returned, even
+  if it is lower than the last one: a `since` past the end is answered from the
+  start.
 
 ### Audit log
 
