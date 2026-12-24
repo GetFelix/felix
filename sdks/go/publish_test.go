@@ -552,10 +552,27 @@ func TestShutdownIsBoundedByItsContext(t *testing.T) {
 			if !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, tc.ends) || !strings.Contains(err.Error(), tc.says) {
 				t.Error(err)
 			}
-			if _, err := p.Publish(t.Context(), hang, nil); !errors.Is(err, ErrClosed) {
+			if _, err := p.ID(); !errors.Is(err, ErrClosed) {
 				t.Error("the producer takes calls:", err)
 			}
 		})
+	}
+}
+
+// However the end of the context and the call to the library fall together.
+func TestShutdownAlwaysStopsTheProducer(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	for i := range 2000 {
+		p := openProducer(t, c)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := p.Shutdown(ctx)
+		if _, open := p.ID(); !errors.Is(open, ErrClosed) {
+			t.Fatalf("round %d: Shutdown returned %v and the producer still takes calls: %v", i, err, open)
+		}
+		p.Close()
 	}
 }
 

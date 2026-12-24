@@ -119,17 +119,19 @@ func (p *Producer) Finish(ctx context.Context) *Failure {
 	}
 	wait, cancelWait := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelWait()
-	stop := context.AfterFunc(ctx, func() {
-		if !bounded || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			cancelWait()
-		}
-	})
-	defer stop()
-
-	// Not ctx: a producer is stopped even if ctx has already ended.
+	stop := func() bool { return true }
 	_, failure := invoke[struct{}](wait, p.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
-		return C.felixgo_producer_close((*C.FelixProducer)(ptr), limit, cancel, call, err)
+		status := C.felixgo_producer_close((*C.FelixProducer)(ptr), limit, cancel, call, err)
+		// Not any earlier: a producer is stopped even if ctx has already ended,
+		// and a call whose context has ended never reaches the library.
+		stop = context.AfterFunc(ctx, func() {
+			if !bounded || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				cancelWait()
+			}
+		})
+		return status
 	})
+	stop()
 	switch {
 	case failure == nil || failure.Status == C.FELIX_STATUS_CLOSED || failure.HandleClosed:
 	case failure.Context != nil:
