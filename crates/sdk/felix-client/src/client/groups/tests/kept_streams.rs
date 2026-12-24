@@ -27,6 +27,10 @@ const HELD: &str = "held";
 const FORBIDDEN: &str = "forbidden";
 /// A group on a shard this broker does not lead.
 const MOVED: &str = "moved";
+/// A group whose answers carry another request's id.
+const CROSSED: &str = "crossed";
+/// A group whose answers carry no request id.
+const UNNUMBERED: &str = "unnumbered";
 
 /// One stream that carried a group request.
 #[derive(Debug, Clone)]
@@ -232,6 +236,10 @@ async fn serve_requests(
                 addr: None,
                 generation: 1,
             },
+            CROSSED => Message::CacheOk {
+                request_id: u64::MAX,
+            },
+            UNNUMBERED => Message::Ok,
             HELD => {
                 seen.held.send_modify(|held| *held += 1);
                 seen.release.acquire().await?.forget();
@@ -395,6 +403,20 @@ async fn a_not_leader_answer_leaves_the_stream_usable() -> Result<()> {
     assert!(moved.is::<NotLeaderError>(), "{moved:#}");
     ack(&connection, "g").await?;
     assert_eq!(broker.seen.streams().len(), 1);
+    Ok(())
+}
+
+/// After an error, or an answer that is not shown to be the request's own,
+/// whatever comes next on the stream could be taken for the next answer.
+#[tokio::test]
+async fn a_stream_with_a_failed_or_strange_answer_is_not_kept() -> Result<()> {
+    let (_broker, connection) = GroupBroker::connect(1024, 1).await?;
+    for group in [FORBIDDEN, CROSSED, UNNUMBERED] {
+        assert!(ack(&connection, group).await.is_err(), "{group}");
+        assert_eq!(connection.event_node.idle_streams(), 0, "{group}");
+    }
+    ack(&connection, "g").await?;
+    assert_eq!(connection.event_node.idle_streams(), 1);
     Ok(())
 }
 
