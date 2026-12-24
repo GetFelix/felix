@@ -1849,7 +1849,7 @@ impl Group {
                 // Here, off the Raft core, so a slow marker sync does not
                 // stop this member's core. Inside the turn, so appends
                 // still reach openraft in order.
-                if entries {
+                if entries && self.log.marks_due(true, true) {
                     let (mut trim, mut headers) = (false, false);
                     for entry in &rpc.entries {
                         if let EntryPayload::Normal(command) = &entry.payload {
@@ -1857,7 +1857,9 @@ impl Group {
                             headers |= command.headers.is_some();
                         }
                     }
-                    self.log.mark_ahead(trim, headers).await;
+                    if self.log.marks_due(trim, headers) {
+                        self.log.mark_ahead(trim, headers).await;
+                    }
                 }
                 let answer = self.raft.append_entries(rpc).await;
                 drop(turn);
