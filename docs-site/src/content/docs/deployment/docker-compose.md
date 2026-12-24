@@ -187,7 +187,10 @@ expects:
   [Broker credential](#broker-credential).
 - **A storage directory**, if you want durable streams. With
   `FELIX_DURABLE_STORAGE_DIR` unset the broker keeps nothing on disk. The image
-  declares `/var/lib/felix` as a volume for this. Point the variable at it.
+  declares `/var/lib/felix` as a volume for this. Point the variable at a
+  directory inside it, such as `/var/lib/felix/data`. The 0.8.0 and 0.8.1 images
+  keep a few shell files in `/var/lib/felix` itself, and a broker pointed there
+  refuses to start on a new named volume, because it takes them for old data.
 
 The images run as uid and gid `65532`. A named volume inherits the right
 ownership from the image. A bind mount must be writable by that uid.
@@ -228,7 +231,7 @@ services:
     environment:
       - FELIX_CONTROLPLANE_URL=http://felix-controlplane:8443
       - FELIX_NODE_TOKEN_FILE=/run/secrets/felix-node-token
-      - FELIX_DURABLE_STORAGE_DIR=/var/lib/felix
+      - FELIX_DURABLE_STORAGE_DIR=/var/lib/felix/data
     ports:
       - "5000-5003:5000-5003/udp"  # client QUIC, one port per listener
       - "8080:8080"      # metrics, /live, /ready
@@ -473,7 +476,7 @@ cluster:up` starts a control plane and three brokers wired this way (see
 
 ## Persistence
 
-`FELIX_DURABLE_STORAGE_DIR=/var/lib/felix` with a volume at that path, as in
+`FELIX_DURABLE_STORAGE_DIR=/var/lib/felix/data` with a volume at `/var/lib/felix`, as in
 the example above, is all persistence needs. Logs go to stdout. To use a host
 directory instead of a named volume, make it writable by uid 65532 first:
 

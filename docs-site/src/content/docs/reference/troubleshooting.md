@@ -327,8 +327,8 @@ acknowledged write. Version 0.8 removes the hazard
 ### Permission denied on the data directory
 
 The image runs as uid and gid 65532, and `/var/lib/felix` is its volume. Point
-`FELIX_DURABLE_STORAGE_DIR` there and make the mounted volume writable by that
-uid:
+`FELIX_DURABLE_STORAGE_DIR` at a directory inside it, such as
+`/var/lib/felix/data`, and make the mounted volume writable by that uid:
 
 ```bash
 chown -R 65532:65532 /path/to/volume

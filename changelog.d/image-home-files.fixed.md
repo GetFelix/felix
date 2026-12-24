@@ -1,0 +1,1 @@
+- A broker starts on a new Docker named volume mounted at `/var/lib/felix`. The image kept shell files such as `.bashrc` there, and a broker whose `FELIX_DURABLE_STORAGE_DIR` was `/var/lib/felix` took them for the data of another cluster and refused to start.
