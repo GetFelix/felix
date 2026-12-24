@@ -634,10 +634,11 @@ with client.producer() as producer:
   restarts, whether or not a batch was in doubt). **A batch given up that way may land
   twice**, because it may have been appended before.
 - **Cancelling does not cancel the send.** Once a call has handed its batch to
-  the producer it is sent and answered whether or not anyone waits. An asyncio
-  task cancelled mid-`await` (or a `wait_for` that times out) leaves the batch in
-  doubt, so settle it with the same call before sending anything else on that
-  shard. A call cancelled before the hand-off sent nothing.
+  the producer it is sent whether or not anyone waits. If an asyncio task is
+  cancelled mid-`await` (or a `wait_for` times out) after that, **do not send the
+  batch again**: it would be a new batch, written as well. If it ends in doubt the
+  producer settles it itself before the shard's next batch. A call cancelled
+  before the hand-off sent nothing.
 - Calls reach the broker in the order they were handed over. Await each call
   (or call from one thread) when order matters; calls started together, as with
   `asyncio.gather`, have no order between them.
