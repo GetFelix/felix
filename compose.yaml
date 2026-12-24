@@ -115,7 +115,7 @@ services:
         case "$$status" in 2??|409) ;; *) fail "creating namespace default failed" ;; esac
         post "$$CP/namespaces/default/streams" '{"stream":"orders","kind":"Stream","shards":1,
           "replication_factor":1,"retention":{"max_age_seconds":null,"max_size_bytes":null},
-          "consistency":"Leader","delivery":"AtLeastOnce","durable":true}' "$$admin"
+          "consistency":"Quorum","delivery":"AtLeastOnce","durable":true}' "$$admin"
         case "$$status" in 2??|409) ;; *) fail "creating stream orders failed" ;; esac
         for cache in config stats; do
           post "$$CP/namespaces/default/caches" "{\"cache\":\"$$cache\",\"display_name\":\"$$cache\"}" "$$admin"

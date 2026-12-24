@@ -378,7 +378,7 @@ async fn streams_error_paths_and_changes() {
 }
 
 /// A cache records the consistency it was created with, and one created without
-/// saying reads back as `Leader`, which is what every cache was before.
+/// saying reads back as `Quorum`.
 #[tokio::test]
 async fn a_cache_keeps_the_consistency_it_was_created_with() {
     let h = harness().await;
@@ -387,8 +387,8 @@ async fn a_cache_keeps_the_consistency_it_was_created_with() {
     create_namespace(&h).await;
 
     for (cache, requested, expected) in [
-        ("plain", None, "Leader"),
-        ("strict", Some("Quorum"), "Quorum"),
+        ("plain", None, "Quorum"),
+        ("relaxed", Some("Leader"), "Leader"),
     ] {
         let mut body = serde_json::json!({ "cache": cache, "display_name": cache });
         if let Some(level) = requested {

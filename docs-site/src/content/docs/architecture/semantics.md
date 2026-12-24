@@ -107,7 +107,9 @@ record before the publisher is told it is safe.**
 
 ![The same publish under two consistency levels. Under Leader, the shard's leader writes the record durably and acknowledges immediately; the replicas receive their copies afterwards, and the acknowledgement did not wait for them. Under Quorum, the leader writes durably, ships the record to both replicas, and acknowledges only once a majority of the replica set holds it, so the acknowledgement arrives later. A bar beneath each row shows the time until the client is told, and the Quorum bar is more than twice as long.](/diagrams/quorum-ack.svg)
 
-**`Leader`** is the default. The leader writes the record to its own log,
+A durable stream defaults to `Quorum` and an in-memory stream to `Leader`.
+
+Under **`Leader`**, the leader writes the record to its own log,
 durably, and answers. Replication still happens; the acknowledgement simply
 does not wait for it. One round trip.
 
@@ -441,7 +443,7 @@ A cache key hashes to one shard, and each shard has one owner. A broker that
 receives an operation for a key it does not own forwards it to the owner, so a
 value written through any broker is readable through every other, and two
 brokers never hold different values for the same key. A cache declares
-`Leader` (the default) or `Quorum` when it is created, as a stream does, and
+`Quorum` (the default) or `Leader` when it is created, as a stream does, and
 the level decides what an acknowledgement means for puts, deletes and counter
 adds alike.
 

@@ -1395,7 +1395,7 @@ the same as "no guarantee".
 | Field | Values | Meaning |
 | --- | --- | --- |
 | `ack_at` | `enqueue`, `write` | `enqueue`: the ack is sent before the record is written, so it says only that the broker accepted the publish. `write`: it is sent after the write. |
-| `copies` | `leader`, `quorum` | `leader`: the owning broker holds it, and replicas may still be catching up. `quorum`: a majority of the shard's replica set, the leader included, holds it. Reported only when the stream has a log and every one of its shards has a replica besides its leader in this broker's routing snapshot; otherwise `leader`. |
+| `copies` | `leader`, `quorum` | `leader`: the owning broker holds it, and replicas may still be catching up. `quorum`: a majority of the shard's replica set, the leader included, holds it. Reported only when the stream is set to `Quorum` and has a log, and every one of its shards has a replica besides its leader in this broker's routing snapshot; otherwise `leader`. |
 | `fsync` | `none`, `periodic`, `on_commit` | The sync policy of the log, absent for a stream with no log. `none`: survives a process crash, not a machine crash. `periodic`: a machine crash can lose what was acknowledged since the last sync. `on_commit`: synced before the ack. |
 
 What it does not say:
@@ -1412,7 +1412,8 @@ What it does not say:
 - It is a view of the stream's settings, not a receipt. The ack of one publish
   can be stronger than reported (a publish this broker forwards to another
   owner is answered after the owner's write whatever `ack_at` says), never
-  weaker.
+  weaker, except just after a stream's consistency is changed: until every
+  broker has read the change, the view and the ack can differ.
 - It says nothing about reads. Whether a read reflects every acknowledged
   write is a separate question this field does not answer.
 
