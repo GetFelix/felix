@@ -20,7 +20,9 @@ import (
 // context's error or [ErrClosed] too. With [ErrCanceled] nothing was sent. With
 // [ErrOutcomeUnknown] the producer goes on with the batch, so do not publish it
 // again: that would be a new batch, written as well. If its answer is lost, the
-// producer settles it before the shard's next batch.
+// producer settles it before the shard's next batch. Only when the next publish
+// is refused with "failed without a definite answer", publish the cancelled
+// batch again then.
 //
 // When the broker refuses a batch, for example because it no longer knows this
 // producer, every later publish to that stream fails with the same reason.

@@ -324,7 +324,8 @@ if err != nil {
 
 Send the same payload again until you get an answer. Until then the producer refuses any
 other batch for that shard. The exception is a call that your own context ended: the
-producer goes on with that batch by itself, so do not send it again.
+producer goes on with that batch by itself, so do not send it again. If your next publish is
+then refused with "failed without a definite answer", send the cancelled batch again first.
 
 To keep several batches in flight from one goroutine, hand them off and wait later. They
 are sent in the order you handed them off:
