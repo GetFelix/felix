@@ -5,12 +5,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use felix_broker::Broker;
-use felix_broker_service::node::{StandaloneEngine, start_standalone_engine};
-use felix_broker_service::serving::quic::ClusterContext;
-use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+pub(crate) use felix_broker_service::node::StandaloneGroups as Standalone;
 
 /// The log-backed cache a broker with durable storage keeps under `root`; a
 /// Raft broker refuses a cache that has no log.
@@ -25,68 +20,6 @@ pub(crate) fn log_cache(root: &std::path::Path) -> Result<Box<felix_storage::Log
         },
     )?;
     Ok(Box::new(cache))
-}
-
-/// The groups of a broker and what feeds them.
-pub(crate) struct Standalone {
-    stop: CancellationToken,
-    writers: TaskTracker,
-    engine: StandaloneEngine,
-}
-
-impl Standalone {
-    /// Start the groups for `broker`. Call it before anything registers.
-    pub(crate) fn start(broker: &Arc<Broker>) -> Result<Self> {
-        Self::start_routed(broker, None)
-    }
-
-    /// [`Self::start`] for a broker that routes by shard, as a cluster member
-    /// does. A bare standalone broker takes every stream as one shard wide.
-    #[allow(dead_code)] // Only the multi-shard fixtures.
-    pub(crate) fn start_routed(
-        broker: &Arc<Broker>,
-        serving: Option<Arc<felix_broker_service::shards::routing::IngressRouter>>,
-    ) -> Result<Self> {
-        // A lone broker has no older peer to hold these back, as the binary
-        // starts it.
-        broker.allow_raft_follower_reads_when(|| true);
-        broker.allow_raft_record_headers_when(|| true);
-        broker.allow_raft_batch_entries_when(|| true);
-        let stop = CancellationToken::new();
-        let writers = TaskTracker::new();
-        let engine = start_standalone_engine(broker, serving, None, &stop, &writers)?;
-        Ok(Self {
-            stop,
-            writers,
-            engine,
-        })
-    }
-
-    /// The cluster context that serves the shards with these groups.
-    pub(crate) fn cluster(&self) -> ClusterContext {
-        ClusterContext {
-            engine: Arc::clone(&self.engine.engine),
-            ..Default::default()
-        }
-    }
-
-    /// Stop the groups and close their logs, so the directory can be opened
-    /// again. Call it before `Broker::shutdown_storage`.
-    #[allow(dead_code)] // Only the fixtures that restart on a directory.
-    pub(crate) async fn shutdown(&self) {
-        self.stop.cancel();
-        self.writers.close();
-        self.writers.wait().await;
-        self.engine.shutdown().await;
-    }
-}
-
-/// Dropping the groups stops what feeds them, so a fixture that ends by
-/// aborting its server does not leave them running.
-impl Drop for Standalone {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
 }
 
 /// Wait until `probe` succeeds and return what it answered: before the groups

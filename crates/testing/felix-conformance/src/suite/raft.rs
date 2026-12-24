@@ -7,9 +7,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use felix_broker::Broker;
 use felix_broker_service::config::BrokerConfig;
-use felix_broker_service::node::{StandaloneEngine, start_standalone_engine};
+use felix_broker_service::node::StandaloneGroups;
 use felix_broker_service::serving::limits::ListenerLimits;
-use felix_broker_service::serving::quic::{self, ClusterContext, ConnectionLimit};
+use felix_broker_service::serving::quic::{self, ConnectionLimit};
 use felix_storage::log::{FsyncMode, LogConfig};
 use felix_storage::{LogCache, log};
 use felix_transport::QuicServer;
@@ -31,27 +31,19 @@ pub(crate) fn log_cache(root: &std::path::Path) -> Result<Box<LogCache>> {
     Ok(Box::new(cache))
 }
 
-/// The groups of one broker. Dropping it stops what feeds them.
+/// The groups of one broker, and what stops its listener. Dropping it stops
+/// both.
 pub(crate) struct Groups {
     stop: CancellationToken,
-    writers: TaskTracker,
-    engine: StandaloneEngine,
+    groups: StandaloneGroups,
 }
 
 impl Groups {
     /// Start the groups for `broker`; call before anything registers.
     pub(crate) fn start(broker: &Arc<Broker>) -> Result<Self> {
-        // A lone broker has no older peer to hold these back.
-        broker.allow_raft_follower_reads_when(|| true);
-        broker.allow_raft_record_headers_when(|| true);
-        broker.allow_raft_batch_entries_when(|| true);
-        let stop = CancellationToken::new();
-        let writers = TaskTracker::new();
-        let engine = start_standalone_engine(broker, None, None, &stop, &writers)?;
         Ok(Self {
-            stop,
-            writers,
-            engine,
+            stop: CancellationToken::new(),
+            groups: StandaloneGroups::start(broker)?,
         })
     }
 
@@ -66,10 +58,6 @@ impl Groups {
     ) -> tokio::task::JoinHandle<Result<()>> {
         let limit = ConnectionLimit::new(config.max_client_connections);
         let limits = ListenerLimits::from_config(&config);
-        let cluster = ClusterContext {
-            engine: Arc::clone(&self.engine.engine),
-            ..Default::default()
-        };
         tokio::spawn(quic::serve_with_shutdown(
             server,
             broker,
@@ -77,7 +65,7 @@ impl Groups {
             auth,
             self.stop.clone(),
             TaskTracker::new(),
-            cluster,
+            self.groups.cluster(),
             limit,
             limits,
         ))
@@ -87,7 +75,6 @@ impl Groups {
 impl Drop for Groups {
     fn drop(&mut self) {
         self.stop.cancel();
-        self.writers.close();
     }
 }
 

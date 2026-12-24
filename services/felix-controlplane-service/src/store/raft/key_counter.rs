@@ -4,7 +4,7 @@
 //! answer carries one only once the counter has started. Every key add
 //! raises it from then on, so no version is replaced without a `seq`. A
 //! fleet that rotates nothing after the upgrade would otherwise never get
-//! one, so once every member is at level 66 the leader starts it.
+//! one, so once every member is at level 67 the leader starts it.
 use std::sync::Arc;
 use std::time::Duration;
 

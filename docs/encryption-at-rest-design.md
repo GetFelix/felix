@@ -270,13 +270,13 @@ open. A root rotation rewraps only the key-encryption key. The encoding is
 in `crates/server/felix-keys/src/tenant.rs`.
 
 A tenant has no key until `POST /v1/tenants/{t}/encryption-keys` makes one
-(metadata level 64), and a tenant with none is stored in the clear, so that
+(metadata level 65), and a tenant with none is stored in the clear, so that
 call is what turns encryption on. The control plane generates the pair,
 seals it under the root's public half (`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`)
 and stores the sealed form; each later call adds a version and makes it
 current, up to 16 versions per tenant (a 17th answers `409`; the check is in
 apply, so every replica refuses together). A retired version
-(`DELETE /v1/tenants/{t}/encryption-keys/{kid}`, metadata level 67) no longer
+(`DELETE /v1/tenants/{t}/encryption-keys/{kid}`, metadata level 68) no longer
 counts, so a retire frees a slot. The cluster in the context is the
 metadata group's id, empty for the in-memory store: the id brokers already check at start
 (`controlplane_group`). Brokers read every tenant's sealed keys at once
@@ -297,7 +297,13 @@ and shards may still be wrapped to the missing one. The answer wins for
 versions both have and for which is current. A version leaves memory and the
 copy only once an answer names it retired and a census of this process,
 started after that, finds nothing under it (the salvage rule in
-[`tenant-key-retirement-design.md`](tenant-key-retirement-design.md)). A tenant whose keys do not open
+[`tenant-key-retirement-design.md`](tenant-key-retirement-design.md)). If the
+copy cannot be written, the broker writes it again with the next answer, and
+includes every version the failed write would have added, even one that answer
+no longer lists. Until it is written, no new key is used for a keyring, so a
+restart from the copy opens every shard. A tenant whose first key is waiting
+has its new shards refused, never opened in the clear, and so are its existing
+plaintext shards if they open again meanwhile. A tenant whose keys do not open
 keeps what it had and is logged. A shard opens only when its tenant's status is
 known: a tenant with a held key is sealed, one the control plane says has no key
 is plaintext, and one the broker has not heard of is refused as unavailable
@@ -311,7 +317,7 @@ tenants that have keys, so a tenant not known to encrypt reads as unknown and
 its shards are refused until the control plane has answered once: the broker
 fails closed and never opens one in the clear. No new keyring is made either,
 and none is rewrapped, for any tenant until an answer from the control plane
-has applied for it in this process (`TenantKeys::answered`): the copy may come
+has applied for it in this process (`Wait::Answer`): the copy may come
 from a restored backup and name as current a version retired since. So with the
 control plane unreachable at start, shards that already have a keyring open
 and serve, but no new encrypted shard can be made; such an open is refused as
@@ -322,22 +328,72 @@ encrypted shard until it is listed again. The broker asks about such a tenant
 at most every 30 seconds while its opens are refused. The offline
 `felix-broker reencrypt` takes the copy the same way, so it rotates data keys
 but never moves a keyring to another tenant key version. The broker warns once per tenant
-per outage (reason `control plane unreachable` or `tenant not yet resolved`),
+per outage (reason `control plane unreachable`, `the copy of the tenant keys
+cannot be written` or `tenant not yet resolved`),
 and the metrics listener's `GET /encryption/tenant-keys` reports
 `unresolved_tenants`, `control_plane_reachable`, `keyrings_on_older_keys`
 and, once one has been taken, the last keyring `census`,
 with the gauges `felix_tenant_keys_unresolved_tenants` and
 `felix_tenant_keys_keyrings_on_older_keys`. A stream whose tenant is unresolved is
-skipped by the catalog sync and applied once the tenant resolves, so it does
-not hold up other tenants' streams or readiness. A tenant the control plane
+parked by the catalog sync, or at a start from the broker's saved view, and
+registered once the tenant resolves, so it does not hold up other tenants'
+streams or readiness. While it is parked, every lookup of it answers as for a
+Raft shard that is not open yet: `shard_unavailable` with reason `not_ready`
+to a Felix client, which retries, and `NOT_LEADER_OR_FOLLOWER` to a Kafka
+client, which refreshes its metadata and asks again. Shard discovery, Kafka
+metadata and the MQTT mount table list it like any other stream. A stream the
+control plane does not list is still not found. The parked set is in
+`crates/server/felix-broker/src/broker/parked.rs`. A tenant the control plane
 deletes is forgotten as unknown or listed, so one made again under the same id
 is asked about anew.
+
+A tenant's first key can arrive after the broker was told the tenant has
+none, and that answer stands until the next refresh. So the control plane
+also names encrypting tenants where a broker learns what to open: each
+snapshot and change page of streams, caches and shard assignments lists, in
+`encrypting_tenants`, the tenants of its items that have a key. The broker
+takes the names before the items: the "no key" answer is dropped, a later one
+from a lagging control-plane member is not taken, and the tenant is unknown,
+so its shards are refused until the key has arrived and been written to the
+broker's copy. The control plane reads the keys after the items, and both come
+from one log, so an item made after a key is never listed without the name.
+
+On a broker that seals, this means that once
+`POST /v1/tenants/{t}/encryption-keys` has answered, any stream or cache
+created afterwards, and any shard placed on it afterwards, is sealed from its
+first segment. It holds for a new tenant and for one that was plaintext until
+then. Two kinds of broker do not seal, whatever the feeds say:
+
+- A broker without a root key has no tenant key store, so it opens every shard
+  in the clear (`keyrings` in `node/encryption.rs`).
+- A cluster member that has not yet heard from a heartbeat that
+  `encrypted_storage` is finalized opens a shard without a keyring in the
+  clear, even when the rest of the fleet has heard
+  (`TenantKeyStore::seal_when`).
+
+A shard assigned before the key was added is a third case. If no page has
+named its tenant since, it can still open in the clear until the broker's next
+successful refresh. That is one sync interval while refreshes succeed, and as
+long as the outage lasts on a broker cut off from the control plane.
+
+In all three cases the shard stays plaintext until it is opened again by a
+broker that seals and knows the tenant has a key. Only segments written after
+that are sealed.
+
+The names are worked out as the page is answered. Nothing new is replicated,
+so this needs no metadata level. An older broker ignores the field and an
+older control plane leaves it out; in both cases the gap lasts until the
+refresh, as before. Creating a tenant together with its first key was
+considered and left out. It would not help a tenant that exists already, and
+a stream created after the key is covered without it.
 
 Each Raft copy names its tenant, and each open of its log takes the
 keyring in the directory it settles on (`docs/storage-format.md`,
 "`keyring`: a shard's wrapped data keys"). The code is in
-`services/felix-broker-service/src/cluster/tenant_keys.rs` and
-`services/felix-broker-service/src/node/encryption.rs`.
+`services/felix-broker-service/src/node/encryption.rs` and
+`services/felix-broker-service/src/cluster/tenant_keys.rs`. Its module
+`tenant_keys/answers.rs` takes each answer and lists the steps in order, with
+the reason for each.
 
 ## Rotation and re-encryption
 
@@ -382,7 +438,7 @@ keyring in the directory it settles on (`docs/storage-format.md`,
   lock the census waits on. See "The census: what a broker counts" in
   [`tenant-key-retirement-design.md`](tenant-key-retirement-design.md).
   Once every node's census clears a version, an operator can retire it
-  (`DELETE /v1/tenants/{t}/encryption-keys/{kid}`, metadata level 67): the
+  (`DELETE /v1/tenants/{t}/encryption-keys/{kid}`, metadata level 68): the
   control plane removes its sealed form and keeps a tombstone, and each
   broker drops its copy after a census of its own finds nothing under it.
   Each offload manifest entry records the tenant key its keyring was
@@ -405,7 +461,7 @@ keyring in the directory it settles on (`docs/storage-format.md`,
      otherwise. It then reads every version, reseals each one still under
      the old root (the same key pair; only its key-encryption key is
      wrapped again) and puts it back with
-     `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 65). The
+     `PUT /v1/tenants/{t}/encryption-keys/{kid}` (metadata level 66). The
      control plane takes only the same key pair, with the same sealed
      private half, under the root it now holds, from an operator with
      `tenant.manage` on the cluster. A version that does not decode or

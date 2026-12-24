@@ -84,12 +84,26 @@ impl RaftShard {
     /// The shard's member opened here but never formed, so it leads nothing.
     async fn open() -> Result<Self> {
         let root = tempfile::tempdir()?;
-        let broker = fixture::broker_at(
+        // As a broker with durable storage is built; without settings a
+        // record is dead-lettered at its first lapse.
+        let broker = Broker::new(felix_storage::EphemeralCache::new().into()).with_group_settings(
+            felix_broker::GroupSettings {
+                visibility: Duration::from_secs(30),
+                max_attempts: 5,
+                max_in_flight: 10_000,
+            },
+        );
+        let broker = fixture::registered(
+            broker,
             root.path(),
             1,
             fixture::INCARNATION,
             felix_broker::ConsistencyLevel::Quorum,
-            felix_storage::log::FsyncMode::None,
+            felix_storage::log::LogConfig {
+                fsync_mode: felix_storage::log::FsyncMode::None,
+                preallocate_segments: false,
+                ..Default::default()
+            },
         )
         .await;
         let shards = fixture::shards(&broker);
@@ -509,6 +523,81 @@ async fn a_raft_member_that_does_not_lead_refuses_group_operations() -> Result<(
         Message::GroupInfo { dead_letters, .. } => assert_eq!(dead_letters, 0),
         other => panic!("not described: {other:?}"),
     }
+    shard.stop().await;
+    Ok(())
+}
+
+/// **A late nack cannot take a redelivery from whoever now holds it.** The
+/// first delivery's claim lapses and the record goes out again; a nack naming
+/// the first delivery is `stale_claim`, and the second claim stands.
+#[tokio::test]
+async fn a_nack_naming_a_lapsed_delivery_is_refused_on_raft() -> Result<()> {
+    let auth = auth_fixture("t1", group_perms(false));
+    let shard = RaftShard::start().await?;
+    let tail = match shard.answer(&auth, publish_if(1, b"far", 1_000_000)).await {
+        Message::PublishRefused {
+            reason: felix_wire::PublishRefusalReason::OffsetMismatch { tail },
+            ..
+        } => tail,
+        other => panic!("not refused with the tail: {other:?}"),
+    };
+    ok(&shard.answer(&auth, publish_if(1, b"job", tail)).await);
+    let claim = async |visibility_ms: u64| {
+        let request = group!(GroupPoll {
+            max_records: 1,
+            wait_ms: 0,
+            consumer: None,
+            reclaim: false,
+            visibility_ms: visibility_ms,
+        });
+        match shard.answer(&auth, request).await {
+            Message::GroupRecords { records, .. } => records
+                .first()
+                .map(|record| (record.offset, record.attempts)),
+            other => panic!("not records: {other:?}"),
+        }
+    };
+    let nack = async |offset: u64, attempts: u32, delay_ms: u64| {
+        let request = group!(GroupNack {
+            offset: offset,
+            delay_ms: delay_ms,
+            attempts: attempts,
+        });
+        shard.answer(&auth, request).await
+    };
+
+    let (offset, attempts) = claim(1).await.expect("the first delivery");
+    assert_eq!(attempts, 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let second = loop {
+        // Held long enough to outlast the test.
+        if let Some(again) = claim(600_000).await {
+            break again;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the claim did not lapse"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(second, (offset, 2));
+
+    for delay_ms in [600_000, 0] {
+        let answer = nack(offset, 1, delay_ms).await;
+        assert!(
+            matches!(
+                answer,
+                Message::Error {
+                    code: Some(felix_wire::ErrorCode::StaleClaim),
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+    }
+    assert_eq!(claim(600_000).await, None, "the second claim was let go");
+    ok(&nack(offset, 2, 0).await);
+    assert_eq!(claim(600_000).await, Some((offset, 3)));
     shard.stop().await;
     Ok(())
 }

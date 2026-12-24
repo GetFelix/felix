@@ -217,7 +217,6 @@ services:
       - FELIX_BOOTSTRAP_ENABLED=true
       - FELIX_BOOTSTRAP_BIND_ADDR=0.0.0.0:9095
       - FELIX_BOOTSTRAP_TOKEN=change-me
-      - RUST_LOG=info
     ports:
       - "8443:8443"            # REST API
       - "127.0.0.1:9095:9095"  # bootstrap, loopback only
@@ -230,7 +229,6 @@ services:
       - FELIX_CONTROLPLANE_URL=http://felix-controlplane:8443
       - FELIX_NODE_TOKEN_FILE=/run/secrets/felix-node-token
       - FELIX_DURABLE_STORAGE_DIR=/var/lib/felix
-      - RUST_LOG=info
     ports:
       - "5000-5003:5000-5003/udp"  # client QUIC, one port per listener
       - "8080:8080"      # metrics, /live, /ready
@@ -396,7 +394,6 @@ services:
       - FELIX_BROKER_PUB_CONN_RECV_WINDOW=16777216
       - FELIX_BROKER_PUB_STREAM_RECV_WINDOW=4194304
 
-      - RUST_LOG=info
 ```
 
 The broker warns at startup about any `FELIX_*` variable it does not read, so a

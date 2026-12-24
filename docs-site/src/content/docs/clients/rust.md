@@ -315,8 +315,9 @@ let config = ClientConfig {
     event_conn_pool: 8,              // Connections for pub/sub
     cache_conn_pool: 8,              // Connections for cache
     publish_conn_pool: 4,            // Connections for publishing
-    // A Client shares one connection per broker instead, and
-    // grows it to at most this many when its streams are saturated.
+    // A Client shares one connection per broker instead. It opens
+    // one per listener as it publishes, and more when its streams
+    // are saturated, up to this many.
     cluster_conn_pool: 8,
     cluster_streams_per_conn: 1024,
     
@@ -395,7 +396,7 @@ Each handle is a `Client` that follows moved shards, redirects and failed
 brokers as the gateway's does, and reaches each broker over the gateway's
 connection to it, opening one only where the gateway has none. A user whose
 subscription's shard moves to another broker keeps the subscription, and the
-gateway still holds one connection per broker.
+gateway's connection count does not grow with its users.
 
 Its routing state is its own, learned from its own requests, and when a
 broker's connection is rebuilt the handle moves to the new one on its next

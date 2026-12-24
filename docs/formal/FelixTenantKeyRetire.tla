@@ -49,7 +49,9 @@
 \* `Fixes` names changes to the design this model found necessary.
 \*
 \* Not modelled: metadata replicas (a control-plane step is one atomic read
-\* and write), the `tenant_key_retire` feature, failures of the census walk
+\* and write), a write of a broker's key copy that fails or lands late (`keys`
+\* is both the keys in memory and the copy on disk, so an answer changes the
+\* two in one step), the `tenant_key_retire` feature, failures of the census walk
 \* other than the change log's bound, `.deleted/` and `.discarded/`, a node
 \* with no storage id, a declare-dead of a running node, a backup restored
 \* without its key copy or after a root rotation, and keyring copies in the
@@ -69,7 +71,7 @@ CONSTANTS
     KeyedDisks,     \* disks whose shards start with a keyring under T1's first version
     KeyFails,       \* tenants whose new key may fail to open on a broker
     UnsureDisks,    \* disks whose shards start with an offloaded entry naming no version
-    StartLevel,     \* metadata level at the start: 65, 66 or 67
+    StartLevel,     \* metadata level at the start: 66, 67 or 68
     MaxRestarts, MaxRestores, MaxDiskBackups, MaxImports, MaxCPBackups,
     MaxCreates, MaxKept, MaxCopies, MaxOffloads, MaxDeclares, MaxDeletes,
     MaxRenames,
@@ -113,7 +115,7 @@ FixNames == {
 
 ASSUME Removed \subseteq FenceNames
 ASSUME Fixes \subseteq FixNames
-ASSUME StartLevel \in {65, 66, 67}
+ASSUME StartLevel \in {66, 67, 68}
 ASSUME NoSid \notin StorageIds
 
 Has(f) == f \notin Removed
@@ -229,7 +231,7 @@ Init ==
     /\ cpCur = [t \in Tenants |-> IF t = T1 THEN 1 ELSE 0]
     /\ retired = {}
     /\ sup = [v \in V |-> 0]
-    /\ seq = IF StartLevel >= 66 THEN 1 ELSE 0
+    /\ seq = IF StartLevel >= 67 THEN 1 ELSE 0
     /\ floor = 0
     /\ rec = [n \in NodeIds |-> NoRec]
     /\ deadSet = {}
@@ -272,26 +274,26 @@ Init ==
     /\ after = {}
 
 \* Adding a version makes it current; the first one creates the tenant. Below
-\* level 66 nothing records a sequence.
+\* level 67 nothing records a sequence.
 Rotate(t) ==
     /\ nextIdx[t] < MaxIdx(t)
     /\ LET i == nextIdx[t] + 1
-           s2 == IF level >= 66 THEN seq + 1 ELSE seq
+           s2 == IF level >= 67 THEN seq + 1 ELSE seq
        IN /\ nextIdx' = [nextIdx EXCEPT ![t] = i]
           /\ cpVers' = [cpVers EXCEPT ![t] = @ \cup {i}]
           /\ cpCur' = [cpCur EXCEPT ![t] = i]
           /\ seq' = s2
-          /\ sup' = IF cpCur[t] > 0 /\ level >= 66
+          /\ sup' = IF cpCur[t] > 0 /\ level >= 67
                     THEN [sup EXCEPT ![<<t, cpCur[t]>>] = s2] ELSE sup
     /\ UNCHANGED << retired, floor, rec, deadSet, cpBak, level >>
     /\ UNCHANGED << diskv, procv, ghostv >>
 
 RaiseLevel ==
-    /\ level < 67
+    /\ level < 68
     /\ level' = level + 1
-    \* The counter starts with level 66; a version that stopped being current
+    \* The counter starts with level 67; a version that stopped being current
     \* before it counts as superseded at 1 (SupOf).
-    /\ seq' = IF level = 65 THEN 1 ELSE seq
+    /\ seq' = IF level = 66 THEN 1 ELSE seq
     /\ UNCHANGED << cpVers, cpCur, retired, sup, floor, rec, deadSet, cpBak, nextIdx >>
     /\ UNCHANGED << diskv, procv, ghostv >>
 
@@ -306,7 +308,7 @@ Counted(n) == rec[n].on /\ ~rec[n].dead
 
 Retire(t, i) ==
     LET v == <<t, i>> IN
-    /\ level = 67
+    /\ level = 68
     /\ i \in cpVers[t]
     /\ i /= cpCur[t]
     /\ \E n \in NodeIds : Counted(n)
@@ -365,7 +367,7 @@ TakeCPBackup ==
 
 Import ==
     /\ Can("import")
-    /\ level >= 66
+    /\ level >= 67
     /\ cpBak /= {}
     /\ LET b == CHOOSE x \in cpBak : TRUE
            s2 == Max(seq, b.seq) + 1
@@ -508,7 +510,7 @@ Refresh(d) ==
            /\ keys' = [keys EXCEPT ![d] = merged \ early]
            /\ retSeen' = [retSeen EXCEPT ![d] = @ \cup ret]
            /\ ans' = [ans EXCEPT ![d] = @ \cup ok]
-           /\ IF level >= 66
+           /\ IF level >= 67
               THEN /\ lastSeq' = [lastSeq EXCEPT ![d] = seq]
                    /\ tseq' = [tseq EXCEPT ![d] = [t \in Tenants |-> IF t \in ok THEN seq ELSE tseq[d][t]]]
               ELSE UNCHANGED << lastSeq, tseq >>
@@ -518,7 +520,7 @@ Refresh(d) ==
 
 Send(d) ==
     /\ msg[d] /= {}
-    /\ level >= 66
+    /\ level >= 67
     /\ LET m == CHOOSE x \in msg[d] : TRUE
            ok == /\ rec[m.n].on
                  /\ rec[m.n].tok = m.tok

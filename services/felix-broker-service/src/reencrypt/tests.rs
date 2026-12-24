@@ -1,6 +1,6 @@
 use base64::Engine as _;
 use felix_keys::LocalCustody;
-use felix_storage::encryption::{Keyrings, Named, named_keys};
+use felix_storage::encryption::{Keyrings, Named, TenantKeys, Wait, WrapKey, named_keys};
 use felix_storage::log::{AppendOnlyLog as _, AppendRecord, LogConfig, ReadRange, ShardKey};
 
 use super::*;
@@ -400,13 +400,15 @@ async fn a_restored_copy_does_not_move_a_keyring_to_its_current_key() {
     });
     tenant_keys::write(dir.path(), &copy).unwrap();
 
-    // The copy is no answer. The hold on rewraps until a copy is written
-    // also keeps V1 today, so check the fence itself.
+    // The copy is no answer, so nothing moves to the key it names.
     let offline = crate::node::encryption::offline_keys(&config, dir.path())
         .unwrap()
         .unwrap()
         .store;
-    assert!(!offline.answered("t1"));
+    assert!(matches!(
+        offline.wrap_key("t1", Some(v1)),
+        WrapKey::NotYet(Wait::Answer)
+    ));
 
     let ran = reencrypt(&config, dir.path(), &[]).unwrap();
     assert_eq!(ran.done, 1, "{ran:?}");

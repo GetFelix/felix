@@ -9,6 +9,7 @@ use felix_replication::raft::{
 };
 
 use super::*;
+use crate::shards::write::{ShardWrite, WriteAt, WriteFailure};
 
 pub(crate) const INCARNATION: u64 = 3;
 
@@ -2060,6 +2061,50 @@ pub(crate) fn engine(shards: &Arc<RaftShards>) -> crate::shards::routing::Stream
     engine
 }
 
+/// Close `shard`'s group and leave its stream open: where a shard's close
+/// stands before it gets to the stream.
+pub(crate) async fn close_group(shards: &RaftShards, shard: &ShardKey) {
+    shards.runtime.close(shard).await;
+}
+
+/// **A durable shard with no group here has no read bound at any level**, a
+/// consumer group's (`None`) included: only the group knows what is
+/// committed. An in-memory stream on the same broker is still read freely.
+#[tokio::test]
+async fn a_closed_group_leaves_its_shard_unreadable() {
+    use felix_replication::engine::Unreadable;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+    take_formed(&shards, assigned(orders.clone(), INCARNATION)).await;
+    until("the term is served", || shards.leading(&orders).is_some()).await;
+    let engine = engine(&shards);
+    let levels = [
+        None,
+        Some(ConsistencyLevel::Leader),
+        Some(ConsistencyLevel::Quorum),
+    ];
+    for level in levels {
+        assert!(matches!(engine.read_bound(level, &orders), Ok(Some(_))));
+    }
+
+    close_group(&shards, &orders).await;
+
+    for level in levels {
+        let bound = engine.read_bound(level, &orders);
+        assert_eq!(bound, Err(Unreadable::NotServed), "{level:?}");
+    }
+    let bound = |stream: &'static str| {
+        let handle = broker.resolve_stream_handle("t1", "ns", stream, 0);
+        async move { handle.await.expect("handle").read_bound() }
+    };
+    assert_eq!(bound("orders").await, felix_broker::ReadBound::Refused);
+    assert_eq!(bound("scratch").await, felix_broker::ReadBound::Unbounded);
+    EngineShards::shutdown(&*shards).await;
+}
+
 /// Write `payload` to `shard`'s group as `producer_id`'s one-record batch
 /// `sequence`, with no check against the log. Returns its offset.
 pub(crate) async fn write_batch(
@@ -2166,20 +2211,21 @@ async fn a_led_term_is_served_only_after_the_stream_is_at_the_committed_tail() {
         .await
         .expect("handle");
     let refused = engine
-        .publish_on_raft(
-            &broker,
-            &handle,
+        .write(
             &orders,
-            term,
-            vec![bytes::Bytes::from_static(b"early")],
-            Default::default(),
-            Duration::from_secs(5),
+            WriteAt {
+                broker: &broker,
+                handle: &handle,
+                term,
+                timeout: Duration::from_secs(5),
+            },
+            plain(&[b"early"]),
         )
-        .expect("a Raft shard");
-    assert!(matches!(
-        refused,
-        Err(crate::shards::routing::RaftRefusal::NotLeading { .. })
-    ));
+        .err();
+    assert!(
+        matches!(refused, Some(WriteFailure::NotLeading(_))),
+        "{refused:?}"
+    );
 
     shards.stall_leading(false);
     until("the term is served", || {
@@ -2817,21 +2863,33 @@ impl Member {
             .await
             .expect("handle");
         let turn = self.broker.producer_turn(&handle, 5).await;
-        let proposed = self.engine.publish_idempotent_on_raft(
-            &self.broker,
-            &handle,
-            &orders,
+        let at = WriteAt {
+            broker: &self.broker,
+            handle: &handle,
             term,
+            timeout: Duration::from_secs(10),
+        };
+        let write = ShardWrite::Idempotent {
             turn,
             sequence,
-            felix_broker::SequenceReuse::Refuse,
-            vec![bytes::Bytes::from_static(payload)],
-            Default::default(),
-            Duration::from_secs(10),
-        );
-        let proposed = proposed.expect("a Raft shard").expect("proposed");
-        let offsets = proposed.complete().await.expect("committed");
-        offsets.expect("an offset").0
+            reuse: felix_broker::SequenceReuse::Refuse,
+            payloads: vec![bytes::Bytes::from_static(payload)],
+            attribution: Default::default(),
+        };
+        let proposed = self.engine.write(&orders, at, write).expect("proposed");
+        let written = proposed.complete().await.expect("committed");
+        written.first().expect("an offset")
+    }
+}
+
+/// A plain publish of `payloads`.
+pub(crate) fn plain(payloads: &[&'static [u8]]) -> ShardWrite {
+    ShardWrite::Plain {
+        payloads: payloads
+            .iter()
+            .map(|payload| bytes::Bytes::from_static(payload))
+            .collect(),
+        attribution: Default::default(),
     }
 }
 

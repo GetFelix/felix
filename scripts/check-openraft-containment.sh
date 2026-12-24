@@ -33,8 +33,8 @@ done
 
 # openraft's types stay inside the adapter and its tests, the tests of the
 # store and the copy root built on it, felix-replication's per-shard runtime, and the control
-# plane's Raft module.
-allowed='^(crates/server/felix-storage/src/raft_log(\.rs|/)|crates/server/felix-replication/src/raft(\.rs|/)|crates/server/felix-storage/tests/raft_log[^/]*\.rs$|crates/server/felix-storage/src/metadata_store/tests/|crates/server/felix-storage/src/raft_copy/tests/|services/felix-controlplane-service/src/raft(\.rs|/))'
+# plane's Raft module. log_filter.rs names a log target, not a type.
+allowed='^(crates/server/felix-common/src/log_filter\.rs$|crates/server/felix-storage/src/raft_log(\.rs|/)|crates/server/felix-replication/src/raft(\.rs|/)|crates/server/felix-storage/tests/raft_log[^/]*\.rs$|crates/server/felix-storage/src/metadata_store/tests/|crates/server/felix-storage/src/raft_copy/tests/|services/felix-controlplane-service/src/raft(\.rs|/))'
 # A bracket class, not `\b`: macOS git grep does not read `\b` as a word
 # boundary in -E, so the check found nothing there and passed (#3320).
 naming_openraft() {

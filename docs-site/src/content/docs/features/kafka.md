@@ -592,8 +592,9 @@ it was idle long enough for retention to remove its records, or more than 4096
 other producers wrote since. The client takes a new producer id and carries on
 without losing anything.
 
-**Message size too large.** A batch decompresses to more than 16 MiB. Lower the
-producer's `batch.size` or `linger.ms`.
+**Message size too large.** A batch decompresses to more than 16 MiB, or holds so
+many tiny records (well over a million) that the partition cannot store it in one
+write. Nothing was written. Lower the producer's `batch.size` or `linger.ms`.
 
 **Records arrive without keys or headers.** The record was stored without
 them, `FELIX_KAFKA_RECORD_HEADERS` is not `true`, or the broker that took the

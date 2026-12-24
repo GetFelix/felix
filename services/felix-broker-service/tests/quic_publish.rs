@@ -1203,6 +1203,9 @@ mod ack_offsets;
 #[path = "quic_publish/shard_streams.rs"]
 mod shard_streams;
 
+#[path = "quic_publish/listener_shares.rs"]
+mod listener_shares;
+
 #[path = "quic_publish/explicit_shard.rs"]
 mod explicit_shard;
 

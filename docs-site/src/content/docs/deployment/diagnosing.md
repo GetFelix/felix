@@ -416,12 +416,12 @@ Each entry names a reason, and per node the node id:
 
 | Reason | What it means | What clears it |
 | --- | --- | --- |
-| `metadata_level` | a control-plane member runs a build before metadata level 67 | upgrade every member |
+| `metadata_level` | a control-plane member runs a build before metadata level 68 | upgrade every member |
 | `current` | the version is the tenant's current one | rotate first: `POST /v1/tenants/{tenant}/encryption-keys` |
 | `no_nodes` | no node is registered, so nothing has been proven | start the brokers |
 | `old_build` | the node runs a build that would not keep a retired version it still needs | upgrade the broker |
 | `never_reported` | no census from the node's current registration: it has not sent one yet, or it is down | wait for the broker to report (it counts at start and every 10 minutes), bring it back, or declare it dead if its disk is gone for good |
-| `report_predates_rotation` | the node's census was counted against keys from before the rotation, or the tenant's new key does not open there | wait for its next census; if it stays, see `behind` in the broker's `GET /encryption/tenant-keys` |
+| `report_predates_rotation` | the node's census was counted against keys from before the rotation, the tenant's new key does not open there, or the node cannot write its copy of the tenant keys | wait for its next census; if it stays, see `behind` in the broker's `GET /encryption/tenant-keys`, and free disk space if `felix_tenant_keys_copy_unwritten` is 1 there |
 | `incomplete` | the node's census could not read every keyring | read `census.incomplete` on the broker's `GET /encryption/tenant-keys` |
 | `holds_keyrings` | keyrings on the node are still wrapped to the version | wait for the rewrap pass, which runs after each rotation at 64 keyrings a second; `felix_tenant_keys_rewrap_at_rest_failed_total` and `felix_tenant_keys_rewrap_at_rest_skipped` show what it cannot move |
 | `holds_offloaded` | offloaded segments were uploaded under the version | they keep it pinned until their manifest entries go; retention does not remove them yet ([#3983](https://github.com/GetFelix/felix/issues/3983)) |

@@ -668,3 +668,13 @@ async fn a_produce_over_quota_is_answered_with_a_throttle_and_the_connection_mut
     );
     assert_eq!(stored(&mut client).await, owned(&[(0, "ab"), (1, "cde")]));
 }
+
+#[tokio::test]
+async fn a_produce_to_a_parked_stream_answers_not_leader() {
+    let fixture = Fixture::anonymous().await;
+    fixture.parked("orders", "created", 1).await;
+    let mut client = fixture.connect();
+    let records = batch(Producer::Plain, &["a"], Compression::None);
+    let answer = produce(&mut client, 1, records).await;
+    assert_eq!(answer.error_code, 6, "NOT_LEADER_OR_FOLLOWER");
+}

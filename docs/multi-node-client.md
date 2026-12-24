@@ -86,6 +86,47 @@ for credit on whichever connection frees one first, which is what QUIC would do
 on a single connection. `Client::connections_per_node` reports the
 current count per broker.
 
+A broker can also bind several listeners (`FELIX_QUIC_LISTENERS`), and names
+their ports when a stream authenticates. Each listener is read by one task, so
+publishes that all arrive on one are held to what one core can read. When the
+broker names more than one:
+
+- Each publish stream goes to the listener with the fewest of this client's
+  publish streams of its kind. The client connects to a listener when the first
+  publish stream goes there. Four busy shards on a broker with four listeners
+  use four connections, still under `cluster_conn_pool`.
+- The first four shards get a stream each, one per listener. The rest of a
+  stream's shards take turns over one pooled stream per listener, so a client
+  publishing to 48 shards has 12 on each of four listeners. It opens no more
+  than that, because every extra stream costs throughput. How many it uses is
+  fixed when it connects. If a listener cannot be reached, its share goes to
+  the others and stays there.
+- Subscriptions, cache requests, group requests and discovery stay on the first
+  connection, so a client that does not publish holds one.
+- A shard stays on the stream its first publish opened, so its order holds. It
+  does not move when another listener becomes available.
+- Publishes wait for the dial to a new listener for its first 250 ms. If it takes
+  longer, no publish of this client waits for a listener again: dials run in the
+  background and publishes take a connection that is up. So a client far from
+  the broker, or one that starts with a burst of shards, can have its first
+  shards all on the first connection, and they stay there.
+- A port that failed is left alone for a minute. After that it is tried when the
+  client next opens a publish stream. A client whose streams are all open does
+  not try it again.
+- The extra connections are not closed when idle. They last as long as the
+  client's connection to that broker.
+- A listener has to present the same certificate as the first connection. A
+  remapped port can lead to another broker, and publishes must not go there.
+  Brokers that share a certificate cannot be told apart this way, so a broker
+  whose ports are remapped still needs `FELIX_QUIC_LISTENERS=1`.
+- If a listener's connection is lost, the publishes on it fail and the next one
+  opens another. The client first checks that the broker still answers on the
+  first connection, which takes one round trip. A broker that does not answer
+  within 500 ms (or three round trips, if longer) is treated as gone.
+- If the first connection is lost, the client closes the others before it
+  replaces them, so a publish still in flight cannot land after a newer one to
+  the same shard.
+
 A connection that dies fails only the streams on it. The next stream that needs
 the room opens a replacement. If the dead connection carried the broker's
 publish and cache workers, the broker's client is rebuilt the next time any

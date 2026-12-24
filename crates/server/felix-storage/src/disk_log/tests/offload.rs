@@ -702,24 +702,13 @@ mod key_versions {
 
     use super::*;
     use crate::disk_log::offload::manifest::UploadedUnder;
-    use crate::encryption::{KeyringSource, TenantKeys};
-
-    struct OneKey(Arc<HybridPrivateKey>);
-
-    impl TenantKeys for OneKey {
-        fn current(&self, _tenant: &str) -> Option<Arc<HybridPrivateKey>> {
-            Some(Arc::clone(&self.0))
-        }
-
-        fn by_id(&self, _tenant: &str, id: felix_keys::KeyId) -> Option<Arc<HybridPrivateKey>> {
-            (self.0.public_key().id() == id).then(|| Arc::clone(&self.0))
-        }
-    }
+    use crate::encryption::KeyringSource;
+    use crate::encryption::test_keys::TestKeys;
 
     /// An encrypting log with offload on, and the key its keyring starts under.
     async fn sealed_log(root: &Path) -> (DiskLog, Arc<HybridPrivateKey>, LogConfig) {
         let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
-        let source = KeyringSource::new("cluster-a", Arc::new(OneKey(Arc::clone(&key))) as _);
+        let source = KeyringSource::new("cluster-a", TestKeys::one("acme", Arc::clone(&key)));
         std::fs::create_dir_all(root.join("log")).expect("dir");
         let keys = source
             .open(&root.join("log"), "acme")
@@ -765,9 +754,10 @@ mod key_versions {
                 .tenant_key();
             let source = KeyringSource::new(
                 "cluster-a",
-                Arc::new(OneKey(Arc::new(
-                    HybridPrivateKey::generate().expect("tenant key"),
-                ))) as _,
+                TestKeys::one(
+                    "acme",
+                    Arc::new(HybridPrivateKey::generate().expect("tenant key")),
+                ),
             );
             let census = crate::encryption::Census::take(&[dir.to_path_buf()], &source);
             assert!(census.complete(), "{:?}", census.incomplete);
@@ -912,7 +902,7 @@ mod key_versions {
         assert_eq!(version(), 1);
 
         let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
-        let source = KeyringSource::new("cluster-a", Arc::new(OneKey(Arc::clone(&key))) as _);
+        let source = KeyringSource::new("cluster-a", TestKeys::one("acme", Arc::clone(&key)));
         // A keyring made and then no open before a crash.
         source
             .open(&dir.path().join("log"), "acme")

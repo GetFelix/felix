@@ -17,6 +17,8 @@ mod hand_over;
 mod head_trim;
 mod identity;
 mod keyed_producer;
+mod listener_shares;
+mod listeners;
 mod lost_hello;
 mod not_leader_retry;
 mod not_ready_rotation;

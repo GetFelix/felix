@@ -1,88 +1,13 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use felix_keys::{HybridPrivateKey, KeyId};
-use parking_lot::Mutex;
 use tempfile::tempdir;
 
 use super::*;
+use crate::encryption::test_keys::TestKeys;
 use crate::encryption::{KEYRING_FILE, Keyring, KeyringError};
 
-/// Tenant keys held in memory: a current key per tenant and every key ever
-/// current, by id.
-#[derive(Default)]
-struct Held {
-    current: Mutex<HashMap<String, Arc<HybridPrivateKey>>>,
-    all: Mutex<HashMap<(String, KeyId), Arc<HybridPrivateKey>>>,
-    unknown: Mutex<std::collections::HashSet<String>>,
-    rewraps_failed: Mutex<Vec<String>>,
-    /// Tenants no control-plane answer has applied for, as after a start
-    /// from the key copy.
-    unanswered: Mutex<std::collections::HashSet<String>>,
-    asked: Mutex<Vec<String>>,
-}
-
-impl Held {
-    fn rotate(&self, tenant: &str) -> Arc<HybridPrivateKey> {
-        let key = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
-        self.current.lock().insert(tenant.into(), Arc::clone(&key));
-        self.all
-            .lock()
-            .insert((tenant.into(), key.public_key().id()), Arc::clone(&key));
-        key
-    }
-
-    fn forget(&self, tenant: &str, id: KeyId) {
-        self.all.lock().remove(&(tenant.to_string(), id));
-    }
-
-    fn stop_encrypting(&self, tenant: &str) {
-        self.current.lock().remove(tenant);
-    }
-}
-
-impl TenantKeys for Held {
-    fn status(&self, tenant: &str) -> TenantStatus {
-        if self.unknown.lock().contains(tenant) {
-            return TenantStatus::Unknown;
-        }
-        match self.current(tenant) {
-            Some(key) => TenantStatus::Encrypts(key),
-            None => TenantStatus::Plaintext,
-        }
-    }
-
-    fn current(&self, tenant: &str) -> Option<Arc<HybridPrivateKey>> {
-        self.current.lock().get(tenant).cloned()
-    }
-
-    fn by_id(&self, tenant: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
-        self.all.lock().get(&(tenant.to_string(), id)).cloned()
-    }
-
-    fn rewrap_failed(&self, tenant: &str) {
-        self.rewraps_failed.lock().push(tenant.to_owned());
-    }
-
-    fn tenant_of(&self, id: KeyId) -> Option<String> {
-        self.all
-            .lock()
-            .keys()
-            .find(|(_, kid)| *kid == id)
-            .map(|(tenant, _)| tenant.clone())
-    }
-
-    fn answered(&self, tenant: &str) -> bool {
-        !self.unanswered.lock().contains(tenant)
-    }
-
-    fn unanswered(&self, tenant: &str) {
-        self.asked.lock().push(tenant.to_owned());
-    }
-}
-
-fn source(held: &Arc<Held>) -> KeyringSource {
+fn source(held: &Arc<TestKeys>) -> KeyringSource {
     KeyringSource::new("cluster-a", Arc::clone(held) as Arc<dyn TenantKeys>)
 }
 
@@ -96,7 +21,7 @@ fn same(a: &SegmentKeys, b: &SegmentKeys) -> bool {
 
 #[test]
 fn a_shard_of_an_encrypted_tenant_gets_a_stored_keyring_that_reopens() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     let tenant_key = held.rotate("t1");
     let root = tempdir().unwrap();
     let dir = root.path().join("not-yet-made");
@@ -107,7 +32,7 @@ fn a_shard_of_an_encrypted_tenant_gets_a_stored_keyring_that_reopens() {
         .unwrap()
         .expect("stored before open returns");
     assert_eq!(stored.id(), made.id());
-    assert_eq!(stored.tenant_key(), tenant_key.public_key().id());
+    assert_eq!(stored.tenant_key(), tenant_key);
 
     let reopened = source.open(&dir, "t1").unwrap().expect("a keyring");
     assert!(same(&made, &reopened));
@@ -115,7 +40,7 @@ fn a_shard_of_an_encrypted_tenant_gets_a_stored_keyring_that_reopens() {
 
 #[test]
 fn a_tenant_without_a_key_stays_plaintext_and_writes_nothing() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     let root = tempdir().unwrap();
     let dir = root.path().join("shard");
     assert!(source(&held).open(&dir, "t1").unwrap().is_none());
@@ -125,7 +50,7 @@ fn a_tenant_without_a_key_stays_plaintext_and_writes_nothing() {
 
 #[test]
 fn a_keyring_wrapped_before_a_rotation_still_opens() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     held.rotate("t1");
     let dir = tempdir().unwrap();
     let source = source(&held);
@@ -138,7 +63,7 @@ fn a_keyring_wrapped_before_a_rotation_still_opens() {
 
 #[test]
 fn a_keyring_stays_readable_after_its_tenant_stops_encrypting() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     held.rotate("t1");
     let dir = tempdir().unwrap();
     let source = source(&held);
@@ -152,17 +77,17 @@ fn a_keyring_stays_readable_after_its_tenant_stops_encrypting() {
 
 #[test]
 fn a_keyring_whose_tenant_key_is_gone_is_refused() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     let old = held.rotate("t1");
     let dir = tempdir().unwrap();
     let source = source(&held);
     source.open(dir.path(), "t1").unwrap().unwrap();
 
     held.rotate("t1");
-    held.forget("t1", old.public_key().id());
+    held.forget("t1", old);
     let err = source.open(dir.path(), "t1").unwrap_err();
     assert!(
-        matches!(err, KeyringError::MissingTenantKey(id) if id == old.public_key().id()),
+        matches!(err, KeyringError::MissingTenantKey(id) if id == old),
         "{err}"
     );
     assert!(
@@ -175,12 +100,9 @@ fn a_keyring_whose_tenant_key_is_gone_is_refused() {
 /// so a keyring copied into the other tenant's shard does not open there.
 #[test]
 fn a_keyring_copied_to_another_tenants_shard_does_not_open() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     let key = held.rotate("t1");
-    held.current.lock().insert("t2".into(), Arc::clone(&key));
-    held.all
-        .lock()
-        .insert(("t2".into(), key.public_key().id()), Arc::clone(&key));
+    held.make_current("t2", held.key("t1", key));
     let from = tempdir().unwrap();
     let to = tempdir().unwrap();
     let source = source(&held);
@@ -193,7 +115,7 @@ fn a_keyring_copied_to_another_tenants_shard_does_not_open() {
 
 #[test]
 fn a_keyring_copied_to_another_cluster_does_not_open() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     held.rotate("t1");
     let dir = tempdir().unwrap();
     source(&held).open(dir.path(), "t1").unwrap().unwrap();
@@ -216,7 +138,7 @@ fn scopes_with_the_same_bytes_split_differently_differ() {
 
 #[test]
 fn an_unknown_tenant_without_a_keyring_is_refused_and_writes_nothing() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     held.unknown.lock().insert("t1".into());
     let root = tempdir().unwrap();
     let dir = root.path().join("shard");
@@ -234,15 +156,15 @@ fn an_unknown_tenant_without_a_keyring_is_refused_and_writes_nothing() {
 /// one already on disk still opens.
 #[test]
 fn no_keyring_is_made_or_rewrapped_before_an_answer_applies() {
-    let held = Arc::new(Held::default());
-    let k1 = held.rotate("t1").public_key().id();
+    let held = Arc::new(TestKeys::default());
+    let k1 = held.rotate("t1");
     let root = tempdir().unwrap();
     let existing = root.path().join("existing");
     let source = source(&held);
     drop(source.open(&existing, "t1").unwrap().unwrap());
 
     held.unanswered.lock().insert("t1".into());
-    let k2 = held.rotate("t1").public_key().id();
+    let k2 = held.rotate("t1");
     let fresh = root.path().join("fresh");
     let err = source.open(&fresh, "t1").unwrap_err();
     assert!(
@@ -257,7 +179,9 @@ fn no_keyring_is_made_or_rewrapped_before_an_answer_applies() {
     assert_eq!(source.rewrap_open_shards(), Rewrapped::default());
     drop(open);
     let done = source.rewrap_at_rest(&[root.path().to_path_buf()], Duration::ZERO, &|| false);
-    assert_eq!(done.rewrapped, 0);
+    assert_eq!((done.rewrapped, done.skipped), (0, 1));
+    assert!(done.whole, "one tenant's wait does not stop the pass");
+    assert!(!source.rewrappable(k1), "so a census asks for no walk");
     assert_eq!(Keyring::load(&existing).unwrap().unwrap().tenant_key(), k1);
 
     // The answer applies: a new keyring is made under K2, and the old one
@@ -274,7 +198,7 @@ fn no_keyring_is_made_or_rewrapped_before_an_answer_applies() {
 fn a_refused_open_is_told_apart_from_an_io_fault() {
     use crate::log::LogConfig;
 
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     held.unknown.lock().insert("t1".into());
     let config = || LogConfig {
         keyrings: Some(Keyrings::new(source(&held))),
@@ -304,7 +228,7 @@ fn a_refused_open_is_told_apart_from_an_io_fault() {
 fn a_refused_raft_open_stays_recognizable() {
     use crate::log::LogConfig;
 
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     held.unknown.lock().insert("t1".into());
     let config = LogConfig {
         keyrings: Some(Keyrings::new(source(&held))),
@@ -332,7 +256,7 @@ fn data_keys_equal(a: &crate::encryption::OpenKeyring, b: &crate::encryption::Op
 
 #[test]
 fn a_tenant_key_rotation_rewraps_open_keyrings_and_keeps_their_data_keys() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     let old = held.rotate("t1");
     let dir = tempdir().unwrap();
     let source = source(&held);
@@ -344,7 +268,7 @@ fn a_tenant_key_rotation_rewraps_open_keyrings_and_keeps_their_data_keys() {
     let older = source.wrapped_to_older_keys();
     assert_eq!(
         older.into_iter().collect::<Vec<_>>(),
-        vec![(("t1".to_string(), old.public_key().id().to_string()), 1)]
+        vec![(("t1".to_string(), old.to_string()), 1)]
     );
     assert_eq!(
         source.rewrap_open_shards(),
@@ -354,8 +278,8 @@ fn a_tenant_key_rotation_rewraps_open_keyrings_and_keeps_their_data_keys() {
         }
     );
     let stored = Keyring::load(dir.path()).unwrap().unwrap();
-    assert_eq!(stored.tenant_key(), new.public_key().id());
-    assert_eq!(keys.wrapped_to(), Some(new.public_key().id()));
+    assert_eq!(stored.tenant_key(), new);
+    assert_eq!(keys.wrapped_to(), Some(new));
     assert!(source.wrapped_to_older_keys().is_empty());
     assert!(
         data_keys_equal(&data_keys, &keys.current()),
@@ -364,7 +288,7 @@ fn a_tenant_key_rotation_rewraps_open_keyrings_and_keeps_their_data_keys() {
     assert_eq!(source.rewrap_open_shards(), Rewrapped::default());
 
     // The old tenant key can go: the keyring opens under the new one alone.
-    held.forget("t1", old.public_key().id());
+    held.forget("t1", old);
     drop(keys);
     let reopened = source.open(dir.path(), "t1").unwrap().unwrap();
     assert!(data_keys_equal(&data_keys, &reopened.current()));
@@ -377,7 +301,7 @@ fn a_tenant_key_rotation_rewraps_open_keyrings_and_keeps_their_data_keys() {
 
 #[test]
 fn a_keyring_wrapped_to_an_older_tenant_key_is_rewrapped_as_it_opens() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     held.rotate("t1");
     let dir = tempdir().unwrap();
     let source = source(&held);
@@ -388,7 +312,7 @@ fn a_keyring_wrapped_to_an_older_tenant_key_is_rewrapped_as_it_opens() {
     let new = held.rotate("t1");
     let reopened = source.open(dir.path(), "t1").unwrap().unwrap();
     let stored = Keyring::load(dir.path()).unwrap().unwrap();
-    assert_eq!(stored.tenant_key(), new.public_key().id());
+    assert_eq!(stored.tenant_key(), new);
     assert!(data_keys_equal(&data_keys, &reopened.current()));
     assert!(held.rewraps_failed.lock().is_empty());
 }
@@ -397,7 +321,7 @@ fn a_keyring_wrapped_to_an_older_tenant_key_is_rewrapped_as_it_opens() {
 #[test]
 fn a_shard_that_opens_but_cannot_be_rewrapped_is_reported() {
     use std::os::unix::fs::PermissionsExt;
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     let old = held.rotate("t1");
     let dir = tempdir().unwrap();
     let source = source(&held);
@@ -408,7 +332,7 @@ fn a_shard_that_opens_but_cannot_be_rewrapped_is_reported() {
     let opened = source.open(dir.path(), "t1");
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let keys = opened.unwrap().expect("the shard opens on its older key");
-    assert_eq!(keys.wrapped_to(), Some(old.public_key().id()));
+    assert_eq!(keys.wrapped_to(), Some(old));
     assert_eq!(*held.rewraps_failed.lock(), ["t1"]);
 }
 
@@ -416,7 +340,7 @@ fn a_shard_that_opens_but_cannot_be_rewrapped_is_reported() {
 /// makes after a rotation is wrapped to the key current at its store.
 #[test]
 fn a_pinned_source_wraps_a_new_keyring_to_the_live_current_key() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     held.rotate("t1");
     let root = tempdir().unwrap();
     let source = source(&held);
@@ -424,9 +348,9 @@ fn a_pinned_source_wraps_a_new_keyring_to_the_live_current_key() {
     let current = held.rotate("t1");
 
     let made = pinned.open(&root.path().join("a"), "t1").unwrap().unwrap();
-    assert_eq!(made.wrapped_to(), Some(current.public_key().id()));
+    assert_eq!(made.wrapped_to(), Some(current));
     let stored = Keyring::load(&root.path().join("a")).unwrap().unwrap();
-    assert_eq!(stored.tenant_key(), current.public_key().id());
+    assert_eq!(stored.tenant_key(), current);
 }
 
 /// A pin that says the tenant encrypts, while the live status gives no key,
@@ -434,7 +358,7 @@ fn a_pinned_source_wraps_a_new_keyring_to_the_live_current_key() {
 /// never plaintext.
 #[test]
 fn a_pinned_source_whose_tenant_no_longer_gives_a_key_is_refused() {
-    let held = Arc::new(Held::default());
+    let held = Arc::new(TestKeys::default());
     held.rotate("t1");
     let root = tempdir().unwrap();
     let source = source(&held);

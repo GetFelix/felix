@@ -201,25 +201,16 @@ async fn a_voter_starts_from_a_kept_copy() {
 /// wait on itself.
 #[test]
 fn a_start_that_carries_a_kept_keyring_does_not_deadlock() {
-    use crate::encryption::{Keyring, KeyringSource, Keyrings, TenantKeys};
-    use felix_keys::{HybridPrivateKey, KeyId};
+    use crate::encryption::test_keys::TestKeys;
+    use crate::encryption::{Keyring, KeyringSource, Keyrings};
+    use felix_keys::HybridPrivateKey;
     use std::sync::Arc;
-
-    struct OneKey(Arc<HybridPrivateKey>);
-    impl TenantKeys for OneKey {
-        fn current(&self, _: &str) -> Option<Arc<HybridPrivateKey>> {
-            Some(Arc::clone(&self.0))
-        }
-        fn by_id(&self, _: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
-            (id == self.0.public_key().id()).then(|| Arc::clone(&self.0))
-        }
-    }
 
     let key = Arc::new(HybridPrivateKey::generate().expect("key"));
     let keyed = LogConfig {
         keyrings: Some(Keyrings::new(KeyringSource::new(
             "cluster",
-            Arc::new(OneKey(key)),
+            TestKeys::one("t", key),
         ))),
         tenant: Some(Arc::from("t")),
         ..config()

@@ -129,7 +129,7 @@ provider_fetch_file() {
   if [ "${FETCH_VIA_BLOB:-1}" = 1 ] && sas="$(blob_sas 2>/dev/null)" && [ -n "${sas}" ]; then
     url="${sas%%\?*}/${SESSION}/${vm}/$(date +%s)-$(basename "${src}")?${sas#*\?}"
     if run_on_str "${vm}" "curl -fsS -X PUT -H 'x-ms-blob-type: BlockBlob' --data-binary @'${src}' '${url}'
-echo __RUNOK__" >/dev/null 2>&1 && curl -fsS -o "${dst}" "${url}"; then
+echo __RUNOK__" >/dev/null 2>&1 && curl -fsS --max-time 300 -o "${dst}" "${url}"; then
       return 0
     fi
     echo "!! blob fetch of ${src} from ${vm} failed; falling back to chunks" >&2

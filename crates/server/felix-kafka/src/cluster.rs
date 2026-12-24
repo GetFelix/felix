@@ -103,13 +103,14 @@ pub trait Cluster: Send + Sync + 'static {
     ) -> Result<(), WriteError>;
 
     /// The offset below which a shard's records are committed, which is where
-    /// a fetch stops and what it reports as the high watermark. `None` when
-    /// everything durable here is committed: a `Leader` stream, or a shard
-    /// served here with no replicas. A `Quorum` shard's is its quorum mark,
-    /// since a record past it can be lost at failover and its offset reused.
-    /// [`Unreadable`] when this broker has no commit point to give: it no
-    /// longer serves a `Quorum` shard it was reading, or it just took one over
-    /// and has no mark yet.
+    /// a fetch stops and what it reports as the high watermark. On a broker that
+    /// runs Raft it is the shard's commit offset, for a `Leader` stream as for
+    /// a `Quorum` one, since a record past it can be lost at failover and its
+    /// offset reused. `None` when everything durable here is committed: a
+    /// broker without Raft serving a `Leader` stream, or a shard with no
+    /// replicas. [`Unreadable`] when this broker has no commit point to give:
+    /// it no longer serves the shard, its Raft group is closed or not open
+    /// yet, or it just took the shard over and has no mark yet.
     fn committed_until(
         &self,
         shard: &ShardRef<'_>,
@@ -157,6 +158,9 @@ pub enum WriteError {
     QuorumTimeout,
     /// Leadership moved after the write and before a majority held it.
     LeadershipLost,
+    /// The batch holds more records or bytes than the shard takes in one
+    /// write. Nothing was written, and the same batch is always refused.
+    TooLarge,
 }
 
 /// One record batch for [`Cluster::produce`].
@@ -371,11 +375,12 @@ pub fn kafka_node_id(node_id: &str) -> i32 {
 #[cfg(test)]
 mod tests;
 
-/// Why a `Quorum` shard has no commit point to read to here; see
+/// Why a shard has no commit point to read to here; see
 /// [`Cluster::committed_until`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unreadable {
-    /// This broker no longer serves the shard. Clients hear
+    /// This broker no longer serves the shard, or has no Raft group open for
+    /// it, whatever the stream's consistency level. Clients hear
     /// `NOT_LEADER_OR_FOLLOWER` and look the leader up again.
     NotServed,
     /// This broker leads the shard but has no mark at its generation yet,

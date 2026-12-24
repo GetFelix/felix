@@ -174,3 +174,22 @@ async fn every_offered_version_encodes() {
         );
     }
 }
+
+/// A stream waiting for its tenant's key is still a topic, asked for by name
+/// or in the full list.
+#[tokio::test]
+async fn a_parked_stream_is_described_like_a_registered_one() {
+    let fixture = Fixture::anonymous().await;
+    fixture.parked("orders", "created", 2).await;
+    let mut client = fixture.connect();
+    for topics in [None, Some(vec![topic("orders.created")])] {
+        let response = client
+            .call(&MetadataRequest::default().with_topics(topics), 12)
+            .await;
+        assert_eq!(
+            topic_errors(&response),
+            vec![("orders.created".to_string(), 0)]
+        );
+        assert_eq!(response.topics[0].partitions.len(), 2);
+    }
+}

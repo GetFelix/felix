@@ -9,7 +9,8 @@ use felix_wire::{AckMode, RecordHeaders};
 
 use super::retry::Pace;
 use super::{
-    Attempt, Client, Doubts, Next, Retrying, ShardKey, Unsettled, next_step, wants_reconnect,
+    Attempt, Client, Doubts, Next, Retrying, ShardKey, Unsettled, lost_only_a_listener, next_step,
+    wants_reconnect,
 };
 use crate::client::Connection;
 use crate::publish::{AckOutcome, Blocks, IdempotentProducer, Width, split_records};
@@ -137,26 +138,8 @@ impl Client {
         key: bytes::Bytes,
         ack: AckMode,
     ) -> Result<Option<u64>> {
-        // The key decides the shard, and the shard decides the owner. Computed
-        // with the same function the broker routes with, so the cache is
-        // bounded by shard count rather than by distinct keys. The width goes
-        // with the batch, so the broker that takes it checks the width that
-        // chose it.
-        let (shard, width) = self
-            .widths
-            .shard_of(tenant_id, namespace, stream, key.as_ref())
-            .await;
-        let shard: ShardKey = (
-            tenant_id.to_string(),
-            namespace.to_string(),
-            stream.to_string(),
-            shard,
-        );
-        let outcome = self
-            .publish_to_shard(shard, vec![payload], Routing::Keyed(key), ack, Some(width))
-            .await;
-        self.forget_width_if_stale(tenant_id, namespace, stream, &outcome);
-        outcome
+        self.publish_batch_keyed(tenant_id, namespace, stream, key, vec![payload], ack)
+            .await
     }
 
     /// Publish to `shard` of the stream, rather than the shard a key would
@@ -246,7 +229,11 @@ impl Client {
                     break;
                 }
                 tokio::time::sleep(delay).await;
-                if let Err(err) = self.reconnect(&client).await {
+                let keep = match &last {
+                    Some(err) => lost_only_a_listener(&client, err).await,
+                    None => false,
+                };
+                if !keep && let Err(err) = self.reconnect(&client).await {
                     last = Some(doubts.failed(err.context("no broker answered")));
                     continue;
                 }
@@ -477,14 +464,17 @@ impl Client {
                 }
                 Ok(acked.offset)
             }
-            // The refusal ended the publish stream, and only a new
-            // connection opens another. The broker is fine, so the error
-            // stays as it is.
+            // The refusal ended the publish stream, and a client's fixed pool
+            // does not open another. The broker is fine, so the error stays as
+            // it is.
             Err(err) if ended_publish_stream(&err) => {
                 let _ = self.reconnect(&client).await;
                 Err(err)
             }
             Err(err) if !wants_reconnect(&err) => Err(err),
+            // Replacing the client would leave the other shards' publishes in
+            // flight on the old one, to be overtaken by later ones.
+            Err(err) if lost_only_a_listener(&client, &err).await => Err(err),
             Err(err) => {
                 // Reconnect before returning, so the caller's next publish does
                 // not repeat this failure against the same dead broker.

@@ -42,6 +42,7 @@ serde-saphyr = { workspace = true, optional = true, features = ["deserialize"] }
 libc = { workspace = true }
 
 [dev-dependencies]
+tracing = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 rcgen = { workspace = true }
 tempfile = { workspace = true }

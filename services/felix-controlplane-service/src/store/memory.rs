@@ -153,7 +153,7 @@ pub struct InMemoryStore {
     tenant_signing_keys: Arc<RwLock<HashMap<String, TenantSigningKeys>>>,
     /// Per-tenant encryption keys for storage at rest, sealed.
     tenant_encryption_keys: Arc<RwLock<HashMap<String, crate::model::TenantEncryptionKeys>>>,
-    /// The tenant key counter and the report floor (level 66). Taken after
+    /// The tenant key counter and the report floor (level 67). Taken after
     /// the tenant keys and after the nodes, never before either.
     tenant_key_counter: Arc<RwLock<KeyCounter>>,
     /// Per-tenant RBAC policy rules.
@@ -208,6 +208,12 @@ struct PlacementIncarnation {
 /// `placement_acked_by` over every registered broker, from guards already
 /// held.
 fn all_registered_acked(nodes: &NodeState, placement: &PlacementIncarnation) -> bool {
+    unacked_brokers(nodes, placement).is_empty()
+}
+
+/// The registered brokers that have not acknowledged the placement
+/// incarnation, in order.
+fn unacked_brokers(nodes: &NodeState, placement: &PlacementIncarnation) -> Vec<String> {
     let acked = placement
         .acks
         .iter()
@@ -219,10 +225,33 @@ fn all_registered_acked(nodes: &NodeState, placement: &PlacementIncarnation) -> 
         })
         .map(|(node, ack)| (node.clone(), ack.incarnation))
         .collect();
-    felix_storage::raft_copy::all_acked_placement_incarnation(
-        placement.current,
-        nodes.records.keys(),
-        &acked,
+    let mut unacked: Vec<String> = nodes
+        .records
+        .keys()
+        .filter(|node| {
+            !felix_storage::raft_copy::all_acked_placement_incarnation(
+                placement.current,
+                [*node],
+                &acked,
+            )
+        })
+        .cloned()
+        .collect();
+    unacked.sort();
+    unacked
+}
+
+/// Why a re-form's epoch start waits for `unacked`, and what to do about it.
+pub(crate) fn epoch_target_waits(unacked: &[String]) -> String {
+    format!(
+        "{} not acknowledged the placement incarnation, and the epoch's Raft target waits for \
+         every registered broker; a running broker does so once it reaches the control plane, \
+         so try again. If one is gone for good, declare it dead and delete its node, or if a \
+         shard still names it, start a broker under its node id on an empty data directory",
+        match unacked {
+            [one] => format!("{one} has"),
+            many => format!("{} have", many.join(", ")),
+        }
     )
 }
 
@@ -1057,6 +1086,13 @@ impl InMemoryStore {
         Ok(all_registered_acked(&nodes, &placement))
     }
 
+    /// The registered brokers [`Self::placement_acked_by_all`] waits for.
+    pub(crate) async fn placement_unacked(&self) -> Vec<String> {
+        let nodes = self.nodes.read().await;
+        let placement = self.placement.read().await;
+        unacked_brokers(&nodes, &placement)
+    }
+
     pub(crate) async fn placement_acks(
         &self,
     ) -> StoreResult<Vec<(String, crate::model::PlacementAck)>> {
@@ -1348,6 +1384,13 @@ impl InMemoryStore {
         encryption_keys::all(self).await
     }
 
+    pub(crate) async fn encrypting_tenants(
+        &self,
+        tenants: &std::collections::BTreeSet<&str>,
+    ) -> Vec<String> {
+        encryption_keys::encrypting(self, tenants).await
+    }
+
     pub(crate) async fn apply_add_tenant_encryption_key(
         &self,
         tenant_id: &str,
@@ -1550,7 +1593,7 @@ struct NodeState {
     censuses: std::collections::BTreeMap<String, crate::model::TenantKeyCensus>,
 }
 
-/// The tenant key counter, which every key add raises from level 66, and the
+/// The tenant key counter, which every key add raises from level 67, and the
 /// lowest `seq` a census may carry, set by an import.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct KeyCounter {

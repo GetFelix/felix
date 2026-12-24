@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 67;
+pub const METADATA_VERSION: u16 = 68;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -227,7 +227,7 @@ pub enum MetaCommand {
         /// `settle_for_level`, as `raise_incarnation` is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         forget_reports: bool,
-        /// Level 66: refuse unless the node's registration is declared dead,
+        /// Level 67: refuse unless the node's registration is declared dead,
         /// since a record's census is all that holds a tenant key retire
         /// back for its disk. Set by `settle_for_level`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -431,7 +431,7 @@ pub enum MetaCommand {
         /// is never read as complete. Set by `settle_for_level`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         lose_ordered: bool,
-        /// Level 66: keep the node records and dead declarations the backup
+        /// Level 67: keep the node records and dead declarations the backup
         /// lacks, clear every tenant key census, and raise the key counter
         /// above the store's and the backup's, refusing reports below it
         /// (`ExportedState::fence_tenant_keys`). Set by `settle_for_level`.
@@ -489,10 +489,10 @@ pub enum MetaCommand {
         node: Node,
         /// The storage id the broker rotated from before this registration,
         /// when its data directory turned out to be an older copy of itself.
-        /// Level 66; the store leaves it out below.
+        /// Level 67; the store leaves it out below.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replaced_storage_id: Option<String>,
-        /// Level 66: refuse a storage id declared dead under any node id,
+        /// Level 67: refuse a storage id declared dead under any node id,
         /// and `replaced_storage_id` if it was. Set by `settle_for_level`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dead_by_storage: bool,
@@ -640,7 +640,7 @@ pub enum MetaCommand {
     /// ([`crate::store::MetadataStore::declare_node_dead`]). Level 42.
     DeclareNodeDead {
         node_id: String,
-        /// Level 66: declare a node that reported no storage id dead by its
+        /// Level 67: declare a node that reported no storage id dead by its
         /// node id alone, instead of refusing it. Set by `settle_for_level`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unstored: bool,
@@ -656,6 +656,10 @@ pub enum MetaCommand {
     StartReformedEpoch {
         key: ShardKey,
         start: crate::model::ReformEpochStart,
+        /// Level 64: the start also writes the epoch's first target from
+        /// the copy ids held now (`ShardAssignment::settle_epoch_target`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settle_target: bool,
     },
     /// Start the next epoch of a group of one on its broker's word, after
     /// the apply checks the group is alone on `node_id`
@@ -664,6 +668,9 @@ pub enum MetaCommand {
         key: ShardKey,
         node_id: String,
         start: crate::model::ReformEpochStart,
+        /// Level 64: as [`Self::StartReformedEpoch`]'s.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settle_target: bool,
     },
     /// A broker's word that it holds no member of `incarnation` of `key`, a
     /// stream or cache, and
@@ -731,32 +738,32 @@ pub enum MetaCommand {
         now_secs: i64,
     },
     /// Add a version of a tenant's encryption key and make it current.
-    /// Level 64. The key is generated and sealed by the proposer, like a
+    /// Level 65. The key is generated and sealed by the proposer, like a
     /// signing key, so every member stores the same sealed bytes.
     AddTenantEncryptionKey {
         tenant_id: String,
         key: crate::model::TenantEncryptionKey,
-        /// Level 66: raise the key counter and record it on the version this
+        /// Level 67: raise the key counter and record it on the version this
         /// one replaces as current. Set by `settle_for_level`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         count: bool,
     },
     /// Replace the sealed form of the tenant key version `kid` with `sealed`,
     /// the same key pair sealed under another root key: one step of a root
-    /// rotation. Level 65. The proposer checks the new form names the same
+    /// rotation. Level 66. The proposer checks the new form names the same
     /// key and the current root; apply keeps the version's place and age.
     ResealTenantEncryptionKey {
         tenant_id: String,
         kid: String,
         sealed: String,
     },
-    /// Start the tenant key counter at 1 if it has not started. Level 66:
+    /// Start the tenant key counter at 1 if it has not started. Level 67:
     /// proposed once every member counts, so no add after it leaves the
     /// counter where it was.
     StartTenantKeyCounter {},
     /// Keep a broker's census of its keyrings by tenant key version, if it
     /// is from the node's current registration and taken against keys the
-    /// store answered since the last import. Level 66.
+    /// store answered since the last import. Level 67.
     RecordTenantKeyCensus {
         node_id: String,
         census: crate::model::TenantKeyCensus,
@@ -764,7 +771,7 @@ pub enum MetaCommand {
     /// Retire version `kid` of the tenant's key, if every rule of the
     /// retirement check passes against the state at apply; otherwise
     /// nothing changes and the answer names what blocks it. `at_secs` is
-    /// the proposer's clock, kept on the tombstone. Level 67.
+    /// the proposer's clock, kept on the tombstone. Level 68.
     RetireTenantEncryptionKey {
         tenant_id: String,
         kid: String,
@@ -936,19 +943,19 @@ impl MetaCommand {
             // A member before level 58 would refuse the entry and keep no
             // record of the `jti`, so a replay sent to it would be accepted.
             Self::ClaimJti { .. } => 58,
-            // A member before level 64 would refuse the entry and keep no
+            // A member before level 65 would refuse the entry and keep no
             // key where the others hold one.
             Self::AddTenantEncryptionKey { .. } => super::TENANT_ENCRYPTION_KEYS_LEVEL,
-            // A member before level 65 would refuse the entry and keep the
+            // A member before level 66 would refuse the entry and keep the
             // old sealed form, which a broker holding only the new root
             // cannot open.
             Self::ResealTenantEncryptionKey { .. } => super::TENANT_KEY_RESEAL_LEVEL,
-            // A member before level 66 would refuse these and keep no
+            // A member before level 67 would refuse these and keep no
             // census, or no counter, where the others hold one.
             Self::StartTenantKeyCounter {} | Self::RecordTenantKeyCensus { .. } => {
                 super::TENANT_KEY_REPORTS_LEVEL
             }
-            // A member before level 67 cannot decode it, and would keep a
+            // A member before level 68 cannot decode it, and would keep a
             // sealed version the others removed.
             Self::RetireTenantEncryptionKey { .. } => super::TENANT_KEY_RETIRE_LEVEL,
             // Listed, not a wildcard: a new variant must pick its level.
@@ -1327,11 +1334,11 @@ const IMPORT_STATE_OP: &str = "import_state";
 /// From level 37 a node delete also forgets the node's report stamps, and
 /// below it never does.
 ///
-/// A tenant key retire (`retire_tenant_encryption_key`, level 67) is refused
+/// A tenant key retire (`retire_tenant_encryption_key`, level 68) is refused
 /// below its level like a switch command: a member that could not decode it
 /// would keep the sealed version the others removed.
 ///
-/// From level 66 a node delete carries `needs_dead`, a dead declaration
+/// From level 67 a node delete carries `needs_dead`, a dead declaration
 /// `unstored`, a registration `dead_by_storage`, a tenant key add `count`
 /// and an import `fence_keys`; below it none does, and a registration loses
 /// its `replaced_storage_id`.
@@ -1591,10 +1598,10 @@ const REFORM_ALONE_OP: &str = "start_alone_epoch";
 const ABANDON_EPOCH_OP: &str = "abandon_raft_epoch";
 
 /// A broker's registration, which refuses dead storage ids by storage id
-/// alone from level 66.
+/// alone from level 67.
 const REGISTER_OP: &str = "register_node_in_fleet";
 
-/// A tenant key add, which raises the key counter from level 66.
+/// A tenant key add, which raises the key counter from level 67.
 const ADD_KEY_OP: &str = "add_tenant_encryption_key";
 
 /// The tenant key counter's start, by op.

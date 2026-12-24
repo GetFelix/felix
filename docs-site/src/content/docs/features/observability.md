@@ -11,10 +11,13 @@ by the question they answer. Every metric named here is one the code emits.
 Felix logs through `tracing`, filtered by the standard `RUST_LOG` variable:
 
 ```bash
-RUST_LOG=info                                  # default
+RUST_LOG=info                                  # everything, with each shard's Raft heartbeats
 RUST_LOG=felix_broker=debug                    # one module, louder
 RUST_LOG=felix_broker=trace,felix_wire=debug   # several modules
 ```
+
+Unset, the filter is `info` for Felix and `warn` for the Raft library, plus
+that library's leader changes and heartbeat recoveries.
 
 Log lines are structured key-value events (tenant, stream, subscription id,
 error), so they grep and parse cleanly. There is no JSON output mode today;
@@ -73,7 +76,7 @@ felix_broker_ingress_dropped_total          # fire-and-forget publishes dropped:
 felix_broker_ingress_rejected_total         # (telemetry)
 felix_broker_acked_publishes_dropped_total  # by reason: acked on enqueue, then not written
 felix_broker_publish_worker_restarts_total  # publish executors replaced after a panic; should stay 0
-felix_broker_publish_claim_jobs             # durable publishes proposed to their Raft group as one batch; near 1 means lanes are not backing up
+felix_broker_publish_claim_jobs             # publishes written to their shard's Raft group as one batch, or to memory as one write (from eight waiting); near 1 means lanes are not backing up
 felix_tenant_publish_queue_full_total       # by tenant and action (refused/dropped): no room in the publish queue
 felix_client_publish_forwarded_total        # client: publishes the broker had to relay (telemetry)
 felix_client_publish_cancelled_after_enqueue_total  # client: publishes whose caller went away (telemetry)

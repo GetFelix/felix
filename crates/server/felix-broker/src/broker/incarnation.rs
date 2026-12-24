@@ -30,10 +30,7 @@ use crate::error::Result;
 impl Broker {
     /// Point every store at `incarnation` of a stream, or with `None` at
     /// nothing, so its logs cannot be opened while it is being deleted.
-    ///
-    /// Registration does this; a tool working on a stopped broker's data, which
-    /// registers nothing, calls it to say which incarnation it means.
-    pub fn set_stream_incarnation(
+    pub(crate) fn set_stream_incarnation(
         &self,
         tenant_id: &str,
         namespace: &str,
@@ -46,8 +43,7 @@ impl Broker {
     }
 
     /// The incarnation a stream's logs open at on this broker: the registered
-    /// one, or the one a tool set. `None` for a stream it does not know or is
-    /// deleting.
+    /// one. `None` for a stream it does not know or is deleting.
     pub fn stream_incarnation(
         &self,
         tenant_id: &str,

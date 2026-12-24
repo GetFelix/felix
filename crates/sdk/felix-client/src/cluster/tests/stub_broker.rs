@@ -42,6 +42,23 @@ pub(super) type Sequenced = (Option<bytes::Bytes>, u64);
 /// An acked batch as the broker received it: its routing key and payloads.
 pub(super) type Received = (Option<bytes::Bytes>, Vec<bytes::Bytes>);
 
+/// One acked batch that named its shard, or had a key, as it arrived at one
+/// of several stubs keeping the same log.
+#[derive(Clone, Debug)]
+pub(super) struct Arrival {
+    pub(super) listener: SocketAddr,
+    /// The connection and QUIC stream it came on: one per writer.
+    pub(super) writer: (u64, u64),
+    pub(super) shard: Option<u32>,
+    pub(super) key: Option<bytes::Bytes>,
+    pub(super) payload: bytes::Bytes,
+    /// How many shards the stream had when it was accepted.
+    pub(super) width: u32,
+}
+
+/// What several stubs were sent, in one order.
+pub(super) type Arrivals = Arc<Mutex<Vec<Arrival>>>;
+
 /// The `client_flags` and `client_flags_ext` an `Auth` offered.
 pub(super) type Offered = (Option<u16>, Option<u32>);
 
@@ -91,6 +108,15 @@ impl StubBroker {
             max_streams,
             ..TransportConfig::default()
         };
+        Self::start_transport(server_config, transport, script)
+    }
+
+    /// A stub with transport settings of its own.
+    pub(super) fn start_transport(
+        server_config: quinn::ServerConfig,
+        transport: TransportConfig,
+        script: impl Fn(u64) -> Message + Send + Sync + 'static,
+    ) -> Result<Self> {
         let server = QuicServer::bind("127.0.0.1:0".parse()?, server_config, transport)?;
         let addr = server.local_addr()?;
         let seen = Seen::default();
@@ -263,9 +289,17 @@ impl StubBroker {
     }
 
     /// Answer `stream_shards` with `shards` from now on: the stream was
-    /// created again at that width.
+    /// created again at that width. At 0 the stream is gone, and every
+    /// publish to it is refused with `not_found`.
     pub(super) fn set_width(&self, shards: u32) {
         self.seen.width.store(shards, Ordering::SeqCst);
+    }
+
+    /// Answer `stream_shards` with 0 while still taking publishes, so no
+    /// client can learn the width. Hidden at width 0, the stream is one the
+    /// broker has not heard of yet: publishes get `shard_unavailable`.
+    pub(super) fn hide_width(&self, hidden: bool) {
+        self.seen.width_hidden.store(hidden, Ordering::SeqCst);
     }
 
     /// Advertise `FEATURE_PUBLISH_WIDTH` to streams authenticated from now on.
@@ -312,6 +346,17 @@ impl StubBroker {
         self.drop_connections();
     }
 
+    /// Name `ports` as this broker's listeners from now on. Several stubs
+    /// sharing a certificate stand in for one broker's listeners.
+    pub(super) fn name_listeners(&self, ports: Vec<u16>) {
+        *self.seen.listener_ports.lock().unwrap() = Some(ports);
+    }
+
+    /// Note every acked batch in `arrivals` from now on.
+    pub(super) fn log_to(&self, arrivals: &Arrivals) {
+        *self.seen.arrivals.lock().unwrap() = Some((self.addr, Arc::clone(arrivals)));
+    }
+
     /// Close every client connection, as a broker that lost its network
     /// would, while still accepting new ones.
     pub(super) fn drop_connections(&self) {
@@ -349,6 +394,7 @@ struct Seen {
     acks_held: Arc<tokio::sync::watch::Sender<bool>>,
     /// The width `stream_shards` answers with.
     width: Arc<AtomicU32>,
+    width_hidden: Arc<AtomicBool>,
     /// Advertise `FEATURE_PUBLISH_WIDTH` and refuse a keyed batch whose
     /// declared width is not `width`, as a broker does.
     checks_width: Arc<AtomicBool>,
@@ -378,6 +424,9 @@ struct Seen {
     named: Arc<Mutex<Vec<Named>>>,
     /// How many more event streams to reset before their hello is written.
     lost_hellos: Arc<AtomicUsize>,
+    /// The ports `AuthOk` names.
+    listener_ports: Arc<Mutex<Option<Vec<u16>>>>,
+    arrivals: Arc<Mutex<Option<(SocketAddr, Arrivals)>>>,
 }
 
 impl Default for Seen {
@@ -396,6 +445,7 @@ impl Default for Seen {
             tokens: Arc::default(),
             acks_held: Arc::new(tokio::sync::watch::channel(false).0),
             width: Arc::new(AtomicU32::new(STREAM_SHARDS)),
+            width_hidden: Arc::default(),
             checks_width: Arc::default(),
             width_asks: Arc::default(),
             widths_declared: Arc::default(),
@@ -412,6 +462,8 @@ impl Default for Seen {
             offers: Arc::default(),
             named: Arc::default(),
             lost_hellos: Arc::default(),
+            listener_ports: Arc::default(),
+            arrivals: Arc::default(),
         }
     }
 }
@@ -459,14 +511,25 @@ async fn serve_stream(
         if frame.header.flags & felix_wire::FLAG_BINARY_PUBLISH_ACKED != 0 {
             let batch = felix_wire::binary::decode_acked_publish_batch(&frame)?;
             let id = batch.request_id;
-            if checks_width
+            let width = seen.width.load(Ordering::SeqCst);
+            let refused = if width == 0 && seen.width_hidden.load(Ordering::SeqCst) {
+                let code = felix_wire::ErrorCode::ShardUnavailable;
+                Some((code, "not routed here yet"))
+            } else if width == 0 {
+                Some((felix_wire::ErrorCode::NotFound, "no such stream"))
+            } else if checks_width
                 && batch.batch.key.is_some()
-                && declared.is_some_and(|declared| declared != seen.width.load(Ordering::SeqCst))
+                && declared.is_some_and(|declared| declared != width)
             {
+                Some((felix_wire::ErrorCode::StaleWidth, "routed by a stale width"))
+            } else {
+                None
+            };
+            if let Some((code, message)) = refused {
                 let refusal = Message::PublishError {
                     request_id: id,
-                    message: "routed by a stale width".to_string(),
-                    code: Some(felix_wire::ErrorCode::StaleWidth),
+                    message: message.to_string(),
+                    code: Some(code),
                     retry: None,
                     detail: None,
                 };
@@ -477,6 +540,16 @@ async fn serve_stream(
                 continue;
             }
             seen.publishes.fetch_add(1, Ordering::SeqCst);
+            if let Some((listener, arrivals)) = &*seen.arrivals.lock().unwrap() {
+                arrivals.lock().unwrap().push(Arrival {
+                    listener: *listener,
+                    writer: (connection.info().id.0, u64::from(recv.id())),
+                    shard: batch.batch.shard,
+                    key: batch.batch.key.clone(),
+                    payload: batch.batch.payloads[0].clone(),
+                    width,
+                });
+            }
             seen.blocks
                 .lock()
                 .unwrap()
@@ -509,10 +582,13 @@ async fn serve_stream(
             }
             let mut held = seen.acks_held.subscribe();
             held.wait_for(|held| !held).await?;
-            send.lock()
-                .await
-                .write_all(&binary_ack(id, script(id))?)
-                .await?;
+            let mut send = send.lock().await;
+            match script(id) {
+                refusal @ Message::PublishRefused { .. } => {
+                    write_message(&mut send, refusal).await?
+                }
+                answer => send.write_all(&binary_ack(id, answer)?).await?,
+            }
             continue;
         }
         if frame.header.flags & felix_wire::FLAG_BINARY_PUBLISH_BATCH != 0 {
@@ -584,7 +660,7 @@ async fn serve_stream(
                     ),
                     server_features_hi: (features_hi != 0).then_some(features_hi),
                     server_flags_ext,
-                    listener_ports: None,
+                    listener_ports: seen.listener_ports.lock().unwrap().clone(),
                     publish_window: None,
                 };
                 write_message(&mut *send.lock().await, answer).await?;
@@ -700,7 +776,10 @@ async fn serve_stream(
             Message::StreamShards { request_id, .. } => {
                 seen.width_asks.fetch_add(1, Ordering::SeqCst);
                 let answer = Message::StreamShardsView {
-                    shards: seen.width.load(Ordering::SeqCst),
+                    shards: match seen.width_hidden.load(Ordering::SeqCst) {
+                        true => 0,
+                        false => seen.width.load(Ordering::SeqCst),
+                    },
                     request_id,
                     routing: None,
                     ack_durability: *seen.ack_durability.lock().unwrap(),

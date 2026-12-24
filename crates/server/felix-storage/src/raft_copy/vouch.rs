@@ -91,7 +91,8 @@ pub const RESTORE_OFFSETS_PER_MILLI: u64 = 1 << 14;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestoreAt {
     /// The point's offset for the shard's log: every record below it was
-    /// acknowledged and is in the restored copy, and the base ends here.
+    /// acknowledged and is in the restored copy, and the base's last entry
+    /// ends at this offset.
     pub end: u64,
     /// How far past the time line the new epoch starts.
     pub gap: u64,
@@ -254,8 +255,12 @@ pub(crate) enum Refused<B> {
     /// The base ends at an index the source copy purged, so its term is
     /// not on that disk.
     Purged { broker: B, index: u64 },
-    /// A restore's base does not end at its backup point.
+    /// A restore's base does not end at its backup point. Both are offsets.
     NotAtPoint { base_end: u64, point: u64 },
+    /// The source copy's report does not say where the entry at `index`
+    /// ends in offsets, and a restore's base is held to its point by that
+    /// offset.
+    NoEndOffset { broker: B, index: u64 },
     /// Every index is reserved.
     NoIndexLeft,
     /// A restore's time line at its plan time is past the last index.
@@ -289,18 +294,21 @@ struct Copy<'a, B> {
 }
 
 impl<B> Copy<'_, B> {
-    /// The offset after the entry at `index`, which the copy holds: as the
-    /// copy reported it, or the index plus one from a broker that does not
-    /// report it, never below the offset while an entry holds at most one
-    /// record.
-    fn end_offset_at(&self, index: u64) -> u64 {
+    /// The offset after the entry at `index`, which the copy holds, as the
+    /// copy reported it. `None` from a broker that does not report it.
+    fn reported_end_at(&self, index: u64) -> Option<u64> {
         if self.read.last.is_some_and(|last| last.index.get() == index) {
-            return self.end_offset;
+            return self.read.next_offset;
         }
-        self.read
-            .ends
-            .get(&index)
-            .copied()
+        self.read.ends.get(&index).copied()
+    }
+
+    /// [`Self::reported_end_at`], or the index plus one from a broker that
+    /// does not report it: never below the offset while an entry holds at
+    /// most one record. That is an upper bound, so a check that needs the
+    /// exact offset reads [`Self::reported_end_at`].
+    fn end_offset_at(&self, index: u64) -> u64 {
+        self.reported_end_at(index)
             .unwrap_or(index.saturating_add(1))
     }
 }
@@ -556,13 +564,26 @@ pub(crate) fn plan_reform_as<B: Ord + Clone>(
 
     // Below the point every record was acknowledged; a base that ends
     // anywhere else either drops some of them or keeps records past it.
-    if let Some(restore) = record.restore
-        && base_end != restore.end
-    {
-        return Err(Refused::NotAtPoint {
-            base_end,
-            point: restore.end,
-        });
+    // The point is an offset and `base_end` an index: they part at the
+    // first entry that holds no record or several. So the base's end is
+    // read in offsets from the copy, and a copy that does not report it is
+    // refused: the index plus one is only an upper bound.
+    if let Some(restore) = record.restore {
+        let base_next = match base_last {
+            None => 0,
+            Some(last) => src
+                .reported_end_at(last.index)
+                .ok_or_else(|| Refused::NoEndOffset {
+                    broker: src.broker.clone(),
+                    index: last.index,
+                })?,
+        };
+        if base_next != restore.end {
+            return Err(Refused::NotAtPoint {
+                base_end: base_next,
+                point: restore.end,
+            });
+        }
     }
 
     let mut voters = Vec::new();

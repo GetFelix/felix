@@ -170,22 +170,14 @@ fn a_background_roll_starts_a_due_rotation_and_a_later_one_takes_the_key() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use felix_keys::{HybridPrivateKey, KeyId};
+    use felix_keys::HybridPrivateKey;
 
     use crate::disk_log::segments::test_support::config;
-    use crate::encryption::{KeyringSource, RotationPolicy, TenantKeys};
+    use crate::encryption::test_keys::TestKeys;
+    use crate::encryption::{KeyringSource, RotationPolicy};
     use crate::log::LogConfig;
     use crate::segment::{SegmentHeader, SegmentWriter};
 
-    struct OneKey(Arc<HybridPrivateKey>);
-    impl TenantKeys for OneKey {
-        fn current(&self, _: &str) -> Option<Arc<HybridPrivateKey>> {
-            Some(Arc::clone(&self.0))
-        }
-        fn by_id(&self, _: &str, id: KeyId) -> Option<Arc<HybridPrivateKey>> {
-            (self.0.public_key().id() == id).then(|| Arc::clone(&self.0))
-        }
-    }
     static NOW: AtomicU64 = AtomicU64::new(1_000);
     fn now() -> u64 {
         NOW.load(Ordering::Relaxed)
@@ -199,7 +191,7 @@ fn a_background_roll_starts_a_due_rotation_and_a_later_one_takes_the_key() {
     }
 
     let tenant = Arc::new(HybridPrivateKey::generate().expect("tenant key"));
-    let source = KeyringSource::new("cluster", Arc::new(OneKey(tenant)))
+    let source = KeyringSource::new("cluster", TestKeys::one("t", tenant))
         .with_rotation(RotationPolicy {
             max_age: std::time::Duration::from_secs(60),
             max_bytes: u64::MAX,

@@ -1,0 +1,1 @@
+- A broker whose control plane sends no key counter (`seq`) no longer retries a tenant key that does not open at every refresh. As with the counter, it tries again when the tenant's keys change (#3994).

@@ -33,6 +33,12 @@ fn place(root: &Path, kind: LogKind, manifest: &Manifest, index: usize) {
     std::fs::create_dir_all(log_dir(root, kind, &manifest.shards[index])).expect("mkdir");
 }
 
+/// An empty directory a Raft member claimed.
+fn claim(root: &Path, kind: LogKind, manifest: &Manifest, index: usize) {
+    let dir = log_dir(root, kind, &manifest.shards[index]);
+    engine_marker::claim_for_raft(&dir, "claimed").expect("claim");
+}
+
 fn cuts(plan: &[Cut]) -> Vec<(String, LogKind, u64)> {
     plan.iter()
         .map(|cut| (cut.shard.label(), cut.kind, cut.offset))
@@ -190,12 +196,12 @@ async fn a_restore_gives_the_data_directory_a_new_storage_id() {
 
 #[tokio::test]
 async fn a_restore_that_fails_part_way_has_already_rotated_the_storage_id() {
-    // The copy here is empty, so cutting it to 10 records fails after the
-    // plan; some logs may already have been cut by then.
+    // The Raft copy here holds no entries, so cutting it to 10 records fails
+    // after the plan; some logs may already have been cut by then.
     let root = tempfile::tempdir().expect("tempdir");
     let before = crate::node::storage::storage_id(Some(root.path())).expect("create");
     let manifest = manifest();
-    place(root.path(), LogKind::Stream, &manifest, 0);
+    claim(root.path(), LogKind::Stream, &manifest, 0);
     let (broker, storage) = durable_broker(root.path());
     restore(&manifest, None, root.path(), &broker, Some(storage))
         .await
@@ -252,107 +258,162 @@ fn a_cache_with_an_incarnation_is_found_in_that_incarnations_directories() {
     );
 }
 
-fn cache_broker(root: &Path) -> (felix_broker::Broker, felix_broker::DurableStorage) {
-    let config = felix_storage::log::LogConfig {
-        fsync_mode: felix_storage::log::FsyncMode::None,
-        preallocate_segments: false,
-        ..felix_storage::log::LogConfig::default()
-    };
-    let storage = felix_broker::DurableStorage::open(root, config.clone()).expect("open storage");
-    let cache = felix_storage::LogCache::open(root.join("caches"), config.clone()).expect("cache");
-    let counters = std::sync::Arc::new(
-        felix_storage::CounterStore::open(root.join("counters"), config).expect("counters"),
-    );
-    let broker = felix_broker::Broker::new(Box::new(cache))
-        .with_durable_storage(storage.clone())
-        .with_counters(counters);
-    (broker, storage)
+/// Write a shard's log as 0.7 did: plain segments, no `engine` file.
+pub(crate) async fn write_plain_log(root: &Path, kind: LogKind, manifest: &Manifest, index: usize) {
+    plain_log_in(&log_dir(root, kind, &manifest.shards[index])).await;
 }
 
-/// On a stopped broker nothing is registered: the restore cuts the
-/// incarnation the point names and records it as the cache's again, below
-/// the one created since.
-#[tokio::test]
-async fn a_restore_cuts_and_records_the_points_cache_incarnation() {
-    let root = tempfile::tempdir().expect("tempdir");
-    {
-        let (broker, storage) = cache_broker(root.path());
-        broker.register_tenant("t").await.expect("tenant");
-        broker.register_namespace("t", "ns").await.expect("ns");
-        broker
-            .register_cache(
-                "t",
-                "ns",
-                "prices",
-                felix_broker::CacheMetadata {
-                    incarnation: 42,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("register");
-        for key in ["a", "b", "c"] {
-            broker
-                .cache()
-                .put(
-                    "t",
-                    "ns",
-                    "prices",
-                    0,
-                    key,
-                    bytes::Bytes::from_static(b"v"),
-                    None,
-                )
-                .await
-                .expect("put");
-        }
-        broker
-            .counters()
-            .expect("counters")
-            .add("t", "ns", "prices", 0, "hits", 2)
-            .await
-            .expect("add");
-        // Created again since the point.
-        broker
-            .register_cache(
-                "t",
-                "ns",
-                "prices",
-                felix_broker::CacheMetadata {
-                    incarnation: 43,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("register");
-        storage.shutdown().await.expect("shutdown");
-    }
+pub(crate) async fn plain_log_in(dir: &Path) {
+    use felix_storage::log::{AppendOnlyLog, AppendRecord};
+    let log = felix_storage::DiskLog::open(dir, "plain", LogConfig::default()).expect("open");
+    let record = AppendRecord {
+        payload: bytes::Bytes::from_static(b"record"),
+        timestamp_micros: 1,
+        mark: Default::default(),
+        publisher: None,
+        headers: None,
+    };
+    log.append(&vec![record; 12]).await.expect("append");
+    log.shutdown().await.expect("shutdown");
+}
 
-    let (broker, storage) = cache_broker(root.path());
-    let restored = restore(
-        &incarnated_cache(1),
-        None,
-        root.path(),
-        &broker,
-        Some(storage),
-    )
-    .await
-    .expect("restore");
-    assert_eq!(restored, 2);
-
-    let store = broker.cache().as_log_cache().expect("log cache");
-    match store.marker("t", "ns", "prices").await.expect("marker") {
-        felix_storage::MarkerRead::Valid(marker) => {
-            assert_eq!(marker.incarnation, 42);
-            assert!(!marker.retiring);
+/// Every path under `root`, with each file's bytes.
+pub(crate) fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("list") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                dirs.push(path.clone());
+                found.insert(path, None);
+            } else {
+                let bytes = std::fs::read(&path).expect("read");
+                found.insert(path, Some(bytes));
+            }
         }
-        other => panic!("no marker for the point's incarnation: {other:?}"),
     }
-    let log = broker
-        .shard_log_for(LogKind::Cache, "t", "ns", "prices", 0, None, Some(42))
+    found
+}
+
+/// Fail naming the paths under `root` that are not as `before` has them.
+pub(crate) fn assert_untouched(
+    root: &Path,
+    before: &std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
+) {
+    let now = tree(root);
+    let changed: Vec<_> = before
+        .keys()
+        .chain(now.keys())
+        .filter(|path| before.get(*path) != now.get(*path))
+        .collect();
+    assert!(changed.is_empty(), "a refused restore changed {changed:?}");
+}
+
+/// `restore-point` over `root`, which must refuse it and leave every byte as
+/// it was. Returns the refusal.
+pub(crate) async fn refused_untouched(
+    manifest: &Manifest,
+    node: Option<&str>,
+    root: &Path,
+) -> String {
+    let before = tree(root);
+    let durable = DurableStorageConfig {
+        root: root.to_path_buf(),
+        log: LogConfig::default(),
+    };
+    let err = restore_root(manifest, node, &BrokerConfig::default(), durable)
         .await
-        .expect("log");
-    assert_eq!(log.tail_offset().await.expect("tail"), 1);
+        .expect_err("refused");
+    assert_untouched(root, &before);
+    format!("{err:#}")
+}
+
+/// **A log 0.7 wrote is refused and the directory stays byte for byte as it
+/// was**, storage id included, for a stream's, a cache's and a counter log.
+/// Storage is not even opened, which would record a run.
+#[tokio::test]
+async fn a_log_that_is_not_a_raft_copy_is_refused_and_nothing_changes() {
+    let manifest = manifest();
+    for (kind, index) in [
+        (LogKind::Stream, 0),
+        (LogKind::Cache, 2),
+        (LogKind::Counters, 2),
+    ] {
+        let root = tempfile::tempdir().expect("tempdir");
+        crate::node::storage::storage_id(Some(root.path())).expect("create");
+        // The cache's other log, so the copy is whole.
+        match kind {
+            LogKind::Cache => claim(root.path(), LogKind::Counters, &manifest, index),
+            LogKind::Counters => claim(root.path(), LogKind::Cache, &manifest, index),
+            LogKind::Stream => {}
+        }
+        write_plain_log(root.path(), kind, &manifest, index).await;
+        let refused = refused_untouched(&manifest, None, root.path()).await;
+        let dir = log_dir(root.path(), kind, &manifest.shards[index]);
+        assert!(
+            refused.contains(&dir.display().to_string()) && refused.contains("written by 0.7"),
+            "{kind:?}: {refused}"
+        );
+        // `--check` says the same of the copy.
+        check_copies(&manifest, None, root.path(), &LogConfig::default()).expect_err("checked");
+    }
+}
+
+/// **Every log that is not a Raft copy is named**, not only the first, and
+/// an empty directory is called empty.
+#[tokio::test]
+async fn every_refused_log_is_named() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let manifest = manifest();
+    write_plain_log(root.path(), LogKind::Stream, &manifest, 0).await;
+    place(root.path(), LogKind::Stream, &manifest, 1);
+    let refused = refused_untouched(&manifest, None, root.path()).await;
+    let dir = |index: usize| {
+        log_dir(root.path(), LogKind::Stream, &manifest.shards[index])
+            .display()
+            .to_string()
+    };
+    assert!(
+        refused.contains(&format!("{} is not a Raft copy", dir(0))),
+        "{refused}"
+    );
+    assert!(
+        refused.contains(&format!("{} is empty", dir(1))),
+        "{refused}"
+    );
+}
+
+/// **Every 0.7 log the restore would not cut is refused and named too**: the
+/// broker would not start with one there. Here the point has no shard for
+/// the node, so there is nothing to cut at all.
+#[tokio::test]
+async fn plain_logs_outside_the_plan_are_refused() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let manifest = manifest();
+    let logs = [
+        (LogKind::Stream, 0),
+        (LogKind::Stream, 1),
+        (LogKind::Cache, 2),
+    ];
+    for (kind, index) in logs {
+        write_plain_log(root.path(), kind, &manifest, index).await;
+    }
+    let refused = refused_untouched(&manifest, Some("nobody"), root.path()).await;
+    for (kind, index) in logs {
+        let dir = log_dir(root.path(), kind, &manifest.shards[index]);
+        let named = format!("{} is not a Raft copy", dir.display());
+        assert!(refused.contains(&named), "{refused}");
+    }
+}
+
+/// **An incomplete copy is refused before storage opens**, so it can be
+/// completed and restored as if the first try never ran.
+#[tokio::test]
+async fn a_copy_missing_a_log_is_left_as_it_was() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let refused = refused_untouched(&manifest(), Some("broker-1"), root.path()).await;
+    assert!(refused.contains("there is no copy of it"), "{refused}");
 }
 
 async fn run_args(args: &[&str]) -> Result<()> {

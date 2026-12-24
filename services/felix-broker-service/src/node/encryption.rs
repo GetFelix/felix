@@ -77,7 +77,7 @@ pub(super) async fn keyrings(
         })
     };
     status.attach(&store);
-    tenant_keys::load(&store, &source()?).await?;
+    let answers = tenant_keys::load(&store, &source()?).await?;
     tracing::info!(
         root_key = %custody.describe,
         "tenant encryption keys loaded; shards of a tenant with a key open encrypted"
@@ -89,6 +89,7 @@ pub(super) async fn keyrings(
     store.rewrap(Arc::clone(&keyrings.0));
     tokio::spawn(tenant_keys::follow(
         Arc::clone(&store),
+        answers,
         source()?,
         Duration::from_millis(config.controlplane_sync_interval_ms),
         shutdown.clone(),
@@ -97,6 +98,27 @@ pub(super) async fn keyrings(
         keyrings,
         keys: store,
     }))
+}
+
+/// Keep what `status`'s store knows of each tenant in step with what the
+/// control plane tells `broker`. Call it before the catalog sync and the
+/// shard watch start.
+pub(super) fn follow_tenants(broker: &felix_broker::Broker, status: &Arc<tenant_keys::Status>) {
+    // A tenant the control plane deletes starts unknown if it is made again.
+    broker.on_tenant_removed({
+        let status = Arc::clone(status);
+        move |tenant| status.tenant_deleted(tenant)
+    });
+    // One that appears drops any "no key" answer taken before it did ...
+    broker.on_tenant_added({
+        let status = Arc::clone(status);
+        move |tenant| status.tenant_added(tenant)
+    });
+    // ... as does one a feed names as encrypting.
+    broker.on_tenant_encrypts({
+        let status = Arc::clone(status);
+        move |tenant| status.tenant_encrypts(tenant)
+    });
 }
 
 /// The tenant keys the copy under `root` holds, opened with the configured

@@ -30,9 +30,8 @@ use crate::observability::tenants;
 use crate::serving::auth::BrokerAuth;
 use crate::serving::limits::{PerIpLimiter, TenantRates};
 use crate::shards::lifecycle::fence;
-use crate::shards::routing::{
-    Dispatch, RaftRefusal, Reason, StreamEngine, dispatch, dispatch_write,
-};
+use crate::shards::routing::{Dispatch, Reason, StreamEngine, dispatch, dispatch_write};
+use crate::shards::write::{self, ShardWrite, WriteAt, WriteFailure};
 use crate::shards::{ShardKey, ShardKind};
 use felix_replication::engine::CommitError;
 
@@ -103,6 +102,13 @@ impl BrokerCluster {
             shard: shard.shard,
             kind: ShardKind::Stream,
         }
+    }
+
+    /// Whether `handle`'s stream is written only by its shard's Raft group,
+    /// as every durable stream is on a broker that runs Raft. True too while
+    /// the shard closes, when the group is gone and the stream still open.
+    fn written_on_raft(&self, handle: &StreamHandle) -> bool {
+        self.replication.runs_raft() && handle.is_durable()
     }
 }
 
@@ -296,10 +302,12 @@ impl Cluster for BrokerCluster {
         permit: &WritePermit,
         produce: Produce<'_>,
     ) -> Option<Result<Proposed, ProduceError>> {
-        let key = Self::key(shard);
-        if !self.replication.on_raft(&key) {
+        if !self.written_on_raft(handle) {
             return None;
         }
+        // Its group may have closed since the write was admitted. That is
+        // refused as not the leader, with nothing written.
+        let key = Self::key(shard);
         Some(
             self.produce_on_raft(broker, &key, handle, permit.generation(), produce)
                 .await,
@@ -313,8 +321,10 @@ impl Cluster for BrokerCluster {
         outcome: &PublishOutcome,
         _generation: u64,
     ) -> Result<(), WriteError> {
-        // `produce` answered at what the level asks for, or later.
-        if self.replication.on_raft(&Self::key(shard)) {
+        // `produce` answered at what the level asks for, or later. A group
+        // that closed since does not undo that, and an error here would have
+        // the producer write the batch again.
+        if self.written_on_raft(handle) {
             return Ok(());
         }
         let serving = self.replication.serving();
@@ -381,31 +391,23 @@ impl BrokerCluster {
         // `refuses_record_headers` turned away headers the group cannot
         // store yet, before the quota was charged.
         let headers = produce.headers;
+        let at = WriteAt {
+            broker,
+            handle,
+            term,
+            timeout: self.quorum_timeout,
+        };
         let Some((producer_id, sequence)) = produce.producer else {
             let attribution = Attribution {
                 publisher: None,
                 headers: headers.map(<[_]>::to_vec),
             };
-            let proposed = self.replication.publish_on_raft(
-                broker,
-                handle,
-                key,
-                term,
-                produce.payloads.to_vec(),
+            let write = ShardWrite::Plain {
+                payloads: produce.payloads.to_vec(),
                 attribution,
-                self.quorum_timeout,
-            );
-            let proposed = raft_proposed(proposed, term)?;
-            return Ok(Box::pin(async move {
-                let offsets = proposed.complete_offsets().await.map_err(commit_failure)?;
-                Ok(IdempotentOutcome {
-                    outcome: PublishOutcome {
-                        subscribers: 0,
-                        offsets,
-                    },
-                    duplicate: false,
-                })
-            }));
+            };
+            let proposed = self.replication.write(key, at, write);
+            return produced(proposed);
         };
         let first = broker.record_sequence(handle, producer_id, sequence);
         let turn = broker.producer_turn(handle, producer_id).await;
@@ -413,45 +415,46 @@ impl BrokerCluster {
             publisher: None,
             headers: headers.map(<[_]>::to_vec),
         };
-        let proposed = self.replication.publish_records_idempotent_on_raft(
-            broker,
-            handle,
-            key,
-            term,
+        let write = ShardWrite::IdempotentRecords {
             turn,
-            first,
-            produce.payloads.to_vec(),
-            attribution,
+            first_sequence: first,
             // Kafka answers a re-send by its numbers alone.
-            SequenceReuse::AnswerDuplicate,
-            self.quorum_timeout,
-        );
-        let proposed = raft_proposed(proposed, term)?;
-        Ok(Box::pin(async move {
-            proposed.complete_outcome().await.map_err(commit_failure)
-        }))
+            reuse: SequenceReuse::AnswerDuplicate,
+            payloads: produce.payloads.to_vec(),
+            attribution,
+        };
+        produced(self.replication.write(key, at, write))
     }
 }
 
-/// What was proposed, or why nothing was.
-fn raft_proposed<T>(
-    proposed: Option<Result<T, RaftRefusal>>,
-    term: u64,
-) -> Result<T, ProduceError> {
-    match proposed.unwrap_or(Err(RaftRefusal::NotLeading { term })) {
-        Ok(proposed) => Ok(proposed),
-        Err(RaftRefusal::NotLeading { .. }) => Err(ProduceError::Write(WriteError::NotLeader)),
-        Err(RaftRefusal::Broker(err)) => Err(ProduceError::Broker(err)),
-    }
+/// What a Raft write of a produce answers the client.
+fn produced(proposed: Result<write::Proposed, WriteFailure>) -> Result<Proposed, ProduceError> {
+    let proposed = proposed.map_err(produce_error)?;
+    Ok(Box::pin(async move {
+        let written = proposed.complete().await.map_err(produce_error)?;
+        Ok(IdempotentOutcome {
+            outcome: PublishOutcome {
+                subscribers: 0,
+                offsets: written.offsets,
+            },
+            duplicate: written.duplicate,
+        })
+    }))
 }
 
-/// A proposed batch that was not committed in time, or whose leader moved
-/// first, as a hybrid write whose quorum wait ended the same way.
-fn commit_failure(err: CommitError) -> ProduceError {
-    ProduceError::Write(match err {
-        CommitError::TimedOut { .. } => WriteError::QuorumTimeout,
-        _ => WriteError::LeadershipLost,
-    })
+fn produce_error(failed: WriteFailure) -> ProduceError {
+    match failed {
+        WriteFailure::NotLeading(_) => ProduceError::Write(WriteError::NotLeader),
+        WriteFailure::Broker(err) => ProduceError::Broker(err),
+        WriteFailure::Engine(CommitError::TimedOut { .. }) => {
+            ProduceError::Write(WriteError::QuorumTimeout)
+        }
+        // The group can never take the batch, so sending it again is no use.
+        WriteFailure::Engine(CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. }) => {
+            ProduceError::Write(WriteError::TooLarge)
+        }
+        WriteFailure::Engine(_) => ProduceError::Write(WriteError::LeadershipLost),
+    }
 }
 
 /// A bound Kafka listener, not yet accepting.

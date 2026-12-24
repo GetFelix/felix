@@ -1311,12 +1311,18 @@ mod on_raft {
         Ok(())
     }
 
-    /// **An idempotent batch counts against the ingress byte budgets until
-    /// it is answered**, and so does a re-send that waits for the first
-    /// one's commit. If its bytes were freed at the proposal, a producer
-    /// could pipeline any amount to a group whose followers lag.
-    #[tokio::test]
-    async fn an_idempotent_batch_holds_its_budget_until_it_is_answered() -> Result<()> {
+    /// Queue `jobs` on a leader whose followers take no entries, and check
+    /// that every byte counts against the ingress budgets until its job is
+    /// answered, however long ago the batches were proposed. `proposals` is
+    /// how many the jobs make. Returns what each was answered.
+    async fn budgets_held_until_answered(
+        jobs: impl FnOnce(
+            &felix_broker::StreamHandle,
+            &crate::shards::ShardKey,
+            u64,
+        ) -> Vec<(PublishJob, Answer)>,
+        proposals: u64,
+    ) -> Result<Vec<Option<u64>>> {
         use crate::serving::quic::handlers::publish::admit_unqueued;
 
         let (net, members, leader) = fixture::trio().await;
@@ -1357,25 +1363,26 @@ mod on_raft {
         let raft = leading.shards.shard_for(&orders).expect("a member");
         let proposed = raft.proposals();
         let mut answers = Vec::new();
-        for (sequence, payload) in [(0, b"zero"), (1, b"one."), (0, b"zero")] {
-            let (mut job, answer) = idempotent(&handle, &orders, term, sequence, payload);
+        let mut held = 0;
+        for (mut job, answer) in jobs(&handle, &orders, term) {
+            held += job.payloads.iter().map(Bytes::len).sum::<usize>();
             let permit = admit_unqueued(&publish_ctx, "t1", &job.payloads).await;
             job.admission_permit = Some(permit.expect("room"));
             publish_ctx.scheduler.send(job).await;
             answers.push(answer);
         }
-        fixture::until("both batches to be proposed", || {
-            raft.proposals() == proposed + 2
+        fixture::until("the batches to be proposed", || {
+            raft.proposals() == proposed + proposals
         })
         .await;
-        // Long enough for the re-send, which is not proposed, to be waiting.
+        // Long enough for a job that is not proposed to be waiting.
         tokio::time::sleep(Duration::from_millis(200)).await;
         for answer in &mut answers {
             assert!(answer.try_recv().is_err(), "answered without a majority");
         }
         assert_eq!(
             free(),
-            budgets.map(|bytes| bytes - 12),
+            budgets.map(|bytes| bytes - held),
             "a batch nobody was answered for left the budgets"
         );
 
@@ -1384,9 +1391,43 @@ mod on_raft {
         for answer in answers {
             offsets.push(answer.await?.expect("acknowledged"));
         }
-        assert_eq!(offsets[2], offsets[0], "the re-send was written again");
         fixture::until("the budgets to be free", || free() == budgets).await;
         fixture::stop(&members).await;
+        Ok(offsets)
+    }
+
+    /// **An idempotent batch counts against the ingress byte budgets until
+    /// it is answered**, and so does a re-send that waits for the first
+    /// one's commit. If its bytes were freed at the proposal, a producer
+    /// could pipeline any amount to a group whose followers lag.
+    #[tokio::test]
+    async fn an_idempotent_batch_holds_its_budget_until_it_is_answered() -> Result<()> {
+        let jobs = |handle: &_, orders: &_, term| {
+            [(0, b"zero"), (1, b"one."), (0, b"zero")]
+                .map(|(sequence, payload)| idempotent(handle, orders, term, sequence, payload))
+                .into()
+        };
+        let offsets = budgets_held_until_answered(jobs, 2).await?;
+        assert_eq!(offsets[2], offsets[0], "the re-send was written again");
+        Ok(())
+    }
+
+    /// **A plain publish counts against the ingress byte budgets until it is
+    /// answered**, alone or merged with others from its lane: each keeps its
+    /// own bytes held, not only the one the proposal was made for.
+    #[tokio::test]
+    async fn a_plain_publish_holds_its_budget_until_it_is_answered() -> Result<()> {
+        let alone = |handle: &_, orders: &_, term| vec![job(handle, orders, term, b"alone", None)];
+        budgets_held_until_answered(alone, 1).await?;
+
+        let merged = |handle: &_, orders: &_, term| {
+            [&b"a"[..], b"bb", b"cccc"]
+                .map(|payload| job(handle, orders, term, payload, None))
+                .into()
+        };
+        let offsets = budgets_held_until_answered(merged, 1).await?;
+        let first = offsets[0].expect("an offset");
+        assert_eq!(offsets, [first, first + 1, first + 2].map(Some));
         Ok(())
     }
 
@@ -1569,6 +1610,7 @@ mod on_raft {
                     None,
                     false,
                     (0, records),
+                    (CLAIM_MAX_BYTES, CLAIM_MAX_RECORDS),
                     &waiting,
                 )
             };

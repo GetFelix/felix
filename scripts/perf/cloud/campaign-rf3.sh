@@ -38,6 +38,10 @@
 # rf3-baseline.sh does the switching and the checks; see README "Paired baseline". Unset, none of
 # this applies.
 #
+# A v0.6.2 generator uses the first of a broker's two listeners only. That is how its client works,
+# so with a v0.6 baseline LISTENER_REPORT_ONLY names its arm: the cells stand, marked in the summary
+# (README, "Clients").
+#
 # PAGE_ONLY=1 keeps what the website shows, the batch-64 shapes, and durable latency at 256 B.
 #
 # Forwarding (publish through an entry broker) is not measured: the cluster client is
@@ -93,6 +97,11 @@ fi
 # The loadgen builds from BUILD_SHA unless overridden; it needs owner-aware batch
 # publishing and reconnect on broker loss (#1424).
 : "${LOADGEN_SHA:=${BUILD_SHA}}"
+# shellcheck source=build-check.sh
+source "${here}/build-check.sh"
+for sha in "${BUILD_SHA}" "${LOADGEN_SHA}"; do
+  [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]] || spreads_or_refuse "${sha}" || exit 2
+done
 # The baseline arm. Its loadgen builds from the same ref: no build speaks to both sides of 0.8.
 : "${BASELINE_REF:=}"
 : "${PAGE_ONLY:=0}"
@@ -198,7 +207,7 @@ SESSION=${SESSION} LOCATION=${LOCATION} TIER=t2 \\
   BROKER_COUNT=3 BROKER_VM_SIZE=Standard_L4as_v4 USE_LOCAL_NVME=true \\
   LOADGEN_COUNT=4 LOADGEN_VM_SIZE=Standard_D4as_v5 CONTROLPLANE_VM_SIZE=Standard_D2as_v5 \\
   REPLICATION_FACTOR=3 SHARDS=${SHARDS} BROKER_LISTENERS=2 \\
-  BROKER_REFS=${BROKER_REFS_ARG} LOADGEN_REF=${LOADGEN_SHA} TEARDOWN_AFTER_H=3 \\
+  BUILD_SHA=${BUILD_SHA} BROKER_REFS=${BROKER_REFS_ARG} LOADGEN_REF=${LOADGEN_SHA} TEARDOWN_AFTER_H=3 \\
   ${here}/session.sh
 # BROKER_REFS builds the SHA on generator 0 and installs it on the three brokers and
 # the control plane; LOADGEN_REF builds the instrument on every generator (set
@@ -224,6 +233,8 @@ stream_of() { [ "$1" = dur ] && echo perf-durable-quorum || echo perf-quorum; }
 source "${here}/campaign-lib.sh"
 # shellcheck source=rf3-baseline.sh
 source "${here}/rf3-baseline.sh"
+case "${BASE_ARM}" in v06*) : "${LISTENER_REPORT_ONLY:=${BASE_ARM}}" ;; esac
+export LISTENER_REPORT_ONLY="${LISTENER_REPORT_ONLY:-}"
 RF3=rf3
 [ -z "${BASELINE_SHA}" ] || RF3="${NEW_ARM}-rf3"   # every cell of a comparison names its version
 TRIM=0
@@ -399,14 +410,18 @@ trim_text() {
   esac
 }
 
-# kv_nums: summarize.py --kv on stdin -> "append ingress drops cores", empty without a steady window.
+# kv_nums: summarize.py --kv on stdin -> "append ingress drops cores publish", empty without a
+# steady window. append is "-" for a build declared to have no append counter, and "!" when a
+# build that should count read zero.
 kv_nums() {
-  awk -F= '{ v[$1] = $2 } END { if (v["ss_append_mb_s"] != "") printf "%.1f %.1f %.0f %.2f\n", v["ss_append_mb_s"], v["ss_ingress_mb_s"], v["ss_drops_s"], v["ss_cores"] }'
+  awk -F= '{ v[$1] = $2 } END { if (v["ss_append_mb_s"] != "") a = sprintf("%.1f", v["ss_append_mb_s"]); else if (v["append_counter"] == "missing") a = "-"; else if (v["append_counter"] == "zero") a = "!"; if (a != "") printf "%s %.1f %.0f %.2f %.1f\n", a, v["ss_ingress_mb_s"], v["ss_drops_s"], v["ss_cores"], v["ss_publish_mb_s"] }'
 }
 self_test() {
   local got
-  got="$(printf 'ss_append_mb_s=12.34\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\n' | kv_nums)"
-  [ "${got}" = "12.3 100.0 3 7.50" ] || { echo "!! self-test: kv_nums gave '${got}'" >&2; return 1; }
+  got="$(printf 'ss_append_mb_s=12.34\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\nss_publish_mb_s=80.04\n' | kv_nums)"
+  [ "${got}" = "12.3 100.0 3 7.50 80.0" ] || { echo "!! self-test: kv_nums gave '${got}'" >&2; return 1; }
+  got="$(printf 'ss_append_mb_s=\nss_ingress_mb_s=99.96\nss_drops_s=3.2\nss_cores=7.5\nss_publish_mb_s=80.04\nappend_counter=missing\n' | kv_nums)"
+  [ "${got}" = "- 100.0 3 7.50 80.0" ] || { echo "!! self-test: kv_nums without an append counter gave '${got}'" >&2; return 1; }
   [ -z "$(printf '' | kv_nums)" ] || { echo "!! self-test: kv_nums on empty input" >&2; return 1; }
   grep -q -- '"--kv"' "${here}/summarize.py" || { echo "!! self-test: summarize.py has no --kv" >&2; return 1; }
   echo "self-test: kv parsing ok"
@@ -422,6 +437,8 @@ if [ "${dry}" = 1 ]; then
     echo "baseline arm ${BASE_ARM}: ${BASELINE_REF} ${BASELINE_SHA} (brokers and control plane); loadgen ${BASELINE_LOADGEN_SHA}; ${NEW_ARM} is BUILD_SHA"
     echo "arm order: smoke ${NEW_ARM} ${BASE_ARM}, then by block of every m and lat cell: ${BASE_ARM} ${NEW_ARM}, ${NEW_ARM} ${BASE_ARM}, ..."
     echo "baseline fleet features: ${BASELINE_FEATURES}"
+    echo "clients: cluster (one per generator) in both arms; listeners reported but not judged for: ${LISTENER_REPORT_ONLY:-none}"
+    [ -z "${LISTENER_REPORT_ONLY}" ] || echo "note: a v0.6 cluster client uses one of a broker's two listeners; its cells are marked in the summary"
   fi
   echo "topology: ${NBROKERS} x Standard_L4as_v4 (local NVMe RAID0, zones 1/2/3), ${NGEN} x Standard_D4as_v5, 1 x Standard_D2as_v5; RF=3, ${SHARDS} shards"
   echo "broker env: ${BASE_B} (+ lib.sh base: STORAGE_IO_URING=1 IO_RUNTIME_THREADS=0 UDP buffers 24 MiB, MTU_UPPER_BOUND=3872)"
@@ -811,6 +828,7 @@ collect_facts() {
       echo "${BASE_ARM}: baseline ${BASELINE_REF} ${BASELINE_SHA}; ${NEW_ARM}: ${BUILD_SHA}"
       echo "baseline loadgen ${BASELINE_LOADGEN_SHA}; each arm runs its own brokers, control plane and loadgen on wiped data"
       echo "baseline features finalized: ${BASELINE_FEATURES}"
+      echo "listeners reported but not judged for: ${LISTENER_REPORT_ONLY:-none}"
       echo "latency cells: shard 0 led by ${BROKER_VMS[${LAT_LEADER}]} in both arms"
       echo "durable Quorum ack, on_commit: ${BASELINE_REF} answers after the leader and one follower fsynced; BUILD_SHA after any two of three did (Raft commit). In memory: one copy on the owner in both, no fsync"
     fi
@@ -880,7 +898,7 @@ for l in sys.stdin:
         out.append("%s %.0f op/s p50/p99/p999 %s/%s/%s us" % (op, o.get("throughput_op_s", 0), lat.get("p50"), lat.get("p99"), lat.get("p999")))
     print("; ".join(out))'
 }
-# cell_nums <dir>: append ingress drops cores
+# cell_nums <dir>: append ingress drops cores publish
 cell_nums() { python3 -I "${here}/summarize.py" --kv "$1" 2>/dev/null | kv_nums; }
 
 
@@ -936,7 +954,7 @@ warn_forwarded() {
 }
 
 headline() {
-  local dir="$1" a i d c base copies="3 copies"
+  local dir="$1" a i d c pb base copies="3 copies"
   base="$(basename "${dir}")"
   # An in-memory stream is ephemeral and not replicated: one copy, on the leader.
   case "${base}" in *-mem-*) copies="1 copy, in memory" ;; esac
@@ -945,9 +963,12 @@ headline() {
     *qcache*) echo "$(cachenums "${dir}"); $(balance "${dir}")"; return ;;
     *-lat-*|*-latp-*) echo "$(ackpcts "${dir}"); $(balance "${dir}")"; return ;;
   esac
-  read -r a i d c <<<"$(cell_nums "${dir}")"
+  read -r a i d c pb <<<"$(cell_nums "${dir}")"
   if [ -z "${a}" ]; then echo "no steady window; $(ackpcts "${dir}")"; return; fi
-  echo "append ${a} MB/s (cluster, ${copies}), ingress ${i} MB/s, drops ${d}/s, cores ${c}; $(ackpcts "${dir}"); $(fwd_line "${dir}"); $(balance "${dir}")"
+  if [ "${a}" = "!" ]; then echo "NOT VALID: the append counter stayed at zero; see NO_APPEND_COUNTER_REFS; $(ackpcts "${dir}")"; return; fi
+  local app="append ${a} MB/s (cluster, ${copies})"
+  [ "${a}" != - ] || app="no append counter, accepted publish ${pb} MB/s (not bytes on disk)"
+  echo "${app}, ingress ${i} MB/s, drops ${d}/s, cores ${c}; $(ackpcts "${dir}"); $(fwd_line "${dir}"); $(balance "${dir}")"
 }
 
 # ------------------------------------------------------------ the cells
@@ -1055,9 +1076,9 @@ echo __RUNOK__' > "${OUT}/rf3/fleet-features-before.txt" 2>&1
 read -r -d '' FAIL_PY <<'PY' || true
 import glob, json, re, statistics as st, sys
 cdir, kill_t, restart_t = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
-bins = {}
+bins, accepted = {}, {}
 for path in glob.glob(cdir + "/felixperf-broker-*.series.tsv"):
-    cols, prev = None, None
+    cols, prev = None, {}
     for line in open(path, errors="replace"):
         if line.startswith("#"):
             continue
@@ -1066,14 +1087,26 @@ for path in glob.glob(cdir + "/felixperf-broker-*.series.tsv"):
             cols = parts
             continue
         if len(parts) != len(cols) or "NA" in parts:
-            prev = None
+            prev = {}
             continue
         row = dict(zip(cols, parts))
-        cur = (float(row["t"]), float(row["append_bytes"]))
-        if prev and cur[0] > prev[0] and cur[1] >= prev[1]:
-            sec = int(cur[0])
-            bins[sec] = bins.get(sec, 0.0) + (cur[1] - prev[1]) / (cur[0] - prev[0])
-        prev = cur
+        t = float(row["t"])
+        for key, into in (("append_bytes", bins), ("publish_bytes", accepted)):
+            if key not in row:
+                continue
+            cur = (t, float(row[key]))
+            was = prev.get(key)
+            if was and cur[0] > was[0] and cur[1] >= was[1]:
+                sec = int(cur[0])
+                into[sec] = into.get(sec, 0.0) + (cur[1] - was[1]) / (cur[0] - was[0])
+            prev[key] = cur
+# A build declared to have no append counter: follow what was accepted.
+stuck = not any(bins.values()) and any(accepted.values())
+no_counter = stuck and sys.argv[4:] == ["1"]
+if stuck and not no_counter:
+    print("NOT VALID: the append counter stayed at zero (see NO_APPEND_COUNTER_REFS)"); sys.exit(0)
+if no_counter:
+    bins = accepted
 if not bins:
     print("no series"); sys.exit(0)
 k, r = int(kill_t), int(restart_t)
@@ -1092,10 +1125,13 @@ rec1 = first(k, 50)
 rec2 = first(r, 90)
 low = min((pct(bins.get(s, 0.0)) for s in range(k, r)), default=0)
 zero = sum(1 for s in range(k, r) if pct(bins.get(s, 0.0)) < 10)
-print("baseline_append_mb_s=%.0f" % (base / 1e6))
+if no_counter:
+    print("no append counter: accepted publish bytes below, not bytes on disk")
+print("baseline_%s_mb_s=%.0f" % ("accepted" if no_counter else "append", base / 1e6))
 print("stall_secs_below_10pct=%d" % zero)
 print("secs_to_50pct_after_kill=%s" % rec1)
-print("min_pct_during_outage=%.0f mean_pct_during_outage=%.0f (two of three copies append, so about 67 is the best possible)" % (low, pct(st.mean(down)) if down else 0))
+best = "" if no_counter else " (two of three copies append, so about 67 is the best possible)"
+print("min_pct_during_outage=%.0f mean_pct_during_outage=%.0f%s" % (low, pct(st.mean(down)) if down else 0, best))
 print("secs_to_90pct_after_restart=%s" % rec2)
 PY
 
@@ -1314,7 +1350,7 @@ echo __RUNOK__" > "${dir}/kill.txt" 2>&1 ) &
   cp "${OUT}/rf3/${name}.inspect-before.txt" "${OUT}/rf3/${name}.inspect-after.txt" "${dir}/" 2>/dev/null
   {
     echo "victim=${victim} kill_t=${k0:-none} restart_t=${r0:-none} planned_kill_t=${kt}"
-    if [ -n "${k0}" ] && [ -n "${r0}" ]; then python3 -I -c "${FAIL_PY}" "${dir}" "${k0}" "${r0}"; else echo "no kill timestamps (see kill.txt)"; fi
+    if [ -n "${k0}" ] && [ -n "${r0}" ]; then python3 -I -c "${FAIL_PY}" "${dir}" "${k0}" "${r0}" "$(python3 -I "${here}/summarize.py" --declared-no-counter "${dir}")"; else echo "no kill timestamps (see kill.txt)"; fi
     python3 -I -c "${LOSS_PY}" "${dir}" "${dir}/${name}.inspect-before.txt" "${dir}/${name}.inspect-after.txt"
     cat "${dir}/catchup.txt"
   } > "${dir}/failover.txt" 2>&1
@@ -1373,7 +1409,7 @@ for ((i = 0; i < M; i++)); do
     if [ "${step}" = smoke ]; then
       plog "retry ${name}"
       run_entry "${PSPEC[i]}"
-      is_done "${name}" || die "smoke cell ${name} failed twice (see ${OUT}/cells/${name}); not starting the measured cells"
+      is_done "${name}" || smoke_died "${name}"
       continue
     fi
     consec=$((consec + 1)); failed="${failed} ${name}"

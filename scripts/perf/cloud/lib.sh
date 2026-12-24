@@ -159,13 +159,21 @@ resolve_ref() {
 fetch_file() { provider_fetch_file "$@"; }
 
 # fetch_file_chunked: the portable fallback, through run-command's ~4 KB output
-# cap, 3000 bytes a call.
+# cap, 3000 bytes a call. A call takes seconds to a minute while the VMs bill, so a file over
+# FETCH_CHUNK_MAX_BYTES is left where it is, and FETCH_CHUNK_MAX_SECS or the campaign's DEADLINE
+# (the hours and the money, see campaign-lib.sh) ends the copying.
 fetch_file_chunked() {
-  local vm="$1" src="$2" dst="$3" size off=0 part
+  local vm="$1" src="$2" dst="$3" size off=0 part stop
+  local -x RUNCMD_TIMEOUT=120
+  stop=$(( $(date +%s) + ${FETCH_CHUNK_MAX_SECS:-600} ))
+  [ "${DEADLINE:-0}" = 0 ] || [ "${stop}" -lt $(( DEADLINE - 300 )) ] || stop=$(( DEADLINE - 300 ))
   size="$(agent_on "${vm}" "printf '__SIZE_BEGIN__%s__SIZE_END__\n' \"\$(wc -c < '${src}')\"" | extract_between SIZE)"
   [ -n "${size}" ] || { echo "!! ${src} not readable on ${vm}" >&2; return 1; }
+  [ "${size}" -le "${FETCH_CHUNK_MAX_BYTES:-150000}" ] || {
+    echo "!! ${src} on ${vm} is ${size} bytes, too many to fetch in chunks (FETCH_CHUNK_MAX_BYTES)" >&2; return 1; }
   : > "${dst}"
   while [ "${off}" -lt "${size}" ]; do
+    [ "$(date +%s)" -lt "${stop}" ] || { echo "!! out of time at ${off} of ${size} bytes of ${src} on ${vm}" >&2; return 1; }
     part="$(agent_on "${vm}" "felix-agent chunk '${src}' ${off} 3000" | extract_between CHUNK)"
     [ -n "${part}" ] || { echo "!! chunk at ${off} of ${src} came back empty" >&2; return 1; }
     printf '%s' "${part}" >> "${dst}"

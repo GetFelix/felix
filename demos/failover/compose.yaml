@@ -49,7 +49,6 @@ x-broker-env: &broker-env
   # Only the brokers can reach the internal port on this network.
   FELIX_INTERNAL_ALLOW_UNAUTHENTICATED: "true"
   FELIX_CONTROLPLANE_SYNC_INTERVAL_MS: "500"
-  RUST_LOG: info
 
 services:
   controlplane:
@@ -77,7 +76,6 @@ services:
       FELIX_NODE_EXPIRY_TIMEOUT_MS: "3000"
       FELIX_NODE_EXPIRY_SWEEP_INTERVAL_MS: "250"
       FELIX_SHARD_RECONCILE_INTERVAL_MS: "500"
-      RUST_LOG: info
     volumes:
       - controlplane:/var/lib/felix
     healthcheck:

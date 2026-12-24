@@ -7,6 +7,7 @@ use bytes::Bytes;
 use tempfile::tempdir;
 
 use super::*;
+use crate::encryption::test_keys::TestKeys;
 use crate::log::{AppendOnlyLog, AppendRecord, FsyncMode, ReadRange, Retention};
 
 fn config() -> LogConfig {
@@ -784,26 +785,8 @@ async fn a_raft_dir_is_claimed_or_absent() {
     );
 }
 
-/// Tenant keys for the keyring tests: `t` encrypts, every other tenant does
-/// not.
-struct OneTenant(Arc<felix_keys::HybridPrivateKey>);
-
-impl crate::encryption::TenantKeys for OneTenant {
-    fn current(&self, tenant: &str) -> Option<Arc<felix_keys::HybridPrivateKey>> {
-        (tenant == "t").then(|| Arc::clone(&self.0))
-    }
-
-    fn by_id(
-        &self,
-        tenant: &str,
-        id: felix_keys::KeyId,
-    ) -> Option<Arc<felix_keys::HybridPrivateKey>> {
-        (tenant == "t" && id == self.0.public_key().id()).then(|| Arc::clone(&self.0))
-    }
-}
-
 fn keyring_config(key: &Arc<felix_keys::HybridPrivateKey>) -> LogConfig {
-    let tenants = Arc::new(OneTenant(Arc::clone(key)));
+    let tenants = TestKeys::one("t", Arc::clone(key));
     LogConfig {
         keyrings: Some(crate::encryption::Keyrings::new(
             crate::encryption::KeyringSource::new("cluster", tenants),
@@ -871,7 +854,7 @@ async fn segments_rolled_after_a_rotation_seal_under_the_new_key_and_all_read_ba
     let key = Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));
     // Every bytes sealed bring a rotation, so each rolled segment gets a key.
     let rotating = |key: &Arc<felix_keys::HybridPrivateKey>| {
-        let tenants = Arc::new(OneTenant(Arc::clone(key)));
+        let tenants = TestKeys::one("t", Arc::clone(key));
         LogConfig {
             segment_size_bytes: 4096,
             keyrings: Some(crate::encryption::Keyrings::new(
@@ -934,7 +917,7 @@ async fn segments_rolled_after_a_rotation_seal_under_the_new_key_and_all_read_ba
 async fn keys_of_segments_retention_removed_leave_the_keyring_and_the_rest_reads() {
     let dir = tempdir().expect("dir");
     let key = Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));
-    let tenants = Arc::new(OneTenant(Arc::clone(&key)));
+    let tenants = TestKeys::one("t", Arc::clone(&key));
     let config = LogConfig {
         segment_size_bytes: 4096,
         retention_bytes: Some(8192),
@@ -1021,8 +1004,8 @@ async fn a_shard_of_a_tenant_without_a_key_stays_plaintext() {
 async fn a_reencrypted_shard_names_one_new_key_and_reads_back() {
     let dir = tempdir().expect("dir");
     let key = Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));
-    let tenants = Arc::new(OneTenant(Arc::clone(&key)));
-    let rotating = |tenants: &Arc<OneTenant>| LogConfig {
+    let tenants = TestKeys::one("t", Arc::clone(&key));
+    let rotating = |tenants: &Arc<TestKeys>| LogConfig {
         segment_size_bytes: 4096,
         keyrings: Some(crate::encryption::Keyrings::new(
             crate::encryption::KeyringSource::new("cluster", Arc::clone(tenants) as _)
@@ -1113,7 +1096,7 @@ async fn a_reencrypted_shard_names_one_new_key_and_reads_back() {
 async fn a_reencryption_refuses_offloaded_shards_and_stops_at_a_damaged_segment() {
     let dir = tempdir().expect("dir");
     let key = Arc::new(felix_keys::HybridPrivateKey::generate().expect("key"));
-    let tenants = Arc::new(OneTenant(Arc::clone(&key)));
+    let tenants = TestKeys::one("t", Arc::clone(&key));
     let config = LogConfig {
         segment_size_bytes: 4096,
         keyrings: Some(crate::encryption::Keyrings::new(
@@ -1259,7 +1242,7 @@ async fn the_plaintext_gauge_counts_a_sealing_shards_old_segments_until_they_go(
         segment_size_bytes: 4096,
         retention_bytes: Some(8192),
         keyrings: Some(crate::encryption::Keyrings::new(
-            crate::encryption::KeyringSource::new("cluster", Arc::new(OneTenant(key)) as _),
+            crate::encryption::KeyringSource::new("cluster", TestKeys::one("t", key)),
         )),
         ..config()
     };

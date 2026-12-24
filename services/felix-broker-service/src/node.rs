@@ -31,9 +31,12 @@ mod open_files;
 pub(crate) mod peer_dispatch;
 mod run_guard;
 mod shutdown;
+mod standalone;
 mod startup;
 pub(crate) mod storage;
 mod sync;
+
+pub use standalone::StandaloneGroups;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -789,16 +792,7 @@ where
     // registered yet" from incarnation 0 and learn when it changes.
     let (registered, registered_watch) = tokio::sync::watch::channel(None);
     let (seeded_tx, seeded_rx) = tokio::sync::oneshot::channel();
-    // A tenant the control plane deletes starts unknown if it is made again.
-    broker.on_tenant_removed({
-        let status = Arc::clone(&tenant_key_status);
-        move |tenant| status.tenant_deleted(tenant)
-    });
-    // ... and one that appears drops any "no key" answer taken before it did.
-    broker.on_tenant_added({
-        let status = Arc::clone(&tenant_key_status);
-        move |tenant| status.tenant_added(tenant)
-    });
+    encryption::follow_tenants(&broker, &tenant_key_status);
     let controlplane_task = sync::spawn_catalog_sync(
         &config,
         &broker,

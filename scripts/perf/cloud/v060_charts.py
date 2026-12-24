@@ -33,6 +33,7 @@ import json
 import re
 import statistics as st
 import sys
+import textwrap
 from pathlib import Path
 
 import matplotlib
@@ -102,11 +103,16 @@ def load(root):
         r = summarize.cell_row(d) or {}
         if not r.get("done") or r.get("legacy"):
             continue
+        if r.get("append_counter"):
+            print(f"{d.name}: no append counter; append charts leave it out, and the NATS chart "
+                  "marks it as accepted, not stored", file=sys.stderr)
         ack, dl = latencies(d)
         groups.setdefault(group, []).append({
             "payload": r.get("ss_publish_mb_s"),
             "stored": r.get("ss_payload_mb_s"),
             "append": r.get("ss_append_mb_s"),
+            "no_append": r.get("append_counter") == "missing",
+            "one_listener": bool(r.get("listener_note")),
             "cores": r.get("ss_cores"),
             "shed": shed_pct(d),
             "ack": ack,
@@ -117,9 +123,15 @@ def load(root):
     return groups
 
 
+# The cells read for the chart being drawn whose rate is what one listener took. save() names them.
+ONE_LISTENER = set()
+
+
 def vals(groups, group, key, sub=None):
     out = []
     for t in groups.get(group, []):
+        if t.get("one_listener") and key in ("payload", "stored", "append"):
+            ONE_LISTENER.add(group)
         v = t.get(key)
         if sub is not None:
             v = v.get(sub) if v else None
@@ -171,7 +183,12 @@ PREVIEW = None
 
 
 def save(fig, out, name, done):
-    fig.tight_layout()
+    text = f"One of a broker's listeners took most of the packets in {', '.join(sorted(ONE_LISTENER))}."
+    note = textwrap.wrap(text, 130) if ONE_LISTENER else []
+    ONE_LISTENER.clear()
+    fig.tight_layout(rect=(0, 0.04 * len(note), 1, 1))
+    if note:
+        fig.text(0.01, 0.01, "\n".join(note), fontsize=7.5, va="bottom")
     path = out / f"{name}.svg"
     fig.savefig(path, metadata={"Date": None})
     if PREVIEW:
@@ -182,6 +199,7 @@ def save(fig, out, name, done):
 
 
 def skip(name, why):
+    ONE_LISTENER.clear()
     print(f"skipped {name}: {why}", file=sys.stderr)
 
 
@@ -439,10 +457,19 @@ def stored(g, group):
     return vs if len(vs) == len(g.get(group, [])) and vs else vals(g, group, "payload")
 
 
+def nats_caveat(g, pair, felix, caveat):
+    """Says so when a durable pair's Felix bar is what was accepted, against what NATS stored."""
+    if pair.startswith(("dur-", "per-")) and any(t["no_append"] for t in g.get(felix, [])):
+        return f"{caveat}; Felix accepted, not stored"
+    return caveat
+
+
 def chart_nats(g, out, done):
     rows = []
     for pair, p, label, caveat in NATS_PAIRS:
-        f = stored(g, f"ab-felix-{pair}-p{p}-k48")
+        felix = f"ab-felix-{pair}-p{p}-k48"
+        f = stored(g, felix)
+        caveat = nats_caveat(g, pair, felix, caveat)
         n = stored(g, f"ab-nats-{pair}-p{p}-s48")
         if f and n:
             ratio = st.mean(f) / st.mean(n)

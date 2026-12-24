@@ -1024,3 +1024,36 @@ async fn a_configure_on_an_in_memory_shard_is_refused() {
     assert_eq!(refused.code(), &felix_wire::ErrorCode::InvalidRequest);
     assert_eq!(refused.retry(), felix_wire::RetryClass::Fatal);
 }
+
+/// A group on a stream waiting for its tenant's key is not ready, because
+/// routing finds no Raft group open for it.
+#[tokio::test]
+async fn a_group_on_a_parked_stream_is_not_ready() {
+    let on_raft = OnRaft::start(SETTINGS).await;
+    let metadata = felix_broker::StreamMetadata {
+        durable: true,
+        shards: 1,
+        ..Default::default()
+    };
+    on_raft
+        .broker
+        .park_stream("t1", "ns", "waits", metadata)
+        .await;
+    let refused = describe(
+        &on_raft.broker,
+        &on_raft.publish_ctx,
+        "t1",
+        "ns",
+        "waits",
+        0,
+        GROUP,
+    )
+    .await
+    .expect_err("a parked stream served a group");
+    assert_eq!(refused.code(), &felix_wire::ErrorCode::ShardUnavailable);
+    assert_eq!(refused.retry(), felix_wire::RetryClass::Retry);
+    assert!(
+        refused.message().contains("is not open on this broker yet"),
+        "{refused:?}"
+    );
+}

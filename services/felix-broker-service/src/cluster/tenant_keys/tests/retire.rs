@@ -184,7 +184,7 @@ async fn a_version_retired_after_rotation_and_rewrap_leaves_every_shard_opening(
         store.seal_when(|| true);
         store
     });
-    load(&broker, &source).await.unwrap();
+    let mut answers = load(&broker, &source).await.unwrap();
     let shards = Arc::new(KeyringSource::new("", Arc::clone(&broker) as _));
     broker.rewrap(Arc::clone(&shards));
     let names = ["a", "b", "c"];
@@ -204,10 +204,7 @@ async fn a_version_retired_after_rotation_and_rewrap_leaves_every_shard_opening(
     drop(open);
 
     cp.rotate().await;
-    let mut last = read(dir.path()).unwrap();
-    refresh(&broker, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    refresh(&mut answers, &source).await.unwrap();
     broker.rewrap_open_shards();
     broker.rewrap_at_rest(&[dir.path().to_path_buf()], &|| false);
     let new_kid = cp
@@ -272,9 +269,7 @@ async fn a_version_retired_after_rotation_and_rewrap_leaves_every_shard_opening(
     );
 
     // The broker hears of it, and its next census drops the version.
-    refresh(&broker, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    refresh(&mut answers, &source).await.unwrap();
     assert!(
         broker.by_id(TENANT, old_id).is_some(),
         "kept until a census"
@@ -284,9 +279,7 @@ async fn a_version_retired_after_rotation_and_rewrap_leaves_every_shard_opening(
         broker.by_id(TENANT, old_id).is_none(),
         "the retired version is dropped"
     );
-    refresh(&broker, &source, &mut last, &mut Vec::new())
-        .await
-        .unwrap();
+    refresh(&mut answers, &source).await.unwrap();
     let copy = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
     assert!(!copy.contains(&old_kid), "the copy leaves it out");
     drop(kept_open);

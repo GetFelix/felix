@@ -2,7 +2,6 @@
 //! reads.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::*;
 use crate::config::BrokerConfig;
@@ -33,24 +32,6 @@ fn ctx_over(leader: &Leader, ingress: Arc<IngressRouter>, commits: bool) -> Publ
             ..ClusterContext::default()
         },
     )
-}
-
-/// **A stalled Raft trim is answered as the hybrid answers one**: the
-/// hybrid's `unacknowledged` trim timeout at the offset it was proposed at,
-/// not the quorum timeout its engine reports.
-#[test]
-fn a_raft_trim_that_does_not_commit_in_time_is_the_hybrids_trim_timeout() {
-    let stalled = TrimFailed::Engine(CommitError::TimedOut {
-        what: "publish",
-        timeout: Duration::from_secs(30),
-    });
-    let NotWritten::Refused(raft) = raft_trim_failed(stalled, 7) else {
-        panic!("a timeout is a refusal");
-    };
-    let timed_out = BrokerError::TrimTimedOut { offset: 7 };
-    let hybrid = ClientError::from_broker(&timed_out, timed_out.to_string());
-    assert_eq!(raft.code(), &felix_wire::ErrorCode::Unacknowledged);
-    assert_eq!(raft, hybrid, "the hybrid's answer");
 }
 
 /// **A durable shard with no Raft group here takes no conditional write,
@@ -177,4 +158,57 @@ async fn offset_bearing(
         ("trim", refusal(trimmed.map(|outcome| outcome.oldest))),
         ("state read", read.map(|_| ())),
     ]
+}
+
+/// **A stream waiting for its tenant's key refuses as not ready**, like a
+/// Raft shard that is not open here, instead of answering that the stream
+/// does not exist.
+#[tokio::test]
+async fn a_parked_stream_refuses_commits_trims_and_state_reads_as_not_ready() {
+    use felix_common::fleet::{ATOMIC_COMMIT, FleetGate, RAFT_ATOMIC_COMMIT};
+
+    let leader = Leader::start().await;
+    let names = [ATOMIC_COMMIT.name(), RAFT_ATOMIC_COMMIT.name()];
+    let gate = FleetGate::new(names);
+    gate.observe(names);
+    let publish_ctx = build_publish_context(
+        Arc::clone(&leader.broker),
+        &BrokerConfig::default(),
+        ClusterContext {
+            engine: Arc::new(StreamEngine::new(None).with_fleet(Arc::new(gate))),
+            ..ClusterContext::default()
+        },
+    );
+    let metadata = felix_broker::StreamMetadata {
+        durable: true,
+        shards: 1,
+        ..Default::default()
+    };
+    leader
+        .broker
+        .park_stream(leader::TENANT, leader::NAMESPACE, "waits", metadata)
+        .await;
+    for (what, refused) in offset_bearing(&leader, &publish_ctx, "waits", 0).await {
+        let refused = refused.expect_err(what);
+        assert_eq!(
+            refused.code(),
+            &felix_wire::ErrorCode::ShardUnavailable,
+            "the {what}: {refused:?}"
+        );
+        assert_eq!(refused.retry(), felix_wire::RetryClass::Retry, "the {what}");
+    }
+    // Routing refuses a state read before the stream is looked up, so only
+    // the writes tell a stream that does not exist.
+    let missing = offset_bearing(&leader, &publish_ctx, "missing", 0).await;
+    for (what, refused) in missing
+        .into_iter()
+        .filter(|(what, _)| *what != "state read")
+    {
+        let refused = refused.expect_err(what);
+        assert_eq!(
+            refused.code(),
+            &felix_wire::ErrorCode::NotFound,
+            "the {what}: {refused:?}"
+        );
+    }
 }

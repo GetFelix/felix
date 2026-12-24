@@ -29,6 +29,19 @@ pub(super) async fn all(
         .collect()
 }
 
+/// Which of `tenants` have a key, sorted.
+pub(super) async fn encrypting(
+    store: &InMemoryStore,
+    tenants: &std::collections::BTreeSet<&str>,
+) -> Vec<String> {
+    let keys = store.tenant_encryption_keys.read().await;
+    tenants
+        .iter()
+        .filter(|tenant| keys.contains_key(**tenant))
+        .map(|tenant| (*tenant).to_owned())
+        .collect()
+}
+
 /// Most key versions a tenant may hold, retired ones not counted. Each is a
 /// multi-KB sealed blob kept in every replica's state and in every
 /// snapshot; a retire removes one and frees its slot. Checked in apply so
@@ -39,7 +52,7 @@ pub(crate) const MAX_KEYS_PER_TENANT: usize = 16;
 /// as the tenant is deleted cannot outlive it; the tenants lock is taken
 /// first, as a delete takes it.
 ///
-/// With `count` (level 66) the key counter goes up, starting from 1 if it
+/// With `count` (level 67) the key counter goes up, starting from 1 if it
 /// had not started, and the version `key` replaces records the new value as
 /// its `superseded_seq`: a census taken against keys at or above it was
 /// taken by a broker that no longer makes keyrings wrapped to that version.

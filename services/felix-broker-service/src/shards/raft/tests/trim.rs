@@ -1,10 +1,11 @@
 //! Head trims on a Raft shard.
 
 use bytes::Bytes;
-use felix_broker::{BrokerError, StartPosition, TrimFailed, TrimOutcome};
+use felix_broker::{BrokerError, StartPosition, TrimOutcome};
 use felix_storage::log::AppendOnlyLog;
 
 use super::*;
+use crate::shards::write::HeadTrim;
 
 /// Trim `orders` on `member` at `term`, as the control stream does.
 pub(super) async fn trim(
@@ -18,24 +19,19 @@ pub(super) async fn trim(
         .resolve_stream_handle("t1", "ns", "orders", 0)
         .await
         .expect("handle");
-    let proposed = engine
-        .trim_at_on_raft(
-            broker,
-            &handle,
-            &key("orders", 0),
-            term,
-            before,
-            expected,
-            Bytes::from_static(b"holder"),
-            Duration::from_secs(10),
-        )
-        .await
-        .expect("a Raft shard")
-        .map_err(|refused| refused.to_string())?;
-    proposed.complete().await.map_err(|failed| match failed {
-        TrimFailed::Engine(err) => err.to_string(),
-        TrimFailed::Broker(err) => err.to_string(),
-    })
+    let at = WriteAt {
+        broker,
+        handle: &handle,
+        term,
+        timeout: Duration::from_secs(10),
+    };
+    let trim = HeadTrim {
+        before,
+        expected,
+        headers: Bytes::from_static(b"holder"),
+    };
+    let trimmed = engine.trim(&key("orders", 0), at, trim).await;
+    trimmed.map_err(|failed| failed.to_string())
 }
 
 /// Publish `payload` to `orders` at `term` and return its offset.

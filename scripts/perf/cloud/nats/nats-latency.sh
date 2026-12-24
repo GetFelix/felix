@@ -64,7 +64,7 @@ nats_lat() {
   name="$(tagged "$1")"
   dir="${OUT}/cells/${name}"
   if [ "${RESUME}" = 1 ] && [ -e "${dir}/done" ]; then log "skip ${name} (done)"; return 0; fi
-  rm -rf "${dir}"; mkdir -p "${dir}"
+  fresh_cell_dir "${dir}"
   {
     echo "cell=${name}"
     echo "session=${SESSION}"
@@ -75,6 +75,7 @@ nats_lat() {
     echo "loadgen_env="
     echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "expected_mtu=${EXPECT_MTU}"
+    echo "series=1"
     echo "override.NATS_SYNC=${mode}"
     echo "override.NATS_KIND=lat-${kind}"
     [ "${mode}" != memory ] || echo "override.NATS_MEM_RETAIN=${NATS_MEM_RETAIN}"
@@ -118,13 +119,7 @@ nats-agent snapshot" "${NATS_VM}" || rc=1
     mtu="$(sed -n 's/^host\.mtu=//p' "${f}" | head -1)"
     [ "${mtu}" = "${EXPECT_MTU}" ] || bad="${bad} mtu:$(basename "${f}" | cut -d. -f1)=${mtu:-?}"
   done
-  if [ "${rc}" = 0 ] && grep -q '^LOADGEN_JSON' "${dir}/${LG}.run.txt" && [ -z "${bad}" ]; then
-    touch "${dir}/done"
-  else
-    echo "fail=${bad# }" >> "${dir}/meta.env"
-    echo "!! ${name} failed${bad:+ (${bad# })}; recorded and continuing" >&2
-    FAILED_CELLS="${FAILED_CELLS} ${name}"
-  fi
+  nats_finish "${dir}" "${rc}" "$(grep -c '^LOADGEN_JSON' "${dir}/${LG}.run.txt")/1" "${bad}"
 }
 
 # pair <pair> <payload> <trial> <felix-first:0|1>

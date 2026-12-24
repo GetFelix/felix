@@ -10,6 +10,10 @@
 //! instead adds a connection for each new stream while every one carries a
 //! stream, up to the ceiling: a pool that opens only the connections in use.
 //!
+//! Publish streams are placed differently when the broker has several
+//! listeners (`listeners`): each goes to the listener with the fewest like it,
+//! over a connection opened for it if need be.
+//!
 //! What a stream carries is its owner's business: a publish writer, a cache
 //! worker and a subscription all hold a stream and its lease the same way.
 //!
@@ -21,23 +25,30 @@ use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use anyhow::{Context, Result};
 use felix_transport::{QuicClient, QuicConnection};
 use quinn::{RecvStream, SendStream};
 use tokio::sync::{Semaphore, mpsc};
+use tokio::time::Instant;
 use tracing::debug;
+
+use listeners::Listener;
 
 use super::{
     Credentials, EventRouterCommand, Negotiated, listener_targets, spawn_conn_stats_logger,
     spawn_event_router_with_config,
 };
 
+mod listeners;
+
+pub(crate) use listeners::Carries;
+
 /// The connections to one broker, grown on demand up to a ceiling.
 pub(crate) struct NodeConnections {
-    endpoint: QuicClient,
+    endpoint: Arc<QuicClient>,
     server_name: String,
     credentials: Arc<Credentials>,
     role: &'static str,
@@ -46,10 +57,15 @@ pub(crate) struct NodeConnections {
     spread: bool,
     max_frame_bytes: usize,
     event_router_max_pending: usize,
+    /// Which listener wins a tie for a publish stream. Random, so clients
+    /// with one stream each do not all pick the same listener.
+    first_choice: usize,
     state: Mutex<State>,
     /// One connect at a time, so a burst of streams that all find the set
     /// saturated adds one connection rather than one each.
     growing: tokio::sync::Mutex<()>,
+    /// One caller at a time asks the first connection to answer.
+    asking_first: tokio::sync::Mutex<()>,
 }
 
 impl NodeConnections {
@@ -63,7 +79,7 @@ impl NodeConnections {
         limits: NodeLimits,
     ) -> Self {
         Self {
-            endpoint,
+            endpoint: Arc::new(endpoint),
             server_name: server_name.to_string(),
             credentials,
             role: limits.role,
@@ -72,13 +88,19 @@ impl NodeConnections {
             spread: limits.spread,
             max_frame_bytes: limits.max_frame_bytes,
             event_router_max_pending: limits.event_router_max_pending,
+            first_choice: ahash::RandomState::new().hash_one(0) as usize,
             state: Mutex::new(State {
-                targets: vec![dialled],
+                targets: vec![Listener::new(dialled)],
                 listeners: Vec::new(),
                 links: Vec::new(),
+                first: None,
+                missed_wait: false,
+                listener_lost: None,
+                first_answered: None,
                 grown: 0,
             }),
             growing: tokio::sync::Mutex::new(()),
+            asking_first: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -105,7 +127,8 @@ impl NodeConnections {
                 "spreading connections across listeners"
             );
         }
-        self.state.lock().expect("node state").targets = targets;
+        self.state.lock().expect("node state").targets =
+            targets.into_iter().map(Listener::new).collect();
     }
 
     /// Open and authenticate a stream on the connection with the most room,
@@ -162,7 +185,9 @@ impl NodeConnections {
                 let mut state = self.state.lock().expect("node state");
                 state.prune();
                 let mut candidates = state.links.clone();
-                candidates.sort_by_key(|link| link.load());
+                // Connections opened for publishes last: they close with the
+                // first one, and would take a subscription with them.
+                candidates.sort_by_key(|link| (link.for_publishes, link.load()));
                 (candidates, state.links.len() < self.ceiling, state.grown)
             };
             // Spreading: a connection is added while every one already
@@ -184,7 +209,7 @@ impl NodeConnections {
             }
             for link in &candidates {
                 if link.load() >= self.streams_per_conn {
-                    break;
+                    continue;
                 }
                 // Counted before the open, so concurrent placers see the
                 // connection taken. One that lost an idle connection to
@@ -228,12 +253,12 @@ impl NodeConnections {
         if self.state.lock().expect("node state").grown != seen {
             return Ok(());
         }
-        self.connect().await.map(|_| ())
+        self.connect().await
     }
 
     /// Callers hold `growing`, which is what keeps the set under its ceiling.
-    async fn connect(&self) -> Result<Arc<Link>> {
-        let (slot, target) = {
+    async fn connect(&self) -> Result<()> {
+        let target = {
             let mut state = self.state.lock().expect("node state");
             state.prune();
             anyhow::ensure!(
@@ -241,17 +266,34 @@ impl NodeConnections {
                 "already at {} connections to the broker",
                 self.ceiling
             );
-            let slot = (0..)
-                .find(|slot| state.links.iter().all(|link| link.slot != *slot))
-                .expect("a free slot");
-            let target = state.targets[slot % state.targets.len()];
-            (slot, target)
+            state.next_target()
         };
         let connection = self
             .endpoint
             .connect(target, &self.server_name)
             .await
             .with_context(|| format!("connect to {target}"))?;
+        let mut state = self.state.lock().expect("node state");
+        state.prune();
+        // Dials to listeners do not hold `growing`, so one may have taken the
+        // last place meanwhile.
+        if state.links.len() < self.ceiling {
+            self.add_link(&mut state, target, connection, false);
+        }
+        Ok(())
+    }
+
+    /// Callers have checked that the set is under its ceiling.
+    fn add_link(
+        &self,
+        state: &mut State,
+        target: SocketAddr,
+        connection: QuicConnection,
+        for_publishes: bool,
+    ) {
+        let slot = (0..)
+            .find(|slot| state.links.iter().all(|link| link.slot != *slot))
+            .expect("a free slot");
         debug!(role = self.role, slot, %target, "client established connection");
         spawn_conn_stats_logger(&connection, self.role);
         let router = spawn_event_router_with_config(
@@ -261,17 +303,18 @@ impl NodeConnections {
         );
         let link = Arc::new(Link {
             slot,
+            target,
+            for_publishes,
             connection,
             router,
             streams: AtomicUsize::new(0),
         });
-        let mut state = self.state.lock().expect("node state");
+        state.first.get_or_insert_with(|| Arc::downgrade(&link));
         if !state.listeners.contains(&target) {
             state.listeners.push(target);
         }
-        state.links.push(Arc::clone(&link));
+        state.links.push(link);
         state.grown += 1;
-        Ok(link)
     }
 }
 
@@ -321,12 +364,17 @@ impl OpenedStream {
 /// One stream's claim on a connection. Dropping it frees the room.
 pub(crate) struct StreamLease {
     link: Arc<Link>,
+    /// Counts a publish stream against its listener.
+    publishing: Option<listeners::Publishing>,
 }
 
 impl StreamLease {
     fn new(link: Arc<Link>) -> Self {
         link.streams.fetch_add(1, Ordering::Relaxed);
-        Self { link }
+        Self {
+            link,
+            publishing: None,
+        }
     }
 
     /// [`StreamLease::new`], except that with `idle_only` the connection is
@@ -340,6 +388,7 @@ impl StreamLease {
             .ok()?;
         Some(Self {
             link: Arc::clone(link),
+            publishing: None,
         })
     }
 
@@ -370,6 +419,11 @@ impl StreamLease {
         Some(Arc::new(Semaphore::new(size)))
     }
 
+    /// The listener this stream's connection was dialled to.
+    pub(crate) fn target(&self) -> SocketAddr {
+        self.link.target
+    }
+
     /// The connection's position in the set, stable while it lives and below
     /// the ceiling. Used to label per-connection metrics.
     pub(crate) fn slot(&self) -> usize {
@@ -384,24 +438,64 @@ impl Drop for StreamLease {
 }
 
 struct State {
-    /// Where new connections go, spread across the broker's listeners.
-    targets: Vec<SocketAddr>,
+    /// Where new connections go: the broker's listeners, the one dialled
+    /// first.
+    targets: Vec<Listener>,
     listeners: Vec<SocketAddr>,
     links: Vec<Arc<Link>>,
+    /// The first connection of the set.
+    first: Option<Weak<Link>>,
+    /// A listener took longer than `LISTENER_WAIT` to connect, so no publish
+    /// stream waits for one again.
+    missed_wait: bool,
+    /// When a connection opened for publishes was last found closed.
+    listener_lost: Option<Instant>,
+    /// When the first connection last answered after such a loss.
+    first_answered: Option<Instant>,
     /// Connections added so far, so a grower can tell whether someone beat it.
     grown: u64,
 }
 
 impl State {
     fn prune(&mut self) {
+        let closed = |link: &Arc<Link>| link.connection.close_reason().is_some();
+        if self
+            .links
+            .iter()
+            .any(|link| link.for_publishes && closed(link))
+        {
+            self.listener_lost = Some(Instant::now());
+        }
         self.links
             .retain(|link| link.connection.close_reason().is_none());
+    }
+
+    /// The listener with the fewest connections, the first of them on a tie.
+    /// One that recently failed to connect is taken only if all have.
+    fn next_target(&self) -> SocketAddr {
+        self.targets
+            .iter()
+            .min_by_key(|listener| {
+                let connections = self.links_to(listener.addr).count();
+                let dialling = usize::from(listener.is_dialling());
+                (listener.is_avoided(), connections + dialling)
+            })
+            .expect("a set always has the address it was built for")
+            .addr
+    }
+
+    fn links_to(&self, addr: SocketAddr) -> impl Iterator<Item = &Arc<Link>> {
+        self.links.iter().filter(move |link| link.target == addr)
     }
 }
 
 /// One connection in the set.
 struct Link {
     slot: usize,
+    /// The listener it was dialled to.
+    target: SocketAddr,
+    /// Opened to spread publish streams, rather than for room.
+    for_publishes: bool,
     connection: QuicConnection,
     router: mpsc::Sender<EventRouterCommand>,
     streams: AtomicUsize,
