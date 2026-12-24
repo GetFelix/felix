@@ -161,7 +161,7 @@ fn every_bit_up_to_the_highest_is_live_or_retired() {
         })
         .collect();
     let highest = *live.iter().max().expect("a live bit");
-    assert_eq!(highest, 32);
+    assert_eq!(highest, 33);
     for bit in 0..=highest {
         let retired = RETIRED_CAPABILITY_BITS
             .iter()

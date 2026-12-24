@@ -1301,14 +1301,15 @@ impl felix_broker::ReadBounds for MovedBound {
 }
 
 /// A follower-reads hook that lets the first `allowed` reads through and
-/// answers every later one as a leader still settling would.
+/// refuses every later one with `refusal`.
 #[derive(Debug)]
-struct SettlesAfter {
+struct RefusesAfter {
     allowed: usize,
+    refusal: felix_broker::NotReadable,
     calls: std::sync::atomic::AtomicUsize,
 }
 
-impl felix_broker::FollowerReads for SettlesAfter {
+impl felix_broker::FollowerReads for RefusesAfter {
     fn before_read<'a>(
         &'a self,
         _: &'a str,
@@ -1327,7 +1328,7 @@ impl felix_broker::FollowerReads for SettlesAfter {
         let answer = if call < self.allowed {
             Ok(None)
         } else {
-            Err(felix_broker::NotReadable::Settling)
+            Err(self.refusal)
         };
         Box::pin(async move { answer })
     }
@@ -1585,12 +1586,25 @@ async fn a_replay_that_loses_its_shard_part_way_ends_as_a_move() -> Result<()> {
 /// has ended the stream before reading a byte, as a slow client would.
 #[tokio::test]
 async fn a_replay_refused_before_the_client_reads_still_delivers_its_end() -> Result<()> {
+    a_replay_refused_as_a_move(felix_broker::NotReadable::Settling).await
+}
+
+/// **So does one its follower must leave to the leader.** Leadership can move
+/// to a broker that cannot give this one a read point while the replay runs.
+/// The client then resumes after its last offset.
+#[tokio::test]
+async fn a_replay_left_to_the_leader_ends_as_a_move() -> Result<()> {
+    a_replay_refused_as_a_move(felix_broker::NotReadable::OnLeader).await
+}
+
+async fn a_replay_refused_as_a_move(refusal: felix_broker::NotReadable) -> Result<()> {
     let dir = tempfile::tempdir()?;
     // More records than the ring keeps, so the oldest are read from disk.
     let (broker, _bound) = engine_log_broker(dir.path(), 2048, 1024).await?;
     // The subscribe's own barrier passes; the replay's first read is refused.
-    broker.set_follower_reads(Arc::new(SettlesAfter {
+    broker.set_follower_reads(Arc::new(RefusesAfter {
         allowed: 1,
+        refusal,
         calls: std::sync::atomic::AtomicUsize::new(0),
     }));
     let served = serve_one_subscribe(&broker, TransportConfig::default()).await?;

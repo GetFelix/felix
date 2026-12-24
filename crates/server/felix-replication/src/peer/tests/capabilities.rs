@@ -296,7 +296,8 @@ async fn raft_layouts_travel_only_to_a_caller_that_offered_them() {
         .capabilities()
         .union(PeerCapabilities::RAFT)
         .union(PeerCapabilities::RAFT_BEATS)
-        .union(PeerCapabilities::RAFT_BASE_PULL);
+        .union(PeerCapabilities::RAFT_BASE_PULL)
+        .union(PeerCapabilities::RAFT_READ_POINT);
 
     let pool = pool(config());
     let offer = pool
@@ -776,7 +777,8 @@ async fn the_control_port_travels_only_to_a_caller_that_offered_it() {
         .capabilities()
         .union(PeerCapabilities::RAFT)
         .union(PeerCapabilities::RAFT_BEATS)
-        .union(PeerCapabilities::RAFT_BASE_PULL);
+        .union(PeerCapabilities::RAFT_BASE_PULL)
+        .union(PeerCapabilities::RAFT_READ_POINT);
 
     let client = QuicClient::bind(
         "127.0.0.1:0".parse().expect("addr"),
