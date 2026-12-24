@@ -397,7 +397,10 @@ def test_ctrl_c_ends_a_publish_that_cannot_finish(linked):
             except KeyboardInterrupt:
                 say("interrupted")
             heal()
-            client.publish(*scope("link_stream"), b"after", ack="per_message")
+            # Healing frees new packets only. The old connection still waits for the
+            # held ones, so a new client shows that the broker takes publishes.
+            with connect([fixture["link_addr"]]) as fresh:
+                fresh.publish(*scope("link_stream"), b"after", ack="per_message")
         """,
         linked,
     )
