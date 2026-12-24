@@ -5,10 +5,12 @@
 //! (`Connection::shard_owners`) the first time a stream is published to, and a
 //! snapshot of the answer is kept per stream.
 //!
-//! - **The first publish waits, and so do the ones racing it**, up to
-//!   [`DISCOVERY_TIMEOUT`], so a batch split over several shards sends every
-//!   piece to its owner. A broker that does not answer costs one timeout, not
-//!   one per publish: the stream is then served through the entry broker.
+//! - **The first publish starts a task that asks, and waits for it with the
+//!   ones racing it**, up to [`ASK_TIMEOUT`] or their own deadline, so a batch
+//!   split over several shards sends every piece to its owner. They are let go
+//!   together (`crate::once`). A broker that does not answer costs one
+//!   timeout, not one per publish: the stream is then served through the entry
+//!   broker.
 //! - **Refreshes never block a publish.** An old snapshot (or one a publish
 //!   found wrong) is replaced by a task of its own while publishes carry on.
 //! - **No connection is opened during discovery.** A shard's owner is turned
@@ -341,35 +343,38 @@ impl Discovery {
         deadline: Option<tokio::time::Instant>,
     ) -> Option<Option<Arc<Connection>>> {
         let connected = owner.client.get_or_make(deadline, |client| {
-            let (this, shard, owner) = (self.clone(), shard.clone(), Arc::clone(owner));
+            let (nodes, node_id) = (Arc::clone(&self.nodes), owner.node_id.clone());
+            let addr = owner.addr;
             async move {
-                match super::connect_owner(&this.nodes, owner.addr).await {
-                    Ok(connected) => {
-                        client.set(connected);
-                        Ok(())
-                    }
-                    Err(err) => {
-                        tracing::debug!(owner = %owner.node_id, error = %err, "shard owner unreachable");
-                        this.forget_unreachable(&shard, &owner).await;
-                        Err(err)
-                    }
+                let connected = super::connect_owner(&nodes, addr).await;
+                if let Err(err) = &connected {
+                    tracing::debug!(owner = %node_id, error = %err, "shard owner unreachable");
                 }
+                client.set(connected.ok());
+                Ok(())
             }
         });
-        match connected.await {
-            Ok(client) => Some(Some(client)),
-            Err(Unmade::Failed(_) | Unmade::Refused) => Some(None),
-            Err(Unmade::Late(_)) => None,
+        let client = match connected.await {
+            Ok(client) => client,
+            Err(Unmade::Failed(_) | Unmade::Refused) => None,
+            Err(Unmade::Late(_)) => return None,
+        };
+        // Not sooner: a publish that no longer found the owner would pass those
+        // still waiting for it.
+        if client.is_none() {
+            self.forget_unreachable(shard, owner).await;
         }
+        Some(client)
     }
 
     async fn forget_unreachable(&self, shard: &ShardKey, owner: &Arc<Owner>) {
         // Only if it is still this one: a newer owner may have been
         // remembered while the connect hung.
         let mut owners = self.owners.write().await;
-        if owners.get(shard).is_some_and(|c| Arc::ptr_eq(c, owner)) {
-            owners.remove(shard);
+        if !owners.get(shard).is_some_and(|c| Arc::ptr_eq(c, owner)) {
+            return;
         }
+        owners.remove(shard);
         drop(owners);
         let stream: StreamKey = (shard.0.clone(), shard.1.clone(), shard.2.clone());
         self.mark_unreachable(&stream, &owner.node_id);

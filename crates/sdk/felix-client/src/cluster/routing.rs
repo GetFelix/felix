@@ -133,7 +133,7 @@ impl Client {
                         node_id: owner.node_id,
                         generation: owner.generation,
                         addr,
-                        client: Arc::new(Once::made(client)),
+                        client: Arc::new(Once::made(Some(client))),
                         width,
                     }),
                 );

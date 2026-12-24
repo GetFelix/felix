@@ -518,6 +518,38 @@ async fn an_unreachable_owner_does_not_stall_a_healthy_shard() -> Result<()> {
     Ok(())
 }
 
+/// **Publishes that waited for an owner nobody can reach stay in order.** They
+/// all go through the entry broker then, ahead of one made later.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unreachable_owner_does_not_reorder_its_shard() -> Result<()> {
+    let (cluster, a, b) = pair(ok, ok).await?;
+    let blackhole = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let mut owners = owners_of(&a, &b);
+    owners[2].node_id = Some("dead".to_string());
+    owners[2].addr = Some(blackhole.local_addr()?.to_string());
+    a.set_cache_owners(owners);
+    let publish = |payload: &'static [u8]| {
+        let (records, ack) = (vec![payload.to_vec()], AckMode::PerBatch);
+        cluster.publish_batch_keyed("t1", "default", "orders", key_on(2, 0), records, ack)
+    };
+    let first_then_third = async {
+        publish(b"first").await?;
+        publish(b"third").await
+    };
+    tokio::try_join!(first_then_third, publish(b"second"))?;
+    let sent: Vec<_> = a.batches().into_iter().map(|batch| batch.1).collect();
+    assert_eq!(
+        sent,
+        [
+            [b"first".to_vec()],
+            [b"second".to_vec()],
+            [b"third".to_vec()]
+        ]
+    );
+    Ok(())
+}
+
 /// **Generations order owners whenever one answer is unkeyed or both share a
 /// width**; only two different known widths let the newer report win.
 #[tokio::test]

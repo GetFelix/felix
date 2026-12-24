@@ -4,18 +4,23 @@
 //! does not stop the work. The rest wait, and are let go **together**, once the
 //! first has seen the outcome. Publishes made one after another wait here for
 //! their writer. Let go one by one, the first would still be queued when a
-//! later one found the value ready, and be passed by it.
+//! later one found the value ready, and be passed by it. A first caller that
+//! nobody polls any more holds the rest up for no longer than twice [`GRACE`].
 
 use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
 use crate::cluster::until;
+
+/// How long the first caller has to take a value that is there.
+const GRACE: Duration = Duration::from_secs(1);
 
 pub(crate) struct Once<T> {
     value: OnceLock<T>,
@@ -34,10 +39,10 @@ pub(crate) enum Unmade<T: Send + Sync + 'static> {
 }
 
 /// The task that makes a value.
-pub(crate) struct Making<T: Send + Sync + 'static>(JoinHandle<(Result<()>, Turn<T>)>);
+pub(crate) struct Making<T: Send + Sync + 'static>(JoinHandle<Result<Turn<T>>>);
 
-/// Ends the turn when dropped, by whoever started the work, or by its task if
-/// nobody is left to take the outcome.
+/// Ends the turn when dropped: by whoever started the work once there is a
+/// value, or by its task if it failed or nobody is left to take the value.
 struct Turn<T> {
     once: Arc<Once<T>>,
     _permit: OwnedSemaphorePermit,
@@ -84,6 +89,20 @@ impl<T> Once<T> {
     pub(crate) fn set(&self, value: T) {
         let _ = self.value.set(value);
     }
+
+    /// The turn to make the value, or `None` once it is there.
+    async fn next_turn(&self) -> Option<OwnedSemaphorePermit> {
+        let mut turn = pin!(Arc::clone(&self.turn).acquire_owned());
+        let mut was_there = false;
+        loop {
+            match tokio::time::timeout(GRACE, turn.as_mut()).await {
+                Ok(turn) => return turn.ok(),
+                // There for all of the last `GRACE`, and still not taken.
+                Err(_) if was_there => self.turn.close(),
+                Err(_) => was_there = self.value.get().is_some(),
+            }
+        }
+    }
 }
 
 impl<T: Clone + Send + Sync + 'static> Once<T> {
@@ -102,18 +121,18 @@ impl<T: Clone + Send + Sync + 'static> Once<T> {
         if let Some(value) = self.get() {
             return Ok(value.clone());
         }
-        let turn = pin!(Arc::clone(&self.turn).acquire_owned());
+        let turn = pin!(self.next_turn());
         match until(deadline, turn).await {
             None => return Err(Unmade::Late(None)),
-            // Closed: the value is there.
-            Some(Err(_)) => {}
-            Some(Ok(permit)) => {
+            // The value is there.
+            Some(None) => {}
+            Some(Some(permit)) => {
                 let turn = Turn {
                     once: Arc::clone(self),
                     _permit: permit,
                 };
                 let work = make(Arc::clone(self));
-                let mut making = tokio::spawn(async move { (work.await, turn) });
+                let mut making = tokio::spawn(async move { work.await.map(|()| turn) });
                 let Some(joined) = until(deadline, &mut making).await else {
                     return Err(Unmade::Late(Some(Making(making))));
                 };
@@ -132,9 +151,9 @@ impl<T: Send + Sync + 'static> Making<T> {
 }
 
 /// How the work went. Lets the others go.
-fn outcome<T>(joined: Result<(Result<()>, Turn<T>), tokio::task::JoinError>) -> Result<()> {
+fn outcome<T>(joined: Result<Result<Turn<T>>, JoinError>) -> Result<()> {
     match joined {
-        Ok((made, _turn)) => made,
+        Ok(made) => made.map(drop),
         Err(stopped) => match stopped.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
             Err(stopped) => Err(stopped.into()),

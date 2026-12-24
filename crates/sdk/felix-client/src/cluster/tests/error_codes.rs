@@ -77,7 +77,7 @@ async fn a_fenced_owner_is_forgotten_and_the_publish_rerouted() -> Result<()> {
             node_id: "broker-old".into(),
             generation: 1,
             addr: old_owner.addr,
-            client: Arc::new(crate::once::Once::made(owner_client)),
+            client: Arc::new(crate::once::Once::made(Some(owner_client))),
             width: None,
         }),
     );

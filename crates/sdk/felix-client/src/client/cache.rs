@@ -4,6 +4,7 @@
 //! `crate::cache` for how a worker carries it.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::Duration;
@@ -436,6 +437,10 @@ impl Connection {
 /// first to get one is waited for, for as long as `patience` lasts: that is
 /// a round trip or two. Past it, or when every worker's tries are failing,
 /// the request fails with nothing sent.
+///
+/// Tries that fail for want of a token are up to 30 s apart, and a `Client`
+/// does not reconnect for them. So the request has one worker try at once, and
+/// waits for that. It costs a call to the token source, like any stream open.
 async fn with_stream<'a>(
     workers: &'a [CacheWorker],
     turn: usize,
@@ -443,6 +448,8 @@ async fn with_stream<'a>(
 ) -> Result<&'a CacheWorker> {
     let start = turn % workers.len();
     let in_turn = || workers[start..].iter().chain(&workers[..start]);
+    let mut waited = false;
+    let mut before = None;
     loop {
         let mut waiting = Vec::new();
         let mut reopening = false;
@@ -459,13 +466,23 @@ async fn with_stream<'a>(
                 StreamState::Open => return Ok(worker),
                 StreamState::Reopening => reopening = true,
                 StreamState::Down(why) => {
-                    down.get_or_insert(why);
+                    down.get_or_insert((worker, why));
                 }
                 StreamState::Stopped => continue,
             }
             waiting.push(stream);
         }
+        if let Some((worker, why)) = &down
+            && !reopening
+            && !waited
+            && why.is::<AuthError>()
+        {
+            worker.try_now.notify_one();
+            before = Some(Arc::clone(why));
+            reopening = true;
+        }
         if reopening {
+            waited = true;
             let since = Instant::now();
             let changed = tokio::time::timeout(*patience, any_changed(waiting)).await;
             *patience = patience.saturating_sub(since.elapsed());
@@ -473,7 +490,7 @@ async fn with_stream<'a>(
                 continue;
             }
         }
-        return Err(match down {
+        return Err(match down.map(|(_, why)| why).or(before) {
             Some(why) => no_cache_stream(&format!("{why:#}"), why.downcast_ref().cloned()),
             None if reopening => no_cache_stream("still opening another", None),
             None => no_cache_stream("the connection to the broker was lost", None),

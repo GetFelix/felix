@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use felix_transport::QuicConnection;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::debug;
 
 use super::connect::note_connection;
@@ -29,7 +29,8 @@ const REOPEN_BACKOFF: Duration = Duration::from_millis(200);
 const REOPEN_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// The same after an authentication failure, which seldom clears by itself.
-/// Every try can cost a call to the token provider.
+/// Every try can cost a call to the token provider. A request does not wait it
+/// out: it has the worker try at once.
 const REOPEN_AUTH_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Open one cache stream as `credentials` and start the worker that owns it.
@@ -49,6 +50,8 @@ pub(super) async fn open_cache_worker(
     note_connection(worker_connections, &home);
     let (tx, mut rx) = mpsc::channel(CACHE_WORKER_QUEUE_DEPTH);
     let (state, stream) = watch::channel(StreamState::Open);
+    let try_now = Arc::new(Notify::new());
+    let nudged = Arc::clone(&try_now);
     let counts = Arc::clone(counts);
     let node = Arc::clone(node);
     let credentials = Arc::clone(credentials);
@@ -78,6 +81,7 @@ pub(super) async fn open_cache_worker(
                 || open_stream(&node, &credentials, runtime_config),
                 home.closed(),
                 &state,
+                &nudged,
                 &mut rx,
                 &counts,
                 conn_index,
@@ -95,6 +99,7 @@ pub(super) async fn open_cache_worker(
         tx,
         conn_index,
         stream,
+        try_now,
     })
 }
 
@@ -110,13 +115,14 @@ async fn open_stream(
     bounded_by(runtime_config.connect_timeout, "open a cache stream", open).await
 }
 
-/// Call `open` until it succeeds, with a backoff between tries, saying in
-/// `state` how it goes and handing back every request that reaches the worker
+/// Call `open` until it succeeds, with a backoff between tries that `try_now`
+/// cuts short, saying in `state` how it goes and handing back every request that reaches the worker
 /// meanwhile. `None` once `lost` resolves or nothing can send a request.
 async fn reopen<T, Fut>(
     open: impl Fn() -> Fut,
     lost: impl Future,
     state: &watch::Sender<StreamState>,
+    try_now: &Notify,
     rx: &mut mpsc::Receiver<CacheRequest>,
     counts: &[AtomicUsize],
     conn_index: usize,
@@ -136,7 +142,9 @@ where
             let wait = reopen_delay(failed, &err);
             failed += 1;
             state.send_replace(StreamState::Down(Arc::new(err)));
-            tokio::time::sleep(wait).await;
+            if tokio::time::timeout(wait, try_now.notified()).await.is_ok() {
+                state.send_replace(StreamState::Reopening);
+            }
         }
     };
     let tries = async {

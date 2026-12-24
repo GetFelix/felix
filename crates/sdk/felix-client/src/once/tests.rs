@@ -127,3 +127,25 @@ async fn the_work_outlives_its_caller() {
     made.send(()).expect("the work was dropped");
     assert_eq!(next.await.ok(), Some(7));
 }
+
+/// **A first caller that nobody polls any more does not hold the rest up for
+/// good**, such as one kept aside while its owner waits for another.
+#[tokio::test(start_paused = true)]
+async fn a_first_caller_left_alone_is_passed() {
+    let once = Arc::new(Once::default());
+    let (made, making) = oneshot::channel();
+    let mut first = ask(&once, making);
+    let mut second = wait(&once);
+    assert!(poll(&mut first).is_pending());
+    assert!(poll(&mut second).is_pending());
+
+    assert!(made.send(Ok(7)).is_ok());
+    until_set(&once).await;
+    let started = Instant::now();
+    let second = tokio::time::timeout(GRACE * 10, second).await;
+    assert_eq!(second.expect("held up for good").ok(), Some(7));
+    assert!((GRACE..=GRACE * 2).contains(&started.elapsed()));
+    // Only once.
+    assert_eq!(once.get(), Some(&7));
+    assert_eq!(poll(&mut first), Poll::Ready(Some(7)));
+}

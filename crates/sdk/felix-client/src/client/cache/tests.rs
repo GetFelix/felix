@@ -15,6 +15,7 @@ fn worker(state: StreamState) -> (CacheWorker, (watch::Sender<StreamState>, Queu
         tx,
         conn_index: 0,
         stream,
+        try_now: Arc::default(),
     };
     (worker, (set, queue))
 }

@@ -2,16 +2,18 @@
 //! connection lives, and its requests go elsewhere or fail quickly meanwhile.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
 use felix_wire::Message;
 
+use super::connections::{default_config, policy};
 use super::stub_broker::StubBroker;
 use crate::auth::{TokenFuture, TokenProvider};
 use crate::cache::StreamState;
 use crate::client::Connection;
+use crate::cluster::Client;
 use crate::test_support::build_client_config_with_overrides;
 use crate::{AuthError, outcome_unknown};
 
@@ -22,12 +24,19 @@ const FRAME_LIMIT: usize = 16 * 1024;
 
 /// A token source that can be told to fail.
 #[derive(Default)]
-struct Flaky(AtomicBool);
+struct Flaky {
+    down: AtomicBool,
+    calls: AtomicUsize,
+}
 
 impl TokenProvider for Flaky {
     fn token(&self) -> TokenFuture<'_> {
         Box::pin(async {
-            anyhow::ensure!(!self.0.load(Ordering::SeqCst), "the token service is down");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(
+                !self.down.load(Ordering::SeqCst),
+                "the token service is down"
+            );
             Ok("test-token".to_string())
         })
     }
@@ -95,7 +104,7 @@ impl Fixture {
 #[serial_test::serial]
 async fn a_worker_outlives_a_failed_reopen() -> Result<()> {
     let it = fixture(1, TEST_LIMIT).await?;
-    it.tokens.0.store(true, Ordering::SeqCst);
+    it.tokens.down.store(true, Ordering::SeqCst);
     it.end_a_stream().await;
     it.until(|state| matches!(state, StreamState::Down(_)))
         .await;
@@ -107,7 +116,7 @@ async fn a_worker_outlives_a_failed_reopen() -> Result<()> {
     assert!(err.is::<AuthError>(), "{err:#}");
     assert_eq!(it.broker.cache_requests(), sent);
 
-    it.tokens.0.store(false, Ordering::SeqCst);
+    it.tokens.down.store(false, Ordering::SeqCst);
     it.until(|state| matches!(state, StreamState::Open)).await;
     it.put(1).await?;
     assert_eq!(it.broker.accepted_connections(), 1);
@@ -139,7 +148,7 @@ async fn an_unanswered_reopen_is_given_up() -> Result<()> {
 #[serial_test::serial]
 async fn other_workers_take_the_requests() -> Result<()> {
     let it = fixture(2, TEST_LIMIT).await?;
-    it.tokens.0.store(true, Ordering::SeqCst);
+    it.tokens.down.store(true, Ordering::SeqCst);
     it.end_a_stream().await;
     it.until(|state| matches!(state, StreamState::Down(_)))
         .await;
@@ -185,4 +194,50 @@ async fn a_request_that_queued_for_long_waits_for_the_reopen() -> Result<()> {
     });
     assert!(outcome_unknown(&first.expect_err("no answer")));
     second
+}
+
+/// **A `Client` is back as soon as its tokens are**, however long the outage
+/// was and though the worker waits up to 30 s between its own tries by then.
+/// While the outage lasts, a request costs at most one call to the token
+/// source, and no dial.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_client_is_back_as_soon_as_its_tokens_are() -> Result<()> {
+    let (broker, cert) = StubBroker::start(|_| Message::Ok)?;
+    let config = default_config(cert)?;
+    let parent = Client::connect_with_policy(&[broker.addr], "localhost", config, policy()).await?;
+    let tokens = Arc::new(Flaky::default());
+    let client = parent.with_identity("t1", tokens.clone()).await?;
+    let put = || async {
+        let put = client.cache_put("t1", "default", "sessions", "alice", "v".into(), None);
+        tokio::time::timeout(TEST_LIMIT, put)
+            .await
+            .expect("the put hung")
+    };
+    put().await?;
+
+    tokens.down.store(true, Ordering::SeqCst);
+    broker.leave_cache_unanswered();
+    put().await.expect_err("the stream ended");
+    broker.answer_cache();
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    tokio::time::resume();
+
+    let (calls, connections) = (
+        tokens.calls.load(Ordering::SeqCst),
+        broker.accepted_connections(),
+    );
+    for _ in 0..5 {
+        let err = put().await.expect_err("no token");
+        assert!(err.is::<AuthError>(), "{err:#}");
+    }
+    // One more if the worker's own next try falls in between.
+    let calls = tokens.calls.load(Ordering::SeqCst) - calls;
+    assert!(calls <= 6, "{calls} calls");
+
+    tokens.down.store(false, Ordering::SeqCst);
+    put().await?;
+    assert_eq!(broker.accepted_connections(), connections);
+    Ok(())
 }

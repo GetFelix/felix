@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use felix_wire::{Frame, Message};
 use quinn::{RecvStream, SendStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::debug;
 
 use super::{CacheConditionResult, LeaseToken, LeaseWrite, VersionedValue};
@@ -33,6 +33,8 @@ pub(crate) struct CacheWorker {
     pub(crate) tx: mpsc::Sender<CacheRequest>,
     pub(crate) conn_index: usize,
     pub(crate) stream: watch::Receiver<StreamState>,
+    /// Has a worker that is waiting between two tries at a stream try now.
+    pub(crate) try_now: Arc<Notify>,
 }
 
 /// Whether a worker has a stream to send requests on.

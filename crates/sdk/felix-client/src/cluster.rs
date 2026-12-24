@@ -412,7 +412,8 @@ struct Owner {
     /// mid-rebalance would otherwise take turns replacing each other.
     generation: u64,
     addr: SocketAddr,
-    client: Arc<Once<Arc<Connection>>>,
+    /// `None` if it could not be reached.
+    client: Arc<Once<Option<Arc<Connection>>>>,
     /// The stream's width when this was learned; `None` for an owner learned
     /// from an unkeyed publish before the stream's width was known.
     width: Option<(u32, felix_wire::routing::ShardRouting)>,

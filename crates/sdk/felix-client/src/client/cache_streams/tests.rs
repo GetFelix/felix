@@ -32,6 +32,7 @@ fn put(request_id: u64) -> (CacheRequest, answer::Answer<()>) {
 async fn a_failed_open_is_tried_until_one_succeeds() {
     let (_tx, mut rx) = mpsc::channel(1);
     let (state, seen) = watch::channel(StreamState::Open);
+    let try_now = Notify::new();
     let tries = Cell::new(0);
     let started = Instant::now();
     let opened = reopen(
@@ -50,6 +51,7 @@ async fn a_failed_open_is_tried_until_one_succeeds() {
         },
         std::future::pending::<()>(),
         &state,
+        &try_now,
         &mut rx,
         &counts(),
         0,
@@ -69,6 +71,7 @@ async fn a_failed_open_is_tried_until_one_succeeds() {
 async fn a_request_is_handed_back_while_the_open_hangs() {
     let (tx, mut rx) = mpsc::channel(4);
     let (state, _seen) = watch::channel(StreamState::Open);
+    let try_now = Notify::new();
     let (request, answer) = put(7);
     assert!(tx.send(request).await.is_ok());
     let counts = counts();
@@ -76,6 +79,7 @@ async fn a_request_is_handed_back_while_the_open_hangs() {
         std::future::pending::<Result<()>>,
         std::future::pending::<()>(),
         &state,
+        &try_now,
         &mut rx,
         &counts,
         0,
@@ -95,6 +99,7 @@ async fn a_request_is_handed_back_while_the_open_hangs() {
 async fn the_tries_end_with_the_connection_and_with_the_client() {
     let (tx, mut rx) = mpsc::channel(1);
     let (state, _seen) = watch::channel(StreamState::Open);
+    let try_now = Notify::new();
     let (lose, lost) = oneshot::channel::<()>();
     let lose = Cell::new(Some(lose));
     let tries = Cell::new(0);
@@ -109,6 +114,7 @@ async fn the_tries_end_with_the_connection_and_with_the_client() {
         },
         lost,
         &state,
+        &try_now,
         &mut rx,
         &counts,
         0,
@@ -122,6 +128,7 @@ async fn the_tries_end_with_the_connection_and_with_the_client() {
         || async { anyhow::bail!("refused") },
         std::future::pending::<()>(),
         &state,
+        &try_now,
         &mut rx,
         &counts,
         0,
@@ -130,4 +137,36 @@ async fn the_tries_end_with_the_connection_and_with_the_client() {
         .await
         .expect("still trying for a client that is gone");
     assert_eq!(opened, None);
+}
+
+/// **A worker between two tries can be told to try now.**
+#[tokio::test(start_paused = true)]
+async fn a_wait_between_tries_can_be_cut_short() {
+    let (_tx, mut rx) = mpsc::channel(1);
+    let (state, mut seen) = watch::channel(StreamState::Open);
+    let (try_now, counts, tries) = (Notify::new(), counts(), Cell::new(0));
+    let opened = reopen(
+        || {
+            tries.set(tries.get() + 1);
+            let nth = tries.get();
+            async move {
+                anyhow::ensure!(nth > 1, "not yet");
+                Ok(nth)
+            }
+        },
+        std::future::pending::<()>(),
+        &state,
+        &try_now,
+        &mut rx,
+        &counts,
+        0,
+    );
+    let started = Instant::now();
+    let (opened, ()) = tokio::join!(opened, async {
+        let down = seen.wait_for(|state| matches!(state, StreamState::Down(_)));
+        assert!(down.await.is_ok());
+        try_now.notify_one();
+    });
+    assert_eq!(opened, Some(2));
+    assert_eq!(started.elapsed(), Duration::ZERO);
 }
