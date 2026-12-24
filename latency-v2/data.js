@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798110781053,
+  "lastUpdate": 1798111734304,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -114378,6 +114378,72 @@ window.BENCHMARK_DATA = {
             "range": "865.85",
             "unit": "us",
             "extra": "trials: 5\nmedian: 1039.00\nmean: 1132.20\nstdev: 865.85\ncv: 76.47%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a8e1b9e5fdcd120ea5398e2d129e92302da7eb0e",
+          "message": "python: let Ctrl+C interrupt a blocking call (#4138)\n\nFixes #4132\n\nCtrl+C did nothing while a blocking Python `Client` call waited, because `block_on` never looked for signals.\n\nOn the main thread `block_on` now waits in 50 ms steps and calls `check_signals` between them. A call that finishes first never arms the timer or takes the GIL for this. Other threads wait as before. The thread check runs once per thread.\n\nWhat happens to the dropped wait:\n\n- Subscription and watch reads are already cancel-safe in the Rust client.\n- An event or cache change that arrives with the signal is kept for the next read, and `positions()`, `resume_from` and `resume_offsets()` leave it out until then. Closing a cache watch keeps `resume_from` in front of it.\n- An interrupted group poll, plain or sharded, is dropped like a cancelled asyncio one: nothing is nacked, and a record it claimed is held until its visibility timeout, using one delivery attempt. A signal handler that returns lets the poll go on. Better handling is #4140.\n- `handed.offset()` and `done()` can be read again.\n- `producer.close()` carries on, so a second close still waits for the drain.\n- Publishes, commits and other writes have an unknown outcome, and the docs say so. This also corrects the producer text that told callers to resend a cancelled batch.\n\nTesting: the interrupt tests send a real SIGINT to a child process that is blocked in a call. Most of them need the cluster fixture and run only in CI. Without the signal check, the one blocking test that runs without a broker fails. No publish benchmark was run.\n\nSpec-Unaffected: Python binding only; no protocol, broker or storage behaviour changes.",
+          "timestamp": "2026-12-24T11:04:18Z",
+          "tree_id": "0e12b05460b1b29ebe6861ca33737861984b4c45",
+          "url": "https://github.com/GetFelix/felix/commit/a8e1b9e5fdcd120ea5398e2d129e92302da7eb0e"
+        },
+        "date": 1798111693883,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 90,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 90.00\nmean: 90.40\nstdev: 0.55\ncv: 0.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 125,
+            "range": "11.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 125.00\nmean: 129.20\nstdev: 11.14\ncv: 8.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 176,
+            "range": "111.61",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 176.00\nmean: 221.60\nstdev: 111.61\ncv: 50.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 123,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 123.00\nmean: 122.60\nstdev: 1.14\ncv: 0.93%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 247,
+            "range": "4.28",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 247.00\nmean: 247.40\nstdev: 4.28\ncv: 1.73%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 364,
+            "range": "83.44",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 364.00\nmean: 396.00\nstdev: 83.44\ncv: 21.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
