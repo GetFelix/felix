@@ -6,6 +6,7 @@
 //! sent anyway, which is what keeps its sequence from pointing at a batch
 //! nobody knows the fate of.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,6 +14,8 @@ use felix_client::IdempotentProducer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use tokio::sync::Mutex;
+
+use crate::runtime::finish_if_dropped;
 
 /// The producer and the id it was given, `None` in the slot once closed.
 pub(crate) struct Core {
@@ -159,7 +162,14 @@ impl Core {
     /// `timeout` also bounds the wait for the lock, which a call parked on a
     /// full queue holds during an outage. If that wait runs out the producer
     /// is still open and the error says so.
-    pub(crate) async fn close(&self, timeout: Option<Duration>) -> anyhow::Result<()> {
+    ///
+    /// The close carries on when its caller stops waiting, so a later close
+    /// still waits for the drain and does not report one that never happened.
+    pub(crate) async fn close(self: Arc<Self>, timeout: Option<Duration>) -> anyhow::Result<()> {
+        finish_if_dropped(async move { self.drain(timeout).await }, |_| async {}).await
+    }
+
+    async fn drain(&self, timeout: Option<Duration>) -> anyhow::Result<()> {
         let _closing = self.closing.lock().await;
         let started = std::time::Instant::now();
         let taken = match timeout {

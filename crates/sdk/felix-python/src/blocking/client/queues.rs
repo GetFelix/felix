@@ -48,20 +48,19 @@ impl Client {
                 .map(|seconds| positive_duration(seconds, "visibility"))
                 .transpose()?,
         };
-        let records = block_on(py, async move {
-            inner
-                .group_poll_with(
-                    &tenant_id,
-                    &namespace,
-                    &stream,
-                    shard,
-                    &group,
-                    max_records,
-                    &options,
-                )
-                .await
-                .map_err(to_py_err)
-        })?;
+        let records = block_on(
+            py,
+            crate::group_admin::poll(
+                inner,
+                tenant_id,
+                namespace,
+                stream,
+                shard,
+                group,
+                max_records,
+                options,
+            ),
+        )?;
         records
             .into_iter()
             .map(|record| {

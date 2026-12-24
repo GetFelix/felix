@@ -37,9 +37,7 @@ impl ShardedGroupHandle {
     #[pyo3(signature = (*, max_records=32))]
     fn poll(&self, py: Python<'_>, max_records: u32) -> PyResult<Vec<Py<ShardedGroupRecord>>> {
         let inner = Arc::clone(&self.inner);
-        let records = block_on(py, async move {
-            inner.poll(max_records).await.map_err(to_py_err)
-        })?;
+        let records = block_on(py, crate::sharded_group::poll(inner, max_records))?;
         records
             .into_iter()
             .map(|record| {

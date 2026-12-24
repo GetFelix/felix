@@ -48,18 +48,17 @@ impl AsyncClient {
                 .transpose()?,
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let records = inner
-                .group_poll_with(
-                    &tenant_id,
-                    &namespace,
-                    &stream,
-                    shard,
-                    &group,
-                    max_records,
-                    &options,
-                )
-                .await
-                .map_err(to_py_err)?;
+            let records = crate::group_admin::poll(
+                inner,
+                tenant_id,
+                namespace,
+                stream,
+                shard,
+                group,
+                max_records,
+                options,
+            )
+            .await?;
             Ok(records
                 .into_iter()
                 .map(OwnedGroupRecord::from)
