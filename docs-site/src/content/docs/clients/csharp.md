@@ -242,7 +242,9 @@ record's offset.
 
 A publish with `AckMode.None` completes once the record is queued, and disposing the
 client drops what is still in the queue. Await `FlushAsync()` first. It completes once
-everything queued has been written, and ends publishing through that client.
+everything queued has been written, and ends publishing through that client. It
+fails if a connection the client had replaced could not be flushed, such as one to a
+broker that died, because those records may be lost.
 
 `ReadAsync(timeout)` returns the next event, or null if the timeout passes; the
 subscription stays usable and nothing is lost. Enumerating it with `await foreach`

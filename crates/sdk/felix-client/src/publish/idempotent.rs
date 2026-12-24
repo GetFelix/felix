@@ -908,6 +908,11 @@ impl Driver {
         batches: &[Vec<Vec<u8>>],
         first: u64,
     ) -> (Vec<Option<u64>>, Result<()>) {
+        if let Source::Cluster(cluster) = &self.source
+            && let Err(err) = cluster.ensure_publishing()
+        {
+            return (Vec::new(), Err(err));
+        }
         let publisher = client.publisher_handle();
         let (acked, result) = publisher
             .publish_idempotent_pipelined(

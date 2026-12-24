@@ -2262,8 +2262,10 @@ care about first.
   closing the client does not stop them.
 - Flush what you wrote. A publish with `AckMode::None` returns once it is
   queued, and records still queued are lost with the process. Rust's `finish()`
-  waits for everything queued on every broker and then ends publishing through
-  that client. An idempotent producer's `close` waits for the batches it was
+  waits for everything queued on every broker, including on connections the
+  client has since replaced, and then ends publishing through that client. It
+  fails if a replaced connection could not be flushed, such as one to a broker
+  that died: those records may be lost. An idempotent producer's `close` waits for the batches it was
   handed, and a close with a timeout gives up after that long.
 - Close the client last. Whatever it still has pending is cancelled or
   fails, and a publish that may have been sent is reported as an unknown

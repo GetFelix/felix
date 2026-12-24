@@ -274,6 +274,7 @@ impl Publisher {
         stream: &str,
         payloads: &[Bytes],
     ) -> Result<()> {
+        self.inner.admission.note(AckMode::None);
         let worker = self.route(tenant_id, namespace, stream, None, None).await?;
         #[cfg(feature = "telemetry")]
         let sample = crate::telemetry::t_should_sample();
