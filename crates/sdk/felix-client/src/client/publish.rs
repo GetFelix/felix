@@ -48,6 +48,7 @@ impl Connection {
         inner.lanes = self.publish_lanes.clone();
         inner.finish_timeout = Some(self.runtime_config.finish_timeout);
         Publisher {
+            cutoff: None,
             inner: Arc::new(inner),
         }
     }

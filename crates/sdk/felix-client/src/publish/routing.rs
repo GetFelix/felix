@@ -150,8 +150,12 @@ impl Publisher {
                 (Some(shard), Some(width))
             }
             _ => {
-                self.shard_of(tenant_id, namespace, stream, key, shard)
-                    .await
+                self.before_sending("asking for the stream's width", async {
+                    Ok(self
+                        .shard_of(tenant_id, namespace, stream, key, shard)
+                        .await)
+                })
+                .await?
             }
         };
         let stream = StreamKeyRef::new(tenant_id, namespace, stream);
@@ -217,7 +221,13 @@ impl Publisher {
         }
         if let Some(own) = &self.inner.shard_streams
             && let Some(worker) = own
-                .worker(stream.tenant_id, stream.namespace, stream.stream, shard)
+                .worker(
+                    stream.tenant_id,
+                    stream.namespace,
+                    stream.stream,
+                    shard,
+                    self.cutoff.as_ref(),
+                )
                 .await?
         {
             return Ok(Selected::Shard(worker));
@@ -305,7 +315,7 @@ impl Publisher {
             return Ok(Selected::Pooled(worker));
         }
         streams
-            .pooled(index)
+            .pooled(index, self.cutoff.as_ref())
             .await?
             .map(Selected::Shard)
             .ok_or_else(|| anyhow::anyhow!("this client's publish streams are finished"))

@@ -353,9 +353,24 @@ where
     }
 }
 
+/// Marks an error that is the caller's own deadline, which says nothing about
+/// the broker.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct CutShort(String);
+
+impl CutShort {
+    pub(crate) fn new(why: impl Into<String>) -> Self {
+        Self(why.into())
+    }
+}
+
 /// The error for a call whose deadline came before it sent anything.
 pub(crate) fn too_late(step: &str) -> anyhow::Error {
-    anyhow::anyhow!("the reconnect deadline passed while {step}; nothing was sent")
+    CutShort::new(format!(
+        "the reconnect deadline passed while {step}; nothing was sent"
+    ))
+    .into()
 }
 
 /// Whether `deadline` has passed.
@@ -594,8 +609,13 @@ pub(crate) fn route_went_stale(error: &anyhow::Error) -> bool {
 /// codes, and replacing the client is what this wrapper has always done then.
 pub(crate) fn wants_reconnect(error: &anyhow::Error) -> bool {
     // The broker is fine; a new connection would call the token source again
-    // and fail the same way. Headers it did not accept are no different.
-    if error.is::<crate::AuthError>() || error.is::<crate::RecordHeadersError>() {
+    // and fail the same way. Headers it did not accept are no different. One
+    // that is only slower than the caller's deadline may be fine too: what the
+    // call left behind tells (`publish::cutoff`).
+    if error.is::<crate::AuthError>()
+        || error.is::<crate::RecordHeadersError>()
+        || error.is::<CutShort>()
+    {
         return false;
     }
     match error.downcast_ref::<BrokerError>() {

@@ -48,11 +48,9 @@ let client = Client::connect_seeds(
     "broker.internal",
     config,
     ReconnectPolicy {
-        attempts: 5,
-        backoff: Duration::from_millis(200),
-        max_backoff: Duration::from_secs(2),
         // Off by default. See "Retries" for why there is no useful default.
         deadline: Some(Duration::from_secs(10)),
+        ..ReconnectPolicy::default()
     },
 )
 .await?;
@@ -512,15 +510,16 @@ by a deadline.
   not slept on: the refusal is returned at once, `retry_after_ms` and all, and
   the caller decides. Sleeping less than the broker asked would only be refused
   again.
-- **The default policy outlasts a failover.** Five attempts with full jitter can
-  be over in under a second, and a new leader can take longer than that to open
-  its shard. So under the default policy `shard_unavailable`, `not_leader` and
-  `draining` are retried for 30 s, however many attempts that takes. A Raft shard
-  elects a leader in 3 to 4 s; an in-memory one waits about 19 s for the old
-  owner's lease. The broker applied nothing, so no write is repeated. Everything
-  else keeps the five attempts, and so does a policy with any field changed. A
-  leader in a region the broker cannot reach (`region_not_routable`) does not
-  count as a failover.
+- **With `attempts` unset, a call outlasts a failover.** Unset means five, but
+  five attempts with full jitter can be over in under a second, and a new leader
+  can take longer than that to open its shard. So `shard_unavailable`,
+  `not_leader` and `draining` are then retried for 30 s, or until `deadline` if
+  that comes first, however many attempts that takes. A Raft shard elects a
+  leader in 3 to 4 s; an in-memory one waits about 19 s for the old owner's
+  lease. The broker applied nothing, so no write is repeated. Everything else
+  keeps the five attempts. A leader in a region the broker cannot reach
+  (`region_not_routable`) does not count as a failover. `Some(n)` is exactly `n`
+  attempts for every failure, `Some(5)` included.
 - **A call that gives up says so.** `publish` returns the last refusal with
   "gave up after N attempt(s) over T" around it; the code is still a
   `BrokerError` underneath. `Client::publish_resends` counts the plain
@@ -528,10 +527,14 @@ by a deadline.
 - **A publish ends by its deadline.** `Client::publish` and its keyed, batch and
   at-least-once forms count everything against one deadline: asking for the
   stream's width, finding and connecting to the owner, every attempt, every wait,
-  and sending again after a `stale_width`. An attempt with no answer by then
+  and sending again after a `stale_width`. A batch sent and not answered by then
   fails with an error `outcome_unknown` accepts. A call that had sent nothing says
-  so. A width request, a connect or a reconnect the deadline interrupts goes on in
-  the background, so the next call does not start it again. An idempotent
+  so, and that includes one still waiting for a publish stream to open or for
+  room in the in-flight budget. A width request, a stream open, a connect or a
+  reconnect the deadline interrupts goes on in the background, so the next call
+  does not start it again. A broker that is only slow keeps its connection. One
+  that gives no answer for 30 s is replaced, as it is without a deadline. An
+  idempotent
   producer and the other calls check the deadline between attempts, so they can
   last one attempt longer.
 - **`deadline` is `None` by default, deliberately.** A deadline shorter than one
@@ -571,8 +574,8 @@ it (see "Error codes" in `docs/protocol.md`):
 - A cache stream that ends is opened again by the client, with a backoff between
   tries (up to 5 s, or 30 s after an authentication failure), for as long as its
   connection lives. Meanwhile its requests go to the client's other cache streams.
-  With none open, a request waits up to 1 s for the first try and then fails,
-  saying nothing was sent. A write that had gone out when the stream ended is not
+  With none open, a request waits up to 1 s for the first one to open again and
+  then fails, saying nothing was sent. A write that had gone out when the stream ended is not
   sent again: it fails with an error `outcome_unknown` accepts.
 - Opening a subscription (`subscribe`, `subscribe_from`, `subscribe_shard`,
   `subscribe_sharded`)

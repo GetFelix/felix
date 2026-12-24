@@ -52,7 +52,12 @@ impl Client {
         let widths = super::cluster_widths(&holder);
         let endpoints = Arc::new(RwLock::new(self.endpoints().await));
         Ok(Client {
-            reconnects: super::reconnect::Reconnects::new(&holder, &nodes, &self.seeds, &endpoints),
+            reconnects: Arc::new(super::reconnect::Reconnects::new(
+                &holder,
+                &nodes,
+                &self.seeds,
+                &endpoints,
+            )),
             discovery: super::discovery::Discovery::new(&holder, &widths, &nodes, &owners),
             seeds: Arc::clone(&self.seeds),
             endpoints,

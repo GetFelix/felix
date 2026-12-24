@@ -3,5 +3,7 @@
   connecting to the shard's owner, and reconnecting could each run past it, and
   an attempt could wait 30 s for its answer. A publish that is still waiting for the
   broker's answer at the deadline now fails with an error `outcome_unknown`
-  accepts, in every language. Idempotent producers and other calls still check
+  accepts, in every language. One that had not been sent yet says so. A stream
+  that opens more slowly than the deadline still opens, and a broker that
+  answers nothing for 30 s is still replaced. Idempotent producers and other calls still check
   the deadline between attempts.

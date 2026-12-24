@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use felix_wire::{AckMode, RecordHeaders};
 
-use super::send::{CancelledAfterEnqueue, WRITER_STOPPED};
+use super::send::{QUEUE, ROOM, WRITER_STOPPED};
 use super::writer::PublishRequest;
 use super::{AckOutcome, Publisher};
 use crate::answer;
@@ -136,25 +136,28 @@ impl Publisher {
             payloads,
             &blocks,
         )?;
-        let permit = self.inner.admission.acquire(bytes.len()).await?;
+        let permit = self
+            .before_sending(ROOM, self.inner.admission.acquire(bytes.len()))
+            .await?;
         let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
-        worker
-            .tx
-            .send(PublishRequest::BinaryBytes {
-                bytes,
-                item_count: payloads.len(),
-                sample: false,
-                declaration: worker.declaration.clone(),
-                ack,
-                request_id,
-                _permit: permit,
-                response: response_tx,
-            })
-            .await
-            .context("enqueue batch with headers")?;
-        let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx.await;
-        cancelled.answered();
-        answer
+        let request = PublishRequest::BinaryBytes {
+            bytes,
+            item_count: payloads.len(),
+            sample: false,
+            declaration: worker.declaration.clone(),
+            ack,
+            request_id,
+            _permit: permit,
+            response: response_tx,
+        };
+        self.before_sending(QUEUE, async {
+            worker
+                .tx
+                .send(request)
+                .await
+                .context("enqueue batch with headers")
+        })
+        .await?;
+        self.answered(response_rx).await
     }
 }

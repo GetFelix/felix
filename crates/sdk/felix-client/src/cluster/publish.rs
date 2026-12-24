@@ -14,8 +14,7 @@ use super::{
     Attempt, Client, Doubts, Next, Retrying, ShardKey, lost_only_a_listener, next_step,
     wants_reconnect,
 };
-use crate::client::Connection;
-use crate::publish::{AckOutcome, Blocks, IdempotentProducer, Width, split_records};
+use crate::publish::{AckOutcome, Blocks, IdempotentProducer, Publisher, Width, split_records};
 
 impl Client {
     /// Publish, reconnecting if the broker in use has gone.
@@ -230,11 +229,13 @@ impl Client {
         let mut client = self.client().await;
 
         let last = 'attempts: loop {
-            let sent = publish_once(&client, tenant_id, namespace, stream, payload.clone(), ack);
-            let mut last = match until(pace.deadline(), sent).await {
-                Some(Ok(acked)) => return Ok(acked.offset),
-                Some(Err(err)) => doubts.failed(err),
-                None => doubts.failed(unanswered()),
+            let sent = self
+                .publisher(&client, pace.deadline())
+                .publish_reporting_owner(tenant_id, namespace, stream, payload.clone(), ack)
+                .await;
+            let mut last = match sent {
+                Ok(acked) => return Ok(acked.offset),
+                Err(err) => doubts.failed(err),
             };
             let attempt = Attempt {
                 resend_ambiguous: true,
@@ -341,7 +342,7 @@ impl Client {
     ///
     /// The policy's deadline counts from `started`, so a call that sends
     /// several batches, or one batch by several routes, has one deadline. A
-    /// batch with no answer by then has an unknown outcome.
+    /// batch sent and not answered by then has an unknown outcome.
     pub(super) async fn publish_to_shard(
         &self,
         shard: ShardKey,
@@ -452,17 +453,24 @@ impl Client {
             return Err(too_late("finding where to send the batch"));
         }
         if let Some((owner, node_id)) = routed {
-            let sent = publish_once_to(&owner, shard, payload, routing.clone(), ack, width.clone());
-            let err = match until(deadline, sent).await {
-                Some(Ok(acked)) => {
+            let publisher = self.publisher(&owner, deadline);
+            let sent = publish_once_to(
+                &publisher,
+                shard,
+                payload,
+                routing.clone(),
+                ack,
+                width.clone(),
+            );
+            let err = match sent.await {
+                Ok(acked) => {
                     if let Some(owner) = acked.forwarded_to {
                         let remember = self.remember_owner(shard.clone(), owner, learned);
                         until(deadline, remember).await;
                     }
                     return Ok(acked.offset);
                 }
-                Some(Err(err)) => err,
-                None => unanswered(),
+                Err(err) => err,
             };
             let attempt = Attempt {
                 routed: true,
@@ -480,13 +488,16 @@ impl Client {
         }
 
         let client = self.client().await;
-        let sent = publish_once_to(&client, shard, payload, routing.clone(), ack, width.clone());
-        // The broker may only be slow, and it is still settling this batch. If
-        // it is gone, the next publish through this client fails and says so.
-        let Some(sent) = until(deadline, sent).await else {
-            return Err(unanswered());
-        };
-        match sent {
+        let publisher = self.publisher(&client, deadline);
+        let sent = publish_once_to(
+            &publisher,
+            shard,
+            payload,
+            routing.clone(),
+            ack,
+            width.clone(),
+        );
+        match sent.await {
             Ok(acked) => {
                 if let Some(owner) = acked.forwarded_to {
                     let remember = self.remember_owner(shard.clone(), owner, learned);
@@ -524,15 +535,9 @@ impl Client {
     }
 }
 
-/// The error for a publish the deadline cut off. It was handed to a stream, so
-/// the broker may have it.
-fn unanswered() -> anyhow::Error {
-    crate::answer::lost("the reconnect deadline passed before the broker answered")
-}
-
 /// Whether the broker refused a frame for its size, which closes the stream
 /// the frame came on.
-fn ended_publish_stream(error: &anyhow::Error) -> bool {
+pub(super) fn ended_publish_stream(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::BrokerError>()
         .is_some_and(|refusal| refusal.reason() == Some(felix_wire::limit_reason::FRAME_TOO_LARGE))
@@ -556,24 +561,10 @@ fn refused_unapplied(err: &anyhow::Error, retrying: &mut Retrying) -> Option<Dur
     }
 }
 
-async fn publish_once(
-    client: &Connection,
-    tenant_id: &str,
-    namespace: &str,
-    stream: &str,
-    payload: Vec<u8>,
-    ack: AckMode,
-) -> AckOutcome {
-    let publisher = client.publisher_handle();
-    publisher
-        .publish_reporting_owner(tenant_id, namespace, stream, payload, ack)
-        .await
-}
-
 /// One publish to `shard`, on that shard's own stream when the client has
 /// room for one.
 async fn publish_once_to(
-    client: &Connection,
+    publisher: &Publisher,
     shard: &ShardKey,
     payload: &[Vec<u8>],
     routing: Routing,
@@ -581,7 +572,6 @@ async fn publish_once_to(
     width: Option<Arc<Width>>,
 ) -> AckOutcome {
     let (tenant_id, namespace, stream, shard) = (&shard.0, &shard.1, &shard.2, shard.3);
-    let publisher = client.publisher_handle();
     match routing {
         Routing::Named => {
             publisher

@@ -84,34 +84,37 @@ impl Publisher {
                 .binary_encode_reallocs
                 .fetch_add(stats.reallocs, Ordering::Relaxed);
         }
-        let permit = self.inner.admission.acquire(bytes.len()).await?;
+        let permit = self
+            .before_sending(ROOM, self.inner.admission.acquire(bytes.len()))
+            .await?;
         let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
         #[cfg(feature = "telemetry")]
         let enqueue_start = crate::telemetry::t_now_if(sample);
-        worker
-            .tx
-            .send(PublishRequest::BinaryBytes {
-                bytes,
-                item_count: payloads.len(),
-                sample,
-                declaration: worker.declaration.clone(),
-                ack: AckMode::None,
-                request_id: None,
-                _permit: permit,
-                response: response_tx,
-            })
-            .await
-            .context("enqueue binary batch")?;
+        let request = PublishRequest::BinaryBytes {
+            bytes,
+            item_count: payloads.len(),
+            sample,
+            declaration: worker.declaration.clone(),
+            ack: AckMode::None,
+            request_id: None,
+            _permit: permit,
+            response: response_tx,
+        };
+        self.before_sending(QUEUE, async {
+            worker
+                .tx
+                .send(request)
+                .await
+                .context("enqueue binary batch")
+        })
+        .await?;
         #[cfg(feature = "telemetry")]
         if let Some(start) = enqueue_start {
             let enqueue_ns = start.elapsed().as_nanos() as u64;
             timings::record_publish_enqueue_wait_ns(enqueue_ns);
             t_histogram!("client_pub_enqueue_wait_ns").record(enqueue_ns as f64);
         }
-        let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx.await;
-        cancelled.answered();
-        answer
+        self.answered(response_rx).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -156,33 +159,37 @@ impl Publisher {
             timings::record_binary_encode_ns(encode_ns);
             t_histogram!("felix_client_encode_ns").record(encode_ns as f64);
         }
-        let permit = self.inner.admission.acquire(bytes.len()).await?;
+        let permit = self
+            .before_sending(ROOM, self.inner.admission.acquire(bytes.len()))
+            .await?;
         let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
         #[cfg(feature = "telemetry")]
         let enqueue_start = crate::telemetry::t_now_if(sample);
-        worker
-            .tx
-            .send(PublishRequest::BinaryBytes {
-                bytes,
-                item_count: payloads.len(),
-                sample,
-                declaration: worker.declaration.clone(),
-                ack,
-                request_id: Some(request_id),
-                _permit: permit,
-                response: response_tx,
-            })
-            .await
-            .context("enqueue acked binary batch")?;
+        let request = PublishRequest::BinaryBytes {
+            bytes,
+            item_count: payloads.len(),
+            sample,
+            declaration: worker.declaration.clone(),
+            ack,
+            request_id: Some(request_id),
+            _permit: permit,
+            response: response_tx,
+        };
+        self.before_sending(QUEUE, async {
+            worker
+                .tx
+                .send(request)
+                .await
+                .context("enqueue acked binary batch")
+        })
+        .await?;
         #[cfg(feature = "telemetry")]
         if let Some(start) = enqueue_start {
             let enqueue_ns = start.elapsed().as_nanos() as u64;
             timings::record_publish_enqueue_wait_ns(enqueue_ns);
             t_histogram!("client_pub_enqueue_wait_ns").record(enqueue_ns as f64);
         }
-        let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx.await;
-        cancelled.answered();
+        let answer = self.answered(response_rx).await;
         self.forget_width_if_gone(tenant_id, namespace, stream, key, &answer);
         answer
     }
@@ -215,28 +222,35 @@ impl Publisher {
             &payloads,
             &vec![None; payloads.len()],
         )?;
-        let permit = self.inner.admission.acquire(bytes.len()).await?;
+        let permit = self
+            .before_sending(ROOM, self.inner.admission.acquire(bytes.len()))
+            .await?;
         let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
-        worker
-            .tx
-            .send(PublishRequest::BinaryBytes {
-                bytes,
-                item_count: payloads.len(),
-                sample: false,
-                declaration: None,
-                ack,
-                request_id,
-                _permit: permit,
-                response: response_tx,
-            })
-            .await
-            .context("enqueue publish to a named shard")?;
-        let cancelled = CancelledAfterEnqueue::armed();
-        let answer = response_rx.await;
-        cancelled.answered();
-        answer
+        let request = PublishRequest::BinaryBytes {
+            bytes,
+            item_count: payloads.len(),
+            sample: false,
+            declaration: None,
+            ack,
+            request_id,
+            _permit: permit,
+            response: response_tx,
+        };
+        self.before_sending(QUEUE, async {
+            worker
+                .tx
+                .send(request)
+                .await
+                .context("enqueue publish to a named shard")
+        })
+        .await?;
+        self.answered(response_rx).await
     }
 }
+
+/// What a publish cut off before it was sent was doing.
+pub(super) const ROOM: &str = "waiting for room in the publish budget";
+pub(super) const QUEUE: &str = "waiting for room in the publish queue";
 
 /// Why a publish has no answer when its writer stopped first, as when
 /// [`Publisher::finish`] times out and aborts the writer.

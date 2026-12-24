@@ -27,14 +27,16 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ahash::RandomState;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use hashbrown::HashMap;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 
+use super::cutoff::{Cutoff, deadline};
 use super::writer::PublishWorker;
+use crate::cluster::{too_late, until};
 
 /// Opens and authenticates one publish stream and starts its writer, given the
 /// shard it is for, or its slot in the pool.
@@ -55,7 +57,9 @@ pub(crate) struct ShardStreams {
 /// an open that failed waits for the next publish to try again.
 #[derive(Default)]
 struct Slot {
-    worker: OnceCell<Arc<PublishWorker>>,
+    worker: OnceLock<Arc<PublishWorker>>,
+    /// Held by the open in progress, so the shard has one at a time.
+    turn: Arc<Mutex<()>>,
 }
 
 enum Lookup {
@@ -82,13 +86,19 @@ impl ShardStreams {
     /// An open that fails fails this publish rather than sending it through
     /// the pool. The pool would put the shard on a second writer, and its
     /// publishes could then arrive out of order.
+    ///
+    /// The open goes on if this call is dropped or cut off. Were it dropped
+    /// too, an open slower than every caller's deadline would start again on
+    /// each publish and never finish.
     pub(crate) async fn worker(
         &self,
         tenant_id: &str,
         namespace: &str,
         stream: &str,
         shard: u32,
+        cutoff: Option<&Cutoff>,
     ) -> Result<Option<Arc<PublishWorker>>> {
+        const OPENING: &str = "opening a publish stream";
         if self.cap == 0 {
             return Ok(None);
         }
@@ -106,18 +116,39 @@ impl ShardStreams {
                 None => return Ok(None),
             },
         };
-        let worker = slot
-            .worker
-            .get_or_try_init(|| async { (self.open)(shard).await.map(Arc::new) })
-            .await?;
-        Ok(Some(Arc::clone(worker)))
+        let deadline = deadline(cutoff);
+        let Some(turn) = until(deadline, Arc::clone(&slot.turn).lock_owned()).await else {
+            return Err(too_late(OPENING));
+        };
+        if let Some(worker) = slot.worker.get() {
+            return Ok(Some(Arc::clone(worker)));
+        }
+        let open = (self.open)(shard);
+        let mut opening = tokio::spawn(async move {
+            let _turn = turn;
+            let worker = Arc::new(open.await?);
+            Ok(Arc::clone(slot.worker.get_or_init(|| worker)))
+        });
+        match until(deadline, &mut opening).await {
+            Some(opened) => opened.context("open a publish stream")?.map(Some),
+            None => {
+                if let Some(cutoff) = cutoff {
+                    cutoff.leave(async move { opening.await?.map(drop) });
+                }
+                Err(too_late(OPENING))
+            }
+        }
     }
 
     /// The writer in slot `index` of a publish pool whose streams open on
     /// first use. Such a pool is a `ShardStreams` of its own, with one slot
     /// per stream of the pool. `None` after [`Self::close`].
-    pub(crate) async fn pooled(&self, index: usize) -> Result<Option<Arc<PublishWorker>>> {
-        self.worker("", "", "", index as u32).await
+    pub(crate) async fn pooled(
+        &self,
+        index: usize,
+        cutoff: Option<&Cutoff>,
+    ) -> Result<Option<Arc<PublishWorker>>> {
+        self.worker("", "", "", index as u32, cutoff).await
     }
 
     /// The most streams this opens.

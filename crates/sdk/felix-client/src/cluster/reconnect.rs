@@ -9,9 +9,11 @@ use tokio::time::Instant;
 
 use super::Client;
 use super::nodes::Nodes;
-use super::retry::{finishing, until};
+use super::publish::ended_publish_stream;
+use super::retry::{finishing, lost_only_a_listener, until, wants_reconnect};
 use super::seeds::Seeds;
 use crate::client::Connection;
+use crate::publish::{Cutoff, Publisher};
 
 impl Client {
     /// Replace `failed`, the client an operation just saw fail. See
@@ -33,17 +35,46 @@ impl Client {
         // The turn is taken here, so calls that keep hitting their deadline
         // leave one dial running and not one each.
         let turn = until(deadline, Arc::clone(&self.reconnects.turn).lock_owned()).await?;
-        let (reconnects, failed) = (self.reconnects.clone(), Arc::clone(failed));
+        let (reconnects, failed) = (Arc::clone(&self.reconnects), Arc::clone(failed));
         finishing(at, async move {
             let _turn = turn;
             reconnects.replace(&failed).await
         })
         .await
     }
+
+    /// A publisher over `client` for one publish that has to be over by
+    /// `deadline`. A broker that never answers what the publish left behind is
+    /// replaced, as it is when the publish itself waits that long. One that is
+    /// only slow is kept.
+    pub(super) fn publisher(
+        &self,
+        client: &Arc<Connection>,
+        deadline: Option<Instant>,
+    ) -> Publisher {
+        let cutoff = deadline.map(|at| {
+            // Weak, so what a publish left behind does not keep a dropped
+            // client alive.
+            let reconnects = Arc::downgrade(&self.reconnects);
+            let failed = Arc::downgrade(client);
+            Cutoff::new(
+                at,
+                Arc::new(move |err| {
+                    let (reconnects, failed) = (reconnects.upgrade(), failed.upgrade());
+                    Box::pin(async move {
+                        if let (Some(reconnects), Some(failed)) = (reconnects, failed) {
+                            reconnects.after_late(&failed, err).await;
+                        }
+                    })
+                }),
+            )
+        });
+        client.publisher_handle().cut_off_by(cutoff)
+    }
 }
 
-/// What a reconnect needs of the client, cloneable into a task of its own.
-#[derive(Clone)]
+/// What a reconnect needs of the client, shared with the tasks that outlive
+/// a call.
 pub(super) struct Reconnects {
     client: Arc<RwLock<Arc<Connection>>>,
     nodes: Arc<Nodes>,
@@ -108,6 +139,19 @@ impl Reconnects {
     async fn reconnect(&self, failed: &Arc<Connection>) -> Result<()> {
         let _turn = self.turn.lock().await;
         self.replace(failed).await
+    }
+
+    /// Replace `failed` if `err`, which came after the publish it belongs to
+    /// was cut off, would have replaced it in time.
+    async fn after_late(&self, failed: &Arc<Connection>, err: anyhow::Error) {
+        if !Arc::ptr_eq(&*self.client.read().await, failed) {
+            return;
+        }
+        let gone = ended_publish_stream(&err)
+            || (wants_reconnect(&err) && !lost_only_a_listener(failed, &err).await);
+        if gone && let Err(failure) = self.reconnect(failed).await {
+            tracing::debug!(error = %format!("{failure:#}"), "no other broker answered");
+        }
     }
 
     /// [`Self::reconnect`] with the turn already held.

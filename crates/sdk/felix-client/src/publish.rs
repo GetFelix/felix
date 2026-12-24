@@ -10,6 +10,7 @@
 
 mod ack;
 mod admission;
+mod cutoff;
 mod headers;
 mod idempotent;
 mod lanes;
@@ -23,6 +24,7 @@ pub use idempotent::{Handed, IdempotentProducer};
 pub use routing::PublishSharding;
 
 pub(crate) use admission::PublishAdmission;
+pub(crate) use cutoff::Cutoff;
 pub(crate) use headers::{Blocks, split_records};
 pub(crate) use lanes::PoolLanes;
 pub(crate) use routing::{is_stale_width, width_went_stale};
@@ -58,6 +60,8 @@ use writer::PublishRequest;
 #[derive(Clone)]
 pub struct Publisher {
     pub(crate) inner: Arc<PublisherInner>,
+    /// Set on the copy a `Client` makes for one publish with a deadline.
+    pub(crate) cutoff: Option<Cutoff>,
 }
 
 impl Publisher {

@@ -80,8 +80,8 @@ pub use sharded::{
 
 pub(crate) use follow::resume_position;
 pub(crate) use retry::{
-    Attempt, Doubt, Doubts, Next, Pace, Retrying, expired, last_attempt, lost_only_a_listener,
-    next_step, route_went_stale, wants_reconnect,
+    Attempt, CutShort, Doubt, Doubts, Next, Pace, Retrying, expired, last_attempt,
+    lost_only_a_listener, next_step, route_went_stale, too_late, until, wants_reconnect,
 };
 
 use std::collections::HashMap;
@@ -165,7 +165,7 @@ pub struct Client {
     /// Shared with `widths`, which asks whichever client is in use.
     client: Arc<RwLock<Arc<Connection>>>,
     /// Replaces `client` when its broker fails.
-    reconnects: reconnect::Reconnects,
+    reconnects: Arc<reconnect::Reconnects>,
     /// Where a shard's publishes should go, learned from the acks of the ones
     /// that were forwarded.
     ///
@@ -287,7 +287,9 @@ impl Client {
         let widths = cluster_widths(&holder);
         let endpoints = Arc::new(RwLock::new(endpoints));
         let cluster = Self {
-            reconnects: reconnect::Reconnects::new(&holder, &nodes, &seeds, &endpoints),
+            reconnects: Arc::new(reconnect::Reconnects::new(
+                &holder, &nodes, &seeds, &endpoints,
+            )),
             discovery: discovery::Discovery::new(&holder, &widths, &nodes, &owners),
             seeds,
             endpoints,

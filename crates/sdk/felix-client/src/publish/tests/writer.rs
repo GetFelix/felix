@@ -223,6 +223,7 @@ async fn finish_skips_finish_request_when_channel_closed() {
     drop(rx);
     let handle = tokio::spawn(async { Ok(()) });
     let publisher = Publisher {
+        cutoff: None,
         inner: Arc::new(PublisherInner::new(
             Arc::new(vec![PublishWorker {
                 tx,

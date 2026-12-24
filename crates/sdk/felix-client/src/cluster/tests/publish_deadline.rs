@@ -175,6 +175,87 @@ async fn an_unanswered_attempt_is_inside_the_deadline() -> Result<()> {
     Ok(())
 }
 
+/// A publish to shard 1, which has a stream of its own.
+fn on_shard_one(client: &Client) -> impl Future<Output = Result<Option<u64>>> + '_ {
+    let payload = b"x".to_vec();
+    client.publish_on_shard("t1", "default", "orders", 1, payload, AckMode::PerBatch)
+}
+
+/// **A stream that takes longer to open than the deadline does open.** Each
+/// publish cut off meanwhile sent nothing and says so, and leaves the one open
+/// going for the next.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_slow_stream_open_outlives_the_publishes_it_cut_off() -> Result<()> {
+    let (broker, client) = stub().await?;
+    // The width is known from here on, and shard 0 has its stream.
+    unkeyed(&client).await?;
+    let before = broker.publishes();
+    let streams = broker.streams_for("demo-token");
+
+    broker.hold_auth(true);
+    for _ in 0..3 {
+        let err = in_time(on_shard_one(&client)).await.expect_err("no stream");
+        assert!(!outcome_unknown(&err), "{err:#}");
+        assert!(format!("{err:#}").contains("nothing was sent"), "{err:#}");
+    }
+    broker.hold_auth(false);
+    on_shard_one(&client).await?;
+    assert_eq!(broker.publishes() - before, 1);
+    // One for the shard, and at most one more that asks for the width again.
+    let opened = broker.streams_for("demo-token") - streams;
+    assert!(opened < 3, "each publish opened its own: {opened}");
+    assert_eq!(broker.accepted_connections(), 1);
+    Ok(())
+}
+
+/// **A broker that never answers is replaced, though every publish to it was
+/// cut off first.** It keeps the connection alive, so nothing else would tell.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_broker_that_answers_nothing_is_replaced() -> Result<()> {
+    // It never answers for the stream the publish needs.
+    let (broker, client) = stub().await?;
+    unkeyed(&client).await?;
+    broker.hold_auth(true);
+    in_time(on_shard_one(&client)).await.expect_err("no stream");
+    tokio::time::timeout(TEST_LIMIT * 2, broker.until_accepted(2))
+        .await
+        .expect("the client stayed with it");
+    broker.hold_auth(false);
+
+    // It takes the publish and ends the stream without an answer.
+    let (broker, client) = stub().await?;
+    unkeyed(&client).await?;
+    broker.hold_acks();
+    broker.end_publish_streams(true);
+    let err = in_time(unkeyed(&client)).await.expect_err("no answer");
+    assert!(outcome_unknown(&err), "{err:#}");
+    assert_eq!(broker.accepted_connections(), 1);
+    broker.release_acks();
+    in_time(broker.until_accepted(2)).await;
+    Ok(())
+}
+
+/// **One slow publish does not cost the client its connection.**
+#[tokio::test]
+#[serial_test::serial]
+async fn a_slow_answer_keeps_the_connection() -> Result<()> {
+    let (broker, client) = stub().await?;
+    unkeyed(&client).await?;
+    broker.hold_acks();
+    in_time(unkeyed(&client)).await.expect_err("no answer");
+    // Give a reconnect that should not happen the time to.
+    tokio::time::timeout(Duration::from_secs(1), broker.until_accepted(2))
+        .await
+        .expect_err("replaced a broker that was only slow");
+    broker.release_acks();
+    // Answered on the same stream, so after the late answer.
+    unkeyed(&client).await?;
+    assert_eq!(broker.accepted_connections(), 1);
+    Ok(())
+}
+
 /// **A batch that is one step of a longer call has what is left of its time,**
 /// not a deadline of its own. Here nothing is left, so it is not sent.
 #[tokio::test]
