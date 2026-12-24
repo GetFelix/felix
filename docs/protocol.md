@@ -1374,7 +1374,8 @@ What it does not say:
 - It is a view of the stream's settings, not a receipt. The ack of one publish
   can be stronger than reported (a publish this broker forwards to another
   owner is answered after the owner's write whatever `ack_at` says), never
-  weaker.
+  weaker, except just after a stream's consistency is changed: until every
+  broker has read the change, the view and the ack can differ.
 - It says nothing about reads. Whether a read reflects every acknowledged
   write is a separate question this field does not answer.
 

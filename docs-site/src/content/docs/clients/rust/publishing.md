@@ -119,13 +119,12 @@ let survives_a_machine_crash = said.is_some_and(|said| {
 ```
 
 `ack_at` says whether the ack comes before or after the write, `copies` whether
-the leader alone or a majority holds the record (only a `Quorum` stream says
-`quorum`), and `fsync` how the log is
+the leader alone or a majority holds the record, and `fsync` how the log is
 synced. `None` means the broker did not say, which is not the same as no
 guarantee. The answer describes the broker you asked, as it is configured now.
 `quorum` with `periodic` means a majority has the record written but not yet
 synced. The sync policy is each broker's own, so a cluster is expected to
-run one. The answer says nothing about reads.
+run one. Only a `Quorum` stream says `quorum`. The answer says nothing about reads.
 
 ### At-least-once may duplicate
 
