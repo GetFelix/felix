@@ -9,8 +9,8 @@ pub(super) struct Facts {
     pub(super) durable: bool,
     pub(super) quorum_consistency: bool,
     /// Every shard of the stream is a member of a Raft group on this broker,
-    /// so every ack is a majority commit. A shard owned by another broker, or
-    /// a group not yet formed here, makes this false.
+    /// so every ack to a durable stream waits for the write. A shard owned by
+    /// another broker, or a group not yet formed here, makes this false.
     pub(super) raft: bool,
     /// Every shard of the stream has a replica besides its leader in this
     /// broker's routing snapshot.
@@ -26,18 +26,20 @@ pub(super) struct Facts {
 /// Understates rather than overstates (`raft` and `replicated` hold only when true of every shard): a publish forwarded to another owner
 /// is answered after the owner's write whatever this says.
 pub(super) fn describe(facts: &Facts) -> AckDurability {
-    let waits_for_majority = facts.quorum_consistency || (facts.raft && facts.durable);
-    let ack_at =
-        if facts.commit_ack || (facts.ack_durable_on_commit && facts.durable) || waits_for_majority
-        {
-            AckPoint::Write
-        } else {
-            AckPoint::Enqueue
-        };
-    // A majority is claimed only when every shard is known to have a replica
-    // and the stream has a log. A single node, an in-memory stream or a shard
-    // with no replica holds one copy whatever the level says.
-    let copies = if waits_for_majority && facts.durable && facts.replicated {
+    let ack_at = if facts.commit_ack
+        || facts.quorum_consistency
+        || (facts.durable && (facts.ack_durable_on_commit || facts.raft))
+    {
+        AckPoint::Write
+    } else {
+        AckPoint::Enqueue
+    };
+    // A majority is claimed only for a `Quorum` stream: a `Leader` one is
+    // answered from the leader's log on its lease, on Raft too. Every shard
+    // must also be known to have a replica, and the stream to have a log. A
+    // single node, an in-memory stream or a shard with no replica holds one
+    // copy whatever the level says.
+    let copies = if facts.quorum_consistency && facts.durable && facts.replicated {
         AckCopies::Quorum
     } else {
         AckCopies::Leader

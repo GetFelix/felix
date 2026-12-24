@@ -27,9 +27,9 @@ pub struct Cache {
     /// How many brokers hold a copy of each shard, leader included.
     #[serde(default = "default_cache_replication_factor")]
     pub replication_factor: u32,
-    /// What acknowledging a write to this cache means. `Leader` unless asked,
-    /// which is what every cache created before this existed reads back as.
-    #[serde(default = "default_cache_consistency")]
+    /// What acknowledging a write to this cache means. A stored cache without
+    /// the field reads back as `Leader`.
+    #[serde(default = "default_stored_cache_consistency")]
     pub consistency: crate::model::ConsistencyLevel,
     /// Which creation of this name the cache is, given when it is created. A
     /// cache deleted and created again under the same name gets a new one,
@@ -62,7 +62,10 @@ pub(crate) fn default_cache_replication_factor() -> u32 {
     1
 }
 
-pub(crate) fn default_cache_consistency() -> crate::model::ConsistencyLevel {
+/// For a stored cache that has no consistency: it was created as `Leader`.
+/// Not the default for a new one, which is
+/// [`crate::model::new_consistency`].
+fn default_stored_cache_consistency() -> crate::model::ConsistencyLevel {
     crate::model::ConsistencyLevel::Leader
 }
 
@@ -104,3 +107,6 @@ pub enum CacheChangeOp {
 pub struct CachePatchRequest {
     pub display_name: Option<String>,
 }
+
+#[cfg(test)]
+mod tests;
