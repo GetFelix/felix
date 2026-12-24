@@ -96,7 +96,7 @@ A few more limits today:
 
 - A commit is not idempotent. Re-sending one whose answer was lost may write
   it twice.
-- Retention does not free a stream once it holds a commit, because the state is
+- Retention does not free a shard once it holds a commit, because the state is
   rebuilt from those records after a restart or a failover. Its disk use keeps
   growing, whatever bounds you set, so plan the space for it
   ([#4157](https://github.com/GetFelix/felix/issues/4157)).

@@ -379,7 +379,7 @@ report the age of the oldest open decision and the oldest held lock per shard,
 so an operator sees a pinned head before the disk fills.
 
 State is still projected from the retained log, as for single-shard commits,
-so the [retention advice](atomic-commit.md#what-atomic-does-not-cover) for
+so the [retention limit](atomic-commit.md#what-atomic-does-not-cover) for
 entity streams applies to every participant.
 
 ## Authorization and trust between brokers
