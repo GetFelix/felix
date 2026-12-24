@@ -85,8 +85,7 @@ counts batches, not records.
 
 ### Offset
 
-A record's position in its shard's log. Offsets are per shard, start at 0 and
-never name a different record for the life of the shard, including after
+A record's position in its shard's log. Offsets are per shard and never name a different record for the life of the shard, including after
 compaction. Every event delivered from a durable stream carries its offset, so a
 jump in offsets is a dropped record. Offsets are not always consecutive: see
 [skipped_before](#skipped_before).
