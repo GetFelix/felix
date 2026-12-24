@@ -70,9 +70,9 @@ leader whichever level the stream has.
 | **Quorum** | a majority holds the record | nothing that was acknowledged |
 | **Leader** | the leader has written it, while its lease holds | what it acknowledged alone |
 
-`Quorum` is the default for a durable stream: with at least three copies it
-keeps every acknowledged record across a failover. Set `consistency: Leader` on
-a stream that would rather have one round trip than two.
+`Quorum` is the default for a durable stream. Set `consistency: Leader` on the
+ones where one round trip matters more than keeping every acknowledged record
+across a failover.
 
 ## Its counterpart
 

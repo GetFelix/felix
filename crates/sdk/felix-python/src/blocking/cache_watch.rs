@@ -5,6 +5,7 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 
 use crate::closable::Closable;
+use crate::kept::Kept;
 use crate::producer::timeout_of;
 use crate::runtime::block_on;
 use crate::types::OwnedWatchItem;
@@ -19,6 +20,7 @@ use crate::watch_progress::WatchProgress;
 #[pyclass(module = "felix")]
 pub struct CacheWatchHandle {
     inner: Arc<Closable<felix_client::ClusterCacheWatch>>,
+    kept: Kept<OwnedWatchItem>,
     progress: Arc<WatchProgress>,
     #[pyo3(get)]
     resume_offset: u64,
@@ -36,6 +38,7 @@ impl CacheWatchHandle {
             retained_count: watch.retained_count(),
             progress: Arc::new(WatchProgress::of(&watch)),
             inner: Arc::new(Closable::new(watch)),
+            kept: Kept::new(),
         }
     }
 }
@@ -45,28 +48,33 @@ impl CacheWatchHandle {
     /// The next change, or `None` once the watch ends.
     #[pyo3(signature = (timeout=None))]
     fn recv(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Py<PyAny>>> {
+        let timeout = timeout_of(timeout)?;
+        if self.inner.is_closed() {
+            return Ok(None);
+        }
         let inner = Arc::clone(&self.inner);
         let progress = Arc::clone(&self.progress);
-        let timeout = timeout_of(timeout)?;
-        let item = block_on(py, async move {
+        let read = async move {
             let Some(mut guard) = inner.lock().await else {
                 return Ok(None);
             };
             let Some(watch) = guard.as_mut() else {
                 return Ok(None);
             };
-            let read = async {
+            let recv = async {
                 match timeout {
                     Some(duration) => tokio::time::timeout(duration, watch.recv()).await.ok(),
                     None => Some(watch.recv().await),
                 }
             };
             // `None` here is a timeout or a close: both read as nothing.
-            let next = inner.until_closed(read).await.flatten().flatten();
+            let next = inner.until_closed(recv).await.flatten().flatten();
             progress.record(watch);
             Ok(next.map(OwnedWatchItem::from))
-        })?;
-        item.map(|item| item.into_pyobject(py).map(|bound| bound.unbind()))
+        };
+        self.kept
+            .or_read(py, || block_on(py, read))?
+            .map(|item| item.into_pyobject(py).map(|bound| bound.unbind()))
             .transpose()
     }
 
@@ -74,7 +82,12 @@ impl CacheWatchHandle {
     /// everything handed out so far. Readable while a read is in flight.
     #[getter]
     fn resume_from(&self) -> u64 {
-        self.progress.resume_from()
+        let resume_from = self.progress.resume_from();
+        // The caller has not seen a kept change, so resuming must read it.
+        self.kept
+            .peek(OwnedWatchItem::offset)
+            .flatten()
+            .map_or(resume_from, |offset| offset.min(resume_from))
     }
 
     /// How many times this watch has followed its shard to a new owner.
@@ -99,6 +112,7 @@ impl CacheWatchHandle {
     /// Stop watching. Idempotent, and returns even while another thread is
     /// blocked in `recv`, which then returns `None`.
     fn close(&self) {
+        // A kept change stays, so `resume_from` still points at it.
         self.inner.close();
     }
 

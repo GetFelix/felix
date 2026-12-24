@@ -15,8 +15,8 @@ It is a base for bindings: any language with a C FFI can bind to it, C# included
 ## Install
 
 Every GitHub release attaches an archive per platform, with a `.sha256` beside
-it: `libfelix-v0.7.3-<rid>.tar.gz` for `linux-x64`, `linux-arm64`, `osx-x64` and
-`osx-arm64`, and `libfelix-v0.7.3-<rid>.zip` for `win-x64` and `win-arm64`.
+it: `libfelix-v0.8.0-<rid>.tar.gz` for `linux-x64`, `linux-arm64`, `osx-x64` and
+`osx-arm64`, and `libfelix-v0.8.0-<rid>.zip` for `win-x64` and `win-arm64`.
 Later releases follow the same naming with their own tag.
 
 On Linux the libraries need glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
@@ -26,26 +26,26 @@ Releases up to v0.8.0 need glibc 2.38. With the GitHub CLI:
 gh release download -R GetFelix/felix -p 'libfelix-*-linux-x64.*'
 ```
 
-Or with a plain URL, here for v0.7.3 on Linux x64:
+Or with a plain URL, here for v0.8.0 on Linux x64:
 
 ```bash
-curl -fLO https://github.com/GetFelix/felix/releases/download/v0.7.3/libfelix-v0.7.3-linux-x64.tar.gz
-curl -fLO https://github.com/GetFelix/felix/releases/download/v0.7.3/libfelix-v0.7.3-linux-x64.tar.gz.sha256
+curl -fLO https://github.com/GetFelix/felix/releases/download/v0.8.0/libfelix-v0.8.0-linux-x64.tar.gz
+curl -fLO https://github.com/GetFelix/felix/releases/download/v0.8.0/libfelix-v0.8.0-linux-x64.tar.gz.sha256
 ```
 
 Check the checksum, then unpack (on macOS use `shasum -a 256 -c`; on Windows
 compare `Get-FileHash` with the `.sha256` file and use `Expand-Archive`):
 
 ```bash
-sha256sum -c libfelix-v0.7.3-linux-x64.tar.gz.sha256
-tar xzf libfelix-v0.7.3-linux-x64.tar.gz
-cd libfelix-v0.7.3-linux-x64
+sha256sum -c libfelix-v0.8.0-linux-x64.tar.gz.sha256
+tar xzf libfelix-v0.8.0-linux-x64.tar.gz
+cd libfelix-v0.8.0-linux-x64
 ```
 
 The archive holds:
 
 ```text
-libfelix-v0.7.3-linux-x64/
+libfelix-v0.8.0-linux-x64/
   include/felix.h
   lib/            libfelix.so and libfelix.a (.dylib on macOS; felix.dll,
                   felix.dll.lib and felix.lib on Windows)
@@ -719,7 +719,10 @@ key like any other.
 queue. Call `felix_client_flush` first: it completes once everything queued has
 been written. Publishing through that client ends there, and later publishes
 fail. The broker still does not answer such a publish, so a flush tells you the
-records were sent, not that they were accepted.
+records were sent, not that they were accepted. A flush also waits for connections
+the client has replaced. It fails if one that ever sent a `FELIX_ACK_NONE` publish
+cannot be flushed, such as one to a broker that died, even long after. The outcome
+of those records is then unknown: they may have been delivered.
 
 The batch calls take the payloads end to end in one buffer, with an array of
 lengths:

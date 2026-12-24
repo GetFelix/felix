@@ -28,10 +28,11 @@ against a broker run on Linux x64 only.
 ## Install
 
 ```bash
-dotnet add package Felix.Client --version 0.7.3
+dotnet add package Felix.Client --version 0.8.0
 ```
 
-This page describes the 0.7 API. Earlier releases lack some of it, so install 0.7.0 or later.
+This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install
+0.8.0 or later.
 
 The package carries the native library for each row above, built for glibc, and finds it
 automatically. On Linux it needs glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
@@ -243,7 +244,10 @@ record's offset.
 
 A publish with `AckMode.None` completes once the record is queued, and disposing the
 client drops what is still in the queue. Await `FlushAsync()` first. It completes once
-everything queued has been written, and ends publishing through that client.
+everything queued has been written, and ends publishing through that client. It
+fails if a connection the client had replaced, and that ever sent such a publish,
+cannot be flushed, such as one to a broker that died, even long after. The outcome
+of those records is then unknown: they may have been delivered.
 
 `ReadAsync(timeout)` returns the next event, or null if the timeout passes; the
 subscription stays usable and nothing is lost. Enumerating it with `await foreach`

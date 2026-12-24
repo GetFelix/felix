@@ -642,7 +642,7 @@ stream is acknowledged only once a majority of the shard's replicas hold it.
 `"Quorum"` protects against losing a broker only with a `replication_factor` of
 at least 3, and that still defaults to 1. With 2, a shard stops acknowledging
 while either broker is down: a `"Leader"` publish is answered for at most about
-a second more, and such a record is lost if the remaining broker stops leading
+a second more, and such a record can be lost if the remaining broker stops leading
 before the other returns.
 
 `retention` bounds a durable stream's logs on every broker that holds one:
@@ -650,6 +650,9 @@ before the other returns.
 segment. A bound left `null` is the broker's own (`FELIX_DURABLE_RETENTION_BYTES`,
 `FELIX_DURABLE_RETENTION_SECONDS`), zero is refused, and a `PATCH` takes effect
 without restarting a broker.
+
+A `PATCH` of `consistency` takes effect on each broker once that broker has read
+it from the control plane. Acks already in flight keep the old level.
 
 A stream may also name a `region`, such as `"region": "eu-west-1"`, and is
 then placed only on brokers in that region or in one the control plane's
@@ -847,7 +850,7 @@ Content-Type: application/json
 {
   "display_name": "Tenant One",
   "idp_issuers": [...],
-  "initial_admin_principals": ["p:alice"]
+  "initial_admin_principals": ["<principal id>"]
 }
 ```
 
@@ -1013,9 +1016,10 @@ has committed it. On Raft, the instance that receives a read answers it, so a
 follower can be a moment behind the leader.
 Brokers see changes later still, by up to the poll interval above.
 
-Audit records cover bootstrap only: every initialization attempt, accepted or
-rejected, is logged with the tenant and the outcome. Other operations are
-traced but not audit-logged.
+The [audit log](/security/audit-log/) records every request that changes
+something, bootstrap included, and every request refused for its credential.
+Refusals over the rate limit are only counted.
+The reports brokers send every few seconds are recorded only when refused.
 
 ## Running it well
 

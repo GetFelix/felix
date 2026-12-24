@@ -61,9 +61,8 @@ only chance an operator has to see what the process was doing while it stopped.
 ## Handing shards off
 
 A broker that just stopped would leave every shard it leads to fail over:
-publishes to those shards are refused until the control plane notices and
-promotes a follower, and a shard with no follower waits for the broker to come
-back. So a clustered broker first gives its shards away, the same way
+publishes to those shards are refused until the other copies elect a new
+leader, and a shard with no follower waits for the broker to come back. So a clustered broker first gives its shards away, the same way
 [draining a broker](/deployment/scaling/#draining-a-broker) does:
 
 1. With readiness already off, it asks the control plane to drain it

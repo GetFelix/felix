@@ -85,9 +85,13 @@ Content-Type: application/json
       }
     }
   ],
-  "initial_admin_principals": ["p:alice"]
+  "initial_admin_principals": ["<principal id>"]
 }
 ```
+
+For a user who signs in through an IdP, the principal id is the SHA-256 of the
+token's `iss|sub`:
+`printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum | cut -d' ' -f1`.
 
 3. Disable bootstrap after the initial setup.
 
@@ -262,6 +266,10 @@ Response:
   "refresh_expires_in": 2592000
 }
 ```
+
+The token is for brokers unless the body says
+`"audience": "felix-controlplane"`. The control plane's own API accepts only a
+token with that audience.
 
 The Felix token never outlives the OIDC token it came from: it expires after
 `FELIX_EXCHANGE_TOKEN_TTL_SECONDS` or at the OIDC token's `exp`, whichever
