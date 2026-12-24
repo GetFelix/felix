@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798110785200,
+  "lastUpdate": 1798111738080,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90064,6 +90064,58 @@ window.BENCHMARK_DATA = {
             "range": "16134.21",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1213392.03\nmean: 1214558.20\nstdev: 16134.21\ncv: 1.33%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a8e1b9e5fdcd120ea5398e2d129e92302da7eb0e",
+          "message": "python: let Ctrl+C interrupt a blocking call (#4138)\n\nFixes #4132\n\nCtrl+C did nothing while a blocking Python `Client` call waited, because `block_on` never looked for signals.\n\nOn the main thread `block_on` now waits in 50 ms steps and calls `check_signals` between them. A call that finishes first never arms the timer or takes the GIL for this. Other threads wait as before. The thread check runs once per thread.\n\nWhat happens to the dropped wait:\n\n- Subscription and watch reads are already cancel-safe in the Rust client.\n- An event or cache change that arrives with the signal is kept for the next read, and `positions()`, `resume_from` and `resume_offsets()` leave it out until then. Closing a cache watch keeps `resume_from` in front of it.\n- An interrupted group poll, plain or sharded, is dropped like a cancelled asyncio one: nothing is nacked, and a record it claimed is held until its visibility timeout, using one delivery attempt. A signal handler that returns lets the poll go on. Better handling is #4140.\n- `handed.offset()` and `done()` can be read again.\n- `producer.close()` carries on, so a second close still waits for the drain.\n- Publishes, commits and other writes have an unknown outcome, and the docs say so. This also corrects the producer text that told callers to resend a cancelled batch.\n\nTesting: the interrupt tests send a real SIGINT to a child process that is blocked in a call. Most of them need the cluster fixture and run only in CI. Without the signal check, the one blocking test that runs without a broker fails. No publish benchmark was run.\n\nSpec-Unaffected: Python binding only; no protocol, broker or storage behaviour changes.",
+          "timestamp": "2026-12-24T11:04:18Z",
+          "tree_id": "0e12b05460b1b29ebe6861ca33737861984b4c45",
+          "url": "https://github.com/GetFelix/felix/commit/a8e1b9e5fdcd120ea5398e2d129e92302da7eb0e"
+        },
+        "date": 1798111736825,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 490782.87,
+            "range": "55861.44",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 490782.87\nmean: 513813.54\nstdev: 55861.44\ncv: 10.87%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 490782.87,
+            "range": "55861.44",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 490782.87\nmean: 513813.54\nstdev: 55861.44\ncv: 10.87%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 126826.6,
+            "range": "5225.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 126826.60\nmean: 123457.80\nstdev: 5225.53\ncv: 4.23%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1268266.01,
+            "range": "52255.27",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1268266.01\nmean: 1234578.03\nstdev: 52255.27\ncv: 4.23%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
