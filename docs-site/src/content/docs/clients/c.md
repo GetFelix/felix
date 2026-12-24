@@ -1516,7 +1516,9 @@ returned, and they do not wait for each other's answers.
 - A cancel after the batch was handed over also reports
   `FELIX_STATUS_OUTCOME_UNKNOWN`, but the producer goes on with that batch.
   **Do not send it again**: it would be a new batch, written as well. If it ends
-  in doubt the producer settles it itself before the shard's next batch.
+  in doubt the producer settles it itself before the shard's next batch. If the
+  next call is instead refused with `FELIX_STATUS_ERROR` and "failed without a
+  definite answer", send the cancelled batch again then.
 - The producer retries inside a call. If one attempt may have landed and the
   next is refused, the call reports `FELIX_STATUS_OUTCOME_UNKNOWN`, and the next
   call reports the refusal. The batch may still be in the log.

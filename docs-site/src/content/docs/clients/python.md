@@ -637,8 +637,10 @@ with client.producer() as producer:
   the producer it is sent whether or not anyone waits. If an asyncio task is
   cancelled mid-`await` (or a `wait_for` times out) after that, **do not send the
   batch again**: it would be a new batch, written as well. If it ends in doubt the
-  producer settles it itself before the shard's next batch. A call cancelled
-  before the hand-off sent nothing.
+  producer settles it itself before the shard's next batch. If the next call is
+  instead refused with a `FelixError` saying "failed without a definite answer",
+  send the cancelled batch again then. A call cancelled before the hand-off sent
+  nothing.
 - Calls reach the broker in the order they were handed over. Await each call
   (or call from one thread) when order matters; calls started together, as with
   `asyncio.gather`, have no order between them.

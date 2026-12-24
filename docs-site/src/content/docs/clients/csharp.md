@@ -844,7 +844,9 @@ await producer.PublishBatchesAsync("t1", "default", "orders", [[payloadA, payloa
   batch is refused without being sent until then.
 - A cancel after the batch was handed over fails with `OutcomeUnknown` too, but the producer goes on with
   that batch. **Do not send it again**: it would be a new batch, written as well. If it ends in doubt the
-  producer settles it itself before the shard's next batch.
+  producer settles it itself before the shard's next batch. If the next call is instead refused with a
+  `FelixException` of status `Error` saying "failed without a definite answer", send the cancelled batch
+  again then.
 - The producer retries inside a call. If one attempt may have landed and the next is refused, the call
   fails with `OutcomeUnknown`, and the next call fails with the refusal. The batch may still be in the log.
 - A refusal (for example, the shard forgot the producer) ends the producer on that stream and the
