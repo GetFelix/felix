@@ -76,6 +76,72 @@ FelixStatus felixgo_publish_on_shard(const FelixClient *client, const char *tena
                                      FelixAckMode ack, const FelixCancelToken *cancel,
                                      uintptr_t call, felixgo_error *error);
 
+FelixStatus felixgo_publish_with_headers(const FelixClient *client, const char *tenant_id,
+                                         const char *ns, const char *stream,
+                                         const FelixRecord *record, FelixAckMode ack,
+                                         const FelixCancelToken *cancel, uintptr_t call,
+                                         felixgo_error *error);
+
+FelixStatus felixgo_publish_batch_with_headers(const FelixClient *client, const char *tenant_id,
+                                               const char *ns, const char *stream,
+                                               const FelixRecord *records, size_t count,
+                                               FelixAckMode ack, const FelixCancelToken *cancel,
+                                               uintptr_t call, felixgo_error *error);
+
+FelixStatus felixgo_publish_records(const FelixClient *client, const char *tenant_id,
+                                    const char *ns, const char *stream, const uint8_t *data,
+                                    const size_t *lens, const uint8_t *keys,
+                                    const size_t *key_lens, size_t count, FelixAckMode ack,
+                                    FelixDelivery delivery, const FelixCancelToken *cancel,
+                                    uintptr_t call, felixgo_error *error);
+
+/* Publishes only at `expected`, to `shard` when it is not null and otherwise to
+   the key's shard. */
+FelixStatus felixgo_publish_if(const FelixClient *client, const char *tenant_id, const char *ns,
+                               const char *stream, const uint32_t *shard, const uint8_t *key,
+                               size_t key_len, const uint8_t *data, const size_t *lens,
+                               size_t count, uint64_t expected, const FelixCancelToken *cancel,
+                               uintptr_t call, felixgo_error *error);
+
+/* Producers. A hand-off returns when the producer has the call, and the
+   leader's answer is read from the handle it gives. */
+
+FelixStatus felixgo_open_producer(const FelixClient *client, const FelixCancelToken *cancel,
+                                  uintptr_t call, felixgo_error *error);
+
+FelixStatus felixgo_producer_publish(bool hand_off, const FelixProducer *producer,
+                                     const char *tenant_id, const char *ns, const char *stream,
+                                     const uint8_t *data, const size_t *lens, size_t count,
+                                     const uint8_t *key, size_t key_len,
+                                     const FelixCancelToken *cancel, uintptr_t call,
+                                     felixgo_error *error);
+
+FelixStatus felixgo_producer_publish_batches(bool hand_off, const FelixProducer *producer,
+                                             const char *tenant_id, const char *ns,
+                                             const char *stream, const uint8_t *data,
+                                             const size_t *lens, size_t count,
+                                             const size_t *batch_sizes, size_t batch_count,
+                                             const FelixCancelToken *cancel, uintptr_t call,
+                                             felixgo_error *error);
+
+FelixStatus felixgo_producer_abandon(bool hand_off, const FelixProducer *producer,
+                                     const char *tenant_id, const char *ns, const char *stream,
+                                     const FelixCancelToken *cancel, uintptr_t call,
+                                     felixgo_error *error);
+
+FelixStatus felixgo_producer_close(const FelixProducer *producer, const FelixCancelToken *cancel,
+                                   uintptr_t call, felixgo_error *error);
+
+FelixStatus felixgo_handed_wait(bool offset, const FelixHanded *handed,
+                                const FelixCancelToken *cancel, uintptr_t call,
+                                felixgo_error *error);
+
+/* The id of `stream`, or the producer's own when stream is null. Finishes
+   before it returns. */
+FelixStatus felixgo_producer_id(const FelixProducer *producer, const char *tenant_id,
+                                const char *ns, const char *stream, uint64_t *out,
+                                felixgo_error *error);
+
 FelixStatus felixgo_flush(const FelixClient *client, const FelixCancelToken *cancel,
                           uintptr_t call, felixgo_error *error);
 
