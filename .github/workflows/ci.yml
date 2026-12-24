@@ -107,7 +107,7 @@ jobs:
         uses: ./.github/actions/code-changed
         with:
           ignore: '.*'
-          keep: '^sdks/go/|^docs-site/src/content/docs/clients/go\.md$|^scripts/check_go_bindings\.py$|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|testing/felix-cluster|testing/felix-conformance)/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
+          keep: '^sdks/go/|^docs-site/src/content/docs/clients/go\.md$|^scripts/(check_go_bindings|third_party_notices)\.py$|^scripts/ci/go_|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|testing/felix-cluster|testing/felix-conformance)/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
 
       # The docs checks need only Python, so a docs-only change runs them too.
       - id: docs
@@ -1305,6 +1305,11 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # The Go modules that hold libfelix carry them, for all six platforms.
+      - name: Every crate in libfelix has a licence to pass on
+        if: matrix.os == 'ubuntu-latest'
+        run: scripts/ci/go_notices.sh "$RUNNER_TEMP/notices"
 
       - name: Unit tests against libfelix
         run: |

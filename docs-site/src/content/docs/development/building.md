@@ -220,7 +220,7 @@ pins to update. The workflow:
   for `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`, `win-x64` and
   `win-arm64`, through `release-capi-archives.yml`. Each holds `lib/` (shared
   and static library, plus the import library on Windows), `include/felix.h`,
-  the licences of what is in them, and `LINKING.txt` with the platform's static-link system libraries
+  `LICENSE` and `LINKING.txt` with the platform's static-link system libraries
   and the link commands. Before an archive is kept, `scripts/package_libfelix.sh`
   compiles a C program against its header and links and runs it both ways, so
   a dry run exercises every platform and attaches nothing;
@@ -473,8 +473,8 @@ Go has no registry to push to: a tag is a release. The client is `sdks/go`, tagg
 Every release run, dry runs and nightlies included, makes the modules from the release's
 `libfelix` archives and installs the client from them on all six platforms
 (`scripts/ci/go_release_modules.sh` and `scripts/ci/go_install_check.sh`). A failure there
-does not hold back the other clients. For a stable release it holds back the redeploy of the
-docs, as a failure of any client does.
+does not hold back the other clients. Once Go is published, it holds back the redeploy of the
+stable docs, as a failure of any client does.
 
 Publishing is off until the repository variable `PUBLISH_GO` is `true`. Before that:
 

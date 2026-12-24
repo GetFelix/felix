@@ -1611,8 +1611,8 @@ jobs:
   # A build of the Go SDK gets libfelix from the module for its platform in
   # github.com/GetFelix/felix-go-native. These jobs make the modules from the
   # archives of this release and test them as a user gets them. They run on every
-  # release, dry runs included. No other client's job may need one of them: a Go
-  # failure then stops the Go release alone (and the docs, as any client's does).
+  # release, dry runs included. No other client's job may need one of them, so that a
+  # Go failure stops the Go release alone. The stable docs wait only while Go is on.
   go-modules:
     name: Go modules
     needs: libfelix-archives
@@ -1633,6 +1633,15 @@ jobs:
           go-version: "1.27.x"
           cache: false
 
+      # The toolchain that the archives are built with: its notices go along.
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Licences of the code in the libraries
+        run: scripts/ci/go_notices.sh notices
+
       - uses: actions/download-artifact@v8
         with:
           pattern: libfelix-archive-*
@@ -1640,7 +1649,7 @@ jobs:
           merge-multiple: true
 
       - name: Make the modules
-        run: scripts/ci/go_release_modules.sh archives go-modules
+        run: scripts/ci/go_release_modules.sh archives notices go-modules
 
       - name: What they were made from
         id: source
@@ -2068,10 +2077,29 @@ jobs:
     name: Redeploy the docs for this release
     needs:
       [server-release, felixctl-release-assets, homebrew-tap, images-merge,
-       python-publish, typescript-publish, dotnet-publish, go-publish, crates-publish]
+       python-publish, typescript-publish, dotnet-publish, crates-publish]
     # Only once every publish job succeeded (or was skipped), so the stable docs
     # never point at packages that failed to publish.
-    if: ${{ !failure() && !cancelled() && !inputs.nightly && !inputs.dry_run && needs.server-release.result == 'success' && !contains(inputs.tag || github.ref_name, '-') }}
+    if: ${{ vars.PUBLISH_GO != 'true' && !failure() && !cancelled() && !inputs.nightly && !inputs.dry_run && needs.server-release.result == 'success' && !contains(inputs.tag || github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Run the Pages workflow on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --ref main -R "$GITHUB_REPOSITORY"
+
+  # The same once Go is published too. It is a second job because failure() counts
+  # every job behind the needed ones: a red Go check would hold the docs of a release
+  # that publishes no Go module.
+  docs-redeploy-go:
+    name: Redeploy the docs for this release, with Go
+    needs:
+      [server-release, felixctl-release-assets, homebrew-tap, images-merge,
+       python-publish, typescript-publish, dotnet-publish, go-publish, crates-publish]
+    if: ${{ vars.PUBLISH_GO == 'true' && !failure() && !cancelled() && !inputs.nightly && !inputs.dry_run && needs.server-release.result == 'success' && !contains(inputs.tag || github.ref_name, '-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

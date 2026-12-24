@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Makes the Go modules of a release without publishing them:
 #
-#   scripts/ci/go_release_modules.sh <dir with the libfelix archives> <out dir>
+#   scripts/ci/go_release_modules.sh <dir with the libfelix archives> <out dir of go_notices.sh> <out dir>
 #
 # Writes to <out dir>:
 #   native.bundle  one commit on top of felix-go-native's main with the six modules,
@@ -16,8 +16,9 @@
 set -euo pipefail
 
 archives="$(cd "$1" && pwd)"
-mkdir -p "$2"
-out="$(cd "$2" && pwd)"
+notices="$(cd "$2" && pwd)"
+mkdir -p "$3"
+out="$(cd "$3" && pwd)"
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 remote="${NATIVE_REPO:-https://github.com/GetFelix/felix-go-native}"
 version="v$(sed -n 's/^const Version = "\(.*\)"$/\1/p' "$repo/sdks/go/internal/native/version.go")"
@@ -35,20 +36,26 @@ platforms="darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64 windo
 tags=()
 for platform in $platforms; do tags+=("$platform/$version"); done
 present="$(git tag -l "${tags[@]}" | wc -l | tr -d ' ')"
-case "$present" in
-  0)
-    python3 -I "$repo/scripts/go_native_modules.py" "$archives" .
-    git add -f .
-    as_felix commit -q -m "libfelix $version"
-    for tag in "${tags[@]}"; do as_felix tag "$tag"; done ;;
-  6)
-    # An earlier run got as far as pushing them. A module's contents can never
-    # change once somebody has fetched it, so those are the ones to go on with.
-    echo "::notice::felix-go-native has $version already: testing that" ;;
-  *)
-    echo "::error::felix-go-native has only $present of the six tags of $version" >&2
-    exit 1 ;;
-esac
+source="Built-From: GetFelix/felix@$(git -C "$repo" rev-parse HEAD)"
+if [ "$present" = 6 ] && [ "$(git log -1 --format=%b "${tags[0]}")" = "$source" ]; then
+  # An earlier run got as far as pushing them. A module's contents can never change
+  # once somebody has fetched it, so those are the ones to go on with. Another build
+  # of the same commit has other checksums.
+  echo "::notice::felix-go-native has $version of this commit already: testing that"
+elif [ "$present" = 0 ] || [ "$present" = 6 ]; then
+  if [ "$present" = 6 ]; then
+    # As in a dry run before the version is raised. go_release_publish.sh refuses it.
+    echo "::warning::felix-go-native has $version of another commit: this cannot be published under that version"
+    git tag -d "${tags[@]}" >/dev/null
+  fi
+  python3 -I "$repo/scripts/go_native_modules.py" "$archives" "$notices" .
+  git add -f .
+  as_felix commit -q -m "libfelix $version" -m "$source"
+  for tag in "${tags[@]}"; do as_felix tag "$tag"; done
+else
+  echo "::error::felix-go-native has only $present of the six tags of $version" >&2
+  exit 1
+fi
 if [ "$(for tag in "${tags[@]}"; do git rev-parse "$tag^{commit}"; done | sort -u | wc -l | tr -d ' ')" != 1 ]; then
   echo "::error::the tags of $version are not on one commit" >&2
   exit 1

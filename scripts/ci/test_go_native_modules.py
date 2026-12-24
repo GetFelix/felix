@@ -25,8 +25,7 @@ STATIC = {
 
 def archive(directory: Path, rid: str, **changes: bytes) -> Path:
     system = rid.split("-")[0]
-    files = {name: name.encode() for name in gen.NOTICES}
-    files["include/felix.h"] = b"header"
+    files = {"LICENSE": b"Apache", "include/felix.h": b"header"}
     if system == "win":
         files |= {"lib/felix.dll": b"dll", "lib/felix.lib": b"static", "LINKING.txt": b"cl /MD app.c"}
     else:
@@ -58,43 +57,53 @@ class Modules(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.dir = Path(temp.name)
+        self.notices = self.dir / "notices"
+        self.notices.mkdir()
+        for name in [*("_".join(p) + ".txt" for p in gen.PLATFORMS.values()), "COPYRIGHT-rust-library.html"]:
+            (self.notices / name).write_text(f"notices for {name}")
+
+    def module(self, rid: str) -> str:
+        return gen.module(rid, archive(self.dir, rid), self.notices)["native.go"].decode()
 
     def test_each_platform_has_a_module_with_only_its_library(self):
         (self.dir / "in").mkdir()
         for rid in gen.PLATFORMS:
             archive(self.dir / "in", rid)
         with contextlib.redirect_stdout(io.StringIO()):
-            gen.main(self.dir / "in", self.dir / "out")
-        common = {"go.mod", "native.go", "SHA256SUMS", *gen.NOTICES}
+            gen.main(self.dir / "in", self.notices, self.dir / "out")
+        common = {
+            "go.mod", "native.go", "SHA256SUMS", "LICENSE", "THIRD_PARTY_NOTICES.txt", "COPYRIGHT-rust-library.html"
+        }
         for goos, goarch in gen.PLATFORMS.values():
             module = self.dir / "out" / f"{goos}_{goarch}"
             library = "felix.dll" if goos == "windows" else "libfelix.a"
             self.assertEqual({p.name for p in module.iterdir()}, common | {library})
             self.assertIn(f"module {gen.REPO}/{goos}_{goarch}\n", (module / "go.mod").read_text())
             self.assertIn(f"//go:build {goos} && {goarch}\n", (module / "native.go").read_text())
+            self.assertIn(f"{goos}_{goarch}", (module / "THIRD_PARTY_NOTICES.txt").read_text())
             sums = subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=module, capture_output=True)
             self.assertEqual(sums.returncode, 0, sums.stderr)
 
     def test_the_library_is_linked_as_the_archive_says(self):
-        linux = gen.module("linux-x64", archive(self.dir, "linux-x64"))["native.go"].decode()
+        linux = self.module("linux-x64")
         self.assertIn("#cgo LDFLAGS: ${SRCDIR}/libfelix.a -lgcc_s -lutil -lc\n", linux)
         self.assertIn("__GLIBC_PREREQ(2, 38)", linux)
-        mac = gen.module("osx-arm64", archive(self.dir, "osx-arm64"))["native.go"].decode()
+        mac = self.module("osx-arm64")
         self.assertIn("#cgo LDFLAGS: ${SRCDIR}/libfelix.a -framework Security -liconv -lm\n", mac)
         self.assertNotIn("GLIBC", mac)
-        windows = gen.module("win-arm64", archive(self.dir, "win-arm64"))["native.go"].decode()
+        windows = self.module("win-arm64")
         self.assertIn("#cgo LDFLAGS: ${SRCDIR}/felix.dll\n", windows)
 
     def test_what_is_missing_or_changed_is_refused(self):
         path = archive(self.dir, "linux-x64", LINKING__txt=b"  cc -I include app.c lib/libfelix.a -Wl,-x\n")
         with self.assertRaisesRegex(SystemExit, "how to link"):
-            gen.module("linux-x64", path)
+            gen.module("linux-x64", path, self.notices)
         path.write_bytes(path.read_bytes() + b"x")
         with self.assertRaisesRegex(SystemExit, "does not match"):
-            gen.module("linux-x64", path)
+            gen.module("linux-x64", path, self.notices)
         with self.assertRaisesRegex(SystemExit, "expected one archive for linux-arm64"):
             path = archive(self.dir, "linux-x64")
-            gen.main(self.dir, self.dir / "out")
+            gen.main(self.dir, self.notices, self.dir / "out")
 
 
 class Notices(unittest.TestCase):

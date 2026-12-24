@@ -79,10 +79,6 @@ if [ -n "$import" ] && [ -f "$release/$import" ]; then
 fi
 cp "$crate/include/felix.h" "$stage/$root/include/"
 cp "$crate/LICENSE" "$stage/$root/"
-# The libraries hold other people's code, and their licences ask for the notice.
-target="$(rustc -vV | sed -n 's/^host: //p')"
-python3 "$repo/scripts/third_party_notices.py" felix-capi "$target" "$stage/$root/THIRD_PARTY_NOTICES.txt" "$src"
-cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$stage/$root/COPYRIGHT-rust-library.html"
 
 case "$rid" in
   win-*)
@@ -100,9 +96,6 @@ libfelix ${tag} for ${rid}
 include/felix.h        the C header
 lib/$shared
 lib/$static
-LICENSE, THIRD_PARTY_NOTICES.txt and COPYRIGHT-rust-library.html
-                       the licences of Felix, of the crates in the libraries
-                       and of Rust's standard library
 TXT
 if [ -n "$import" ] && [ -f "$release/$import" ]; then echo "lib/$import" >>"$stage/$root/LINKING.txt"; fi
 cat >>"$stage/$root/LINKING.txt" <<TXT

@@ -30,7 +30,7 @@ refspecs=()
 for tag in $tags; do refspecs+=("$tag:$tag"); done
 # git does not move a tag that is there already.
 if ! git fetch -q "$made/native.bundle" "${refspecs[@]}"; then
-  echo "::error::felix-go-native has $version with other contents. Run the whole Go part of the release again: it tests and goes on with those" >&2
+  echo "::error::felix-go-native has $version already, from another build. If that was of the same commit, run the whole release again: it goes on with those. If not, the version is taken: release a new one" >&2
   exit 1
 fi
 # All six or none. None of them can be moved, since a push without + does not move a tag.
