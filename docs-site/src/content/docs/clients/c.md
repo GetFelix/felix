@@ -1954,6 +1954,10 @@ Read it inside the callback that receives the status, and copy the strings you
 keep. It returns false when no broker refused the call: the connection was lost,
 or the library itself refused an argument.
 
+For a batch of keyed records it describes the first record that failed. Each shard can refuse for a
+reason of its own, so `felix_last_record_broker_error(i, &why)` gives the same for the record at
+position `i`. Call it in the batch's callback only.
+
 ```c
 void on_published(void *user_data, FelixStatus status, const char *message,
                   bool has_offset, uint64_t offset) {

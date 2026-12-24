@@ -17,6 +17,7 @@ use crate::boundary::{Failure, guard, required_str};
 use crate::cancel::{FelixCancelToken, user_token};
 use crate::client::{FelixClient, Shared};
 use crate::completion::{Completion, Deliver, c_message, cancelled, is_cancelled};
+use crate::error::BrokerDetail;
 use crate::status::{
     FELIX_STATUS_CANCELLED, FELIX_STATUS_ERROR, FELIX_STATUS_OK, FELIX_STATUS_OUTCOME_UNKNOWN,
     FelixStatus,
@@ -76,7 +77,8 @@ pub struct FelixRecordResult {
 /// `results` holds `count` entries, one per record in the order they were
 /// passed, and is valid only while the callback runs. `status` is
 /// `FELIX_STATUS_OK` when every record was accepted, else the status of the
-/// first record that failed, with its message.
+/// first record that failed, with its message. In the callback
+/// `felix_last_record_broker_error` says what the broker said of each record.
 ///
 /// `results` is null, and `count` zero, when no record has an outcome of its
 /// own: the batch was empty, or the call was cancelled or panicked, which
@@ -193,9 +195,21 @@ impl Recorded {
         None
     }
 
+    /// What the broker said of each refused piece.
+    fn refusals(&self) -> Vec<(Vec<usize>, BrokerDetail)> {
+        let refusal = |piece: &Piece| {
+            let broker = piece.outcome.as_ref().err()?.details.broker.as_deref()?;
+            Some((piece.records.clone(), broker.clone()))
+        };
+        self.pieces.iter().filter_map(refusal).collect()
+    }
+
     pub(crate) fn report(self, done: Completion<Self>) {
         match self.first_failure() {
-            Some(failure) => done.with_failure(failure, self),
+            Some(mut failure) => {
+                failure.details.records = self.refusals();
+                done.with_failure(failure, self);
+            }
             None => done.ok(self),
         }
     }

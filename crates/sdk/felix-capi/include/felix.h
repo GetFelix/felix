@@ -863,7 +863,8 @@ typedef struct FelixRecordResult {
 // `results` holds `count` entries, one per record in the order they were
 // passed, and is valid only while the callback runs. `status` is
 // `FELIX_STATUS_OK` when every record was accepted, else the status of the
-// first record that failed, with its message.
+// first record that failed, with its message. In the callback
+// `felix_last_record_broker_error` says what the broker said of each record.
 //
 // `results` is null, and `count` zero, when no record has an outcome of its
 // own: the batch was empty, or the call was cancelled or panicked, which
@@ -2065,6 +2066,20 @@ bool felix_last_cursor_error(struct FelixCursorError *out);
 //
 // `out` is null or valid for a write of a `FelixBrokerError`.
 bool felix_last_broker_error(struct FelixBrokerError *out);
+
+// `felix_last_broker_error` for one record of a batch: fill `out` with what
+// the broker said when it refused the record at position `record`, and return
+// true. Records sent to different shards can be refused for different reasons.
+//
+// Call it in a `FelixBatchCallback`. It returns false, leaving `out`
+// untouched, anywhere else, for a record that was accepted, and for one that
+// failed without a broker's code. The strings are valid as those of
+// `felix_last_broker_error` are.
+//
+// # Safety
+//
+// `out` is null or valid for a write of a `FelixBrokerError`.
+bool felix_last_record_broker_error(size_t record, struct FelixBrokerError *out);
 
 // Write the first dropped offset to `out_resume_from` when the last call on
 // this thread failed with `FELIX_STATUS_LAGGED`, and return true. Returns

@@ -15,6 +15,10 @@ SOURCES = ROOT / "sdks/dotnet/src"
 # export -> why the C# SDK does not bind it.
 ALLOWLIST = {
     "felix_client_connect": "connect goes through felix_client_connect_with, which takes the same arguments plus the options struct",
+    "felix_client_subscribe_sharded_from": "not bound yet: C# resumes with felix_client_resubscribe_sharded, which starts a shard that delivered nothing at the given start",
+    "felix_sharded_resume_offsets": "not bound yet: it gives the offsets felix_client_subscribe_sharded_from takes, and C# uses felix_sharded_positions",
+    "felix_last_shard_loss": "not bound yet: C# has a lost shard's status and message, without the offsets it skipped",
+    "felix_last_record_broker_error": "a PublishResult has its record's status and message, and FelixException.Broker the details of the first refused record",
 }
 
 EXPORT = re.compile(r"^[A-Za-z][\w \*]*?\b(felix_\w+)\(", re.M)

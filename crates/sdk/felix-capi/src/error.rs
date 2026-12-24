@@ -110,6 +110,21 @@ pub(crate) struct BrokerDetail {
     limit_bytes: Option<u64>,
 }
 
+impl BrokerDetail {
+    /// Borrows the strings, so it is valid as long as `self` is.
+    fn view(&self) -> FelixBrokerError {
+        FelixBrokerError {
+            code: self.code.as_ptr(),
+            retry: self.retry,
+            has_retry_after: self.retry_after_ms.is_some(),
+            retry_after_ms: self.retry_after_ms.unwrap_or(0),
+            reason: self.reason.as_ref().map_or(ptr::null(), |r| r.as_ptr()),
+            has_limit: self.limit_bytes.is_some(),
+            limit_bytes: self.limit_bytes.unwrap_or(0),
+        }
+    }
+}
+
 impl From<&BrokerError> for BrokerDetail {
     fn from(err: &BrokerError) -> Self {
         let detail = err.detail.as_ref();
@@ -139,6 +154,9 @@ pub(crate) struct Details {
     pub(crate) resume_from: Option<u64>,
     /// For a `FELIX_SHARD_LOST` item. Boxed as `broker` is.
     pub(crate) loss: Option<Box<FelixShardLoss>>,
+    /// For a batch: what the broker said of the records at each set of
+    /// positions, which ascend.
+    pub(crate) records: Vec<(Vec<usize>, BrokerDetail)>,
 }
 
 impl Details {
@@ -155,6 +173,7 @@ impl Details {
                 .then(|| find::<SubscriptionLagged>(err).map(|lag| lag.resume_from))
                 .flatten(),
             loss: None,
+            records: Vec::new(),
         }
     }
 }
@@ -194,6 +213,7 @@ thread_local! {
             broker: None,
             resume_from: None,
             loss: None,
+            records: Vec::new(),
         })
     };
 }
@@ -272,17 +292,44 @@ pub unsafe extern "C" fn felix_last_broker_error(out: *mut FelixBrokerError) -> 
                 return false;
             };
             // SAFETY: non-null, and the caller promises it is writable.
-            unsafe {
-                out.write(FelixBrokerError {
-                    code: broker.code.as_ptr(),
-                    retry: broker.retry,
-                    has_retry_after: broker.retry_after_ms.is_some(),
-                    retry_after_ms: broker.retry_after_ms.unwrap_or(0),
-                    reason: broker.reason.as_ref().map_or(ptr::null(), |r| r.as_ptr()),
-                    has_limit: broker.limit_bytes.is_some(),
-                    limit_bytes: broker.limit_bytes.unwrap_or(0),
-                });
-            }
+            unsafe { out.write(broker.view()) };
+            true
+        })
+        .unwrap_or(false)
+}
+
+/// `felix_last_broker_error` for one record of a batch: fill `out` with what
+/// the broker said when it refused the record at position `record`, and return
+/// true. Records sent to different shards can be refused for different reasons.
+///
+/// Call it in a `FelixBatchCallback`. It returns false, leaving `out`
+/// untouched, anywhere else, for a record that was accepted, and for one that
+/// failed without a broker's code. The strings are valid as those of
+/// `felix_last_broker_error` are.
+///
+/// # Safety
+///
+/// `out` is null or valid for a write of a `FelixBrokerError`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_last_record_broker_error(
+    record: usize,
+    out: *mut FelixBrokerError,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    LAST_DETAILS
+        .try_with(|slot| {
+            let slot = slot.borrow();
+            let refusal = slot
+                .records
+                .iter()
+                .find(|(records, _)| records.binary_search(&record).is_ok());
+            let Some((_, broker)) = refusal else {
+                return false;
+            };
+            // SAFETY: non-null, and the caller promises it is writable.
+            unsafe { out.write(broker.view()) };
             true
         })
         .unwrap_or(false)
