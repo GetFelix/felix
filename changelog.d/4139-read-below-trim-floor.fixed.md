@@ -5,3 +5,5 @@
   trimmed records instead of refusing the read as `too_old`. A follower now waits for
   the log entry itself, and so do the leader's own confirmed reads. During a rolling
   upgrade a follower redirects these reads while its leader still runs 0.8.0.
+  A follower still on 0.8.0 can serve trimmed records until its broker is upgraded;
+  `docs-site/src/content/docs/deployment/upgrades.md` says what to do until then.

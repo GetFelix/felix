@@ -5374,10 +5374,15 @@ model's leader cap ranges
 over live members the same way, and the design passes without the cap
 (`FelixRaftStreamPurgeNoCap.cfg`): the cap only saves sending a snapshot.
 
+A purge is not a log entry and no read waits for one. What keeps a follower
+that still holds the purged records from serving them is the trim that set the
+floor, which its read barrier waits for (see "Head trims").
+
 > `services/felix-broker-service/src/shards/raft/tests/purge.rs`,
 > `a_member_behind_a_purge_installs_the_snapshot_and_keeps_the_floor`,
 > `a_leader_keeps_the_log_a_lagging_member_needs`,
-> `a_leader_purges_past_a_member_that_stopped_answering` and
+> `a_leader_purges_past_a_member_that_stopped_answering`,
+> `a_follower_without_the_trim_is_not_read_below_the_leaders_purge` and
 > `a_member_back_after_a_purge_leads_with_no_record_lost_or_offset_reused`
 
 On the leader the trim reaches the replay ring in its entry's turn and

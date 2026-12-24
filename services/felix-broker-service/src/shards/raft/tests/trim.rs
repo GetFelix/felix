@@ -34,6 +34,26 @@ pub(super) async fn trim(
     trimmed.map_err(|failed| failed.to_string())
 }
 
+/// How often a test starts over when its leader lost its term mid-trim.
+pub(super) const ATTEMPTS: usize = 5;
+
+/// Trim on `lead`. `false` when a loaded host made the group elect another
+/// leader first, which the caller answers by starting over.
+pub(super) async fn trimmed_in_term(lead: &Member, term: u64, floor: u64, tail: u64) -> bool {
+    match trim(&lead.broker, &lead.engine, term, floor, tail).await {
+        Ok(_) => true,
+        Err(err) => {
+            // The broker hears that its term ended a little after the entry
+            // is cut.
+            until(&format!("the term ended, after {err}"), || {
+                lead.shards.leading(&key("orders", 0)) != Some(term)
+            })
+            .await;
+            false
+        }
+    }
+}
+
 /// Publish `payload` to `orders` at `term` and return its offset.
 pub(super) async fn publish(
     broker: &Arc<Broker>,
@@ -450,7 +470,12 @@ async fn a_reachable_follower_holding_an_uncommitted_trim_holds_reads_below_it()
 /// as retryable; once entries reach it again the resume is too old.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_without_the_trim_is_not_read_below_it_after_the_answer() {
-    without_the_trim_no_read_below_it(trio().await).await;
+    for _ in 0..ATTEMPTS {
+        if without_the_trim_no_read_below_it(trio().await).await {
+            return;
+        }
+    }
+    panic!("no leader kept its term through a trim");
 }
 
 /// **The same past the offset-rule marker, where a trim takes no offset.**
@@ -458,12 +483,17 @@ async fn a_follower_without_the_trim_is_not_read_below_it_after_the_answer() {
 /// applied, so only the entry's index says the follower lacks the trim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_without_a_trim_that_takes_no_offset_is_not_read_below_it() {
-    without_the_trim_no_read_below_it(trio_past_the_marker().await).await;
+    for _ in 0..ATTEMPTS {
+        if without_the_trim_no_read_below_it(trio_past_the_marker().await).await {
+            return;
+        }
+    }
+    panic!("no leader kept its term through a trim");
 }
 
 async fn without_the_trim_no_read_below_it(
     (net, members, leader): (Arc<Loopback>, Vec<Member>, usize),
-) {
+) -> bool {
     let orders = key("orders", 0);
     let term = members[leader].shards.leading(&orders).expect("term");
     let lead = &members[leader];
@@ -480,9 +510,10 @@ async fn without_the_trim_no_read_below_it(
 
     let held = log.next_position();
     net.starved.lock().insert(lagger.name.to_string());
-    trim(&lead.broker, &lead.engine, term, floor, tail)
-        .await
-        .expect("trimmed");
+    if !trimmed_in_term(lead, term, floor, tail).await {
+        stop(&members).await;
+        return false;
+    }
     assert_eq!(log.next_position(), held, "the lagger got the trim");
 
     let resumed = lagger
@@ -545,6 +576,7 @@ async fn without_the_trim_no_read_below_it(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     stop(&members).await;
+    true
 }
 
 /// **Until the fleet finalizes `raft_follower_read`, a follower leaves a
