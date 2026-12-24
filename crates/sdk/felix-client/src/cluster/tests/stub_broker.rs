@@ -275,6 +275,16 @@ impl StubBroker {
         self.seen.acks_held.send_replace(false);
     }
 
+    /// Stop reading at the next publish that asks for no ack, so its stream
+    /// is not closed either, until [`Self::release_unacked`].
+    pub(super) fn hold_unacked(&self) {
+        self.seen.unacked_held.send_replace(true);
+    }
+
+    pub(super) fn release_unacked(&self) {
+        self.seen.unacked_held.send_replace(false);
+    }
+
     /// Answer `stream_shards` with `shards` from now on: the stream was
     /// created again at that width. At 0 the stream is gone, and every
     /// publish to it is refused with `not_found`.
@@ -379,6 +389,8 @@ struct Seen {
     tokens: Arc<Mutex<Vec<String>>>,
     /// True while publish answers are held back.
     acks_held: Arc<tokio::sync::watch::Sender<bool>>,
+    /// True while publishes that ask for no ack are not taken.
+    unacked_held: Arc<tokio::sync::watch::Sender<bool>>,
     /// The width `stream_shards` answers with.
     width: Arc<AtomicU32>,
     width_hidden: Arc<AtomicBool>,
@@ -427,6 +439,7 @@ impl Default for Seen {
             cache_owners: Arc::default(),
             tokens: Arc::default(),
             acks_held: Arc::new(tokio::sync::watch::channel(false).0),
+            unacked_held: Arc::new(tokio::sync::watch::channel(false).0),
             width: Arc::new(AtomicU32::new(STREAM_SHARDS)),
             width_hidden: Arc::default(),
             checks_width: Arc::default(),
@@ -551,6 +564,7 @@ async fn serve_stream(
         if frame.header.flags & felix_wire::FLAG_BINARY_PUBLISH_BATCH != 0 {
             // A publish that asks for no answer.
             let batch = felix_wire::binary::decode_publish_batch(&frame)?;
+            seen.unacked_held.subscribe().wait_for(|held| !held).await?;
             seen.batches
                 .lock()
                 .unwrap()
