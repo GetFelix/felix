@@ -4,6 +4,8 @@ description: "Build a job queue with a consumer group: workers that share the lo
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Lesson from '../../../components/Lesson.astro';
+import still from '../../../assets/lesson-work-queue.webp';
 
 You will build a job queue. One mode of the program puts jobs on a stream, and
 another runs a worker that takes them one at a time, does the work and
@@ -15,6 +17,18 @@ The queue is a [consumer group](/features/queues/) on a stream. Where every
 subscriber to a stream sees every record, the members of a group divide the
 records between them, and a record is not finished until a member
 acknowledges it.
+
+The video shows a smaller queue first: two Python workers on the `orders`
+stream from the [quickstart](/getting-started/quickstart/).
+
+<Lesson
+  wide="J4hrF7kFyEY"
+  tall="Y83yTVWcIAM"
+  title="Your first Felix work queue"
+  text="Two workers share the orders. One stops in the middle of an order, and the other picks it up."
+  length="1 min video"
+  still={still}
+/>
 
 ## Prerequisites
 
