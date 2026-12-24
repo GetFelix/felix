@@ -15,7 +15,7 @@ one broker leads it, and every reader sees one order.
 
 A stream with four shards is four logs that share a name. Each shard has:
 
-- its own offsets, starting at 0,
+- its own offsets,
 - its own leader, the broker that accepts its writes,
 - its own replicas, other brokers that keep a copy of it,
 - its own generation, a counter that goes up each time its leader changes, so

@@ -270,6 +270,28 @@ not write its keyed publishes to a stream of several shards:
 - With `AckMode::None`, the publish is dropped and the client is not told. Use an
   ack for the first publishes to a new stream if you cannot lose them.
 
+## The first offset of a stream
+
+The first record of a new durable stream is no longer at offset 0. The shard's Raft
+group writes entries of its own to the same log, so the first record usually gets
+offset 2. Offsets are not always consecutive either: some hold no record, for example
+after a shard is re-formed following lost data. Code that expects record number *n* at
+offset *n* needs a change:
+
+- To read everything, start from `earliest`.
+- To find your place again, store the offset of the last record you handled. Do not
+  count records.
+- To detect a lost record, subtract `skipped_before` first, as in
+  [Resilient clients](/clients/resilient-clients/#reading-without-losing-your-place).
+
+## Retention on streams with atomic commits
+
+0.7 deleted old records of a stream written with `commit` once they passed its
+retention bounds. 0.8 keeps them all, so that no committed state is lost, and the
+stream's disk use keeps growing
+([#4157](https://github.com/GetFelix/felix/issues/4157)). If you rely on retention to
+bound such a stream, plan the disk for it before you move.
+
 ## Failover
 
 Failover never needs the control plane, and there is nothing to turn on: when a
