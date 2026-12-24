@@ -2739,8 +2739,12 @@ FelixStatus felix_client_idempotent_producer(const struct FelixClient *client,
 // payloads and key**: the leader answers a batch it holds without
 // appending it, so it cannot land twice. A different batch is refused
 // without being sent until then. A cancel after the batch was handed to the
-// producer reports `FELIX_STATUS_OUTCOME_UNKNOWN`; the batch is still sent,
-// so settle it the same way and do not treat it as lost.
+// producer reports `FELIX_STATUS_OUTCOME_UNKNOWN`. **Do not send that batch
+// again**: the producer goes on with it, and sent again it is a new batch that
+// is written too. If it ends in doubt the producer settles it itself before
+// the shard's next batch, and that call fails without being sent when it
+// cannot. If the next call is instead refused with `FELIX_STATUS_ERROR` and
+// "failed without a definite answer", send the cancelled batch again then.
 //
 // A refusal by the broker (for example, the shard no longer knows this
 // producer) ends the producer on that stream: every later call on it fails
@@ -2902,7 +2906,8 @@ void felix_producer_free(struct FelixProducer *producer);
 //
 // A cancel before the task has the batch stops it and reports
 // `FELIX_STATUS_CANCELLED`; after, the batch is still sent and the call
-// reports `FELIX_STATUS_OUTCOME_UNKNOWN`. A closed producer completes with
+// reports `FELIX_STATUS_OUTCOME_UNKNOWN`, so do not send it again. A closed
+// producer completes with
 // `FELIX_STATUS_CLOSED`.
 //
 // # Safety
