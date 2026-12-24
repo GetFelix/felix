@@ -16,7 +16,6 @@ use tokio::time::Instant;
 
 use super::Connection;
 use super::cache_streams::open_cache_worker;
-use crate::AuthError;
 use crate::cache::{
     CacheConditionResult, CacheRequest, CacheWorker, LeaseWrite, StreamState, Unsent,
     VersionedValue,
@@ -471,9 +470,9 @@ async fn with_stream<'a>(
             }
         }
         return Err(match down {
-            Some(why) => no_cache_stream(&format!("{why:#}"), why.downcast_ref().cloned()),
-            None if reopening => no_cache_stream("still opening another", None),
-            None => no_cache_stream("the connection to the broker was lost", None),
+            Some(why) => no_cache_stream(&format!("{why:#}")),
+            None if reopening => no_cache_stream("still opening another"),
+            None => no_cache_stream("the connection to the broker was lost"),
         });
     }
 }
@@ -495,15 +494,12 @@ async fn any_changed(mut streams: Vec<watch::Receiver<StreamState>>) {
     .await;
 }
 
-/// The error for a request no cache worker can take. An authentication failure
-/// behind it stays the error's type, so a caller can tell a bad token from a
-/// broker in trouble.
-fn no_cache_stream(why: &str, auth: Option<AuthError>) -> anyhow::Error {
-    let said = format!("no cache stream to the broker is open ({why}); nothing was sent");
-    match auth {
-        Some(auth) => anyhow::Error::new(auth).context(said),
-        None => anyhow::anyhow!(said),
-    }
+/// The error for a request no cache worker can take. Plain text even when a
+/// token was the reason: a `Client` does not reconnect on an
+/// [`AuthError`](crate::AuthError), and would wait out the worker's backoff
+/// after the token source is back.
+fn no_cache_stream(why: &str) -> anyhow::Error {
+    anyhow::anyhow!("no cache stream to the broker is open ({why}); nothing was sent")
 }
 
 /// A client's cache workers: opened at connect, or on its first cache
