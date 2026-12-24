@@ -255,8 +255,8 @@ different keys of one shard refuse each other. Per-key preconditions are
 tracked in [#1051](https://github.com/GetFelix/felix/issues/1051).
 
 **Retention.** State is rebuilt from the retained log, so a trim would lose the
-state its commit records wrote. Once a stream holds a commit, its Raft leader
-refuses every trim, retention's included, and the log keeps growing whatever
+state its commit records wrote. Once a shard holds a commit, its Raft leader
+refuses every trim, retention's included, and its log keeps growing whatever
 bounds the stream has ([#4157](https://github.com/GetFelix/felix/issues/4157)).
 `felix_broker_raft_retention_trims_refused_total` counts the refused passes.
 

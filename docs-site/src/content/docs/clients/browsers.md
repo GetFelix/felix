@@ -258,11 +258,13 @@ podman run -p 8787:8787 \
   ghcr.io/getfelix/felix-gateway:<version>
 ```
 
-Put the newest [gateway release](https://github.com/GetFelix/felix-gateway/releases)
-in place of `<version>`. The gateway is versioned on its own, apart from Felix, and
-Felix 0.8 needs a release after 0.11.0. Brokers refuse 0.10 and older at the handshake.
-0.11.0 was built on a 0.8 preview: it connects, but a subscribe from an offset
-delivers nothing.
+The gateway is versioned on its own, apart from Felix. Felix 0.8 needs a
+[gateway release](https://github.com/GetFelix/felix-gateway/releases) newer than
+0.11.0: put its number in place of `<version>`, without a `v`. If 0.11.0 is still the
+newest one, the release you need is not out yet
+([felix-gateway#89](https://github.com/GetFelix/felix-gateway/issues/89)). 0.11.0
+connects, but a subscribe from an offset delivers nothing, and brokers refuse 0.10 and
+older at the handshake.
 
 If the brokers use a certificate from a private CA, mount it and set
 `GATEWAY_FELIX_CA_FILE`; set `GATEWAY_FELIX_SERVER_NAME` to the name the

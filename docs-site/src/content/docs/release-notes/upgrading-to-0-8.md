@@ -274,14 +274,15 @@ not write its keyed publishes to a stream of several shards:
 
 The first record of a new durable stream is no longer at offset 0. The shard's Raft
 group writes entries of its own to the same log, so the first record usually gets
-offset 2, and later records can have gaps before them after a leader change. Code that
-expects record number *n* at offset *n* needs a change:
+offset 2. Offsets are not always consecutive either: some hold no record, for example
+after a shard is re-formed following lost data. Code that expects record number *n* at
+offset *n* needs a change:
 
 - To read everything, start from `earliest`.
 - To find your place again, store the offset of the last record you handled. Do not
   count records.
 - To detect a lost record, subtract `skipped_before` first, as in
-  [Resilient clients](/clients/resilient-clients/).
+  [Resilient clients](/clients/resilient-clients/#reading-without-losing-your-place).
 
 ## Retention on streams with atomic commits
 
