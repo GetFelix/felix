@@ -166,7 +166,7 @@ impl Core {
     /// The close carries on when its caller stops waiting, so a later close
     /// still waits for the drain and does not report one that never happened.
     pub(crate) async fn close(self: Arc<Self>, timeout: Option<Duration>) -> anyhow::Result<()> {
-        finish_if_dropped(async move { self.drain(timeout).await }, |_| async {}).await
+        finish_if_dropped(async move { self.drain(timeout).await }).await
     }
 
     async fn drain(&self, timeout: Option<Duration>) -> anyhow::Result<()> {

@@ -32,7 +32,7 @@ impl AsyncShardedGroup {
     fn poll<'py>(&self, py: Python<'py>, max_records: u32) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let records = crate::sharded_group::poll(inner, max_records).await?;
+            let records = inner.poll(max_records).await.map_err(to_py_err)?;
             Ok(records
                 .into_iter()
                 .map(OwnedShardedGroupRecord)

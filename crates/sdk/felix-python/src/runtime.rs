@@ -90,47 +90,38 @@ fn on_main_thread(py: Python<'_>) -> PyResult<bool> {
 }
 
 /// `future`, except that dropping it unfinished (an interrupted call, a
-/// cancelled asyncio task) leaves it running on the runtime, and `unclaimed`
-/// gets the output nobody is waiting for.
-pub(crate) async fn finish_if_dropped<F, C, R>(future: F, unclaimed: C) -> F::Output
+/// cancelled asyncio task) leaves it running on the runtime.
+pub(crate) async fn finish_if_dropped<F>(future: F) -> F::Output
 where
     F: Future + Send + 'static,
-    F::Output: Send,
-    C: FnOnce(F::Output) -> R + Send + 'static,
-    R: Future<Output = ()> + Send + 'static,
+    F::Output: Send + 'static,
 {
     let mut guard = Unfinished {
         runtime: Handle::current(),
-        work: Some((Box::pin(future), unclaimed)),
+        future: Some(Box::pin(future)),
     };
-    let (future, _) = guard.work.as_mut().expect("set above");
-    let output = future.await;
-    guard.work = None;
+    let output = guard.future.as_mut().expect("set above").await;
+    guard.future = None;
     output
 }
 
-struct Unfinished<F, C, R>
+struct Unfinished<F>
 where
     F: Future + Send + 'static,
-    F::Output: Send,
-    C: FnOnce(F::Output) -> R + Send + 'static,
-    R: Future<Output = ()> + Send + 'static,
+    F::Output: Send + 'static,
 {
     runtime: Handle,
-    work: Option<(Pin<Box<F>>, C)>,
+    future: Option<Pin<Box<F>>>,
 }
 
-impl<F, C, R> Drop for Unfinished<F, C, R>
+impl<F> Drop for Unfinished<F>
 where
     F: Future + Send + 'static,
-    F::Output: Send,
-    C: FnOnce(F::Output) -> R + Send + 'static,
-    R: Future<Output = ()> + Send + 'static,
+    F::Output: Send + 'static,
 {
     fn drop(&mut self) {
-        if let Some((future, unclaimed)) = self.work.take() {
-            self.runtime
-                .spawn(async move { unclaimed(future.await).await });
+        if let Some(future) = self.future.take() {
+            self.runtime.spawn(future);
         }
     }
 }

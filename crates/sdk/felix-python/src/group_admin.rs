@@ -2,56 +2,7 @@
 //! `group_describe` give back. See `docs/queues.md` for what a group's
 //! position and counts mean.
 
-use std::sync::Arc;
-
 use pyo3::prelude::*;
-
-use crate::errors::to_py_err;
-use crate::runtime::finish_if_dropped;
-
-/// `group_poll`, handing the records back if the caller stops waiting before it
-/// gets them: the broker may already have claimed them.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn poll(
-    client: Arc<felix_client::Client>,
-    tenant_id: String,
-    namespace: String,
-    stream: String,
-    shard: u32,
-    group: String,
-    max_records: u32,
-    options: felix_client::GroupPollOptions,
-) -> PyResult<Vec<felix_wire::GroupRecord>> {
-    let scope = (tenant_id, namespace, stream, group);
-    let poller = (Arc::clone(&client), scope.clone());
-    finish_if_dropped(
-        async move {
-            let (client, (tenant_id, namespace, stream, group)) = poller;
-            client
-                .group_poll_with(
-                    &tenant_id,
-                    &namespace,
-                    &stream,
-                    shard,
-                    &group,
-                    max_records,
-                    &options,
-                )
-                .await
-        },
-        move |records| async move {
-            let (tenant_id, namespace, stream, group) = scope;
-            for record in records.into_iter().flatten() {
-                // A failed nack leaves the claim to lapse on its own.
-                let _ = client
-                    .group_nack(&tenant_id, &namespace, &stream, shard, &group, &record)
-                    .await;
-            }
-        },
-    )
-    .await
-    .map_err(to_py_err)
-}
 
 /// Where `group_seek` or `group_create` left a group on one shard.
 #[pyclass(module = "felix", frozen, get_all)]

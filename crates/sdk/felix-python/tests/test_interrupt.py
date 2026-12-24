@@ -22,7 +22,7 @@ import pytest
 # A shell that starts a job with `&` leaves SIGINT ignored, and children inherit
 # that, so the child installs Python's handler itself.
 PREAMBLE = """
-import asyncio, json, os, signal, sys, time, urllib.request
+import asyncio, json, os, signal, sys, threading, time, urllib.request
 import felix
 
 signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -54,6 +54,16 @@ def heal():
 
 # Generous for a loaded runner. The wait itself notices within about 50 ms.
 PROMPT = 3.0
+
+
+def _run(script, fixture):
+    done = subprocess.run(
+        [sys.executable, "-c", PREAMBLE + script, json.dumps(fixture)],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert done.returncode == 0, done.stderr
 
 
 def _interrupt(script, fixture=None, *, signals=1):
@@ -189,61 +199,81 @@ def test_ctrl_c_ends_an_asyncio_subscription(fixture):
 
 
 # A group starts at the oldest record, so it is created at the tail instead.
-# The claim is made long: a record the abandoned poll kept would not come back.
 GROUP_PREAMBLE = """
 group = "interrupt-%s" % os.getpid()
 connect(token=fixture["group_operator_token"]).group_create(*scope(), 0, group, "latest")
 client = connect()
 
-def read_after_abandoning():
+def publish():
     client.publish(*scope(), group.encode(), ack="per_message")
-    deadline = time.monotonic() + 15
+
+def read(**options):
+    deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
-        for record in client.group_poll(*scope(), 0, group, wait=1.0):
+        for record in client.group_poll(*scope(), 0, group, **options):
             if record.payload == group.encode():
-                return
-    raise AssertionError("the record stayed claimed by the abandoned poll")
+                assert client.group_dead_letters(*scope(), 0, group) == []
+                return record
+    raise AssertionError("the record never came back")
 """
 
 
-def test_a_group_poll_ended_by_ctrl_c_hands_its_records_back(fixture):
+def test_polls_interrupted_again_and_again_use_up_no_attempts(fixture):
+    # A claim this short would let polls left behind use up every attempt.
     _interrupt(
         GROUP_PREAMBLE
         + """
-try:
-    say("waiting")
-    client.group_poll(*scope(), 0, group, wait=30.0, visibility=60.0)
-except KeyboardInterrupt:
-    say("interrupted")
-read_after_abandoning()
+for _ in range(8):
+    try:
+        say("waiting")
+        client.group_poll(*scope(), 0, group, wait=30.0, visibility=1.0)
+    except KeyboardInterrupt:
+        say("interrupted")
+publish()
+time.sleep(3)
+record = read(wait=1.0, visibility=30.0)
+assert record.attempts == 1, record.attempts
 """,
         fixture,
+        signals=8,
     )
 
 
-def test_a_cancelled_asyncio_group_poll_hands_its_records_back(fixture):
+def test_a_handler_that_returns_lets_a_group_poll_go_on(fixture):
+    child = GROUP_PREAMBLE + """
+seen = []
+
+def publish_and_return(signum, frame):
+    seen.append(signum)
+    publisher.publish(*scope(), group.encode(), ack="per_message")
+
+publisher = connect()
+signal.signal(signal.SIGINT, publish_and_return)
+threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT)).start()
+records = client.group_poll(*scope(), 0, group, wait=30.0)
+assert seen and [record.payload for record in records] == [group.encode()], records
+"""
+    _run(child, fixture)
+
+
+def test_cancelled_asyncio_group_polls_dead_letter_nothing(fixture):
     child = GROUP_PREAMBLE + """
 async def abandon():
     asynchronous = await felix.AsyncClient.connect(
         fixture["addrs"], tenant_id=fixture["tenant_id"],
         token=fixture["token"], ca_file=fixture["ca_file"])
-    try:
-        await asyncio.wait_for(
-            asynchronous.group_poll(*scope(), 0, group, wait=30.0, visibility=60.0), 0.5)
-    except asyncio.TimeoutError:
-        pass
-    # The abandoned poll runs on the Felix runtime, so blocking here is fine.
-    read_after_abandoning()
+    for _ in range(8):
+        try:
+            await asyncio.wait_for(
+                asynchronous.group_poll(*scope(), 0, group, wait=3.0, visibility=5.0), 0.2)
+        except asyncio.TimeoutError:
+            pass
 
 asyncio.run(abandon())
+publish()
+read(wait=1.0)
 """
-    done = subprocess.run(
-        [sys.executable, "-c", PREAMBLE + child, json.dumps(fixture)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert done.returncode == 0, done.stderr
+    _run(child, fixture)
 
 
 @pytest.fixture

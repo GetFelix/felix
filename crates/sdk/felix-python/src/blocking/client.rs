@@ -16,6 +16,7 @@ use pyo3::prelude::*;
 
 use crate::args::parse_addrs;
 use crate::errors::to_py_err;
+use crate::parked_polls::ParkedPolls;
 use crate::runtime::block_on;
 use crate::tls;
 use crate::token::{Flavor, Tokens, resolve};
@@ -29,6 +30,8 @@ use crate::token::{Flavor, Tokens, resolve};
 #[pyclass(module = "felix")]
 pub struct Client {
     inner: Arc<felix_client::Client>,
+    /// This identity's own: another's claims are not its to take over.
+    polls: Arc<ParkedPolls<felix_wire::GroupRecord>>,
 }
 
 #[pymethods]
@@ -151,6 +154,7 @@ impl Client {
         })?;
         Ok(Self {
             inner: Arc::new(inner),
+            polls: ParkedPolls::new(),
         })
     }
 
@@ -183,6 +187,7 @@ impl Client {
         })?;
         Ok(Self {
             inner: Arc::new(identity),
+            polls: ParkedPolls::new(),
         })
     }
 
