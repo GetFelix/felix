@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798077107232,
+  "lastUpdate": 1798092018888,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89804,6 +89804,58 @@ window.BENCHMARK_DATA = {
             "range": "11075.04",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1311227.35\nmean: 1305688.70\nstdev: 11075.04\ncv: 0.85%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fc0006b1531202ed8d7615058b992de878105928",
+          "message": "Quorum default for new streams and caches, and two consistency fixes (#4127)\n\nThree changes from release/0.8:\n\n- #4117: a create that names no consistency gets Quorum for a durable stream or a cache, and Leader for an in-memory stream.\n- #4119 (#4118): a consistency change reaches every shard of a stream.\n- #4121 (#4120): stream_shards_view reports a majority only for Quorum streams.\n\nSpec-Unaffected: the model does not cover the default level of a create or what stream_shards_view reports",
+          "timestamp": "2026-12-24T05:48:57Z",
+          "tree_id": "f124927be0e40b2ec053b758d37d4af93ea53a49",
+          "url": "https://github.com/GetFelix/felix/commit/fc0006b1531202ed8d7615058b992de878105928"
+        },
+        "date": 1798092017670,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 559391.22,
+            "range": "52581.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 559391.22\nmean: 555903.65\nstdev: 52581.66\ncv: 9.46%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 559391.22,
+            "range": "52581.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 559391.22\nmean: 555903.65\nstdev: 52581.66\ncv: 9.46%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 130877.14,
+            "range": "6834.87",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 130877.14\nmean: 128571.87\nstdev: 6834.87\ncv: 5.32%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1308771.38,
+            "range": "68348.72",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1308771.38\nmean: 1285718.71\nstdev: 68348.72\ncv: 5.32%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
