@@ -81,10 +81,15 @@ pub(crate) fn decide(
     }
 }
 
-/// Whether anything is under `root` besides this module's own record. The
-/// storage id only exists since 0.6.0-preview.8, so any other entry counts
-/// too. `lost+found` is what a fresh filesystem starts with. A directory that
-/// cannot be listed counts as holding data.
+/// What a directory can start with before any broker used it: a fresh
+/// filesystem's `lost+found`, and the shell files that broker images up to
+/// 0.8.1 kept in `/var/lib/felix`, which Docker copies into a new named volume.
+const NOT_DATA: [&str; 4] = ["lost+found", ".bash_logout", ".bashrc", ".profile"];
+
+/// Whether anything is under `root` besides this module's own record and
+/// [`NOT_DATA`]. The storage id only exists since 0.6.0-preview.8, so any
+/// other entry counts too. A directory that cannot be listed counts as holding
+/// data.
 pub(crate) fn holds_data(root: &Path) -> bool {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -96,7 +101,7 @@ pub(crate) fn holds_data(root: &Path) -> bool {
         let Ok(entry) = entry else { return true };
         let name = entry.file_name();
         let ours = name == FILE_NAME || name == NO_GROUP_FILE || own.iter().any(|tmp| name == *tmp);
-        if !ours && name != "lost+found" {
+        if !ours && !NOT_DATA.iter().any(|other| name == *other) {
             return true;
         }
     }

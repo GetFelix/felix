@@ -52,8 +52,10 @@ RUN apt-get update \
 
 # A fixed uid, so a Kubernetes `runAsUser` and a volume's ownership can be set
 # without inspecting the image first.
+# `--skel /dev/null`: Docker copies this directory into a new named volume, and a
+# broker refuses a data directory that already holds files it does not know.
 RUN groupadd --gid 65532 felix \
-    && useradd --uid 65532 --gid 65532 --home-dir /var/lib/felix --create-home felix
+    && useradd --uid 65532 --gid 65532 --home-dir /var/lib/felix --create-home --skel /dev/null felix
 
 COPY --from=build /usr/local/bin/felix-broker /usr/local/bin/felix-broker
 
