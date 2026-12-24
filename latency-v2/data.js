@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798111734304,
+  "lastUpdate": 1798112222371,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -114444,6 +114444,72 @@ window.BENCHMARK_DATA = {
             "range": "83.44",
             "unit": "us",
             "extra": "trials: 5\nmedian: 364.00\nmean: 396.00\nstdev: 83.44\ncv: 21.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8e51a63ad27456f9704429d92fe406106891536f",
+          "message": "client: finish covers connections it has replaced (#4143)\n\n`Client::finish` could return Ok while `AckMode::None` publishes were still queued on a connection the client had replaced.\n\n- A replaced connection is kept until nothing else can publish on it, then finished in the background if it took an unacked publish. `finish` covers the ones still waiting, under the same `finish_timeout`.\n- A replaced connection that cannot be flushed (lost, or a broker that stopped answering) now fails `finish`, and later calls, if it ever sent an unacked publish. The outcome of those records is then unknown: they may have been delivered. Connections that only took acked publishes are not flushed and report nothing.\n- Publishing stays ended after `finish`. Before, a failed publish reconnected and the next one succeeded.\n- C (`felix_client_flush`) and C# (`FlushAsync`) go through `Client::finish`. Python and TypeScript expose no finish call, so nothing changes for them.\n\nTests are in `cluster/tests/replaced_finish.rs`. Each fails when the part it covers is taken out: keeping replaced connections, ending publishing (also for the idempotent producer), skipping ack-only connections, and releasing them. No cluster or container runs locally.\n\nMerging with #4131 conflicts in the line numbers cited in `docs/tenant-storage-quotas-design.md` and in a line-number comment in `tests/docs_examples/resilient_clients_mdx.rs`.\n\nFixes #4061\n\nSpec-Unaffected: client-side connection bookkeeping and flush; no broker, wire or replication behaviour changes",
+          "timestamp": "2026-12-24T11:21:02Z",
+          "tree_id": "f779ca22d8067d19768ffdd8beb5e1946dae940a",
+          "url": "https://github.com/GetFelix/felix/commit/8e51a63ad27456f9704429d92fe406106891536f"
+        },
+        "date": 1798112167317,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 104,
+            "range": "1.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 104.00\nmean: 104.20\nstdev: 1.64\ncv: 1.58%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 150,
+            "range": "5.32",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 150.00\nmean: 151.60\nstdev: 5.32\ncv: 3.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 202,
+            "range": "145.28",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 202.00\nmean: 265.20\nstdev: 145.28\ncv: 54.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 134,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 134.00\nmean: 133.40\nstdev: 0.89\ncv: 0.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 286,
+            "range": "6.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 286.00\nmean: 285.20\nstdev: 6.14\ncv: 2.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 448,
+            "range": "59.74",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 448.00\nmean: 445.40\nstdev: 59.74\ncv: 13.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
