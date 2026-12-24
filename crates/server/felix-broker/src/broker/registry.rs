@@ -6,9 +6,13 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use ahash::RandomState;
+use hashbrown::HashMap;
+
 use super::Broker;
 use super::keys::{
     CacheKey, CacheKeyRef, NamespaceKey, NamespaceKeyRef, StreamKey, StreamKeyRef, TopicKey,
+    TopicKeyRef,
 };
 use super::metadata::{CacheMetadata, ConsistencyLevel, StreamMetadata};
 use crate::error::{BrokerError, Result};
@@ -201,43 +205,25 @@ impl Broker {
         // registry locks — hydration awaits — so another registration can win
         // the race in between. The retry then takes the fast path.
         loop {
-            // Already live: nothing to build, just refresh the metadata.
+            // Nothing to build: shard 0 is live, or the stream's engine opens
+            // each shard, shard 0 included.
             //
             // Registration opens shard 0 only. A broker opens the other shards
             // of a stream when it is asked to serve one, because it may own any
             // subset of them and opening all of them would create a log per
             // shard on every broker in the cluster.
             let topic = TopicKey::new(&key.tenant_id, &key.namespace, &key.stream, 0);
-            // Its own statement: in the `if let` the guard would live through
-            // the body, which waits for `streams`, against the lock order.
-            let live = self.topics.read().await.get(&topic).cloned();
-            if let Some(state) = live {
+            // Its own statement, so the guard is gone before `streams` is
+            // waited for, against the lock order.
+            let live = self.topics.read().await.contains_key(&topic);
+            if live || (metadata.durable && self.engines_open_durable_streams()) {
                 let mut streams = self.streams.write().await;
                 if let Some(existing) = streams.get(&key)
                     && existing.durable != metadata.durable
                 {
                     return Err(Self::durability_change_error(&key, existing, &metadata));
                 }
-                // The live state carries the consistency the publish path reads,
-                // so refreshing the map alone left a raised stream acknowledging
-                // on the leader while the catalog said a majority was required —
-                // until the broker restarted.
-                state.set_consistency(metadata.consistency);
-                self.mounts.set(&key, metadata.mount.as_deref());
-                self.set_in_memory(&key, !metadata.durable);
-                streams.insert(key, metadata);
-                self.catalog_changed();
-                return Ok(());
-            }
-
-            // Its engine opens each shard, shard 0 included.
-            if metadata.durable && self.engines_open_durable_streams() {
-                let mut streams = self.streams.write().await;
-                if let Some(existing) = streams.get(&key)
-                    && existing.durable != metadata.durable
-                {
-                    return Err(Self::durability_change_error(&key, existing, &metadata));
-                }
+                apply_consistency(&*self.topics.read().await, &key, &metadata);
                 self.mounts.set(&key, metadata.mount.as_deref());
                 self.set_in_memory(&key, !metadata.durable);
                 streams.insert(key, metadata);
@@ -278,6 +264,8 @@ impl Broker {
                 continue;
             }
             topics.insert(topic, state);
+            // This broker may have been serving other shards without shard 0.
+            apply_consistency(&topics, &key, &metadata);
             self.mounts.set(&key, metadata.mount.as_deref());
             self.set_in_memory(&key, !metadata.durable);
             streams.insert(key.clone(), metadata);
@@ -632,6 +620,27 @@ impl Broker {
         }
 
         Ok(())
+    }
+}
+
+/// Give every open shard of the stream its consistency level, which the
+/// publish path reads from the shard's own state.
+///
+/// The caller holds `streams` for writing until the metadata is in the map.
+/// `install_stream_state` holds it for reading across its insert, so a shard
+/// being opened is either seen here or takes the new level itself.
+fn apply_consistency(
+    topics: &HashMap<TopicKey, Arc<StreamState>, RandomState>,
+    key: &StreamKey,
+    metadata: &StreamMetadata,
+) {
+    for shard in 0..metadata.shards.max(1) {
+        let topic = TopicKeyRef::new(&key.tenant_id, &key.namespace, &key.stream, shard);
+        if let Some(state) = topics.get(&topic)
+            && state.incarnation == metadata.incarnation
+        {
+            state.set_consistency(metadata.consistency);
+        }
     }
 }
 
