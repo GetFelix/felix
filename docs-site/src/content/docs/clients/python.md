@@ -286,13 +286,14 @@ its first stream.
 Ctrl+C interrupts a blocking `Client` call: on the main thread the call raises
 `KeyboardInterrupt` within about 100 ms, and `with` blocks close as they do for
 any exception. Your own signal handlers run during the wait too: one that
-returns lets the call go on, and one that raises ends it the same way. A handler
-can close a subscription the call is reading. It must not call `next_event()`,
-`recv()`, `positions()` or `resume_offsets()` on the handle being read,
-`offset()` or `done()` on the `Handed` being awaited, or any method of a producer
-that is closing or waiting on a full queue: those wait for the interrupted call,
-which cannot go on until the handler returns. Set a flag in the handler, or
-raise.
+returns lets the call go on, and one that raises ends it the same way. Keep a
+handler to setting a flag or raising. The interrupted call stays paused until the
+handler returns, so a handler that calls back into Felix can hang: during an
+outage the paused call can hold the client's reconnect lock, and any other call on
+the same `Client` waits for it. The same goes for `next_event()`, `recv()`,
+`positions()` or `resume_offsets()` on the handle being read, `offset()` or
+`done()` on the `Handed` being awaited, and any method of a producer that is
+closing or waiting on a full queue. Closing the subscription being read is safe.
 
 Calls on other threads are not interrupted, because Python runs signal handlers
 on the main thread only; `close()` a subscription or watch to wake its reader.
