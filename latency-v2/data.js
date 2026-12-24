@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798092015136,
+  "lastUpdate": 1798101090754,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -114114,6 +114114,72 @@ window.BENCHMARK_DATA = {
             "range": "433.48",
             "unit": "us",
             "extra": "trials: 5\nmedian: 390.00\nmean: 593.00\nstdev: 433.48\ncv: 73.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f019749dd9a263332dd0381f3c0fe288ff8c1551",
+          "message": "client: the producer settles only the batch whose own caller went away (#4136)\n\nFixes #4133\n\nThe producer marked whatever batch was in doubt on a shard as abandoned when any call's answer could not be delivered, then re-sent it. Its caller, told it was in doubt, sent it again and it was written twice.\n\n- A batch is now settled by the producer only when the call that sent it never read the answer, including a call cancelled as the answer arrived.\n- A re-send of only the first batches of a run no longer takes over the ones behind it. Cancelling that re-send used to make the producer send them too.\n- `felix.h` and the C, C#, Python and TypeScript docs said to send a cancelled batch again, which also writes it twice.\n\nThe `felix-capi` change on the Go branch (\"an answer beats a cancel\") is not included. On this branch a cancel that wins leaves the answer unread, so the producer settles the batch, which matches what the C and C# docs now say. Reordering without the new function that tells the two apart would make things worse.\n\nTests: the three new ones fail without their fix; `cargo test -p felix-client --lib` passes (459).\n\nFor the 0.8.1 backport: `idempotent.rs` in v0.8.0 differs from main, so this will not cherry-pick cleanly.\n\nSpec-Unaffected: the change is which batch the client producer re-sends on its own, which no model covers",
+          "timestamp": "2026-12-24T08:11:42Z",
+          "tree_id": "c1016ecca459c3e6c42cc008901a7f210c2d681c",
+          "url": "https://github.com/GetFelix/felix/commit/f019749dd9a263332dd0381f3c0fe288ff8c1551"
+        },
+        "date": 1798101041020,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 145,
+            "range": "1.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 145.00\nmean: 145.20\nstdev: 1.64\ncv: 1.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 211,
+            "range": "10.74",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 211.00\nmean: 211.40\nstdev: 10.74\ncv: 5.08%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 397,
+            "range": "824.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 397.00\nmean: 878.00\nstdev: 824.66\ncv: 93.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 188,
+            "range": "15.37",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 188.00\nmean: 193.60\nstdev: 15.37\ncv: 7.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 376,
+            "range": "327.05",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 376.00\nmean: 524.00\nstdev: 327.05\ncv: 62.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 597,
+            "range": "835.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 597.00\nmean: 970.00\nstdev: 835.51\ncv: 86.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
