@@ -107,7 +107,7 @@ jobs:
         uses: ./.github/actions/code-changed
         with:
           ignore: '.*'
-          keep: '^sdks/go/|^scripts/check_go_bindings\.py$|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|testing/felix-cluster|testing/felix-conformance)/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
+          keep: '^sdks/go/|^docs-site/src/content/docs/clients/go\.md$|^scripts/check_go_bindings\.py$|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|testing/felix-cluster|testing/felix-conformance)/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
 
       # The docs checks need only Python, so a docs-only change runs them too.
       - id: docs
@@ -1311,6 +1311,7 @@ jobs:
           source sdks/go/build-native.sh
           cd sdks/go
           go test -race -count=1 ./...
+          go -C smoke run .
 
       - name: Build the broker and cluster harness
         if: matrix.os == 'ubuntu-latest'
@@ -1344,6 +1345,7 @@ jobs:
             go test -race -count=1 -v -timeout 25m -run Fixture ./...
           # -short leaves out the tests that break the cluster.
           GOEXPERIMENT=cgocheck2 go test -count=1 -short -run Fixture ./...
+          go -C smoke run . "$FELIX_FIXTURE"
 
       # Gates like the C# verdict: a required scenario that failed, was skipped
       # or has no test fails the job.

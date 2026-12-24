@@ -462,6 +462,16 @@ short-lived key through nuget.org trusted publishing. To turn it on:
 
 A dry run packs the nupkg and checks its contents without pushing.
 
+### The Go module
+
+Go has no registry to push to: a tag named `sdks/go/vX.Y.Z` is the release of the module in
+`sdks/go`. Every release run, dry runs included, tests the module against the release build
+of `libfelix`. The job that pushes the tag is off until the repository variable `PUBLISH_GO`
+is `true`. Leave it off until a user can get `libfelix` without building it: a Go version
+cannot be changed or taken back once the module proxy has it.
+
+### npm's first publish
+
 npm has the same limit with no token fallback, so a new npm package name is
 published once by hand with `scripts/npm_first_publish.sh`.
 

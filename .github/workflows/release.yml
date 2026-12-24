@@ -1604,6 +1604,84 @@ jobs:
             --source https://api.nuget.org/v3/index.json \
             --skip-duplicate
 
+  # --- Go ------------------------------------------------------------------
+  #
+  # Tests the Go module against the libfelix that this release ships. Runs for
+  # dry runs and nightlies too.
+  go-module:
+    name: Go module (${{ matrix.rid }})
+    needs: dotnet-native
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, rid: linux-x64, lib: libfelix.so }
+          - { runner: ubuntu-24.04-arm, rid: linux-arm64, lib: libfelix.so }
+          - { runner: macos-latest, rid: osx-arm64, lib: libfelix.dylib }
+          - { runner: macos-15-intel, rid: osx-x64, lib: libfelix.dylib }
+          - { runner: windows-latest, rid: win-x64, lib: felix.dll }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE_REF }}
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dotnet-native-${{ matrix.rid }}
+          path: native
+
+      - name: Unit tests and a program that depends on the module
+        run: |
+          source sdks/go/build-native.sh --library "native/${{ matrix.lib }}"
+          go -C sdks/go test -count=1 ./...
+          go -C sdks/go/smoke run .
+
+  # A Go module is released by a tag that starts with its directory. A version
+  # cannot be replaced once the module proxy has served it, so this waits for
+  # everything else and is off until PUBLISH_GO is "true". Turn it on once it is
+  # decided how a user gets libfelix (sdks/go/internal/native/link.go).
+  go-publish:
+    name: Tag the Go module
+    needs: [go-module, server-release]
+    if: vars.PUBLISH_GO == 'true' && !inputs.dry_run && !inputs.nightly
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Tag it
+        run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::${RELEASE_TAG} is not a version Go accepts"
+            exit 1
+          fi
+          api="repos/${GITHUB_REPOSITORY}"
+          tag="sdks/go/${RELEASE_TAG}"
+          commit=$(gh api "${api}/commits/${RELEASE_TAG}" --jq .sha)
+          # A rerun finds the tag of the first attempt.
+          if there=$(gh api "${api}/commits/${tag}" --jq .sha 2>/dev/null); then
+            if [ "$there" = "$commit" ]; then echo "${tag} is there already"; exit 0; fi
+            echo "::error::${tag} names ${there}, and ${RELEASE_TAG} is ${commit}"
+            exit 1
+          fi
+          gh api "${api}/git/refs" -f "ref=refs/tags/${tag}" -f "sha=${commit}"
+
   # --- crates.io -----------------------------------------------------------
   #
   # The Rust client is what the Python and Node bindings wrap, so this is the

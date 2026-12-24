@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds libfelix and puts the shared library where cgo can link it:
 #
-#   source sdks/go/build-native.sh [--release]
+#   source sdks/go/build-native.sh [--release | --library <built library>]
 #   go -C sdks/go test ./...
 #
 # Sourced, it also sets CGO_LDFLAGS (and PATH on Windows) for this shell. The
@@ -14,13 +14,17 @@ _felix_lib="$_felix_go/.native"
 
 _felix_build() (
   set -euo pipefail
-  profile=debug
-  if [ "${1:-}" = --release ]; then profile=release; fi
-  target="${CARGO_TARGET_DIR:-$_felix_repo/target}/$profile"
-  cd "$_felix_repo"
-  # shellcheck disable=SC2086 # empty or one flag
-  cargo build --locked ${1:-} -p felix-capi
   mkdir -p "$_felix_lib"
+  if [ "${1:-}" = --library ]; then
+    target="$(cd "$(dirname "$2")" && pwd)"
+  else
+    profile=debug
+    if [ "${1:-}" = --release ]; then profile=release; fi
+    target="${CARGO_TARGET_DIR:-$_felix_repo/target}/$profile"
+    cd "$_felix_repo"
+    # shellcheck disable=SC2086 # empty or one flag
+    cargo build --locked ${1:-} -p felix-capi
+  fi
   case "$(uname -s)" in
     Darwin)
       cp "$target/libfelix.dylib" "$_felix_lib/"
