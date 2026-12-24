@@ -29,7 +29,8 @@ impl Broker {
     /// `before` past
     /// `expected` is [`BrokerError::TrimPastTail`], a tail other than
     /// `expected` is [`BrokerError::OffsetMismatch`], and a stream holding
-    /// atomic commits is [`BrokerError::TrimOnCommitStream`]. A trim at or
+    /// atomic commits is [`BrokerError::TrimOnCommitStream`], or
+    /// [`BrokerError::TrimBehindCommit`] while one is in flight. A trim at or
     /// below the current floor writes nothing and answers with the floor.
     ///
     /// Otherwise `propose` is handed one record, the headers, and must
@@ -125,7 +126,7 @@ impl Broker {
     /// Checked as [`Self::propose_trim_at`] checks, against the tail read
     /// here: `before` past it is [`BrokerError::TrimPastTail`], and a stream
     /// holding atomic commits below it is
-    /// [`BrokerError::TrimOnCommitStream`]. `propose` must queue the trim
+    /// refused as [`Self::propose_trim_at`] refuses it. `propose` must queue the trim
     /// with no expected offset. The leader appends the entry after every
     /// entry it holds, so at an index at or past that tail; and a later
     /// leader holds the entry only at the same index, behind the same

@@ -6,7 +6,7 @@ use felix_replication::engine::CommitError;
 use felix_replication::raft::AckAt;
 use felix_storage::log::{AppendOnlyLog, Retention};
 
-use super::super::retention::{COMMIT_UNSETTLED, Pass};
+use super::super::retention::Pass;
 use super::*;
 
 /// Long enough that only a test's own calls run a pass.
@@ -132,12 +132,11 @@ impl Bounded {
         trim::trim(&self.broker, &self.engine, self.term, before, tail).await
     }
 
-    /// Both kinds of trim are refused because of a commit, retention's for
-    /// the reason `why`.
-    async fn refuses_trims(&self, when: &str, why: &str) {
-        let refused = BrokerError::TrimOnCommitStream.to_string();
-        assert_eq!(self.client_trim().await, Err(refused), "{when}");
-        assert_eq!(self.pass().await, Pass::Refused(why.to_string()), "{when}");
+    /// Both kinds of trim are refused for the reason `why`.
+    async fn refuses_trims(&self, when: &str, why: BrokerError) {
+        let why = why.to_string();
+        assert_eq!(self.client_trim().await, Err(why.clone()), "{when}");
+        assert_eq!(self.pass().await, Pass::Refused(why), "{when}");
     }
 
     /// Both kinds of trim go through.
@@ -280,15 +279,19 @@ async fn a_trim_overlapping_a_commit_that_lands_is_refused() {
     let held = shard.log.hold_flushes().await;
     let landing = tokio::spawn(shard.commit(shard.term, Some(tail)).complete());
     shard
-        .refuses_trims("while the commit is in flight", COMMIT_UNSETTLED)
+        .refuses_trims(
+            "while the commit is in flight",
+            BrokerError::TrimBehindCommit,
+        )
         .await;
     assert!(!landing.is_finished(), "committed while its flush was held");
     drop(held);
 
     let landed = landing.await.expect("joined").expect("committed");
     assert_eq!(landed.offsets, Some((tail, tail)));
-    let landed = BrokerError::TrimOnCommitStream.to_string();
-    shard.refuses_trims("once the commit landed", &landed).await;
+    shard
+        .refuses_trims("once the commit landed", BrokerError::TrimOnCommitStream)
+        .await;
     assert!(shard.log.head_trim().is_none(), "a trim was written");
     shard.shards.runtime.shutdown().await;
 }

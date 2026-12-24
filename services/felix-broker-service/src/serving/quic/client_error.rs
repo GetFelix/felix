@@ -303,6 +303,12 @@ impl ClientError {
                 Self::invalid(message).with_reason(felix_wire::trim_reason::NOT_DURABLE)
             }
             E::TrimOnCommitStream => Self::new(ErrorCode::StreamHasCommits, message),
+            // The commit may still be refused, and the trim goes through
+            // then. `retry_after`, not `retry`: this broker leads the shard,
+            // so the client's route is right.
+            E::TrimBehindCommit => Self::new(ErrorCode::StreamHasCommits, message)
+                .with_retry(RetryClass::RetryAfter)
+                .with_reason(felix_wire::trim_reason::COMMIT_IN_FLIGHT),
             E::HeadTrimNotEnabled { .. } => Self::new(ErrorCode::FeatureNotEnabled, message)
                 .with_reason(felix_wire::trim_reason::HEAD_TRIM),
             E::RecordHeadersNotEnabled { .. } => Self::new(ErrorCode::FeatureNotEnabled, message)

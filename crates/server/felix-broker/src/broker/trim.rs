@@ -66,7 +66,9 @@ impl Broker {
     /// `headers` are stored with the record and returned with
     /// [`BrokerError::CursorTooOld`] to readers below the floor it sets.
     /// Refused on a stream with no log, and on one holding atomic commits,
-    /// whose state lives in the records a trim removes.
+    /// whose state lives in the records a trim removes. While a commit is in
+    /// flight the refusal is [`BrokerError::TrimBehindCommit`], and the trim
+    /// can be tried again.
     pub async fn trim_before_at(
         &self,
         handle: &StreamHandle,
@@ -247,7 +249,8 @@ async fn await_committed(handle: &StreamHandle, end: u64, wait: std::time::Durat
 }
 
 /// Refuse a trim landing at `expected` on a stream that holds an atomic
-/// commit, or has one in flight. Every record below `expected` is read once,
+/// commit ([`BrokerError::TrimOnCommitStream`]), or has one in flight
+/// ([`BrokerError::TrimBehindCommit`]). Every record below `expected` is read once,
 /// from where an earlier trim's scan stopped; the trim then lands only at
 /// `expected`, so a commit appended after this is above it.
 async fn refuse_commit_stream(handle: &StreamHandle, log: &StreamLog, expected: u64) -> Result<()> {
@@ -299,9 +302,12 @@ async fn refuse_commit_stream(handle: &StreamHandle, log: &StreamLog, expected: 
         // the same records again.
         match commits.end(scan, kept.min(next), found && next < kept) {
             ScanEnd::Stale => continue,
+            ScanEnd::Landed => return Err(BrokerError::TrimOnCommitStream),
             // Short of `expected`, a commit in flight stopped the scan.
             ScanEnd::Clear if !found && next >= expected => return Ok(()),
-            _ => return Err(BrokerError::TrimOnCommitStream),
+            // In flight, or in the log above what is committed, where the
+            // next leader can still cut it.
+            ScanEnd::Clear | ScanEnd::InFlight => return Err(BrokerError::TrimBehindCommit),
         }
     }
 }

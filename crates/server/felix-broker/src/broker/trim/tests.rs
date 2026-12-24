@@ -904,12 +904,18 @@ fn commit_in_flight(
     (settle, proposed)
 }
 
+/// Whether a trim was refused for good.
 fn refused(checked: Result<(), BrokerError>) -> bool {
     match checked {
         Ok(()) => false,
         Err(BrokerError::TrimOnCommitStream) => true,
         Err(err) => panic!("{err:?}"),
     }
+}
+
+/// Whether a trim was refused until a commit settles.
+fn waits(checked: Result<(), BrokerError>) -> bool {
+    matches!(checked, Err(BrokerError::TrimBehindCommit))
 }
 
 /// Wait until a check stalls after its scan.
@@ -938,9 +944,7 @@ async fn a_refused_commit_leaves_another_in_flight_blocking_trims() {
         .send(Err(crate::ProposalFailed::refused("refused")))
         .expect("waiting");
     assert_eq!(first.complete().await.expect_err("refused"), "refused");
-    assert!(refused(
-        super::refuse_commit_stream(&handle, &log, 10).await
-    ));
+    assert!(waits(super::refuse_commit_stream(&handle, &log, 10).await));
 
     let landed = crate::ProposalCommitted {
         first: 10,
@@ -978,9 +982,7 @@ async fn a_commit_of_unknown_outcome_blocks_trims_only_while_the_log_holds_it() 
             .expect("waiting");
         assert_eq!(proposed.complete().await.expect_err("unknown"), "unknown");
 
-        assert!(refused(
-            super::refuse_commit_stream(&handle, &log, 11).await
-        ));
+        assert!(waits(super::refuse_commit_stream(&handle, &log, 11).await));
         assert_eq!(handle.state.commits.start().below, 10, "read again");
         assert!(!handle.state.commits.blocked(), "it may still be cut");
 
@@ -1016,7 +1018,7 @@ async fn a_scan_cut_short_by_a_commit_in_flight_refuses_the_trim() {
     scan_stalled(&handle).await;
     drop(in_flight);
     handle.state.stall_trim_scan.set(false);
-    assert!(refused(scan.await.expect("scan")));
+    assert!(waits(scan.await.expect("scan")));
 }
 
 /// **A log cut back under a trim's check is checked again.** The scan read
@@ -1051,9 +1053,7 @@ async fn a_reset_keeps_a_commit_in_flight_blocking_trims() {
     let in_flight = commits.begin();
 
     commits.reset();
-    assert!(refused(
-        super::refuse_commit_stream(&handle, &log, 10).await
-    ));
+    assert!(waits(super::refuse_commit_stream(&handle, &log, 10).await));
     in_flight.landed();
     assert!(!refused(
         super::refuse_commit_stream(&handle, &log, 10).await

@@ -183,9 +183,15 @@ pub enum BrokerError {
     #[error("a head trim needs a durable stream")]
     TrimNeedsDurableStream,
     /// A head trim on a stream that holds atomic commits, whose state lives
-    /// in the records a trim would remove. Nothing was written.
+    /// in the records a trim would remove. Nothing was written, and no later
+    /// trim will be.
     #[error("a stream holding atomic commits cannot be trimmed")]
     TrimOnCommitStream,
+    /// A head trim on a stream with an atomic commit whose outcome is not
+    /// known yet. Nothing was written. If the commit lands, later trims are
+    /// [`Self::TrimOnCommitStream`]; if it is refused, they go through.
+    #[error("an atomic commit on the stream is still in flight, so it cannot be trimmed yet")]
+    TrimBehindCommit,
     /// Head trims are not enabled here: the broker is in a cluster whose
     /// fleet has not finalized `head_trim`, or has not said yet whether it
     /// runs alone. Nothing was written.

@@ -72,7 +72,8 @@ pub enum ErrorCode {
     /// feature.
     FeatureNotEnabled,
     /// A head trim on a stream holding atomic commits, whose state lives in
-    /// the records a trim would remove. Nothing was written.
+    /// the records a trim would remove, or with one in flight
+    /// ([`trim_reason::COMMIT_IN_FLIGHT`]). Nothing was written.
     StreamHasCommits,
     /// The `auth` did not offer every bit of the 0.8 baseline, so the client is
     /// older than the broker serves. The message names the missing bits. See
@@ -377,6 +378,10 @@ pub mod trim_reason {
     pub const PAST_TAIL: &str = "trim_past_tail";
     /// With `invalid_request`: the stream keeps no log to trim.
     pub const NOT_DURABLE: &str = "not_durable";
+    /// With `stream_has_commits` and `retry_after`: a commit on the stream is
+    /// still in flight and none is known to have landed. The trim can be sent
+    /// again. Without this reason the refusal is final.
+    pub const COMMIT_IN_FLIGHT: &str = "commit_in_flight";
     /// With `unacknowledged`: the broker stopped waiting for the trim to be
     /// committed. It may still land; a retry with the same expected offset is
     /// then refused with `offset_mismatch`.

@@ -276,8 +276,9 @@ the tail, and nothing was written. A read below the floor is then answered
 with `subscribe_cursor_error` and `too_old`, carrying the trim's `headers` as
 `trim_headers` to a client that offered `FEATURE_HEAD_TRIM`. A cluster refuses
 every trim with `feature_not_enabled` until its fleet finalizes `head_trim`,
-and a stream holding atomic commits refuses it with `stream_has_commits`. The
-other refusals are in the
+and a stream holding atomic commits refuses it with `stream_has_commits`. That
+refusal is final, unless its reason is `commit_in_flight`: a commit has not
+settled yet, and the trim can be sent again. The other refusals are in the
 [specification](https://github.com/GetFelix/felix/blob/main/docs/protocol.md#trimbefore).
 
 A trim whose answer was lost may have landed: a retry with the same

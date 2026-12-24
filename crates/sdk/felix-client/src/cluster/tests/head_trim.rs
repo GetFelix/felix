@@ -179,6 +179,35 @@ async fn a_trim_is_asked_again_after_not_leader() -> Result<()> {
     Ok(())
 }
 
+/// **A trim behind a commit in flight is returned as one to send again**, with
+/// the reason that tells it from the final refusal under the same code.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_trim_behind_a_commit_in_flight_can_be_sent_again() -> Result<()> {
+    let (broker, cluster) = client_of(
+        |_| Message::PublishError {
+            request_id: 0,
+            message: "a commit is in flight".into(),
+            retry: Some(RetryClass::RetryAfter),
+            code: Some(ErrorCode::StreamHasCommits),
+            detail: Some(felix_wire::ErrorDetail {
+                reason: Some(felix_wire::trim_reason::COMMIT_IN_FLIGHT.into()),
+                ..felix_wire::ErrorDetail::default()
+            }),
+        },
+        true,
+    )
+    .await?;
+    let error = trim(&cluster).await.expect_err("refused for now");
+    let typed = error.downcast_ref::<BrokerError>().expect("typed");
+    assert_eq!(typed.code, ErrorCode::StreamHasCommits);
+    assert_eq!(typed.retry, RetryClass::RetryAfter);
+    assert_eq!(typed.reason(), Some("commit_in_flight"));
+    assert!(!crate::outcome_unknown(&error), "nothing was written");
+    assert_eq!(trims(&broker), 1);
+    Ok(())
+}
+
 /// **A read below the floor names the trim that set it.**
 #[tokio::test]
 #[serial_test::serial]

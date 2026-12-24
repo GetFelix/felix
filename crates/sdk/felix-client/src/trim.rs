@@ -5,7 +5,9 @@
 /// A stale expected offset is an answer, as it is for a conditional publish.
 /// Every other refusal is an error: a [`crate::BrokerError`] whose code says
 /// which (`feature_not_enabled`, `stream_has_commits`, `invalid_request`,
-/// `forbidden`).
+/// `forbidden`). `stream_has_commits` is final unless its reason is
+/// [`felix_wire::trim_reason::COMMIT_IN_FLIGHT`]: then nothing was written and
+/// the same trim can be sent again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConditionalTrim {
     /// The trim is durable (on a `Quorum` stream, on a majority). Reads of
