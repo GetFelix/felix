@@ -4,6 +4,8 @@ description: "Store values with an expiry, take a lease with a conditional write
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Lesson from '../../../components/Lesson.astro';
+import still from '../../../assets/lesson-cache.webp';
 
 You will use a Felix cache for three things. First you store a value that
 expires on its own. Then you build a lease, a name that only one process holds
@@ -13,6 +15,18 @@ Last you watch a set of keys and print each change as it happens.
 A cache is a set of keys with values, optional expiry times, and a version on
 every value. Unlike a stream, it keeps the latest value per key, and a watch
 tells you when one changes. See [Cache](/features/cache/) for the full model.
+
+The video shows storing a value and watching it change, in Python. Leases are
+only in the steps below.
+
+<Lesson
+  wide="llwDmIhZONw"
+  tall="nZ6Cbi8uRCE"
+  title="Your first Felix cache"
+  text="Save a value, and an open order board shows it without asking again."
+  length="1 min video"
+  still={still}
+/>
 
 ## Prerequisites
 
