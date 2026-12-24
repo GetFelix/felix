@@ -162,6 +162,11 @@ pub(crate) fn append_budget(deadline: Duration) -> usize {
 /// short, so the proposer refuses a larger record.
 pub(crate) const MAX_RECORD_BYTES: usize = MAX_APPEND_BYTES;
 
+/// The most payload and headers bytes together that a record with headers can
+/// hold and still be taken. A leader that stores a publisher with it takes a
+/// little less, and refuses the rest itself.
+pub const MAX_HEADERED_BYTES: usize = MAX_RECORD_BYTES - (ATTRIBUTED_WRAPPER + 4);
+
 /// The deadline for an append, given the one openraft set. An append always
 /// carries its first entry, so a record past the budget of `deadline` gets
 /// as long as it needs at the same rate. Otherwise it would time out the

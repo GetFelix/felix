@@ -96,6 +96,7 @@ pub use runtime::{
 pub use stream_snapshot::stream_snapshot_end;
 #[cfg(any(test, feature = "testing"))]
 pub use testing::UncheckedRecord;
+pub use wire::MAX_HEADERED_BYTES;
 pub(crate) use wire::{for_control_listener, order_key};
 #[cfg(feature = "testing")]
 pub use write_hold::{WriteHold, hold_writes};
