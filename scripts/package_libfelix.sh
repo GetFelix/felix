@@ -8,7 +8,8 @@
 # builds an old tag's source with this script and smoke program.
 #
 # On Linux the libraries come from scripts/libfelix_cargo.sh, and are refused if
-# they need a glibc newer than 2.28.
+# they need a glibc newer than 2.28. On macOS they are refused if any object in
+# them was built for a newer macOS than the libraries support.
 #
 # <rid> is the NuGet runtime id (linux-x64, osx-arm64, win-x64, ...). Writes
 # libfelix-<tag>-<rid>.tar.gz (.zip on Windows) and its .sha256 to <outdir>.
@@ -64,8 +65,13 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$root/lib" "$stage/$root/include"
 cp "$release/$shared" "$release/$static" "$stage/$root/lib/"
 case "$rid" in
-  linux-*) "$repo/scripts/check_glibc.sh" "$stage/$root/lib/libfelix.so" ;;
+  linux-*)
+    "$repo/scripts/check_glibc.sh" "$stage/$root/lib/libfelix.so"
+    # A build with --target leaves the bitcode of every crate in the static library,
+    # and with the debug sections that is two thirds of it. Its symbols stay.
+    objcopy --strip-debug -R .llvmbc -R .llvmcmd "$stage/$root/lib/libfelix.a" ;;
   osx-*)
+    "$repo/scripts/check_macos_target.sh" "$rid" "$stage/$root/lib/$shared" "$stage/$root/lib/$static"
     # The linker records a dylib's install name in every program linked
     # against it; rustc leaves the build machine's absolute path there, so a
     # program would look for target/release/deps/libfelix.dylib and never use

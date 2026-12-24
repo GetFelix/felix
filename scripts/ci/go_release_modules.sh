@@ -5,8 +5,8 @@
 #
 # Writes to <out dir>:
 #   native.bundle  one commit on top of felix-go-native's main with the six modules,
-#                  and the tag of each. Main itself never gets the libraries, so a
-#                  clone of it stays small and a release is only its tags.
+#                  and the tag of each. Main itself never gets the libraries. They are
+#                  only in the tags, about 40 MB for each release.
 #   proxy/         the same modules and sdks/go as a module proxy (GOPROXY=file://...),
 #                  made by Go from those tags, so that they can be tested as a user
 #                  gets them.
@@ -30,12 +30,15 @@ as_felix() {
     -c commit.gpgsign=false -c tag.gpgsign=false -c core.hooksPath=/dev/null -c core.autocrlf=false "$@"
 }
 
-git clone -q "$remote" "$work/native"
+# Without the tags, which hold the libraries of every release.
+git clone -q --no-tags --single-branch --branch main "$remote" "$work/native"
 cd "$work/native"
 platforms="darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64 windows_arm64"
 tags=()
 for platform in $platforms; do tags+=("$platform/$version"); done
-present="$(git tag -l "${tags[@]}" | wc -l | tr -d ' ')"
+there="$(git ls-remote --tags --refs origin "${tags[@]/#/refs/tags/}" | cut -f 2)"
+present="$(grep -c . <<<"$there" || true)"
+for tag in $there; do git fetch -q --no-tags origin "$tag:$tag"; done
 source="Built-From: GetFelix/felix@$(git -C "$repo" rev-parse HEAD)"
 if [ "$present" = 6 ] && [ "$(git log -1 --format=%b "${tags[0]}")" = "$source" ]; then
   # An earlier run got as far as pushing them. A module's contents can never change

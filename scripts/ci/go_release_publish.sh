@@ -18,7 +18,7 @@ remote="${NATIVE_REPO:-https://github.com/GetFelix/felix-go-native}"
 work="$(mktemp -d)"
 trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
 
-git clone -q "$remote" "$work/native"
+git clone -q --no-tags --single-branch --branch main "$remote" "$work/native"
 cd "$work/native"
 git bundle verify -q "$made/native.bundle" 2>/dev/null
 tags="$(git bundle list-heads "$made/native.bundle" | awk '{print $2}')"

@@ -32,6 +32,9 @@ PLATFORMS = {
     "win-x64": ("windows", "amd64"),
     "win-arm64": ("windows", "arm64"),
 }
+# GitHub refuses a push with a file over 100 MiB, and warns from 50. A library that
+# nears that has something in it that it should not: see package_libfelix.sh.
+MAX_BYTES = 50 * 1024 * 1024
 STATIC = re.compile(r"^  cc -I include app\.c lib/libfelix\.a((?: -framework \w+| -l\w+)+)$", re.M)
 
 
@@ -97,6 +100,8 @@ def module(rid: str, archive: pathlib.Path, notices: pathlib.Path) -> dict[str, 
     goos, goarch = PLATFORMS[rid]
     source = read_archive(archive)
     library = "felix.dll" if goos == "windows" else "libfelix.a"
+    if (size := len(source[f"lib/{library}"])) > MAX_BYTES:
+        raise SystemExit(f"{library} for {rid} is {size:,} bytes, over the limit of {MAX_BYTES:,}")
     rust = "COPYRIGHT-rust-library.html"
     out = {
         library: source[f"lib/{library}"],

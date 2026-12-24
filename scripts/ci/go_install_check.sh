@@ -29,6 +29,7 @@ cd "$work/app"
 go mod init example.com/app
 # Fetches the modules of every platform once, to write a go.sum that is good for all.
 go get "$sdk@$version"
+go mod tidy
 
 echo "== a build elsewhere downloads only the library for $own"
 GOMODCACHE="$(native "$work")/clean"

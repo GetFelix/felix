@@ -11,6 +11,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
@@ -101,6 +102,9 @@ class Modules(unittest.TestCase):
         path.write_bytes(path.read_bytes() + b"x")
         with self.assertRaisesRegex(SystemExit, "does not match"):
             gen.module("linux-x64", path, self.notices)
+        with mock.patch.object(gen, "MAX_BYTES", 10):
+            with self.assertRaisesRegex(SystemExit, r"libfelix\.a for linux-x64 is 16 bytes, over the limit of 10"):
+                gen.module("linux-x64", archive(self.dir, "linux-x64"), self.notices)
         with self.assertRaisesRegex(SystemExit, "expected one archive for linux-arm64"):
             path = archive(self.dir, "linux-x64")
             gen.main(self.dir, self.notices, self.dir / "out")
