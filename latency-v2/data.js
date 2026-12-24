@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798113164199,
+  "lastUpdate": 1798114251464,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -114576,6 +114576,72 @@ window.BENCHMARK_DATA = {
             "range": "671.87",
             "unit": "us",
             "extra": "trials: 5\nmedian: 537.00\nmean: 967.40\nstdev: 671.87\ncv: 69.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0b595ba86c142108bd51ff7d0de382c2b5213953",
+          "message": "controlplane: a one-member Raft group stays ready (#4154) (#4156)\n\nFixes #4154\n\n\nA leader is not ready once no quorum has answered it for 5 seconds. openraft moves that time only on a peer's answer, so a control plane of one member failed the check for good, about 5 seconds after it took the lead. Its container never became healthy, and nothing that waits for it started, including the \"Broker and control plane\" example in the Docker Compose docs.\n\nThe check is skipped when this member is the only voter. Such a leader is its own quorum and cannot be cut off from it.\n\nThe new test waits 6 seconds on an idle group of one. Without the fix it fails with \"leader without a quorum acknowledgement for 6054ms\".\n\n\nSpec-Unaffected: readiness reporting only; no vote, commit or lease rule changes",
+          "timestamp": "2026-12-24T12:02:37Z",
+          "tree_id": "5b3ea1c7af322250e28012477f1d5b4f1d918cce",
+          "url": "https://github.com/GetFelix/felix/commit/0b595ba86c142108bd51ff7d0de382c2b5213953"
+        },
+        "date": 1798114232599,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 66,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 66.00\nmean: 65.40\nstdev: 0.89\ncv: 1.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 116,
+            "range": "2.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 116.00\nmean: 114.40\nstdev: 2.30\ncv: 2.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 141,
+            "range": "4.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 141.00\nmean: 141.20\nstdev: 4.15\ncv: 2.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "10.31",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 85.60\nstdev: 10.31\ncv: 12.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 187,
+            "range": "437.86",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 187.00\nmean: 382.40\nstdev: 437.86\ncv: 114.50%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 783,
+            "range": "860.44",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 783.00\nmean: 1029.80\nstdev: 860.44\ncv: 83.55%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
