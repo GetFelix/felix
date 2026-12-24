@@ -266,6 +266,6 @@ fn sender(body: &Request) -> Option<&MemberId> {
         Request::Snapshot { vote, .. } => Some(vote.leader_id().node_id()),
         Request::TransferLeader(transfer) => Some(transfer.from_leader().leader_id().node_id()),
         Request::Written { from, .. } | Request::BasePull { from, .. } => Some(from),
-        Request::ReadIndex | Request::Watched => None,
+        Request::ReadIndex | Request::ReadPoint | Request::Watched => None,
     }
 }

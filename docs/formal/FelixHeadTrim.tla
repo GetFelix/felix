@@ -434,6 +434,10 @@ BeginRead(r, l, tl) ==
 \* index, by a broker still in the role it began in: a history read from
 \* its readable start, a tail read from its committed tail. A crash that
 \* reads its commit offset back behind keeps it waiting.
+\*
+\* An offset and a log index are one number here, so this wait covers every
+\* entry. In the code a trim can take no offset, and a wait on the offset
+\* alone lets a follower through without it. The model cannot show that.
 ServeRead ==
     LET r == fread.b
         skip == IF fread.tl THEN TailNoReadIndex ELSE FollowerNoReadIndex

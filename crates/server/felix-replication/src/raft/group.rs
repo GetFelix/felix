@@ -35,8 +35,8 @@ use super::lease::{Lease, View};
 use super::machine::{self, Cache, Groups, Machine, SnapshotData};
 use super::membership::{Target, Told};
 use super::network::{
-    Addressee, Ask, Beat, Network, RaftReply, RaftRequest, RaftTransport, Refused, Reply, Request,
-    Router, term_of,
+    Addressee, Ask, Beat, Network, RaftReply, RaftRequest, RaftTransport, ReadPoint, Refused,
+    Reply, Request, Router, term_of,
 };
 use super::offset_bucket::OffsetBucket;
 use super::propose::{
@@ -101,7 +101,7 @@ pub(crate) struct Group {
     /// which a confirmed read must wait to have applied.
     answered: Arc<parking_lot::Mutex<Option<Acked>>>,
     /// The furthest entry acknowledged on the leader lease before its
-    /// commit. `answered_end` counts it with `answered`, so a confirmed read
+    /// commit. `answered_point` counts it with `answered`, so a confirmed read
     /// also waits for a lease-acked write to be applied.
     acked_on_lease: parking_lot::Mutex<Option<Acked>>,
     /// The data root's mark log, when the member has one. Its
@@ -1820,6 +1820,7 @@ impl Group {
             Request::Snapshot { .. }
             | Request::Written { .. }
             | Request::ReadIndex
+            | Request::ReadPoint
             | Request::Watched
             | Request::BasePull { .. } => false,
         };
@@ -1981,13 +1982,12 @@ impl Group {
                 self.reports.heard(from, at);
                 Ok(Reply::Written)
             }
-            Request::ReadIndex => {
-                let index = match self.started_term() {
-                    Some(term) => self.confirmed_index(term).await.ok(),
-                    None => None,
-                };
-                Ok(Reply::ReadIndex { index })
-            }
+            Request::ReadIndex => Ok(Reply::ReadIndex {
+                index: self.point_for_follower().await.map(|point| point.end),
+            }),
+            Request::ReadPoint => Ok(Reply::ReadPoint {
+                point: self.point_for_follower().await,
+            }),
             Request::Watched => {
                 self.mark_watched();
                 Ok(Reply::Watched)
@@ -2447,12 +2447,12 @@ impl Group {
     pub(crate) async fn confirm_read(&self, term: u64) -> Result<(), CommitError> {
         let patience = Duration::from_millis(self.pace.timers.election_max);
         let deadline = tokio::time::Instant::now() + patience;
-        let bound = self.confirmed_index(term).await?;
+        let point = self.confirmed_point(term).await?;
         let unanswered = CommitError::TimedOut {
             what: "read",
             timeout: patience,
         };
-        self.applied_through(bound, deadline, unanswered).await?;
+        self.applied_through(point, deadline, unanswered).await?;
         // The wait can outlast the term: a member deposed during it still
         // applies the index as a follower.
         if self.started_term() != Some(term) {
@@ -2484,16 +2484,16 @@ impl Group {
             metrics.local_committed.map(|id| id.index)
         };
         let committed = match committed {
-            Some(index) => self.end_after(index)?,
-            None => 0,
+            Some(index) => self.point_at(index)?,
+            None => ReadPoint::default(),
         };
-        let bound = committed.max(self.answered_end(term));
+        let point = committed.max(self.answered_point(term));
         let patience = Duration::from_millis(self.pace.timers.election_max);
         let timed_out = CommitError::TimedOut {
             what: "read",
             timeout: patience,
         };
-        self.applied_through(bound, tokio::time::Instant::now() + patience, timed_out)
+        self.applied_through(point, tokio::time::Instant::now() + patience, timed_out)
             .await?;
         if self.started_term() != Some(term) {
             return Err(lost("the shard closed while the read waited for its apply"));
@@ -2509,9 +2509,11 @@ impl Group {
     /// off from a successor that trimmed has not heard of the trim, and the
     /// round is what tells it that it was deposed.
     ///
-    /// Every error is retryable: no leader known, no answer in time, or
-    /// the index not applied within `election_max` of the start.
-    pub(crate) async fn read_barrier(&self) -> Result<(), &'static str> {
+    /// Every refusal is retryable: no leader known, no answer in time, the
+    /// index not applied within `election_max` of the start, or a leader
+    /// too old to answer a stream's follower, which must serve the read
+    /// itself.
+    pub(crate) async fn read_barrier(&self) -> Result<(), ReadRefused> {
         use openraft::async_runtime::watch::WatchReceiver;
         let leader = {
             let metrics = self.raft.metrics();
@@ -2520,18 +2522,22 @@ impl Group {
         };
         let Some(leader) = leader else {
             let Some(term) = self.started_term() else {
-                return Err("this member leads but has not opened its term");
+                return Err(ReadRefused::Settling(
+                    "this member leads but has not opened its term",
+                ));
             };
-            if let Some(bound) = self.leased_index(term) {
-                return self.lease_read(term, bound).await;
+            if let Some(point) = self.leased_point(term) {
+                return self
+                    .lease_read(term, point)
+                    .await
+                    .map_err(ReadRefused::Settling);
             }
-            return self
-                .confirm_read(term)
-                .await
-                .map_err(|_| "a majority did not confirm this member still leads");
+            return self.confirm_read(term).await.map_err(|_| {
+                ReadRefused::Settling("a majority did not confirm this member still leads")
+            });
         };
         let Some(leader) = leader.filter(|leader| *leader != self.member) else {
-            return Err("this member knows no leader");
+            return Err(ReadRefused::Settling("this member knows no leader"));
         };
         let patience = Duration::from_millis(self.pace.timers.election_max);
         let deadline = tokio::time::Instant::now() + patience;
@@ -2542,25 +2548,38 @@ impl Group {
             beat: Beat::default(),
             report: Ask::Nothing,
             deadline: patience,
-            body: Request::ReadIndex,
+            // Every entry of a cache group takes an offset, so the older
+            // message still says enough, and a leader of any build answers.
+            body: match self.cache {
+                Some(_) => Request::ReadIndex,
+                None => Request::ReadPoint,
+            },
         };
         let asked = tokio::select! {
             biased;
-            () = self.stop.cancelled() => return Err("the member stopped"),
+            () = self.stop.cancelled() => {
+                return Err(ReadRefused::Settling("the member stopped"));
+            }
             asked = tokio::time::timeout_at(deadline, self.transport.send(request)) => asked,
         };
-        let index = match asked {
-            Ok(Ok(RaftReply(Reply::ReadIndex { index: Some(index) }))) => index,
-            Ok(Ok(_)) => return Err("the leader gave no read index"),
-            Ok(Err(_)) | Err(_) => return Err("the leader did not answer in time"),
+        let point = match asked {
+            Ok(Ok(RaftReply(Reply::ReadPoint { point: Some(point) }))) => point,
+            Ok(Ok(RaftReply(Reply::ReadIndex { index: Some(end) }))) if self.cache.is_some() => {
+                ReadPoint { index: 0, end }
+            }
+            Ok(Ok(_)) => return Err(ReadRefused::Settling("the leader gave no read index")),
+            Ok(Err(Refused::Predates(_))) => return Err(ReadRefused::OnLeader),
+            Ok(Err(_)) | Err(_) => {
+                return Err(ReadRefused::Settling("the leader did not answer in time"));
+            }
         };
         let timed_out = CommitError::TimedOut {
             what: "read",
             timeout: patience,
         };
-        self.applied_through(index, deadline, timed_out)
+        self.applied_through(point, deadline, timed_out)
             .await
-            .map_err(|_| "the read index was not applied in time")
+            .map_err(|_| ReadRefused::Settling("the read index was not applied in time"))
     }
 
     /// The read index of `term` with no round, while this member holds its
@@ -2570,7 +2589,7 @@ impl Group {
     /// leader exists and every answered trim is in this log. That rests on
     /// the clocks drifting no more than `clock_drift_ppm` (see
     /// `docs/per-shard-raft.md`, "Head trims").
-    fn leased_index(&self, term: u64) -> Option<u64> {
+    fn leased_point(&self, term: u64) -> Option<ReadPoint> {
         use openraft::async_runtime::watch::WatchReceiver;
         self.admit_local_ack(term).ok()?;
         // Read after the check: a commit index seen before it could be of
@@ -2583,24 +2602,24 @@ impl Group {
         // A log that cannot say where the entry ends leaves the read to a
         // round, which fails it the same way.
         let committed = match committed {
-            Some(index) => self.end_after(index).ok()?,
-            None => 0,
+            Some(index) => self.point_at(index).ok()?,
+            None => ReadPoint::default(),
         };
-        let answered = self.answered_end(term);
+        let answered = self.answered_point(term);
         #[cfg(test)]
         self.lease_reads.fetch_add(1, Ordering::Relaxed);
         Some(committed.max(answered))
     }
 
-    /// Wait to apply `bound` from [`Group::leased_index`], then check the
+    /// Wait to apply `point` from [`Group::leased_point`], then check the
     /// term is still open, as [`Group::confirm_read`] does.
-    async fn lease_read(&self, term: u64, bound: u64) -> Result<(), &'static str> {
+    async fn lease_read(&self, term: u64, point: ReadPoint) -> Result<(), &'static str> {
         let patience = Duration::from_millis(self.pace.timers.election_max);
         let timed_out = CommitError::TimedOut {
             what: "read",
             timeout: patience,
         };
-        self.applied_through(bound, tokio::time::Instant::now() + patience, timed_out)
+        self.applied_through(point, tokio::time::Instant::now() + patience, timed_out)
             .await
             .map_err(|_| "the read index was not applied in time")?;
         if self.started_term() != Some(term) {
@@ -2609,26 +2628,32 @@ impl Group {
         Ok(())
     }
 
-    /// One past the index a reader of `term` must have applied: the read
-    /// index, or past it a write of `term` already answered
-    /// ([`Group::answered_end`]). Shared by this leader's reads and its
-    /// followers'.
-    async fn confirmed_index(&self, term: u64) -> Result<u64, CommitError> {
-        let bound = self.read_index(term).await?;
-        Ok(bound.max(self.answered_end(term)))
+    /// What a follower that asks must have applied before it reads, `None`
+    /// when this member cannot say.
+    async fn point_for_follower(&self) -> Option<ReadPoint> {
+        self.confirmed_point(self.started_term()?).await.ok()
     }
 
-    /// The offset after the committed entry at `index`, a read bound, as
-    /// this member's log counts it. Every member counts the same offsets
-    /// for the same entries, so a follower can wait for a bound its leader
-    /// read. See [`end_after`].
-    fn end_after(&self, index: u64) -> Result<u64, CommitError> {
-        end_after(self.log.frame_store(), &self.commits.borrow(), index).ok_or(
+    /// What a reader of `term` must have applied: the read index, or past
+    /// it a write of `term` already answered ([`Group::answered_point`]).
+    /// Shared by this leader's reads and its followers'.
+    async fn confirmed_point(&self, term: u64) -> Result<ReadPoint, CommitError> {
+        let point = self.read_index(term).await?;
+        Ok(point.max(self.answered_point(term)))
+    }
+
+    /// The committed entry at `index` as a read point, its end as this
+    /// member's log counts it. Every member counts the same offsets for the
+    /// same entries, so a follower can wait for a point its leader read.
+    /// See [`end_after`].
+    fn point_at(&self, index: u64) -> Result<ReadPoint, CommitError> {
+        let end = end_after(self.log.frame_store(), &self.commits.borrow(), index).ok_or(
             CommitError::LeadershipLost {
                 what: "read",
                 detail: "this member could not read where the read index ends in its log",
             },
-        )
+        )?;
+        Ok(ReadPoint { index, end })
     }
 
     /// The offset after the entry at `index` in this member's log, or
@@ -2637,24 +2662,27 @@ impl Group {
         end_after(self.log.frame_store(), &self.commits.borrow(), index)
     }
 
-    /// One past the last write of `term` a publisher was told was taken,
+    /// The last write of `term` a publisher was told was taken,
     /// on a written majority or on this leader's lease, before its commit.
     /// A read that starts after that answer waits for the entry: it commits
     /// unless this member stops leading `term`, and then the read fails.
-    fn answered_end(&self, term: u64) -> u64 {
+    fn answered_point(&self, term: u64) -> ReadPoint {
         let ours = |mark: Option<Acked>| {
             mark.filter(|mark| mark.at.term == term)
-                .map_or(0, |mark| mark.end)
+                .map_or_else(ReadPoint::default, |mark| ReadPoint {
+                    index: mark.at.index.get(),
+                    end: mark.end,
+                })
         };
         ours(*self.answered.lock()).max(ours(*self.acked_on_lease.lock()))
     }
 
-    /// One past the index a reader must have applied before it reads: the
+    /// What a reader must have applied before it reads: through the
     /// leader's commit index when a majority confirmed that this member
     /// still leads `term`. `confirm_read` then waits for the apply, bounded
     /// by `election_max` from its start; the cache read waits under the
     /// caller's deadline.
-    async fn read_index(&self, term: u64) -> Result<u64, CommitError> {
+    async fn read_index(&self, term: u64) -> Result<ReadPoint, CommitError> {
         let lost = |detail| CommitError::LeadershipLost {
             what: "read",
             detail,
@@ -2709,7 +2737,7 @@ impl Group {
             };
             match round {
                 Round::Leads { term: leads, index } if leads == term => {
-                    return self.end_after(index);
+                    return self.point_at(index);
                 }
                 Round::Leads { .. } => {
                     return Err(lost(
@@ -2734,18 +2762,18 @@ impl Group {
         }
     }
 
-    /// Wait until this member has applied every entry below the offset
-    /// `end`, a read bound. A write can be answered after it commits but
-    /// before it is applied here, and a value taken from below the read
-    /// bound would miss it. `timed_out` once `deadline` passes.
+    /// Wait until this member has applied every entry through `point`. A
+    /// write can be answered after it commits but before it is applied
+    /// here, and a value taken before then would miss it. `timed_out` once
+    /// `deadline` passes.
     async fn applied_through(
         &self,
-        end: u64,
+        point: ReadPoint,
         deadline: tokio::time::Instant,
         timed_out: CommitError,
     ) -> Result<(), CommitError> {
-        let applied = self.applied.wait_for(&self.commits, end, |commits| {
-            (commits.applied_end() >= end).then_some(())
+        let applied = self.applied.wait_for(&self.commits, point.end, |commits| {
+            commits.applied_through(point).then_some(())
         });
         tokio::select! {
             biased;
@@ -3038,9 +3066,9 @@ impl Group {
             detail: "this broker does not have the shard open",
         };
         let term = self.started_term().ok_or(lost)?;
-        let bound = self.read_index(term).await?;
-        let applied = self.applied.wait_for(&self.commits, bound, |commits| {
-            (commits.applied_end() >= bound).then_some(())
+        let point = self.read_index(term).await?;
+        let applied = self.applied.wait_for(&self.commits, point.end, |commits| {
+            commits.applied_through(point).then_some(())
         });
         tokio::select! {
             biased;
@@ -3825,6 +3853,25 @@ impl Group {
     }
 }
 
+/// Why a read barrier refused a read. Either way the client may try again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadRefused {
+    /// This member cannot serve the read now, and why.
+    Settling(&'static str),
+    /// The leader's build cannot tell this follower which entry the read
+    /// needs, so the leader has to serve the read.
+    OnLeader,
+}
+
+impl ReadRefused {
+    pub fn why(self) -> &'static str {
+        match self {
+            Self::Settling(why) => why,
+            Self::OnLeader => "the leader's broker predates read points",
+        }
+    }
+}
+
 /// One read-index round, asked of the core after every read that shares it
 /// arrived.
 async fn read_round(raft: Raft<ShardTypes, Machine>, stop: CancellationToken) -> Round {
@@ -4012,9 +4059,9 @@ pub(super) fn stream_installable(
 }
 
 /// A write of this leader acknowledged before its commit: its last entry,
-/// and the offset after its last record. A read bound takes the offset, a
-/// backup point the entry, and the two differ once an entry can take other
-/// than one offset.
+/// and the offset after its last record. A read point takes both, a backup
+/// point the entry, and the two differ once an entry can take other than one
+/// offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Acked {
     at: LogPoint,

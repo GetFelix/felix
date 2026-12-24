@@ -430,3 +430,88 @@ async fn catch_up_benchmark() {
         );
     }
 }
+
+/// A consumer-group write, which past the offset-rule marker takes no
+/// offset. Answers its entry's index.
+async fn write_group_entry(led: &Led) -> u64 {
+    use felix_broker::{CreatedBy, CreationToken, GroupEntry, GroupOp};
+    let write = GroupEntry {
+        group: "g".to_owned(),
+        op: GroupOp::Advance {
+            cre: CreationToken {
+                term: 0,
+                index: 0,
+                by: CreatedBy::Hydrate,
+            },
+            to: 1,
+        },
+    };
+    led.engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .propose_group(led.term, 1_700_000_000, &write)
+        .await
+        .expect("written")
+        .index
+        .expect("an index")
+}
+
+/// **A read waits for a committed entry that takes no offset.** The entry
+/// leaves the applied offset where it was, so a read that waited for the
+/// offset alone would go ahead without it: on a follower, below a head
+/// trim's floor; on a leader, without a group's last write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_waits_for_an_entry_that_takes_no_offset() {
+    let mut led = super::commit::led_switched().await;
+    let follower = led.followers().next().expect("a follower");
+    for broker in [led.leader.broker.to_string(), follower] {
+        let runtime = led.cluster.runtime(&broker);
+        let member = runtime.group(&shard(0)).expect("group");
+        eventually(|| {
+            let status = runtime.status(&shard(0))?;
+            let applied = member.commits().borrow().applied()?.index.get();
+            (Some(applied) == led.status().last_index).then_some(status)
+        })
+        .await;
+
+        let held = Arc::clone(&member.apply_hold).lock_owned().await;
+        let end = member.commits().borrow().applied_end();
+        let entry = write_group_entry(&led).await;
+        eventually(|| (led.status().committed >= Some(entry)).then_some(())).await;
+        let refused = runtime.read_barrier(&shard(0)).await;
+        assert!(refused.is_err(), "{broker} read without the entry");
+        if broker == *led.leader.broker {
+            let refused = member.confirm_read(led.term).await;
+            assert!(refused.is_err(), "{broker} confirmed without the entry");
+        }
+
+        drop(held);
+        eventually(|| {
+            let applied = member.commits().borrow().applied()?.index.get();
+            (applied >= entry).then_some(())
+        })
+        .await;
+        assert_eq!(runtime.read_barrier(&shard(0)).await, Ok(()), "{broker}");
+        let now = member.commits().borrow().applied_end();
+        assert_eq!(now, end, "the entry took an offset, so it proves nothing");
+    }
+    led.cluster.stop().await;
+}
+
+/// **A follower whose leader cannot name the entry leaves the read to the
+/// leader**, rather than trust an offset that may not cover a trim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_of_a_leader_without_read_points_leaves_the_read_to_it() {
+    let mut led = led().await;
+    let follower = led.followers().next().expect("a follower");
+    let runtime = led.cluster.runtime(&follower);
+    assert_eq!(runtime.read_barrier(&shard(0)).await, Ok(()));
+    led.cluster.net.no_read_points.store(true, Relaxed);
+    assert_eq!(
+        runtime.read_barrier(&shard(0)).await,
+        Err(crate::raft::ReadRefused::OnLeader)
+    );
+    let leader = led.cluster.runtime(&led.leader.broker);
+    assert_eq!(leader.read_barrier(&shard(0)).await, Ok(()));
+    led.cluster.stop().await;
+}

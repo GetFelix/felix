@@ -426,9 +426,23 @@ it has asked the leader for a read index and applied it. That keeps it from
 serving records below a head trim the leader already answered. The read index
 is a Raft message a broker built before it does not know. Until then a
 follower answers such a subscribe with a redirect to the shard's leader, or
-with a retryable `shard_unavailable` (`not_ready`) when it knows none. Tail
-subscribes are served by followers either way. A single broker has it from the
-start.
+with a retryable `shard_unavailable` (`not_ready`) when it knows none. A tail
+subscribe is redirected the same way. A single broker has it from the start.
+
+A 0.8.0 follower has a bug here: until it receives a head trim, it can still
+serve the trimmed records after the leader answered the trim (#4139). Retention
+and purges on a Raft shard rest on a head trim too. Only an upgrade of the
+follower's broker fixes it, so upgrade every broker. Until then, if trimmed
+records must not be read again, publish a record to the shard after the trim, at
+ack level `leader` or `quorum`. Once that publish is acknowledged, a 0.8.0
+follower waits for it, and so for the trim before it, before it serves a new
+read.
+
+A 0.8.0 broker cannot tell a follower which log entry a read needs. While a
+shard's leader still runs 0.8.0, followers on a later build redirect these reads
+to it, so clients keep reading through a rolling upgrade. If the leader moves to
+a 0.8.0 broker while a follower is sending history, the subscription ends with
+`shard_moved`, and `Client` resumes it after the last record it delivered.
 
 - A new cluster starts with it finalized.
 
