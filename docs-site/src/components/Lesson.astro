@@ -1,0 +1,324 @@
+---
+// A lesson video: a slim card, and the YouTube player it opens over the page. A phone held
+// upright gets the tall cut and every other screen the wide one. Both cuts have the same
+// timing, so turning the phone swaps them at the same second. Nothing is requested from
+// YouTube before a click, and without JS the card is a link to the wide video.
+import type { ImageMetadata } from 'astro';
+
+interface Props {
+	/** YouTube ids of the two cuts. */
+	wide: string;
+	tall?: string;
+	title: string;
+	text: string;
+	length: string;
+	still: ImageMetadata;
+}
+const { wide, tall, title, text, length, still } = Astro.props;
+---
+
+<div class="not-content">
+	<a class="lesson" href={`https://www.youtube.com/watch?v=${wide}`} data-wide={wide} data-tall={tall} data-title={title}>
+		<span class="lesson-still">
+			<img src={still.src} width={still.width} height={still.height} alt="" decoding="async" />
+			<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 3.2v17.6L21 12Z"></path></svg>
+		</span>
+		<span class="lesson-text"><strong>{title}</strong><span>{text} <small>{length}</small></span></span>
+	</a>
+</div>
+
+<script is:inline>
+(function () {
+  var host = "https://www.youtube-nocookie.com";
+  var upright = matchMedia("(orientation: portrait) and (max-width: 640px)");
+  if (!window.HTMLDialogElement) return;
+
+  var box, title, steps, frame, player, lesson, at, state, listening;
+
+  function build() {
+    box = document.createElement("dialog");
+    box.className = "lesson-box";
+    box.setAttribute("aria-labelledby", "lesson-box-title");
+    box.innerHTML =
+      '<div class="lesson-bar"><h2 id="lesson-box-title"></h2><a class="lesson-steps"></a>' +
+      '<button type="button" class="lesson-close" autofocus aria-label="Close the video">' +
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>' +
+      '</button></div><div class="lesson-frame"></div>';
+    title = box.querySelector("h2");
+    steps = box.querySelector(".lesson-steps");
+    frame = box.querySelector(".lesson-frame");
+    box.querySelector(".lesson-close").addEventListener("click", function () { box.close(); });
+    // A click on the dialog itself is one outside its content.
+    box.addEventListener("click", function (e) { if (e.target === box) box.close(); });
+    box.addEventListener("close", function () {
+      clearInterval(listening);
+      frame.textContent = "";
+      player = lesson = null;
+    });
+    document.body.appendChild(box);
+  }
+
+  function cut() {
+    return upright.matches && lesson.tall ? lesson.tall : lesson.wide;
+  }
+
+  function say(message) {
+    if (player && player.contentWindow) player.contentWindow.postMessage(JSON.stringify(message), host);
+  }
+
+  function open(link) {
+    if (!box) build();
+    lesson = { wide: link.dataset.wide, tall: link.dataset.tall };
+    at = 0;
+    state = null;
+    title.textContent = link.dataset.title;
+    steps.hidden = !link.dataset.steps;
+    if (link.dataset.steps) {
+      steps.href = link.dataset.steps;
+      steps.textContent = link.dataset.stepsLabel;
+    }
+    box.classList.toggle("has-tall", !!lesson.tall);
+    player = document.createElement("iframe");
+    player.title = link.dataset.title;
+    player.allow = "autoplay; encrypted-media; fullscreen; picture-in-picture";
+    player.allowFullscreen = true;
+    // YouTube refuses to play when it can't see which site embeds it.
+    player.referrerPolicy = "strict-origin-when-cross-origin";
+    player.src = host + "/embed/" + cut() + "?autoplay=1&playsinline=1&rel=0&enablejsapi=1&origin=" + encodeURIComponent(location.origin);
+    frame.appendChild(player);
+    box.showModal();
+    // The player tells its time only to a page that asked, and it can miss an early question.
+    listening = setInterval(function () { say({ event: "listening", id: "lesson", channel: "widget" }); }, 500);
+  }
+
+  addEventListener("message", function (e) {
+    if (!player || e.source !== player.contentWindow || e.origin !== host) return;
+    var info;
+    try { info = JSON.parse(e.data).info; } catch (err) { return; }
+    if (!info) return;
+    clearInterval(listening);
+    if (typeof info.currentTime === "number") at = info.currentTime;
+    if (typeof info.playerState === "number") state = info.playerState;
+  });
+
+  upright.addEventListener("change", function () {
+    // Without an answer from the player there is no place to go on from, so it plays on as it is.
+    if (!player || !lesson.tall || state === null) return;
+    var paused = state === 2 || state === 0;
+    say({ event: "command", func: paused ? "cueVideoById" : "loadVideoById", args: [cut(), state === 0 ? 0 : at] });
+  });
+
+  document.querySelectorAll("a.lesson").forEach(function (link) {
+    link.setAttribute("aria-haspopup", "dialog");
+    link.addEventListener("click", function (e) {
+      // Leave "open in a new tab" to the browser.
+      if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      open(link);
+    });
+  });
+})();
+</script>
+
+<style is:global>
+.lesson {
+  display: grid;
+  grid-template-columns: 208px 1fr;
+  align-items: center;
+  max-width: 640px;
+  margin: 1.5rem 0;
+  overflow: hidden;
+  border: 1px solid var(--felix-rule);
+  border-radius: 12px;
+  background: var(--felix-surface);
+  color: var(--sl-color-white);
+  text-align: left;
+  text-decoration: none;
+  transition: border-color 0.2s ease;
+}
+.lesson:hover {
+  border-color: color-mix(in srgb, var(--sl-color-accent) 55%, transparent);
+  text-decoration: none;
+}
+.lesson:focus-visible {
+  outline: 3px solid var(--sl-color-text-accent);
+  outline-offset: 4px;
+  border-radius: 12px;
+}
+/* The still is dark in every theme, so what sits on it does not follow the theme. */
+.lesson-still {
+  position: relative;
+  align-self: stretch;
+  min-height: 117px;
+  background: #07141a;
+}
+.lesson-still img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.lesson-still svg {
+  position: absolute;
+  inset: 0;
+  width: 46px;
+  height: 46px;
+  margin: auto;
+  padding: 14px;
+  border-radius: 50%;
+  background: hsl(192, 85%, 55%);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
+  color: #02161c;
+  transition: transform 0.2s ease;
+}
+.lesson:hover .lesson-still svg {
+  transform: scale(1.08);
+}
+.lesson-text {
+  padding: 16px 22px;
+}
+.lesson-text strong {
+  display: block;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.lesson-text span {
+  display: block;
+  margin-top: 4px;
+  color: var(--sl-color-gray-2);
+  font-size: 15px;
+  line-height: 1.5;
+}
+.lesson-text small {
+  color: var(--sl-color-gray-3);
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.lesson-box {
+  /* The bar above the video, and the space around both. */
+  --bar: 56px;
+  --edge: 24px;
+  width: min(100vw - 2 * var(--edge), 1200px, (100dvh - var(--bar) - 2 * var(--edge)) * 16 / 9);
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  background: none;
+  color: #f3f7fa;
+}
+.lesson-box::backdrop {
+  background: rgba(2, 7, 13, 0.88);
+  backdrop-filter: blur(6px);
+}
+.lesson-box[open] {
+  animation: lesson-in 0.22s ease-out;
+}
+@keyframes lesson-in {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+html:has(.lesson-box[open]) {
+  overflow: hidden;
+}
+.lesson-bar {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  height: var(--bar);
+}
+.lesson-bar h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: inherit;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lesson-steps {
+  padding: 10px 0;
+  color: hsl(192, 85%, 65%);
+  font-size: 15px;
+  white-space: nowrap;
+}
+.lesson-close {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin-right: -10px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+.lesson-close:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+.lesson-close svg {
+  width: 24px;
+  height: 24px;
+}
+.lesson-steps:focus-visible,
+.lesson-close:focus-visible {
+  outline: 2px solid hsl(192, 85%, 65%);
+  outline-offset: 2px;
+}
+.lesson-frame {
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #000;
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.6);
+}
+.lesson-frame iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+@media (max-width: 960px) {
+  .lesson-box {
+    --bar: 48px;
+    --edge: 8px;
+  }
+}
+@media (orientation: portrait) and (max-width: 640px) {
+  .lesson-box.has-tall {
+    width: min(100vw - 2 * var(--edge), (100dvh - var(--bar) - 2 * var(--edge)) * 9 / 16);
+  }
+  .lesson-box.has-tall .lesson-frame {
+    aspect-ratio: 9 / 16;
+  }
+}
+@media (max-width: 520px) {
+  .lesson {
+    grid-template-columns: 116px 1fr;
+  }
+  .lesson-still img {
+    object-position: 30% 50%;
+  }
+  .lesson-text {
+    padding: 14px 16px;
+  }
+  .lesson-text strong {
+    font-size: 16.5px;
+  }
+  .lesson-text span {
+    font-size: 14px;
+  }
+}
+</style>
