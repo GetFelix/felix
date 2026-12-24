@@ -898,7 +898,7 @@ mod clusters_1 {
     }
 }
 
-/// rust/operations.md line 107: "Connection Management", block 1.
+/// rust/operations.md line 109: "Connection Management", block 1.
 mod connection_management_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -918,7 +918,7 @@ mod connection_management_1 {
     }
 }
 
-/// rust/operations.md line 126: "Connection Management", block 2.
+/// rust/operations.md line 128: "Connection Management", block 2.
 mod connection_management_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -933,7 +933,7 @@ mod connection_management_2 {
     }
 }
 
-/// rust/operations.md line 150: "Reconnecting", block 1.
+/// rust/operations.md line 152: "Reconnecting", block 1.
 mod reconnecting_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -954,7 +954,7 @@ mod reconnecting_1 {
     }
 }
 
-/// rust/operations.md line 178: "Collecting Metrics", block 1.
+/// rust/operations.md line 180: "Collecting Metrics", block 1.
 mod collecting_metrics_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -975,7 +975,7 @@ mod collecting_metrics_1 {
     }
 }
 
-/// rust/operations.md line 194: "Timing Measurements", block 1.
+/// rust/operations.md line 196: "Timing Measurements", block 1.
 mod timing_measurements_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -996,7 +996,7 @@ mod timing_measurements_1 {
     }
 }
 
-/// rust/operations.md line 221: "Connection Pooling", block 1.
+/// rust/operations.md line 223: "Connection Pooling", block 1.
 mod connection_pooling_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use std::net::SocketAddr;
@@ -1032,7 +1032,7 @@ mod connection_pooling_1 {
     }
 }
 
-/// rust/operations.md line 261: "Error Recovery", block 1.
+/// rust/operations.md line 263: "Error Recovery", block 1.
 mod error_recovery_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use std::time::Duration;
@@ -1075,7 +1075,7 @@ mod error_recovery_1 {
     }
 }
 
-/// rust/operations.md line 308: "Resource Cleanup", block 1.
+/// rust/operations.md line 310: "Resource Cleanup", block 1.
 mod resource_cleanup_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1091,7 +1091,7 @@ mod resource_cleanup_1 {
     }
 }
 
-/// rust/operations.md line 319: "Batching for Throughput", block 1.
+/// rust/operations.md line 321: "Batching for Throughput", block 1.
 mod batching_for_throughput_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use anyhow::Result;
@@ -1135,7 +1135,7 @@ mod batching_for_throughput_1 {
     }
 }
 
-/// rust/operations.md line 368: "Integration Tests", block 1.
+/// rust/operations.md line 370: "Integration Tests", block 1.
 mod integration_tests_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use std::net::SocketAddr;

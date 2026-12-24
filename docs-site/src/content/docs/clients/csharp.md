@@ -28,14 +28,15 @@ against a broker run on Linux x64 only.
 ## Install
 
 ```bash
-dotnet add package Felix.Client --version 0.8.0
+dotnet add package Felix.Client --version 0.8.1
 ```
 
 This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install
 0.8.0 or later.
 
 The package carries the native library for each row above, built for glibc, and finds it
-automatically. Alpine and other musl systems get a clear error; build `felix-capi` yourself
+automatically. On Linux it needs glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
+Releases up to 0.8.0 need glibc 2.38. Alpine and other musl systems get a clear error; build `felix-capi` yourself
 and set `FELIX_NATIVE_LIB`, as below.
 
 ## Building the native library yourself
@@ -836,8 +837,12 @@ await producer.PublishBatchesAsync("t1", "default", "orders", [[payloadA, payloa
   under consecutive sequences, to shard 0.
 - A failure other than a broker refusal leaves the batch in doubt: the sequence has not advanced and
   the batch may have landed. **Call again with the same payloads and key** to settle it. A different
-  batch is refused without being sent until then. A cancel after the batch was handed over fails with
-  `OutcomeUnknown` and the batch is still sent, so settle it the same way.
+  batch is refused without being sent until then.
+- A cancel after the batch was handed over fails with `OutcomeUnknown` too, but the producer goes on with
+  that batch. **Do not send it again**: it would be a new batch, written as well. If it ends in doubt the
+  producer settles it itself before the shard's next batch. If the next call is instead refused with a
+  `FelixException` of status `Error` saying "failed without a definite answer", send the cancelled batch
+  again then.
 - A refusal (for example, the shard forgot the producer) ends the producer on that stream and the
   message says why. `AbandonInDoubtAsync` numbers the stream afresh under a new id; a batch given up
   that way may land twice. `GetId()` and `GetIdFor(...)` read the ids.
@@ -893,7 +898,7 @@ foreach (var handed in pending)
 - The batch is sent whether or not the answer is read, and disposing the `Handed` does not stop it. A wait still
   pending when the `Handed` is disposed fails with `OutcomeUnknown`.
 - A cancel before the producer's task has the batch stops it. After, the batch is still sent, and the call (or the
-  wait for its answer) fails with `OutcomeUnknown`: settle it as above.
+  wait for its answer) fails with `OutcomeUnknown`. Do not hand it off again.
 - A closed producer fails the hand-off with `Closed`.
 
 ## Record headers

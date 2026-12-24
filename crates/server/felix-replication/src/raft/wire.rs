@@ -25,7 +25,9 @@ use openraft::{EntryPayload, LogId, StoredMembership, Vote};
 
 use super::codec::invalid;
 use super::membership::TargetVersion;
-use super::network::{Addressee, Ask, Beat, RaftReply, RaftRequest, Refused, Reply, Request};
+use super::network::{
+    Addressee, Ask, Beat, RaftReply, RaftRequest, ReadPoint, Refused, Reply, Request,
+};
 use super::types::{Command, GroupId, MemberId, Membership, ProducerMark, ShardTypes};
 use crate::{ShardKey, ShardKind};
 
@@ -81,6 +83,8 @@ pub(crate) const BEATS: u8 = 9;
 const WATCHED: u8 = 10;
 /// Sent only to a peer that offered `RAFT_BASE_PULL`.
 const BASE_PULL: u8 = 11;
+/// Sent only to a peer that offered `RAFT_READ_POINT`.
+const READ_POINT: u8 = 12;
 
 /// The second byte of an answer.
 const APPENDED: u8 = 1;
@@ -98,6 +102,8 @@ const BASE_TAKEN: u8 = 9;
 /// fleet that finalized `raft_snapshot_offsets` writes, so a learner that
 /// predates it is never sent one.
 const BASE_TAKEN_AT: u8 = 10;
+/// The answer to `READ_POINT`, so only its sender is sent one.
+const READ_POINT_TAKEN: u8 = 11;
 const UNREACHABLE: u8 = 16;
 const NO_SUCH_MEMBER: u8 = 17;
 const STOPPED: u8 = 18;
@@ -155,6 +161,11 @@ pub(crate) fn append_budget(deadline: Duration) -> usize {
 /// append carries. It keeps every entry well inside a frame and its deadline
 /// short, so the proposer refuses a larger record.
 pub(crate) const MAX_RECORD_BYTES: usize = MAX_APPEND_BYTES;
+
+/// The most payload and headers bytes together that a record with headers can
+/// hold and still be taken. A leader that stores a publisher with it takes a
+/// little less, and refuses the rest itself.
+pub const MAX_HEADERED_BYTES: usize = MAX_RECORD_BYTES - (ATTRIBUTED_WRAPPER + 4);
 
 /// The deadline for an append, given the one openraft set. An append always
 /// carries its first entry, so a record past the budget of `deadline` gets
@@ -248,6 +259,7 @@ pub(crate) fn encode_request(request: &RaftRequest) -> io::Result<Bytes> {
         Request::TransferLeader(_) => TRANSFER_LEADER,
         Request::Written { .. } => WRITTEN,
         Request::ReadIndex => READ_INDEX,
+        Request::ReadPoint => READ_POINT,
         Request::Watched => WATCHED,
         Request::BasePull { .. } => BASE_PULL,
     });
@@ -323,7 +335,7 @@ pub(crate) fn encode_request(request: &RaftRequest) -> io::Result<Bytes> {
             buf.put_u32(*max_bytes);
             buf.put_u32(*max_count);
         }
-        Request::ReadIndex | Request::Watched => {}
+        Request::ReadIndex | Request::ReadPoint | Request::Watched => {}
     }
     Ok(buf.freeze())
 }
@@ -336,7 +348,7 @@ pub(crate) fn encode_request(request: &RaftRequest) -> io::Result<Bytes> {
 pub(crate) fn for_control_listener(body: &[u8]) -> bool {
     matches!(
         body.get(1),
-        Some(&(APPEND | VOTE | PRE_VOTE | TRANSFER_LEADER | READ_INDEX | BEATS))
+        Some(&(APPEND | VOTE | PRE_VOTE | TRANSFER_LEADER | READ_INDEX | READ_POINT | BEATS))
     )
 }
 
@@ -463,6 +475,7 @@ pub(crate) fn decode_request(mut buf: Bytes) -> io::Result<RaftRequest> {
             }
         }
         READ_INDEX => Request::ReadIndex,
+        READ_POINT => Request::ReadPoint,
         WATCHED => Request::Watched,
         BASE_PULL => Request::BasePull {
             from: take_member(&mut buf)?,
@@ -560,6 +573,17 @@ fn put_reply(buf: &mut BytesMut, reply: &Result<RaftReply, Refused>) -> io::Resu
                 None => buf.put_u8(0),
             }
         }
+        Ok(RaftReply(Reply::ReadPoint { point })) => {
+            buf.put_u8(READ_POINT_TAKEN);
+            match point {
+                Some(point) => {
+                    buf.put_u8(1);
+                    buf.put_u64(point.index);
+                    buf.put_u64(point.end);
+                }
+                None => buf.put_u8(0),
+            }
+        }
         Err(Refused::Unreachable(reason)) => {
             buf.put_u8(UNREACHABLE);
             put_reason(buf, reason);
@@ -582,8 +606,9 @@ fn put_reply(buf: &mut BytesMut, reply: &Result<RaftReply, Refused>) -> io::Resu
             put_addressee(buf, to)?;
             buf.put_u64(*copy);
         }
-        // Shed never leaves the sender; `Slow` is what a peer would read.
-        Err(Refused::Slow(to) | Refused::Shed(to)) => {
+        // Neither of the others leaves the sender; `Slow` is what a peer
+        // would read.
+        Err(Refused::Slow(to) | Refused::Shed(to) | Refused::Predates(to)) => {
             buf.put_u8(SLOW);
             put_addressee(buf, to)?;
         }
@@ -644,6 +669,16 @@ pub(crate) fn decode_reply(mut buf: Bytes) -> io::Result<Result<RaftReply, Refus
             index: match take_u8(&mut buf)? {
                 0 => None,
                 1 => Some(take_u64(&mut buf)?),
+                other => return Err(invalid(format!("{other} is not an option tag"))),
+            },
+        }),
+        READ_POINT_TAKEN => Ok(Reply::ReadPoint {
+            point: match take_u8(&mut buf)? {
+                0 => None,
+                1 => Some(ReadPoint {
+                    index: take_u64(&mut buf)?,
+                    end: take_u64(&mut buf)?,
+                }),
                 other => return Err(invalid(format!("{other} is not an option tag"))),
             },
         }),

@@ -11,8 +11,12 @@ namespace Felix;
 /// A publish can fail with the batch in doubt: any failure but a refusal. The producer's sequence has
 /// not advanced then and the batch may have landed. To settle it, call again with the same payloads and
 /// key: the broker answers a batch it holds without appending it, so it cannot land twice. A different
-/// batch is refused without being sent until then. A cancel after the batch was handed over fails with
-/// <see cref="FelixStatus.OutcomeUnknown"/>; the batch is still sent, so settle it the same way.
+/// batch is refused without being sent until then.
+/// </para>
+/// <para>
+/// A cancel after the batch was handed over fails with <see cref="FelixStatus.OutcomeUnknown"/> too, but the
+/// producer goes on with that batch. Do not send it again: it would be a new batch, written as well. If it ends in
+/// doubt the producer settles it itself before the shard's next batch.
 /// </para>
 /// <para>
 /// A refusal by the broker (for example, the shard no longer knows this producer) ends the producer on

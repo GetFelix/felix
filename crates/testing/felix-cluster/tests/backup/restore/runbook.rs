@@ -88,15 +88,17 @@ async fn a_restore_without_controlplane_group_is_refused_until_it_is_back() {
             .await
             .expect("a broker with shard data and no group record must not run");
         assert!(!status.success(), "{node}: {status}");
-        let log = cluster
-            .node(node)
-            .expect("node")
-            .data_dir
-            .join("broker.log");
-        let log = std::fs::read_to_string(log).expect("the broker's log");
+        let broker = cluster.node(node).expect("node");
+        let file = broker.storage_dir().join(GROUP_FILE);
+        let log =
+            std::fs::read_to_string(broker.data_dir.join("broker.log")).expect("the broker's log");
         assert!(
             log.contains("records no control-plane metadata group"),
             "{node} stopped for another reason:\n{log}"
+        );
+        assert!(
+            log.contains(&file.display().to_string()),
+            "{node} does not name the missing file:\n{log}"
         );
     }
 

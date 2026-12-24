@@ -15,34 +15,37 @@ It is a base for bindings: any language with a C FFI can bind to it, C# included
 ## Install
 
 Every GitHub release attaches an archive per platform, with a `.sha256` beside
-it: `libfelix-v0.8.0-<rid>.tar.gz` for `linux-x64`, `linux-arm64`, `osx-x64` and
-`osx-arm64`, and `libfelix-v0.8.0-<rid>.zip` for `win-x64` and `win-arm64`.
-Later releases follow the same naming with their own tag. With the GitHub CLI:
+it: `libfelix-v0.8.1-<rid>.tar.gz` for `linux-x64`, `linux-arm64`, `osx-x64` and
+`osx-arm64`, and `libfelix-v0.8.1-<rid>.zip` for `win-x64` and `win-arm64`.
+Later releases follow the same naming with their own tag.
+
+On Linux the libraries need glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
+Releases up to v0.8.0 need glibc 2.38. With the GitHub CLI:
 
 ```bash
 gh release download -R GetFelix/felix -p 'libfelix-*-linux-x64.*'
 ```
 
-Or with a plain URL, here for v0.8.0 on Linux x64:
+Or with a plain URL, here for v0.8.1 on Linux x64:
 
 ```bash
-curl -fLO https://github.com/GetFelix/felix/releases/download/v0.8.0/libfelix-v0.8.0-linux-x64.tar.gz
-curl -fLO https://github.com/GetFelix/felix/releases/download/v0.8.0/libfelix-v0.8.0-linux-x64.tar.gz.sha256
+curl -fLO https://github.com/GetFelix/felix/releases/download/v0.8.1/libfelix-v0.8.1-linux-x64.tar.gz
+curl -fLO https://github.com/GetFelix/felix/releases/download/v0.8.1/libfelix-v0.8.1-linux-x64.tar.gz.sha256
 ```
 
 Check the checksum, then unpack (on macOS use `shasum -a 256 -c`; on Windows
 compare `Get-FileHash` with the `.sha256` file and use `Expand-Archive`):
 
 ```bash
-sha256sum -c libfelix-v0.8.0-linux-x64.tar.gz.sha256
-tar xzf libfelix-v0.8.0-linux-x64.tar.gz
-cd libfelix-v0.8.0-linux-x64
+sha256sum -c libfelix-v0.8.1-linux-x64.tar.gz.sha256
+tar xzf libfelix-v0.8.1-linux-x64.tar.gz
+cd libfelix-v0.8.1-linux-x64
 ```
 
 The archive holds:
 
 ```text
-libfelix-v0.8.0-linux-x64/
+libfelix-v0.8.1-linux-x64/
   include/felix.h
   lib/            libfelix.so and libfelix.a (.dylib on macOS; felix.dll,
                   felix.dll.lib and felix.lib on Windows)
@@ -1491,9 +1494,13 @@ returned, and they do not wait for each other's answers.
 - A failure other than a broker refusal leaves the batch in doubt: the sequence
   has not advanced and the batch may have landed. Call again with the same
   payloads and key to settle it. A different batch is refused without being sent
-  until then. A cancel after the batch was handed over reports
-  `FELIX_STATUS_OUTCOME_UNKNOWN` and the batch is still sent, so settle it the
-  same way.
+  until then.
+- A cancel after the batch was handed over also reports
+  `FELIX_STATUS_OUTCOME_UNKNOWN`, but the producer goes on with that batch.
+  **Do not send it again**: it would be a new batch, written as well. If it ends
+  in doubt the producer settles it itself before the shard's next batch. If the
+  next call is instead refused with `FELIX_STATUS_ERROR` and "failed without a
+  definite answer", send the cancelled batch again then.
 - A refusal (for example, the shard forgot the producer) ends the producer on
   that stream, and its message says why. `felix_producer_abandon_in_doubt`
   numbers the stream afresh under a new id; a batch given up that way may land
@@ -1566,8 +1573,8 @@ static FelixStatus hand_off_two(const FelixProducer *producer, void *state) {
 - The batch is sent whether or not the answer is read, and `felix_handed_free` does not stop it. A wait still
   pending when the handle is freed completes with `FELIX_STATUS_OUTCOME_UNKNOWN`.
 - A cancel before the producer's task has the batch stops it (`FELIX_STATUS_CANCELLED`). After, the batch is still
-  sent, and the call, or the wait for its answer, completes with `FELIX_STATUS_OUTCOME_UNKNOWN`: settle it as
-  `felix_producer_publish` describes.
+  sent, and the call, or the wait for its answer, completes with `FELIX_STATUS_OUTCOME_UNKNOWN`. Do not hand it
+  off again.
 - A closed producer completes the hand-off with `FELIX_STATUS_CLOSED`.
 
 ## Connecting to a cluster

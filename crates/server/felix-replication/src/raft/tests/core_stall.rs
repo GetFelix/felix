@@ -26,7 +26,7 @@ async fn hold_flushes_a_while(log: FrameStore) {
 
 /// Ask `raft`'s core something every 10 ms for `window`, and return the
 /// longest it took to answer.
-async fn longest_answer(
+pub(super) async fn longest_answer(
     raft: &openraft::Raft<ShardTypes, machine::Machine>,
     window: Duration,
 ) -> Duration {

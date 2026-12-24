@@ -1501,6 +1501,9 @@ pub(crate) fn write_atomically(root: &Path, name: &str, bytes: &[u8], durable: b
     if !durable {
         return replace_file(root, name, bytes, false);
     }
+    // Ahead of the lock, so a delayed root holds up no other root's records.
+    #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
+    crate::fault::hold_record(root);
     durable_change(root, name, || replace_file(root, name, bytes, true))
 }
 
