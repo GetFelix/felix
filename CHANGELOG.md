@@ -56,6 +56,9 @@ most:
   claim a record, which is held until its visibility timeout and uses one
   delivery attempt. An interrupted `handed.offset()` can be read again, and an
   interrupted `producer.close()` carries on.
+- A control plane with one Raft member stays ready (#4154). It answered 503 on
+  `/ready` and `/v1/system/ready` from about 5 seconds after it took the lead, so
+  its container never became healthy and nothing that waits for it started.
 - Idempotent producer: a batch could be written twice after another call on the
   same shard was refused and then cancelled (#4133). The producer now settles a
   batch in doubt by itself only when the call that sent it never read the answer,
