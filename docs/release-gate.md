@@ -358,9 +358,13 @@ ratios. With three brokers at RF 3 each broker holds 1,500 members, about
 145 KB per follower, so Raft's state is about 235 MB. The budget is 250 MB
 per broker on top of what the v0.7 release uses on the same 1,500 shards,
 measured in the same job, 60 s after settling. Idle CPU is the design's
-limit for 2,000 members, under 2% of one core. A ratio would not work for
-either: v0.7's idle CPU is close to zero, and a small base makes a ratio
-of memory swing.
+limit for 2,000 members, under 2% of one core. A small base makes a
+ratio of memory swing. 0.8 is over the CPU limits: 12.3% at 1,000 members and
+85.6% at 5,000 on December 5, against v0.7.3's 45.3% at 1,000. The three
+brokers shared one machine, and the test harness syncs with the control plane
+every 200 ms where the default is 2 s, which costs CPU for every shard. The
+default has not been measured. Decided: v0.8.0 ships with this as a known limit
+([#4065](https://github.com/GetFelix/felix/issues/4065)).
 
 `gate-groups.yml` measures it: the v0.7 release and the candidate each start
 three brokers with one RF 3 stream of N shards, one after the other in the

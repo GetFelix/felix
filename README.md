@@ -92,7 +92,7 @@ From 0.8 each durable shard is a Raft group. A publish can wait for a quorum of 
 before it is acknowledged, and a shard whose leader dies elects a new one, also while the
 control plane is down. The 0.7 releases replicate with leader leases and log shipping instead,
 and 0.8 cannot read their data: see
-[Upgrading to 0.8](https://docs.getfelix.dev/next/release-notes/upgrading-to-0-8/).
+[Upgrading to 0.8](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/).
 
 [`docs/overview.md`](docs/overview.md) is the whole system in ten minutes, and
 [ARCHITECTURE.md](ARCHITECTURE.md) maps the code.
@@ -142,7 +142,7 @@ The 0.8 numbers come from the release gate
 - Tiered storage: copying sealed segments to a directory or an object store, and reading them
   back. A broker refuses to start with `FELIX_DURABLE_OFFLOAD_DIR` set
 - Cross-region bridges beyond keeping a stream's replicas in its region
-- Encryption at rest and audit logging
+- Encryption at rest, and audit logging of data access (control-plane changes are audited)
 - MQTT QoS 2, retained messages and persistent sessions
 - Go and mobile clients
 
@@ -151,10 +151,8 @@ own payloads) and compliance certification.
 
 ## Status
 
-0.8 makes Raft the only replication engine. The 0.7 engine is already gone from `main`, and
-the 0.8.0 previews are in the [changelog](CHANGELOG.md). The 0.8.0 release waits on the
-performance and stability gate ([#2646](https://github.com/GetFelix/felix/issues/2646)) and the
-last [0.8.0 issues](https://github.com/GetFelix/felix/milestone/20). 0.9 is the work toward 1.0:
+0.8.0 makes Raft the only replication engine, and removes the 0.7 one. What changed is in the
+[changelog](CHANGELOG.md). 0.9 is the work toward 1.0:
 stable wire, storage, client and config formats, a tested upgrade path, and a long-running
 deployment as evidence.
 

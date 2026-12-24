@@ -93,10 +93,9 @@ retention keeps the records it has not acknowledged, so plan disk for that.
 cheaper middle ground. A majority must then lose power at once to lose an
 acknowledged record, which separate zones make unlikely. The cost shows after
 a machine crash. The broker comes back under a new storage id, the identity
-of its data directory, and its shards are copied to it again. If a shard's
-leader and every follower its last report named lose power together, the
-shard stays closed until the old leader comes back or an operator gives up
-the newest records with `felixctl placement abandon`.
+of its data directory, and its shards are copied to it again. If most of a
+shard's copies lose power at once, the shard can stay closed until an operator
+re-forms it with `felixctl raft reform`, which can lose the newest records.
 
 Depth: [Choosing durability](/deployment/production/#choosing-durability),
 [Consistency](/architecture/semantics/#consistency-how-many-brokers-must-hold-it),
@@ -161,8 +160,8 @@ felixctl cache create sessions --shards 4 --replication 3 --consistency quorum
 `lease_free_reads` change nothing on a Raft shard.
 
 **Trade-off.** Every read costs a round trip to the nearest majority, shared
-by concurrent reads of the shard. A `Leader` cache is faster
-and can lose its newest writes on a failover.
+by concurrent reads of the shard. A `Leader` cache costs the
+same: a cache's level does not change how it behaves.
 
 Depth: [Cache](/features/cache/#6-consistency-levels),
 [Cache semantics](/architecture/semantics/#cache-semantics).
@@ -222,8 +221,8 @@ record, so it costs one round trip where `Quorum` costs two. Readers and live
 subscribers see a record as soon as the leader has it, without waiting for the
 quorum mark.
 
-**Settings.** The same broker settings as the production default. `Leader` is
-what `felixctl` uses when you pass no `--consistency`, so name it anyway:
+**Settings.** The same broker settings as the production default. A durable
+stream is `Quorum` unless you say otherwise, so name `leader`:
 
 ```bash
 felixctl stream create feed --shards 4 --replication 2 --consistency leader
@@ -245,8 +244,9 @@ change `Quorum` streams and caches.
   ([`FELIX_SHARD_RAFT_LEASE_MS`](/reference/environment-variables/)). While
   the lease does not hold, a write is answered at its commit, as on a
   `Quorum` stream.
-- If the disk itself is lost, an operator has to act, for example with
-  `felixctl placement abandon`, which gives up the newest records.
+- If the disk itself is lost with 2 copies, no majority is left and an operator
+  has to re-form the shard with `felixctl raft reform`. With 1 copy, only
+  `felixctl placement abandon` is left, which gives up the shard's records.
 
 **When not to use it.** You must keep serving through losing a machine or a
 zone. Use the [production default](#production-default), `Quorum`.

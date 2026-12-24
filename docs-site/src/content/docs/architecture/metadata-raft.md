@@ -442,7 +442,7 @@ Replacing heartbeat-to-control-plane liveness with SWIM-style gossip
 membership was evaluated alongside this design and rejected for now. The
 heartbeat is also the lease renewal, so liveness and serving authority
 deliberately travel one channel to one authority. The 15 s liveness timeout is the
-lease, and a `Leader` shard has to wait it out (plus a 3.75 s margin) before
+lease, and an in-memory shard has to wait it out (plus a 3.75 s margin) before
 another broker may lead, so faster detection buys nothing safety uses. The
 Raft group elects its leader on its members' word, and the control plane only
 routes to the one it reports. And SWIM's constant-load advantage only pays off at

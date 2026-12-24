@@ -19,7 +19,7 @@ Not yet: it's pre-1.0, so APIs can still change between releases, and it hasn't
 had an external security review. Quite a lot works: multi-broker clusters, durable replicated
 streams, quorum acknowledgement, failover, consumer groups, the log-backed
 cache, and OIDC auth with RBAC. It is tested hard, including fault-injection
-suites. Releases are tagged (the newest is v0.7.3) and publish container images, but
+suites. Releases are tagged (the newest is v0.8.0) and publish container images, but
 there is no second implementation of anything, and the faults it is proven
 against are the ones a single machine can produce.
 It's ready for evaluation, prototyping and benchmarking.
@@ -35,9 +35,9 @@ of three.
 
 Use Kafka when you need long retention, stream processing, or its connector
 ecosystem. Felix keeps durable logs and replays by offset, but what a client
-can read is bounded by one machine's disk: sealed segments can be copied to a
-directory before retention deletes them, and nothing reads them back yet. It is built
-for live distribution, not for being your system of record.
+can read is bounded by one machine's disk: nothing copies segments off a broker
+before retention deletes them. It is built for live distribution, not for being
+your system of record.
 
 Felix also speaks part of Kafka's wire protocol, so you don't have to pick one at the client. See the next question.
 
@@ -53,8 +53,10 @@ keeps its own offsets can read it. This is tested with kcat (librdkafka).
 
 What does not work is anything built on consumer groups or transactions:
 `subscribe()` with a `group.id`, committed offsets, `transactional.id`, and so
-Kafka Connect, Kafka Streams, ksqlDB, Debezium and MirrorMaker. Felix refuses those with an error that says why instead of leaving them hanging. Through the Kafka listener, record keys and
-headers are not stored. The whole picture, with use cases and troubleshooting,
+Kafka Connect, Kafka Streams, ksqlDB, Debezium and MirrorMaker. Felix refuses those with an error that says why instead of leaving them
+hanging. The Kafka listener stores record keys and headers only with
+`FELIX_KAFKA_RECORD_HEADERS=true`, and drops them otherwise. The whole picture,
+with use cases and troubleshooting,
 is on [Kafka compatibility](/features/kafka/).
 
 ## How is Felix different from Redis?
@@ -108,14 +110,14 @@ stream that sets none, or a log grows until the disk ends. See
 
 ## How does clustering work?
 
-Streams and caches are split into shards. The control plane assigns each
-shard a leader (and replicas) by rendezvous hashing, and brokers follow its
-assignment feed. One leader accepts a shard's writes. A broker that receives
-a request for a shard it doesn't lead forwards it or redirects the client.
-Leaders ship log records to followers. This is deliberately not per-shard Raft
-(`docs/replication-design.md` records why leases plus log shipping were chosen),
-and a lost leader is replaced only by a replica that provably holds the
-log. A `Quorum` stream's publishes wait for a majority before acknowledging.
+Streams and caches are split into shards. The control plane picks the brokers
+that hold each shard by rendezvous hashing, and brokers follow its assignment
+feed. Each durable shard is its own Raft group of those copies. The group's
+leader accepts the shard's writes, and a broker that receives a write for a
+shard it doesn't lead forwards it or redirects the client. A `Quorum` stream's
+publish is acknowledged once a majority holds it. When a leader is lost, the
+group elects another among its copies, without the control plane. An in-memory
+stream has one owner and is not replicated.
 
 A broker that joins takes shards from any broker leading more than its
 share, and a drained broker hands off everything it leads before it is
@@ -123,7 +125,9 @@ removed. Both go through a staged handoff so a shard is never served by a
 broker that has not seen its log (see
 [Adding, draining and removing brokers](/deployment/scaling/)).
 
-Not built: follower reads (every read goes to the leader).
+A follower can serve subscriptions and history reads, from what it has
+committed, and keyed cache watches. Cache gets and consumer groups are served by
+the shard's leader.
 
 ## What about exactly-once?
 
@@ -177,7 +181,8 @@ you give it a certificate. The control plane does OIDC token exchange and
 issues tenant-scoped EdDSA tokens. The broker enforces RBAC, with delegation
 rules that prevent privilege escalation. Broker-to-broker traffic uses mTLS, bound to the
 node id, when certificates are configured. Not built: encryption at rest,
-end-to-end payload encryption, audit logging. The
+end-to-end payload encryption, audit logging of data access (the
+[audit log](/security/audit-log/) records control-plane changes). The
 [security page](/security/) states each plainly.
 
 ## Can I grant stream access by IdP group instead of per-user?

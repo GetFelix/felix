@@ -2033,8 +2033,7 @@ u32  settings, then per configured group in name order:
 
 The control plane's metadata store keeps one small file beside its Raft log
 and its snapshot. It says which cluster the store belongs to, whether the
-member's vote is withheld, and carries two marks the upgrade from redb
-uses. The control plane runs on this store from 0.8; the design is in
+member's vote is withheld, and carries two marks that were meant for an upgrade from redb. The control plane runs on this store from 0.8; the design is in
 [metadata-raft-design.md](metadata-raft-design.md#moving-to-the-segment-store).
 
 The snapshot's metadata is JSON: the last log id as a term
@@ -2045,7 +2044,7 @@ log is the same JSON membership.
 A member's data directory (`FELIX_RAFT_DATA_DIR`) then looks like this:
 
 ```text
-raft.redb          ← an older release's store, or the stub a conversion leaves
+raft.redb          ← an older release's store (0.8 refuses to start beside it)
 store/
   member           ← this file
   formation        ← who set out to form the group (below); absent at first
@@ -2071,7 +2070,9 @@ What the fields mean:
   writes nothing. A file with no id fails the open.
 - **Vote withheld.** The member rejoined with an empty store and may have
   forgotten a vote, so it must not vote or campaign until it has caught up.
-- **Converted.** The conversion tool built this store from a redb store.
+- **Converted.** Reserved. No release ships the conversion tool that set it
+  (#2234 is not planned), so a 0.8 store never carries it. A store that does
+  is read as built from a redb store.
 - **Started.** The member has started on this store at least once, so it
   may have voted or acknowledged in the new group. The mark is on disk
   before the Raft node exists.

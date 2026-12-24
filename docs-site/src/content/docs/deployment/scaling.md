@@ -272,8 +272,8 @@ next pass; an occasional one is normal with several instances.
 
 `felix_shard_moves_waiting` sitting above zero for longer than a couple of
 placement intervals means a member is down, a set has not settled, a new copy
-is not voting yet (run `felixctl inspect shard` on the leader), or a drain is
-queued behind a move limit.
+is not voting yet (run `felixctl inspect shard` on the leader), or placement
+is paused.
 
 ## What clients see
 

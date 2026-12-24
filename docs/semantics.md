@@ -139,13 +139,19 @@ set of five needs three, and a set of one needs one, which is why
 
 ## Failover
 
-Each durable shard is a Raft group, and its leader is whichever member the
-group elected. A new leader holds every committed entry (Raft's leader
-completeness), and an acknowledged write is a committed one under `Quorum`, so
-a failover keeps every `Quorum` acknowledgement. Under `Leader` a write is
-acknowledged once the leader has it, before it is committed, so a leader lost
-with records no follower has yet loses them: the survivors keep a prefix of
-what was acknowledged. The control plane does not take part in the election.
+Each durable shard is a Raft group, and its leader is whichever member the group
+elected. A new leader holds every committed entry (Raft's leader completeness),
+and an acknowledged write is a committed one under `Quorum`, so a failover keeps
+every `Quorum` acknowledgement. Under `Leader` a write is acknowledged once the
+leader has it, before it is committed, so a leader lost with records no follower
+has yet loses them: the survivors keep a prefix of what was acknowledged. This
+happens when the leader's broker crashes, the process or the machine, and the
+others elect a new leader, which takes 1 to 2 seconds. The records are lost even
+if the broker restarts. 0.7.3 could keep them if the broker was back before it
+was replaced, about 15 seconds by default: all of them after a process crash on
+Linux, and after a machine crash those already on disk, if every follower was
+behind that point ([#3103](https://github.com/GetFelix/felix/issues/3103)). The
+control plane does not take part in the election.
 
 > `a_followers_subscriber_keeps_every_acknowledged_record_when_the_leader_dies`,
 > `a_leader_stream_lost_with_its_leader_keeps_a_prefix_of_what_was_acknowledged`
@@ -192,10 +198,11 @@ acknowledged, and the client cannot tell whether the write landed.
 > `a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes`,
 > `a_raft_member_that_does_not_lead_refuses_group_operations`.
 
-**A cut-off leader acknowledges nothing the group loses.** A leader cut off
-from its peers stops serving once its leader lease runs out, which is before
-a new leader can be elected, so nothing it acknowledged is lost when the
-group moves on.
+**A cut-off leader stops acknowledging before it is replaced.** A leader cut
+off from its peers stops serving once its leader lease runs out, which is before
+a new leader can be elected. A `Quorum` stream loses nothing it acknowledged. A
+`Leader` stream loses what the old leader answered on its lease and no majority
+held.
 
 > `a_cut_off_leader_acknowledges_nothing_the_group_loses_after_its_lease`.
 
@@ -674,11 +681,10 @@ acknowledgement double-counts, since deltas carry no dedupe identity, and
 > `crates/server/felix-storage/src/counter_log/tests.rs::compaction_moves_neither_the_sum_nor_the_offsets`;
 > `crates/testing/felix-cluster/tests/caches/cache_failover.rs::a_counter_survives_the_loss_of_its_owner`.
 
-A cache declares a consistency level, as a stream does, and it defaults to
-`Leader`: a write is acknowledged once durable on the leader and replication
-follows, so losing the leader between the acknowledgement and the ship loses
-the write. Under `Quorum` a put or delete is acknowledged only once a majority
-of the shard's replicas hold it, and survives the loss of its leader.
+A cache declares a consistency level, `Quorum` unless named, and it does not
+change when a write is acknowledged: at either level a put, delete or counter add
+is acknowledged once a majority of the shard's copies has committed it, and
+survives the loss of its leader.
 
 > `crates/testing/felix-cluster/tests/caches/cache_failover.rs::a_quorum_acknowledged_cache_write_survives_its_leader`
 > and `a_quorum_cache_write_without_a_majority_is_refused`.

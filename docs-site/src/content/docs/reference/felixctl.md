@@ -417,7 +417,7 @@ felixctl cache create [OPTIONS] <CACHE>
 | `--display-name` | `<TEXT>` | - | Display name [default: the cache name] |
 | `--shards` | `<N>` | `1` | Shards to split the keyspace across |
 | `--replication` | `<N>` | `1` | Brokers holding a copy of each shard, the leader included |
-| `--consistency` | `<LEVEL>` | - | `quorum` acknowledges a write once a majority of the shard's copies hold it, which survives a lost broker only with at least 3 copies [default: quorum; the control plane decides]. One of `leader`, `quorum`. |
+| `--consistency` | `<LEVEL>` | - | The level recorded for the cache. A write is acknowledged once it is committed at either level [default: quorum; the control plane decides]. One of `leader`, `quorum`. |
 
 Examples:
 
