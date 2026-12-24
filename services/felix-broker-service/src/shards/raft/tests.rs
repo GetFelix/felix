@@ -2937,6 +2937,43 @@ async fn trio_with(
     (net, members, leader)
 }
 
+/// [`trio`] in a fleet that finalized `raft_snapshot_offsets`, once every
+/// member's log holds the offset-rule marker: from here an entry that holds no
+/// record, a head trim included, takes no offset.
+async fn trio_past_the_marker() -> (Arc<Loopback>, Vec<Member>, usize) {
+    use felix_common::fleet::{FleetGate, RAFT_SNAPSHOT_OFFSETS};
+    let net = Arc::new(Loopback::default());
+    let mut members = Vec::new();
+    for name in BROKERS {
+        let root = tempfile::tempdir().expect("tempdir");
+        let broker = broker_at(
+            root.path(),
+            3,
+            INCARNATION,
+            ConsistencyLevel::Quorum,
+            FsyncMode::None,
+        )
+        .await;
+        let offsets = [RAFT_SNAPSHOT_OFFSETS.name()];
+        let fleet = Arc::new(FleetGate::seeded(offsets, offsets));
+        members.push(Member::assemble(&net, name, root, broker, fleet));
+    }
+    let all: Vec<_> = members.iter().map(|member| &member.shards).collect();
+    form_on(&all, replicated()).await;
+    let leader = served(&members).await;
+    let orders = key("orders", 0);
+    for member in &members {
+        let log = member.shards.log_of(&orders).await.expect("log");
+        until("the member has the marker", || {
+            let (next, _) = log.next_position();
+            next.prev()
+                .is_some_and(|last| matches!(log.switched_after(last), Ok(Some(true))))
+        })
+        .await;
+    }
+    (net, members, leader)
+}
+
 async fn served(members: &[Member]) -> usize {
     let orders = key("orders", 0);
     let mut leader = None;

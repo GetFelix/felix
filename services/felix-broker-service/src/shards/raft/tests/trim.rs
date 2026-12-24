@@ -450,7 +450,20 @@ async fn a_reachable_follower_holding_an_uncommitted_trim_holds_reads_below_it()
 /// as retryable; once entries reach it again the resume is too old.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_without_the_trim_is_not_read_below_it_after_the_answer() {
-    let (net, members, leader) = trio().await;
+    without_the_trim_no_read_below_it(trio().await).await;
+}
+
+/// **The same past the offset-rule marker, where a trim takes no offset.**
+/// The leader's read index then ends at the offset the follower already
+/// applied, so only the entry's index says the follower lacks the trim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_without_a_trim_that_takes_no_offset_is_not_read_below_it() {
+    without_the_trim_no_read_below_it(trio_past_the_marker().await).await;
+}
+
+async fn without_the_trim_no_read_below_it(
+    (net, members, leader): (Arc<Loopback>, Vec<Member>, usize),
+) {
     let orders = key("orders", 0);
     let term = members[leader].shards.leading(&orders).expect("term");
     let lead = &members[leader];
@@ -465,15 +478,12 @@ async fn a_follower_without_the_trim_is_not_read_below_it_after_the_answer() {
     })
     .await;
 
+    let held = log.next_position();
     net.starved.lock().insert(lagger.name.to_string());
     trim(&lead.broker, &lead.engine, term, floor, tail)
         .await
         .expect("trimmed");
-    assert_eq!(
-        log.tail_offset().await.expect("tail"),
-        tail,
-        "the lagger got the trim"
-    );
+    assert_eq!(log.next_position(), held, "the lagger got the trim");
 
     let resumed = lagger
         .broker

@@ -426,9 +426,12 @@ it has asked the leader for a read index and applied it. That keeps it from
 serving records below a head trim the leader already answered. The read index
 is a Raft message a broker built before it does not know. Until then a
 follower answers such a subscribe with a redirect to the shard's leader, or
-with a retryable `shard_unavailable` (`not_ready`) when it knows none. Tail
-subscribes are served by followers either way. A single broker has it from the
-start.
+with a retryable `shard_unavailable` (`not_ready`) when it knows none. A tail
+subscribe is redirected the same way. A single broker has it from the start.
+
+A 0.8.0 broker cannot tell a follower which log entry a read needs. While a
+shard's leader still runs 0.8.0, followers on a later build redirect these reads
+to it, so clients keep reading through a rolling upgrade.
 
 - A new cluster starts with it finalized.
 

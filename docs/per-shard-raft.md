@@ -5242,11 +5242,14 @@ answered, and so may a leader cut off from a successor that trimmed: it
 never heard the later term, so in its own view it still leads. So before
 a follower serves a resume from an offset or from `earliest`, a cursor
 subscribe, a tail subscribe, a history page or a stream read, it asks the
-leader for a read index (the `ReadIndex` peer message) and waits until it
-has applied that index. The leader answers with the larger of its commit index (after
-a majority confirms it still leads) and one past the last write it
+leader for a read index (the `ReadPoint` peer message) and waits until it
+has applied that entry. The leader answers with the later of its commit index (after
+a majority confirms it still leads) and the last write it
 answered once a majority had written it: the same value `confirm_read`
-waits for. Every trim
+waits for. It names the entry's index and the offset the entry ends at,
+and the follower waits for both. The offset alone is not enough: past the
+offset-rule marker a trim takes no offset, so a follower that lacks the
+trim already stands at the offset where it ends. Every trim
 answered before the read began is then committed in the follower's log,
 so its floor applies there. A tail subscribe asks too, with or without
 event offsets: it starts at the follower's committed tail, which can be
@@ -5305,10 +5308,14 @@ so it waits for the fleet feature `raft_follower_read` (a lone broker has
 it from the start). Until then a follower refuses such a read with
 `NotReadable::OnLeader`, which the subscribe handler answers with a
 redirect to the leader when it knows one and with `shard_unavailable`
-(`not_ready`) otherwise.
+(`not_ready`) otherwise. It does the same while its leader's broker does
+not offer `RAFT_READ_POINT`, as 0.8.0 does not: during a rolling upgrade
+the leader serves those reads. A follower that still runs 0.8.0 can serve
+a read below a trim's floor until it applies the trim.
 
 > `services/felix-broker-service/src/shards/raft/tests/trim.rs`,
 > `a_follower_without_the_trim_is_not_read_below_it_after_the_answer`,
+> `a_follower_without_a_trim_that_takes_no_offset_is_not_read_below_it`,
 > `a_follower_holding_the_trim_is_not_read_below_it_after_the_answer`,
 > `a_reachable_follower_holding_an_uncommitted_trim_holds_reads_below_it`,
 > `a_follower_cut_off_from_its_leader_refuses_offset_reads_as_retryable` and
@@ -5316,6 +5323,9 @@ redirect to the leader when it knows one and with `shard_unavailable`
 > `a_tail_read_on_a_follower_behind_a_trim_starts_at_or_above_its_floor`,
 > `a_deposed_leader_that_missed_the_trim_is_not_read_below_it` and
 > `a_resume_redirected_before_the_finalize_is_not_served_by_a_deposed_leader`;
+> `crates/server/felix-replication/src/raft/tests/read.rs`,
+> `a_read_waits_for_an_entry_that_takes_no_offset` and
+> `a_follower_of_a_leader_without_read_points_leaves_the_read_to_it`;
 > `services/felix-broker-service/src/serving/quic/handlers/subscribe/tests/handle_subscribe.rs`,
 > `a_follower_resume_before_raft_follower_read_redirects_to_its_leader` and
 > `a_follower_with_no_leader_answers_on_leader_as_not_ready`.
@@ -8461,7 +8471,7 @@ before `save_vote` returns in every mode.
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:158` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:186` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:532` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
-| Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:261` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
+| Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:262` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
 | The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:247` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |
