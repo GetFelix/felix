@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798114255371,
+  "lastUpdate": 1798125824680,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90272,6 +90272,58 @@ window.BENCHMARK_DATA = {
             "range": "17047.18",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1267352.83\nmean: 1272876.75\nstdev: 17047.18\ncv: 1.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3eb9cb03d83a9e90ba88c3200a9c8b10f154a073",
+          "message": "raft: a follower's read waits for the entry, not only its offset (#4144)\n\nFixes #4139.\n\nIn 0.8.0 a follower could serve records below a head trim the leader had already answered. The follower asked the leader for a read index but waited only for the offset it ended at. In a 0.8 cluster a trim takes no offset, so a follower missing just the trim passed the check.\n\n## Change\n\n- A stream follower now asks for a read point: the log entry and its offset. It waits for both, and so do the leader's own confirmed reads.\n- The request is Raft message 12, sent only to a peer that offers `RAFT_READ_POINT`. While the leader still runs 0.8.0, the follower redirects these reads to it.\n- Cache groups keep the old message. All their entries take an offset.\n\n## Purges and deletes\n\n- **Purge:** it is not a log entry. The trim below it is what holds a follower back, so 0.8.0 could serve purged records too, and this fixes it.\n- **Stream delete:** also not a log entry, and unchanged here. A leader that has not applied the delete can serve reads until its lease ends (1.5 s by default).\n\n## Upgrading\n\nA follower on 0.8.0 keeps the bug until its broker is upgraded. Publishing a record after the trim closes the gap for that trim on a `Quorum` stream. A `Leader` stream needs one again after each failover, because a failover can lose the record. `upgrades.md` covers this, and what happens when leadership moves to a 0.8.0 broker while a follower is sending history: the subscription ends with `shard_moved` and the client resumes after its last record.\n\n## Tests\n\n- New tests cover a resume and a history page on a follower without the trim, with and without a purge on the leader. They fail without the fix.\n- Not run: a mixed 0.8.0 and 0.8.1 cluster, and the C# test that first showed this.\n- Older trim and purge tests in `shards/raft/tests` fail now and then on a loaded Mac when run in parallel, on unchanged main as well.\n\nSpec-Unaffected: the wait moves from an entry's offset to the entry itself, which FelixHeadTrim already assumes because it uses one number for both; #4141 tracks modelling them apart",
+          "timestamp": "2026-12-24T15:15:22Z",
+          "tree_id": "e89446cae602354e60496eec784a8e87058ad1ba",
+          "url": "https://github.com/GetFelix/felix/commit/3eb9cb03d83a9e90ba88c3200a9c8b10f154a073"
+        },
+        "date": 1798125823927,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 539466.27,
+            "range": "47455.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 539466.27\nmean: 530187.44\nstdev: 47455.42\ncv: 8.95%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 539466.27,
+            "range": "47455.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 539466.27\nmean: 530187.44\nstdev: 47455.42\ncv: 8.95%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 127997.57,
+            "range": "1191.59",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 127997.57\nmean: 127392.98\nstdev: 1191.59\ncv: 0.94%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1279975.72,
+            "range": "11915.92",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1279975.72\nmean: 1273929.85\nstdev: 11915.92\ncv: 0.94%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
