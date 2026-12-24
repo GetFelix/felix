@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798136716382,
+  "lastUpdate": 1798144285336,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90480,6 +90480,58 @@ window.BENCHMARK_DATA = {
             "range": "46425.26",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1148463.87\nmean: 1159135.08\nstdev: 46425.26\ncv: 4.01%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4234c08fef95b5f45d071748a47916c232929b43",
+          "message": "client: reopen cache streams, end publishes by their deadline, wait out a failover by default (#3634, #4062, #4092) (#4131)\n\n- A cache worker reopens its stream for as long as its connection lives, instead of stopping for good after one failed reopen (#4062).\n- One deadline covers a whole publish: the width request, finding and connecting to the owner, every attempt and every wait (#4092).\n- A client that sets no number of attempts waits up to 30 seconds for a shard that has an assignment but no ready leader. A stream that is missing or not placed keeps the five attempts (#3634).\n- A standalone broker answers a group request for a missing stream with `not_found`.\n- Breaking: `ReconnectPolicy::attempts` is now `Option<usize>`.\n- The public client futures stay under 4 KiB, checked by a test.\n\nFixes #3634, fixes #4062, fixes #4092.\n\nSpec-Unaffected: client retries and deadlines only; no replication, storage or placement rule changes.",
+          "timestamp": "2026-12-24T20:22:43Z",
+          "tree_id": "d45139a5749714f3da902a9554c262c7b8991294",
+          "url": "https://github.com/GetFelix/felix/commit/4234c08fef95b5f45d071748a47916c232929b43"
+        },
+        "date": 1798144284538,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 533729.87,
+            "range": "24362.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 533729.87\nmean: 524554.13\nstdev: 24362.23\ncv: 4.64%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 533729.87,
+            "range": "24362.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 533729.87\nmean: 524554.13\nstdev: 24362.23\ncv: 4.64%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 127990.11,
+            "range": "417.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 127990.11\nmean: 128117.61\nstdev: 417.70\ncv: 0.33%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1279901.12,
+            "range": "4176.98",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1279901.12\nmean: 1281176.07\nstdev: 4176.98\ncv: 0.33%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
