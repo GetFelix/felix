@@ -717,8 +717,9 @@ queue. Call `felix_client_flush` first: it completes once everything queued has
 been written. Publishing through that client ends there, and later publishes
 fail. The broker still does not answer such a publish, so a flush tells you the
 records were sent, not that they were accepted. A flush also waits for connections
-the client has replaced, and fails if one could not be flushed, such as one to a
-broker that died.
+the client has replaced. It fails if one that ever sent a `FELIX_ACK_NONE` publish
+cannot be flushed, such as one to a broker that died, even long after. The outcome
+of those records is then unknown: they may have been delivered.
 
 The batch calls take the payloads end to end in one buffer, with an array of
 lengths:
