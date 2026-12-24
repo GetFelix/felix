@@ -75,7 +75,7 @@ pub(crate) fn reconnect_policy(
             }
             Err(err) => return Err(err),
         };
-        policy.attempts = wanted.ok_or_else(|| {
+        let wanted = wanted.ok_or_else(|| {
             PyValueError::new_err(format!(
                 "reconnect_attempts must be at least 1, not {}",
                 attempts
@@ -83,6 +83,7 @@ pub(crate) fn reconnect_policy(
                     .map_or_else(|_| "that".into(), |s| s.to_string())
             ))
         })?;
+        policy.attempts = Some(wanted);
     }
     if let Some(seconds) = deadline {
         if !(seconds > 0.0 && seconds <= MAX_DEADLINE_SECS) {

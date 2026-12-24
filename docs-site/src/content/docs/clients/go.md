@@ -210,6 +210,10 @@ if err != nil {
 defer client.Close()
 ```
 
+Leave `Attempts` at zero to get 5 attempts and to wait out a failover: a call refused because
+its shard has no leader ready is then retried for 30 seconds, or until `Deadline` if that comes
+first. The broker applied nothing, so no write is repeated. Any other number is exact.
+
 `Config.Tuning` sets connection pools, queue sizes and transport windows. Most programs
 leave it alone.
 

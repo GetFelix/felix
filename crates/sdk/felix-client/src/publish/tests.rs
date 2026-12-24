@@ -5,6 +5,7 @@
 mod ack;
 mod admission;
 mod api;
+mod cutoff;
 mod encoding;
 mod headers;
 mod named_shard;
@@ -61,6 +62,7 @@ pub(super) fn fake_worker() -> PublishWorker {
 pub(super) fn make_publisher(sharding: PublishSharding, workers: usize) -> Publisher {
     let publish_workers = (0..workers).map(|_| fake_worker()).collect();
     Publisher {
+        cutoff: None,
         inner: Arc::new(PublisherInner::new(Arc::new(publish_workers), sharding)),
     }
 }

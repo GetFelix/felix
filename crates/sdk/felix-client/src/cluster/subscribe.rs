@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
 use super::follow::ClusterSubscription;
+use super::retry::Pace;
 use super::sharded::{ShardOffsets, ShardedGroup, ShardedSubscription};
 use super::{Attempt, Client, MAX_REDIRECTS, Next, Retrying};
 use crate::client::Connection;
@@ -200,10 +201,8 @@ impl Client {
         shard: u32,
         start: Option<felix_wire::StartPosition>,
     ) -> Result<(Arc<Connection>, crate::Subscription)> {
-        let started = Instant::now();
+        let mut pace = Pace::new(&self.policy);
         let mut retrying = Retrying::default();
-        let attempts = self.policy.attempts.max(1);
-        let mut attempt = 0;
         let cursor = AtomicUsize::new(0);
         loop {
             let error = match self
@@ -218,19 +217,9 @@ impl Client {
                 Next::Reroute => Duration::ZERO,
                 Next::Backoff { at_least } => at_least,
             };
-            attempt += 1;
-            if attempt >= attempts {
+            if !pace.wait(&error, at_least).await {
                 return Err(error);
             }
-            let Some(delay) = self.policy.delay_for(attempt - 1, at_least) else {
-                return Err(error);
-            };
-            if let Some(budget) = self.policy.deadline
-                && started.elapsed() + delay >= budget
-            {
-                return Err(error);
-            }
-            tokio::time::sleep(delay).await;
         }
     }
 

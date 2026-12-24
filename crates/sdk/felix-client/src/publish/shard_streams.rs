@@ -26,15 +26,16 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use ahash::RandomState;
 use anyhow::Result;
 use hashbrown::HashMap;
-use tokio::sync::OnceCell;
 
+use super::cutoff::{Cutoff, deadline};
 use super::writer::PublishWorker;
+use crate::cluster::too_late;
+use crate::once::{Once, Unmade};
 
 /// Opens and authenticates one publish stream and starts its writer, given the
 /// shard it is for, or its slot in the pool.
@@ -45,20 +46,24 @@ pub(crate) type OpenWorker =
 pub(crate) struct ShardStreams {
     cap: usize,
     open: OpenWorker,
-    slots: RwLock<HashMap<ShardStreamKey, Arc<Slot>, RandomState>>,
-    /// Set by `Publisher::finish`, so a finished client does not open new
-    /// streams for shards whose writers it just ended.
-    closed: AtomicBool,
+    slots: Arc<RwLock<Slots>>,
+}
+
+#[derive(Default)]
+struct Slots {
+    by_shard: HashMap<ShardStreamKey, Arc<Slot>, RandomState>,
+    /// Set by `Publisher::finish`. Under the same lock as the slots, because
+    /// a writer installed after `finish` collected them would take publishes
+    /// that nothing flushes.
+    closed: bool,
 }
 
 /// One shard's stream. Empty until its first publish has opened it, or while
 /// an open that failed waits for the next publish to try again.
-#[derive(Default)]
-struct Slot {
-    worker: OnceCell<Arc<PublishWorker>>,
-}
+type Slot = Once<Arc<PublishWorker>>;
 
 enum Lookup {
+    Closed,
     Live(Arc<PublishWorker>),
     Opening(Arc<Slot>),
     /// No slot, or one whose writer has exited.
@@ -70,24 +75,33 @@ impl ShardStreams {
         Self {
             cap,
             open,
-            slots: RwLock::new(HashMap::with_hasher(RandomState::new())),
-            closed: AtomicBool::new(false),
+            slots: Arc::default(),
         }
     }
 
     /// The writer of the shard's own stream, opened if this is the shard's
-    /// first publish. `None` once the cap is taken by other shards, or after
-    /// [`Self::close`]: the caller then uses the pool.
+    /// first publish. `None` once the cap is taken by other shards: the
+    /// caller then uses the pool.
+    ///
+    /// After [`Self::close`] only a writer that is still running is returned:
+    /// it refuses what is queued behind its finish. Any other shard gets an
+    /// error.
     ///
     /// An open that fails fails this publish rather than sending it through
     /// the pool. The pool would put the shard on a second writer, and its
     /// publishes could then arrive out of order.
+    ///
+    /// The open goes on if this call is dropped or cut off. Were it dropped
+    /// too, an open slower than every caller's deadline would start again on
+    /// each publish and never finish. One that is still going at
+    /// [`Self::close`] is dropped when it is done.
     pub(crate) async fn worker(
         &self,
         tenant_id: &str,
         namespace: &str,
         stream: &str,
         shard: u32,
+        cutoff: Option<&Cutoff>,
     ) -> Result<Option<Arc<PublishWorker>>> {
         if self.cap == 0 {
             return Ok(None);
@@ -99,6 +113,7 @@ impl ShardStreams {
             shard,
         };
         let slot = match self.lookup(&key) {
+            Lookup::Closed => return Err(finished()),
             Lookup::Live(worker) => return Ok(Some(worker)),
             Lookup::Opening(slot) => slot,
             Lookup::Stale(previous) => match self.claim(&key, previous) {
@@ -106,18 +121,43 @@ impl ShardStreams {
                 None => return Ok(None),
             },
         };
-        let worker = slot
-            .worker
-            .get_or_try_init(|| async { (self.open)(shard).await.map(Arc::new) })
-            .await?;
-        Ok(Some(Arc::clone(worker)))
+        let slots = Arc::clone(&self.slots);
+        let open = Arc::clone(&self.open);
+        let opened = slot.get_or_make(deadline(cutoff), |slot| async move {
+            // Closed while this waited for its turn.
+            if slots.read().expect("shard streams").closed {
+                return Ok(());
+            }
+            let worker = Arc::new(open(shard).await?);
+            let slots = slots.read().expect("shard streams");
+            if slots.closed {
+                return Ok(());
+            }
+            slot.set(worker);
+            Ok(())
+        });
+        match opened.await {
+            Ok(worker) => Ok(Some(worker)),
+            Err(Unmade::Refused) => Err(finished()),
+            Err(Unmade::Failed(err)) => Err(err),
+            Err(Unmade::Late(opening)) => {
+                if let (Some(cutoff), Some(opening)) = (cutoff, opening) {
+                    cutoff.leave(opening.outcome());
+                }
+                Err(too_late("opening a publish stream"))
+            }
+        }
     }
 
     /// The writer in slot `index` of a publish pool whose streams open on
     /// first use. Such a pool is a `ShardStreams` of its own, with one slot
-    /// per stream of the pool. `None` after [`Self::close`].
-    pub(crate) async fn pooled(&self, index: usize) -> Result<Option<Arc<PublishWorker>>> {
-        self.worker("", "", "", index as u32).await
+    /// per stream of the pool.
+    pub(crate) async fn pooled(
+        &self,
+        index: usize,
+        cutoff: Option<&Cutoff>,
+    ) -> Result<Option<Arc<PublishWorker>>> {
+        self.worker("", "", "", index as u32, cutoff).await
     }
 
     /// The most streams this opens.
@@ -127,7 +167,7 @@ impl ShardStreams {
 
     /// Whether [`Self::close`] has ended publishing on these streams.
     pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.slots.read().expect("shard streams").closed
     }
 
     /// Whether shards get streams of their own at all.
@@ -138,24 +178,29 @@ impl ShardStreams {
     /// Stop opening streams, and return the writers that are open so they
     /// can be finished.
     pub(crate) fn close(&self) -> Vec<Arc<PublishWorker>> {
-        self.closed.store(true, Ordering::Release);
-        self.slots
-            .read()
-            .expect("shard streams")
+        let mut slots = self.slots.write().expect("shard streams");
+        slots.closed = true;
+        slots
+            .by_shard
             .values()
-            .filter_map(|slot| slot.worker.get().cloned())
+            .filter_map(|slot| slot.peek().cloned())
             .collect()
     }
 
     fn lookup(&self, key: &ShardStreamKeyRef<'_>) -> Lookup {
         let slots = self.slots.read().expect("shard streams");
-        match slots.get(key) {
-            None => Lookup::Stale(None),
-            Some(slot) => match slot.worker.get() {
-                None => Lookup::Opening(Arc::clone(slot)),
-                Some(worker) if !worker.tx.is_closed() => Lookup::Live(Arc::clone(worker)),
-                Some(_) => Lookup::Stale(Some(Arc::clone(slot))),
-            },
+        let slot = slots.by_shard.get(key);
+        if let Some(worker) = slot.and_then(|slot| slot.get())
+            && !worker.tx.is_closed()
+        {
+            return Lookup::Live(Arc::clone(worker));
+        }
+        if slots.closed {
+            return Lookup::Closed;
+        }
+        match slot {
+            Some(slot) if slot.get().is_none() => Lookup::Opening(Arc::clone(slot)),
+            stale => Lookup::Stale(stale.cloned()),
         }
     }
 
@@ -163,10 +208,7 @@ impl ShardStreams {
     /// writer has exited, or a new one if the cap allows. Whatever another
     /// caller put there first wins, so a shard never has two.
     fn claim(&self, key: &ShardStreamKeyRef<'_>, previous: Option<Arc<Slot>>) -> Option<Arc<Slot>> {
-        if self.closed.load(Ordering::Acquire) {
-            return None;
-        }
-        let mut slots = self.slots.write().expect("shard streams");
+        let slots = &mut self.slots.write().expect("shard streams").by_shard;
         if let Some(current) = slots.get_mut(key) {
             if previous
                 .as_ref()
@@ -185,6 +227,10 @@ impl ShardStreams {
         slots.insert(key.owned(), Arc::clone(&slot));
         Some(slot)
     }
+}
+
+fn finished() -> anyhow::Error {
+    anyhow::anyhow!("this client's publish streams are finished; nothing was sent")
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

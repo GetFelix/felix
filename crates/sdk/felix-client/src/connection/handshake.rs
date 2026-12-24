@@ -2,6 +2,7 @@
 //! rides on it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::BytesMut;
@@ -13,6 +14,14 @@ use tracing::debug;
 use crate::auth::TokenProvider;
 use crate::error::{AuthError, AuthErrorKind, BrokerError, token_failure};
 use crate::frame_io::{read_message_with_limit, write_message};
+
+/// How long a broker may take to answer an `Auth`. As for a publish's answer,
+/// this is a backstop for a broker that keeps the connection alive and answers
+/// nothing at all.
+#[cfg(not(test))]
+const AUTH_WAIT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const AUTH_WAIT: Duration = Duration::from_secs(3);
 
 /// The tenant and token source every stream authenticates with.
 pub(crate) struct Credentials {
@@ -216,7 +225,11 @@ async fn authenticate_stream(
     .await
     .context("send auth")?;
     let mut scratch = BytesMut::with_capacity(64 * 1024);
-    match read_message_with_limit(recv, &mut scratch, max_frame_bytes).await? {
+    let answer = read_message_with_limit(recv, &mut scratch, max_frame_bytes);
+    let answer = tokio::time::timeout(AUTH_WAIT, answer)
+        .await
+        .with_context(|| format!("no answer to auth within {AUTH_WAIT:?}"))?;
+    match answer? {
         Some(Message::AuthOk {
             server_flags,
             server_features,

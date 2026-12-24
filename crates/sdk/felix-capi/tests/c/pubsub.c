@@ -5133,9 +5133,10 @@ static bool heal_and_recover(const struct fixture *f, const char *addr,
   clock_gettime(CLOCK_MONOTONIC, &began);
   FelixClient *client = NULL;
   while (seconds_since(&began) < 90.0) {
-    if (!client &&
-        connect_sync(addr, f->tenant, f->token, f->ca_file, &client) !=
-            FELIX_STATUS_OK) {
+    /* A set number of attempts: the default can wait 30 s for a shard, longer
+       than wait_for does. This loop is the wait. */
+    if (!client && connect_reconnecting(addr, f->tenant, f->token, f->ca_file,
+                                        5, 0, &client) != FELIX_STATUS_OK) {
       client = NULL;
     }
     if (client) {
@@ -5247,8 +5248,10 @@ static void faults(const struct fixture *f, const char *run) {
           "fence answered %d: %s", code, body);
     if (code == 200 && control_addr(body, addr, sizeof addr)) {
       FelixClient *client = NULL;
-      FelixStatus status =
-          connect_sync(addr, f->tenant, f->token, f->ca_file, &client);
+      /* A set number of attempts, so the refusal comes back at once. By
+         default the client waits 30 s for the shard to have a leader. */
+      FelixStatus status = connect_reconnecting(
+          addr, f->tenant, f->token, f->ca_file, 5, 0, &client);
       CHECK(status == FELIX_STATUS_OK, "connect to the owner gave %d",
             (int)status);
       if (client) {

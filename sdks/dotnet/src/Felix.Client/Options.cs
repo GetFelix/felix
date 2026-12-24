@@ -167,7 +167,9 @@ public sealed class FelixClientOptions
 
     /// <summary>
     /// How many times a retried call tries to reach a broker before it gives up; each attempt
-    /// tries every known endpoint. Null is the default, 5. At least 1.
+    /// tries every known endpoint. Null is the default, 5. At least 1. With null, a call
+    /// whose shard has no leader ready is also retried for 30 seconds, however many attempts
+    /// that takes. A number you set is exact, 5 included.
     /// </summary>
     public int? ReconnectAttempts { get; init; }
 

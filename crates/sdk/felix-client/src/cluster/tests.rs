@@ -4,6 +4,7 @@ mod auth_failure;
 mod batch;
 mod batch_copies;
 mod cache_outcome;
+mod cache_reopen;
 mod cache_routing;
 mod cancelled_producer;
 mod conditional_outcome;
@@ -13,6 +14,7 @@ mod decisions;
 mod deposed_resume;
 mod error_codes;
 mod explicit_shard;
+mod failover_budget;
 mod hand_over;
 mod head_trim;
 mod identity;
@@ -24,6 +26,7 @@ mod not_leader_retry;
 mod not_ready_rotation;
 mod offsets;
 mod policy_bounds;
+mod publish_deadline;
 mod read_dead_entry;
 mod reconnect;
 mod record_headers;
@@ -45,7 +48,7 @@ use super::retry::{ReconnectPolicy, is_terminal};
 
 fn policy() -> ReconnectPolicy {
     ReconnectPolicy {
-        attempts: 5,
+        attempts: Some(5),
         backoff: Duration::from_millis(100),
         max_backoff: Duration::from_secs(2),
         deadline: None,

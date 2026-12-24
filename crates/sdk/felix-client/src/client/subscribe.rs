@@ -1,5 +1,6 @@
 //! Subscribing through a [`Connection`]: one shard of one stream per subscription.
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -146,11 +147,11 @@ impl Connection {
         let response = self
             .bounded(
                 "read the broker's answer",
-                read_message_with_limit(
+                pin!(read_message_with_limit(
                     &mut recv,
                     &mut frame_scratch,
                     self.runtime_config.max_frame_bytes,
-                ),
+                )),
             )
             .await?;
         let (subscription_id, start_offset, live_offset, granted_capacity) = match response {

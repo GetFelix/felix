@@ -238,7 +238,7 @@ mod acting_for_many_users_1 {
     }
 }
 
-/// rust.md line 413: "TLS and ALPN", block 1.
+/// rust.md line 414: "TLS and ALPN", block 1.
 mod tls_and_alpn_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -252,7 +252,7 @@ mod tls_and_alpn_1 {
     }
 }
 
-/// rust.md line 427: "TLS and ALPN", block 2.
+/// rust.md line 428: "TLS and ALPN", block 2.
 mod tls_and_alpn_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -269,7 +269,7 @@ mod tls_and_alpn_2 {
     }
 }
 
-/// rust.md line 446: "Configuration Tuning", block 1.
+/// rust.md line 447: "Configuration Tuning", block 1.
 mod configuration_tuning_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -287,7 +287,7 @@ mod configuration_tuning_1 {
     }
 }
 
-/// rust.md line 459: "Configuration Tuning", block 2.
+/// rust.md line 460: "Configuration Tuning", block 2.
 mod configuration_tuning_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -864,7 +864,7 @@ mod trimming_a_shard_s_head_1 {
     }
 }
 
-/// rust/operations.md line 34: "Clusters", block 1.
+/// rust/operations.md line 35: "Clusters", block 1.
 mod clusters_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -898,7 +898,7 @@ mod clusters_1 {
     }
 }
 
-/// rust/operations.md line 116: "Connection Management", block 1.
+/// rust/operations.md line 117: "Connection Management", block 1.
 mod connection_management_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -909,7 +909,7 @@ mod connection_management_1 {
         use felix_client::{Client, ReconnectPolicy};
 
         let policy = ReconnectPolicy {
-            attempts: 10,
+            attempts: Some(10),
             max_backoff: Duration::from_secs(5),
             ..ReconnectPolicy::default()
         };
@@ -918,7 +918,7 @@ mod connection_management_1 {
     }
 }
 
-/// rust/operations.md line 135: "Connection Management", block 2.
+/// rust/operations.md line 136: "Connection Management", block 2.
 mod connection_management_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -933,20 +933,20 @@ mod connection_management_2 {
     }
 }
 
-/// rust/operations.md line 159: "Reconnecting", block 1.
+/// rust/operations.md line 160: "Reconnecting", block 1.
 mod reconnecting_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
 
     async fn example(seeds: Vec<SocketAddr>, config: ClientConfig) -> Result<()> {
         let policy = ReconnectPolicy {
-            attempts: 10,
+            attempts: Some(10),
             deadline: Some(Duration::from_secs(30)),
             ..ReconnectPolicy::default()
         };
         let client = Client::connect_with_policy(&seeds, "localhost", config, policy).await?;
 
-        // Stops retrying once 30 s have passed, checked between attempts, and reports the last error.
+        // Over within 30 s, retries included. Reports the last error if none worked.
         client
             .publish_at_least_once("t1", "default", "orders", b"hello".to_vec(), AckMode::PerMessage)
             .await?;
@@ -954,7 +954,7 @@ mod reconnecting_1 {
     }
 }
 
-/// rust/operations.md line 187: "Collecting Metrics", block 1.
+/// rust/operations.md line 188: "Collecting Metrics", block 1.
 mod collecting_metrics_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -975,7 +975,7 @@ mod collecting_metrics_1 {
     }
 }
 
-/// rust/operations.md line 203: "Timing Measurements", block 1.
+/// rust/operations.md line 204: "Timing Measurements", block 1.
 mod timing_measurements_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -996,7 +996,7 @@ mod timing_measurements_1 {
     }
 }
 
-/// rust/operations.md line 230: "Connection Pooling", block 1.
+/// rust/operations.md line 231: "Connection Pooling", block 1.
 mod connection_pooling_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use std::net::SocketAddr;
@@ -1032,7 +1032,7 @@ mod connection_pooling_1 {
     }
 }
 
-/// rust/operations.md line 270: "Error Recovery", block 1.
+/// rust/operations.md line 271: "Error Recovery", block 1.
 mod error_recovery_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use std::time::Duration;
@@ -1075,7 +1075,7 @@ mod error_recovery_1 {
     }
 }
 
-/// rust/operations.md line 317: "Resource Cleanup", block 1.
+/// rust/operations.md line 318: "Resource Cleanup", block 1.
 mod resource_cleanup_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1091,7 +1091,7 @@ mod resource_cleanup_1 {
     }
 }
 
-/// rust/operations.md line 328: "Batching for Throughput", block 1.
+/// rust/operations.md line 329: "Batching for Throughput", block 1.
 mod batching_for_throughput_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use anyhow::Result;
@@ -1135,7 +1135,7 @@ mod batching_for_throughput_1 {
     }
 }
 
-/// rust/operations.md line 377: "Integration Tests", block 1.
+/// rust/operations.md line 378: "Integration Tests", block 1.
 mod integration_tests_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use std::net::SocketAddr;
@@ -1414,7 +1414,7 @@ mod errors_you_can_act_on_1 {
     }
 }
 
-/// rust/publishing.md line 516: "Errors you can act on", block 2.
+/// rust/publishing.md line 518: "Errors you can act on", block 2.
 mod errors_you_can_act_on_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1433,7 +1433,7 @@ mod errors_you_can_act_on_2 {
     }
 }
 
-/// rust/publishing.md line 547: "Idempotent producers", block 1.
+/// rust/publishing.md line 549: "Idempotent producers", block 1.
 mod idempotent_producers_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1450,7 +1450,7 @@ mod idempotent_producers_1 {
     }
 }
 
-/// rust/publishing.md line 566: "Idempotent producers", block 2.
+/// rust/publishing.md line 568: "Idempotent producers", block 2.
 mod idempotent_producers_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1465,7 +1465,7 @@ mod idempotent_producers_2 {
     }
 }
 
-/// rust/publishing.md line 578: "Idempotent producers", block 3.
+/// rust/publishing.md line 580: "Idempotent producers", block 3.
 mod idempotent_producers_3 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1480,7 +1480,7 @@ mod idempotent_producers_3 {
     }
 }
 
-/// rust/publishing.md line 597: "Idempotent producers", block 4.
+/// rust/publishing.md line 599: "Idempotent producers", block 4.
 mod idempotent_producers_4 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;

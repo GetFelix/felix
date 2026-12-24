@@ -10,10 +10,10 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
 
 use anyhow::Result;
 use bytes::Bytes;
+use tokio::time::Instant;
 
 use super::{Attempt, Client, Next, StreamKey, expired, next_step, wants_reconnect};
 use crate::cache::{CacheConditionResult, LeaseWrite, VersionedValue};

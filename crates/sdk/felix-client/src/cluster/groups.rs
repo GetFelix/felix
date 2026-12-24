@@ -10,11 +10,11 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-
 use felix_wire::{ErrorCode, GroupClaims, RetryClass, StartPosition};
+use tokio::time::Instant;
 
 use super::{Client, MAX_REDIRECTS, ShardKey, expired};
 use crate::BrokerError;

@@ -1,9 +1,13 @@
 //! How a [`super::Client`] paces its retries, and what it does after
 //! each kind of failure.
 
-use std::time::{Duration, Instant};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
+use std::time::Duration;
 
-use felix_wire::{ErrorCode, RetryClass};
+use felix_wire::{ErrorCode, RetryClass, shard_unavailable_reason};
+use tokio::time::Instant;
 
 use crate::client::Connection;
 use crate::{AckLost, BrokerError, PublishRefused};
@@ -18,13 +22,32 @@ use crate::{AckLost, BrokerError, PublishRefused};
 /// whatever attempt budget the caller configured.
 pub(crate) const NOT_FOUND_GRACE: Duration = Duration::from_secs(5);
 
+/// Attempts a call makes when the caller names no number.
+pub(crate) const DEFAULT_ATTEMPTS: usize = 5;
+
+/// How long a client whose caller names no number of attempts waits out a
+/// shard that has no leader ready.
+///
+/// A Raft shard elects a leader in 3 to 4 s. An in-memory shard waits for the
+/// old owner's lease to run out, about 19 s with the default timeouts. The new
+/// owner then has to open the shard.
+pub(crate) const FAILOVER_BUDGET: Duration = Duration::from_secs(30);
+
 /// How long to wait between reconnection attempts, how many to make, and how
 /// long the whole thing may take.
-#[derive(Debug, Clone)]
+///
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconnectPolicy {
     /// Attempts to reach *some* broker before giving up. Each attempt tries
-    /// every endpoint.
-    pub attempts: usize,
+    /// every endpoint. `Some(n)` is exactly `n`, and 0 counts as 1.
+    ///
+    /// `None`, the default, is five, and also waits out a failover: a call
+    /// refused because its shard's leader is not ready (`shard_unavailable`,
+    /// `not_leader`, `draining`) is retried for 30 s, or until `deadline`
+    /// when that is sooner, however many attempts it takes. The broker applied
+    /// nothing, so this never repeats a write. A shard with no broker assigned
+    /// (`not_assigned`) gets the five: its stream may not exist.
+    pub attempts: Option<usize>,
     /// The first retry waits somewhere in `[0, backoff]`. The ceiling doubles
     /// each attempt up to `max_backoff`.
     pub backoff: Duration,
@@ -33,10 +56,8 @@ pub struct ReconnectPolicy {
     ///
     /// It caps the broker's waits too. A refusal that asks for longer (a
     /// tenant over its publish quota says how long until it has room) is
-    /// returned to the caller at once instead of slept on, so a retrying call
-    /// never sleeps more than `max_backoff` times its attempts, whatever a
-    /// broker asks. Sleeping less than the broker asked would only be refused
-    /// again.
+    /// returned to the caller at once instead of slept on. Sleeping less than
+    /// the broker asked would only be refused again.
     pub max_backoff: Duration,
     /// A ceiling on the whole operation, across every attempt and every sleep.
     ///
@@ -52,18 +73,17 @@ pub struct ReconnectPolicy {
     /// picking one silently turns a client that recovers from a failover into
     /// one that does not.
     ///
-    /// A caller that knows its own latency budget should set it.
+    /// A caller that knows its own latency budget should set it. A publish
+    /// ends by it: one still waiting for the broker's answer then fails with
+    /// an error [`crate::outcome_unknown`] accepts. Every other call, and an
+    /// idempotent producer, checks it between attempts.
     pub deadline: Option<Duration>,
 }
 
 impl Default for ReconnectPolicy {
     fn default() -> Self {
         Self {
-            // Enough to outlast a failover on a healthy cluster — the control
-            // plane has to notice the leader is gone, which is bounded by its
-            // expiry timeout — without waiting out a cluster that is simply
-            // down.
-            attempts: 5,
+            attempts: None,
             backoff: Duration::from_millis(200),
             max_backoff: Duration::from_secs(2),
             deadline: None,
@@ -72,6 +92,16 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
+    /// How long to keep retrying a shard with no leader ready, whatever the
+    /// attempts. `None` when the caller named a number of them.
+    fn failover_budget(&self) -> Option<Duration> {
+        self.attempts.is_none().then_some(FAILOVER_BUDGET)
+    }
+
+    pub(crate) fn max_attempts(&self) -> usize {
+        self.attempts.unwrap_or(DEFAULT_ATTEMPTS).max(1)
+    }
+
     /// How long a loop may run: the policy's deadline, or `otherwise` when it
     /// sets none.
     ///
@@ -112,7 +142,11 @@ impl ReconnectPolicy {
 pub(crate) struct Pace<'a> {
     policy: &'a ReconnectPolicy,
     started: Instant,
-    attempts: usize,
+    /// Attempts made, the first included.
+    made: usize,
+    /// Those that count against the policy's attempts: all but the ones a
+    /// shard with no leader ready refused inside the failover budget.
+    spent: usize,
 }
 
 impl<'a> Pace<'a> {
@@ -126,8 +160,23 @@ impl<'a> Pace<'a> {
         Self {
             policy,
             started,
-            attempts: 1,
+            made: 1,
+            spent: 1,
         }
+    }
+
+    /// When the deadline counts from.
+    pub(crate) fn started(&self) -> Instant {
+        self.started
+    }
+
+    /// Attempts made so far, the first included.
+    pub(crate) fn made(&self) -> usize {
+        self.made
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.started.elapsed()
     }
 
     /// When the operation must be over, if the policy sets a deadline. Passed
@@ -138,27 +187,54 @@ impl<'a> Pace<'a> {
             .map(|deadline| self.started + self.policy.budget(deadline))
     }
 
-    /// Wait out the backoff, no shorter than `at_least`, before the next
-    /// attempt. `false` means attempts or the deadline are spent and the
-    /// caller should return its error.
+    /// Wait out the backoff after `error`, no shorter than `at_least`, before
+    /// the next attempt. `false` means attempts or the deadline are spent and
+    /// the caller should return its error.
+    pub(crate) async fn wait(&mut self, error: &anyhow::Error, at_least: Duration) -> bool {
+        self.wait_if(no_leader_ready(error), at_least).await
+    }
+
+    /// [`Self::wait`] for an attempt that failed in more than one way:
+    /// `no_leader` says every failure was a shard with no leader ready.
     ///
     /// The deadline is checked before sleeping: sleeping past it and then
     /// failing wastes the time it exists to save.
-    pub(crate) async fn wait(&mut self, at_least: Duration) -> bool {
-        if self.attempts >= self.policy.attempts.max(1) {
-            return false;
-        }
-        let Some(delay) = self.policy.delay_for(self.attempts - 1, at_least) else {
+    pub(crate) async fn wait_if(&mut self, no_leader: bool, at_least: Duration) -> bool {
+        let Some(delay) = self.policy.delay_for(self.made - 1, at_least) else {
             return false;
         };
-        if self
-            .deadline()
-            .is_some_and(|deadline| Instant::now() + delay >= deadline)
-        {
+        if !self.spend(no_leader, delay) {
             return false;
         }
-        self.attempts += 1;
         tokio::time::sleep(delay).await;
+        true
+    }
+
+    /// Take the next attempt without a wait, for a call that only drops a
+    /// stale route.
+    pub(crate) fn at_once(&mut self, error: &anyhow::Error) -> bool {
+        self.spend(no_leader_ready(error), Duration::ZERO)
+    }
+
+    fn spend(&mut self, no_leader: bool, delay: Duration) -> bool {
+        let next = Instant::now() + delay;
+        if self.deadline().is_some_and(|deadline| next >= deadline) {
+            return false;
+        }
+        let waits_out = no_leader
+            && self
+                .policy
+                .failover_budget()
+                .is_some_and(|budget| next < self.started + budget);
+        if !waits_out {
+            // Once the budget is gone, the attempts it covered count too.
+            let used = if no_leader { self.made } else { self.spent };
+            if used >= self.policy.max_attempts() {
+                return false;
+            }
+            self.spent += 1;
+        }
+        self.made += 1;
         true
     }
 
@@ -166,7 +242,7 @@ impl<'a> Pace<'a> {
     /// [`Self::wait`] just stopped. The refusal alone reads like one attempt
     /// failed, when the call may have spent seconds on several.
     pub(crate) fn gave_up(&self, error: anyhow::Error, at_least: Duration) -> anyhow::Error {
-        let attempts = self.attempts;
+        let attempts = self.made;
         let spent = self.started.elapsed();
         let why = if at_least > self.policy.max_backoff {
             format!(
@@ -195,7 +271,7 @@ impl super::Client {
     pub(crate) async fn paced<T, F, Fut>(&self, read: bool, attempt: F) -> anyhow::Result<T>
     where
         F: FnMut(Option<Instant>) -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<T>>,
+        Fut: Future<Output = anyhow::Result<T>>,
     {
         self.paced_since(Instant::now(), read, attempt).await
     }
@@ -209,7 +285,7 @@ impl super::Client {
     ) -> anyhow::Result<T>
     where
         F: FnMut(Option<Instant>) -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<T>>,
+        Fut: Future<Output = anyhow::Result<T>>,
     {
         let mut pace = Pace::since(&self.policy, started);
         let mut retrying = Retrying::default();
@@ -225,11 +301,110 @@ impl super::Client {
                 Next::Reroute => Duration::ZERO,
                 Next::Backoff { at_least } => at_least,
             };
-            if !pace.wait(at_least).await {
+            if !pace.wait(&error, at_least).await {
                 return Err(pace.gave_up(error, at_least));
             }
         }
     }
+}
+
+/// Whether a broker refused because the shard's leader is not ready to serve
+/// it, which a failover settles by itself. It applied nothing.
+///
+/// A shard placement never assigned (`not_assigned`) is not one of these. A
+/// stream that does not exist is answered that way, and a misspelled name must
+/// not look like a hang. An assignment outlives its leader, so a shard that is
+/// failing over is never `not_assigned`.
+pub(crate) fn no_leader_ready(error: &anyhow::Error) -> bool {
+    use shard_unavailable_reason as reason;
+    error.downcast_ref::<BrokerError>().is_some_and(|broker| {
+        matches!(broker.retry, RetryClass::Retry | RetryClass::Redirect)
+            && match broker.code {
+                ErrorCode::ShardUnavailable => matches!(
+                    broker.reason(),
+                    Some(
+                        reason::NOT_READY
+                            | reason::OWNER_UNAVAILABLE
+                            | reason::STALE
+                            | reason::FENCED
+                            | reason::MOVING
+                    )
+                ),
+                ErrorCode::NotLeader | ErrorCode::Draining => true,
+                _ => false,
+            }
+    })
+}
+
+/// The output of `work`, or `None` if `deadline` comes first.
+///
+/// `work` is `Unpin` so that callers pass it by `pin!`. An `async fn` that
+/// takes a future by value holds it twice, as its argument and as what it
+/// awaits, and a publish has several of these inside each other.
+pub(crate) async fn until<F: Future + Unpin>(
+    deadline: Option<Instant>,
+    work: F,
+) -> Option<F::Output> {
+    match deadline {
+        None => Some(work.await),
+        Some(deadline) => tokio::time::timeout_at(deadline, work).await.ok(),
+    }
+}
+
+/// [`until`] for work that later calls need too: past the deadline it carries
+/// on by itself. Dropped instead, a step slower than the deadline would never
+/// finish, however many calls were made.
+///
+/// Boxes `work` before its own future starts, which then stays small.
+pub(crate) fn finishing<F>(
+    deadline: Instant,
+    work: F,
+) -> impl Future<Output = Option<F::Output>> + Send
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    finish_boxed(deadline, Box::pin(work))
+}
+
+async fn finish_boxed<F>(deadline: Instant, mut work: Pin<Box<F>>) -> Option<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    // Most of the time there is nothing to wait for, and no task is needed.
+    let first = std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await;
+    if let Poll::Ready(done) = first {
+        return Some(done);
+    }
+    match tokio::time::timeout_at(deadline, tokio::spawn(work)).await {
+        Ok(Ok(done)) => Some(done),
+        Ok(Err(stopped)) => match stopped.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    }
+}
+
+/// Marks an error that is the caller's own deadline, which says nothing about
+/// the broker.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct CutShort(String);
+
+impl CutShort {
+    pub(crate) fn new(why: impl Into<String>) -> Self {
+        Self(why.into())
+    }
+}
+
+/// The error for a call whose deadline came before it sent anything.
+pub(crate) fn too_late(step: &str) -> anyhow::Error {
+    CutShort::new(format!(
+        "the reconnect deadline passed while {step}; nothing was sent"
+    ))
+    .into()
 }
 
 /// Whether `deadline` has passed.
@@ -468,8 +643,13 @@ pub(crate) fn route_went_stale(error: &anyhow::Error) -> bool {
 /// codes, and replacing the client is what this wrapper has always done then.
 pub(crate) fn wants_reconnect(error: &anyhow::Error) -> bool {
     // The broker is fine; a new connection would call the token source again
-    // and fail the same way. Headers it did not accept are no different.
-    if error.is::<crate::AuthError>() || error.is::<crate::RecordHeadersError>() {
+    // and fail the same way. Headers it did not accept are no different. One
+    // that is only slower than the caller's deadline may be fine too: what the
+    // call left behind tells (`publish::cutoff`).
+    if error.is::<crate::AuthError>()
+        || error.is::<crate::RecordHeadersError>()
+        || error.is::<CutShort>()
+    {
         return false;
     }
     match error.downcast_ref::<BrokerError>() {

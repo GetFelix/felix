@@ -5,10 +5,12 @@
 //! (`Connection::shard_owners`) the first time a stream is published to, and a
 //! snapshot of the answer is kept per stream.
 //!
-//! - **The first publish waits, and so do the ones racing it**, up to
-//!   [`DISCOVERY_TIMEOUT`], so a batch split over several shards sends every
-//!   piece to its owner. A broker that does not answer costs one timeout, not
-//!   one per publish: the stream is then served through the entry broker.
+//! - **The first publish starts a task that asks, and waits for it with the
+//!   ones racing it**, up to [`ASK_TIMEOUT`] or their own deadline, so a batch
+//!   split over several shards sends every piece to its owner. They are let go
+//!   together (`crate::once`). A broker that does not answer costs one
+//!   timeout, not one per publish: the stream is then served through the entry
+//!   broker.
 //! - **Refreshes never block a publish.** An old snapshot (or one a publish
 //!   found wrong) is replaced by a task of its own while publishes carry on.
 //! - **No connection is opened during discovery.** A shard's owner is turned
@@ -24,11 +26,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use felix_wire::routing::ShardRouting;
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::RwLock;
 
 use super::nodes::Nodes;
 use super::{Owner, ShardKey, StreamKey};
 use crate::client::Connection;
+use crate::once::{Once, Unmade};
 use crate::publish::StreamWidths;
 
 /// How long the shard-owner question may take.
@@ -59,9 +62,8 @@ const IDLE_AFTER: Duration = Duration::from_secs(600);
 
 /// What discovery knows about one stream.
 pub(super) struct StreamState {
-    /// Held by the publish doing the first discovery; the ones racing it queue
-    /// here and find the snapshot made when they get in.
-    gate: tokio::sync::Mutex<()>,
+    /// The first discovery, which the publishes racing it wait for.
+    first: Arc<Once<()>>,
     meta: Mutex<Meta>,
 }
 
@@ -93,7 +95,7 @@ struct Advertised {
 impl StreamState {
     fn new() -> Self {
         Self {
-            gate: tokio::sync::Mutex::new(()),
+            first: Arc::default(),
             meta: Mutex::new(Meta {
                 at: None,
                 stale: false,
@@ -103,10 +105,6 @@ impl StreamState {
                 unreachable: HashMap::new(),
             }),
         }
-    }
-
-    fn attempted(&self) -> bool {
-        self.meta.lock().unwrap().at.is_some()
     }
 
     /// Whether a refresh should start, claiming it so only one does.
@@ -190,28 +188,37 @@ impl Discovery {
     }
 
     /// Make sure the stream has been asked about, and start a refresh if its
-    /// snapshot is old. Waits only for the first discovery.
-    pub(super) async fn ensure(&self, key: &StreamKey, state: &Arc<StreamState>) {
-        if state.attempted() {
-            if state.claim_refresh() {
-                let (this, key, state) = (self.clone(), key.clone(), Arc::clone(state));
-                tokio::spawn(async move {
-                    let snapshot = this.ask(&key).await;
-                    this.install(&key, &state, snapshot).await;
-                });
+    /// snapshot is old. Waits only for the first discovery, which goes on
+    /// without a publish that gives up on it: `None` past `deadline`.
+    pub(super) async fn ensure(
+        &self,
+        key: &StreamKey,
+        state: &Arc<StreamState>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<()> {
+        let discover = || {
+            let (this, key, state) = (self.clone(), key.clone(), Arc::clone(state));
+            async move {
+                let snapshot = this.ask(&key).await;
+                this.install(&key, &state, snapshot).await;
             }
-            return;
-        }
-        // Queued behind whoever is asking, but not for longer than the ask can
-        // take: past that the batch goes through the entry broker.
-        let Ok(_turn) = tokio::time::timeout(DISCOVERY_TIMEOUT * 2, state.gate.lock()).await else {
-            return;
         };
-        if state.attempted() {
-            return;
+        if state.first.get().is_some() {
+            if state.claim_refresh() {
+                tokio::spawn(discover());
+            }
+            return Some(());
         }
-        let snapshot = self.ask(key).await;
-        self.install(key, state, snapshot).await;
+        let first = state.first.get_or_make(deadline, |first| {
+            let discovered = discover();
+            async move {
+                discovered.await;
+                first.set(());
+                Ok(())
+            }
+        });
+        // It fails only as the runtime shuts down.
+        (!matches!(first.await, Err(Unmade::Late(_)))).then_some(())
     }
 
     async fn install(&self, key: &StreamKey, state: &StreamState, snapshot: Option<Snapshot>) {
@@ -319,11 +326,58 @@ impl Discovery {
             node_id: advertised.node_id.clone(),
             generation: advertised.generation,
             addr: advertised.addr,
-            client: OnceCell::new(),
+            client: Arc::default(),
             width: Some(snapshot.width),
         });
         let mut owners = self.owners.write().await;
         Some(Arc::clone(owners.entry(shard.clone()).or_insert(owner)))
+    }
+
+    /// A client connected to `owner`, or `Some(None)`, with the owner forgotten,
+    /// when it cannot be reached: the entry broker forwards then. `None` past
+    /// `deadline`, with the connect left to finish.
+    pub(super) async fn connect_owner(
+        &self,
+        shard: &ShardKey,
+        owner: &Arc<Owner>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<Option<Arc<Connection>>> {
+        let connected = owner.client.get_or_make(deadline, |client| {
+            let (nodes, node_id) = (Arc::clone(&self.nodes), owner.node_id.clone());
+            let addr = owner.addr;
+            async move {
+                let connected = super::connect_owner(&nodes, addr).await;
+                if let Err(err) = &connected {
+                    tracing::debug!(owner = %node_id, error = %err, "shard owner unreachable");
+                }
+                client.set(connected.ok());
+                Ok(())
+            }
+        });
+        let client = match connected.await {
+            Ok(client) => client,
+            Err(Unmade::Failed(_) | Unmade::Refused) => None,
+            Err(Unmade::Late(_)) => return None,
+        };
+        // Not sooner: a publish that no longer found the owner would pass those
+        // still waiting for it.
+        if client.is_none() {
+            self.forget_unreachable(shard, owner).await;
+        }
+        Some(client)
+    }
+
+    async fn forget_unreachable(&self, shard: &ShardKey, owner: &Arc<Owner>) {
+        // Only if it is still this one: a newer owner may have been
+        // remembered while the connect hung.
+        let mut owners = self.owners.write().await;
+        if !owners.get(shard).is_some_and(|c| Arc::ptr_eq(c, owner)) {
+            return;
+        }
+        owners.remove(shard);
+        drop(owners);
+        let stream: StreamKey = (shard.0.clone(), shard.1.clone(), shard.2.clone());
+        self.mark_unreachable(&stream, &owner.node_id);
     }
 
     /// A publish found the cached owners or the width wrong: refresh soon,
@@ -339,7 +393,7 @@ impl Discovery {
     }
 
     /// An owner would not connect: leave it alone for a while.
-    pub(super) fn mark_unreachable(&self, key: &StreamKey, node_id: &str) {
+    fn mark_unreachable(&self, key: &StreamKey, node_id: &str) {
         let state = self.streams.lock().unwrap().get(key).cloned();
         if let Some(state) = state {
             state

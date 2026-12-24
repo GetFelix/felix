@@ -48,11 +48,9 @@ let client = Client::connect_seeds(
     "broker.internal",
     config,
     ReconnectPolicy {
-        attempts: 5,
-        backoff: Duration::from_millis(200),
-        max_backoff: Duration::from_secs(2),
         // Off by default. See "Retries" for why there is no useful default.
         deadline: Some(Duration::from_secs(10)),
+        ..ReconnectPolicy::default()
     },
 )
 .await?;
@@ -513,13 +511,41 @@ by a deadline.
 - **`max_backoff` caps the broker's waits too.** A `retry_after_ms` above it
   (a tenant far over its publish quota is told how long until it has room) is
   not slept on: the refusal is returned at once, `retry_after_ms` and all, and
-  the caller decides. So with no deadline a retrying call still sleeps at most
-  `attempts - 1` times `max_backoff` (8 s by default). Sleeping less than the
-  broker asked would only be refused again.
+  the caller decides. Sleeping less than the broker asked would only be refused
+  again.
+- **With `attempts` unset, a call outlasts a failover.** Unset means five, but
+  five attempts with full jitter can be over in under a second, and a new leader
+  can take longer than that to open its shard. So `shard_unavailable`,
+  `not_leader` and `draining` are then retried for 30 s, or until `deadline` if
+  that comes first, however many attempts that takes. A Raft shard elects a
+  leader in 3 to 4 s; an in-memory one waits about 19 s for the old owner's
+  lease. The broker applied nothing, so no write is repeated. Everything else
+  keeps the five attempts. `Some(n)` is exactly `n` attempts for every failure,
+  `Some(5)` included.
+- **The reason decides what counts as a failover.** `shard_unavailable` does with
+  the reason `not_ready`, `owner_unavailable`, `stale`, `fenced` or `moving`: the
+  shard has an assignment, which outlives its leader. `not_assigned` does not.
+  That is the answer for a stream that does not exist as well as for one not
+  placed yet, and a misspelled name must fail in seconds. Neither does
+  `region_not_routable`, nor an answer with no reason or one this client does not
+  know.
 - **A call that gives up says so.** `publish` returns the last refusal with
   "gave up after N attempt(s) over T" around it; the code is still a
   `BrokerError` underneath. `Client::publish_resends` counts the plain
   publishes sent again.
+- **A publish ends by its deadline.** `Client::publish` and its keyed, batch and
+  at-least-once forms count everything against one deadline: asking for the
+  stream's width, finding and connecting to the owner, every attempt, every wait,
+  and sending again after a `stale_width`. A batch sent and not answered by then
+  fails with an error `outcome_unknown` accepts. A call that had sent nothing says
+  so, and that includes one still waiting for a publish stream to open or for
+  room in the in-flight budget. A width request, a stream open, a connect or a
+  reconnect the deadline interrupts goes on in the background, so the next call
+  does not start it again. A broker that is only slow keeps its connection. One
+  that gives no answer for 30 s, to a publish or to the `Auth` that opens its
+  stream, is replaced, as it is without a deadline. An idempotent producer and
+  the other calls check the deadline between attempts, so they can last one
+  attempt longer.
 - **`deadline` is `None` by default, deliberately.** A deadline shorter than one
   attempt's own timeout prevents any retry at all: the first attempt spends the
   budget and the loop exits having tried once. Set it from your own latency
@@ -554,6 +580,12 @@ it (see "Error codes" in `docs/protocol.md`):
   fails is forgotten. A write is then sent through the entry broker only if the
   owner said it applied nothing, as a publish is; a read is asked again. Both
   follow the policy's attempts, backoff and deadline, re-routes included.
+- A cache stream that ends is opened again by the client, with a backoff between
+  tries (up to 5 s, or 30 s after an authentication failure), for as long as its
+  connection lives. Meanwhile its requests go to the client's other cache streams.
+  With none open, a request waits up to 1 s for the first one to open again and
+  then fails, saying nothing was sent. A write that had gone out when the stream ended is not
+  sent again: it fails with an error `outcome_unknown` accepts.
 - Opening a subscription (`subscribe`, `subscribe_from`, `subscribe_shard`,
   `subscribe_sharded`)
   retries a `retry` or `retry_after` refusal with the policy's attempts and
@@ -599,7 +631,8 @@ and `semantics.md` describe.
 | `BrokerError` with `shard_unavailable` | The shard is between owners, or its owner is not ready | Retried for you; a cached owner is dropped at once |
 | `no eligible leader` / owner unavailable | No replica holds the log, so the shard is unavailable rather than served empty | Wait for the broker to return; only an operator can abandon the log |
 | `shard is owned by …` (`NotLeaderError`) | You used `Connection`, not `Client` | Follow it, or use `Client::subscribe` |
-| `gave up after … attempts` | Every endpoint failed | The cluster is unreachable, not merely rebalancing |
+| `gave up after … attempt(s)` | The attempts or the deadline ran out. The cause is in the same error | No broker answered: check the network. `shard_unavailable`: the shard has had no leader for that long |
+| `no cache stream to the broker is open` | The client's cache streams ended and could not be opened again yet | Nothing was sent, so send it again. The reason is in the message |
 
 ## Trying it on three brokers
 

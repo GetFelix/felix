@@ -43,7 +43,7 @@ impl Client {
                 .is_some_and(|broker| broker.code == ErrorCode::NotLeader);
             // The failed call dropped the cached route, so the next one asks
             // the entry broker for the current owner.
-            if !refused_unapplied || !pace.wait(Duration::ZERO).await {
+            if !refused_unapplied || !pace.wait(&error, Duration::ZERO).await {
                 return Err(error);
             }
         }

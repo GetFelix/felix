@@ -331,7 +331,7 @@ that carry offsets" says how the paths that would show one are kept shut.
 Clients order owners by generation. A Raft shard's dispatch reports its term
 as the generation (`shards/raft.rs:2352` `generation`), and the client keeps a
 cached owner unless a newer answer has a higher generation
-(`felix-client/src/cluster/routing.rs:164-171` `replaces`). A new memory group
+(`felix-client/src/cluster/routing.rs:183-192` `replaces`). A new memory group
 on another broker starts again at term 1, so its term would lose to a dead
 owner's cached term until a publish to the dead owner failed.
 

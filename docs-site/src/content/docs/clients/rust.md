@@ -379,19 +379,20 @@ connections, so it needs no permissions: a gateway holding `token.delegate`
 can use a connection-only token from the control plane
 ([docs/auth.md](https://github.com/GetFelix/felix/blob/main/docs/auth.md#the-gateways-own-connections)).
 
-A refused publish or cache request ends the stream it was sent on, as on any
-client, so a handle that has had one refused cannot publish or reach the cache
-afterwards; build a new one. The broker gives each user on a connection their
-own subscription cap and publish byte budget, so one user at a limit leaves the
-others room. The whole connection also has a ceiling that its users share, four
-users' worth by default (`FELIX_MAX_SUBSCRIPTIONS_PER_CONN_TOTAL` and
+A refused publish or cache request can end the stream it was sent on, as on any
+client. The handle opens another stream for the cache by itself. It has only
+one for publishing, so build a new handle after a refused publish. The broker
+gives each user on a connection their own subscription cap and publish byte
+budget, so one user at a limit leaves the others room. The whole connection
+also has a ceiling that its users share, four users' worth by default
+(`FELIX_MAX_SUBSCRIPTIONS_PER_CONN_TOTAL` and
 `FELIX_BROKER_PUBLISH_CONN_TOTAL_INFLIGHT_BYTES`): four users at their limits
 use all of it, and a fifth is refused or slowed. If more users than that can be
 at full load at once, raise the ceilings or spread the users over more than one
-`Connection`. Users also share the connections' flow-control windows, so read every
-subscription promptly or drop it. A broker that binds tokens to client certificates accepts a user's token on
-the gateway's certificate only once the control plane has delegated it to the
-gateway (`/token/delegate`).
+`Connection`. Users also share the connections' flow-control windows, so read
+every subscription promptly or drop it. A broker that binds tokens to client
+certificates accepts a user's token on the gateway's certificate only once the
+control plane has delegated it to the gateway (`/token/delegate`).
 
 Each handle is a `Client` that follows moved shards, redirects and failed
 brokers as the gateway's does, and reaches each broker over the gateway's

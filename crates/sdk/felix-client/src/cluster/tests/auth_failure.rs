@@ -184,7 +184,7 @@ async fn an_untyped_error_about_a_token_is_retried() -> Result<()> {
 
     assert!(open(&cluster).await.is_err());
 
-    assert_eq!(broker.subscribes(), policy().attempts);
+    assert_eq!(broker.subscribes(), policy().max_attempts());
     Ok(())
 }
 

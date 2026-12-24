@@ -586,7 +586,7 @@ async fn a_plain_publish_into_a_first_term_hand_over_lands_once() {
     // A hand-over that fails once is asked again about 30 s later, so the
     // budget is time, not a handful of attempts.
     let policy = felix_client::ReconnectPolicy {
-        attempts: 600,
+        attempts: Some(600),
         backoff: Duration::from_millis(50),
         max_backoff: Duration::from_millis(500),
         deadline: Some(ELECTED_WITHIN),

@@ -35,7 +35,7 @@ async fn refused_by(code: ErrorCode, policy: ReconnectPolicy) -> Result<(StubBro
 
 fn limited(attempts: usize) -> ReconnectPolicy {
     ReconnectPolicy {
-        attempts,
+        attempts: Some(attempts),
         backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(1),
         deadline: None,
@@ -44,7 +44,7 @@ fn limited(attempts: usize) -> ReconnectPolicy {
 
 fn bounded() -> ReconnectPolicy {
     ReconnectPolicy {
-        attempts: 10_000,
+        attempts: Some(10_000),
         backoff: Duration::from_millis(50),
         max_backoff: Duration::from_millis(100),
         deadline: Some(Duration::from_millis(600)),
@@ -238,7 +238,7 @@ async fn a_cache_reroute_stops_at_the_deadline() -> Result<()> {
         unavailable: None,
     }]);
     let policy = ReconnectPolicy {
-        attempts: 1,
+        attempts: Some(1),
         deadline: Some(Duration::from_millis(1)),
         ..limited(1)
     };

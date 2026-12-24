@@ -33,9 +33,9 @@ impl Client {
     /// The limits are those of `Connection::with_identity`: per-identity publish
     /// admission on the client, and on each broker a per-identity
     /// subscription cap and publish byte budget under a ceiling the identities
-    /// on a connection share. A refused publish or cache request ends the
-    /// stream it was sent on, so a gateway that forwards requests its users
-    /// may not make should replace the client after a refusal.
+    /// on a connection share. A refused publish ends the stream it was
+    /// sent on, so a gateway that forwards publishes its users may not make
+    /// should replace the client after a refusal.
     pub async fn with_identity(
         &self,
         tenant_id: impl Into<String>,
@@ -50,15 +50,21 @@ impl Client {
         let holder = Arc::new(RwLock::new(client));
         let owners = Arc::new(RwLock::new(HashMap::new()));
         let widths = super::cluster_widths(&holder);
+        let endpoints = Arc::new(RwLock::new(self.endpoints().await));
         Ok(Client {
+            reconnects: Arc::new(super::reconnect::Reconnects::new(
+                &holder,
+                &nodes,
+                &self.seeds,
+                &endpoints,
+            )),
             discovery: super::discovery::Discovery::new(&holder, &widths, &nodes, &owners),
             seeds: Arc::clone(&self.seeds),
-            endpoints: RwLock::new(self.endpoints().await),
+            endpoints,
             policy: self.policy.clone(),
             widths,
             client: holder,
             owners,
-            reconnecting: tokio::sync::Mutex::new(()),
             group_routes: RwLock::new(HashMap::new()),
             down_redirects: std::sync::Mutex::new(HashMap::new()),
             cache_routes: RwLock::new(HashMap::new()),
