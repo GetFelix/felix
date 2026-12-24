@@ -12,7 +12,7 @@ use anyhow::Result;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::ShardOffsets;
+use super::{OpenFailure, ShardOffsets, open_failed};
 use crate::cache::{CacheChange, CacheWatchFilter, CacheWatchItem};
 use crate::cluster::Client;
 use crate::cluster::follow::{ClusterCacheWatch, WatchProgress, WatchStep, WatchTarget};
@@ -205,20 +205,22 @@ pub(crate) async fn watch_sharded(
     }
 
     let mut opened: Vec<(u32, ClusterCacheWatch)> = Vec::with_capacity(shards as usize);
-    let mut failures: Vec<String> = Vec::new();
+    let mut failures: Vec<OpenFailure> = Vec::new();
     for task in opening {
         match task.await {
             Ok((shard, Ok(watch))) => opened.push((shard, watch)),
-            Ok((shard, Err(err))) => failures.push(format!("shard {shard}: {err:#}")),
-            Err(err) => failures.push(format!("a shard's open task failed: {err}")),
+            Ok((shard, Err(err))) => failures.push((Some(shard), err)),
+            Err(err) => failures.push((None, err.into())),
         }
     }
     if !failures.is_empty() {
-        anyhow::bail!(
-            "could not watch every shard of cache {cache}, so the watch would be silently \
-             incomplete: {}",
-            failures.join("; ")
-        );
+        return Err(open_failed(
+            format!(
+                "could not watch every shard of cache {cache}, so the watch would be silently \
+                 incomplete"
+            ),
+            failures,
+        ));
     }
     opened.sort_by_key(|(shard, ..)| *shard);
 

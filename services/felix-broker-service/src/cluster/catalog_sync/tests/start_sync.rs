@@ -34,6 +34,7 @@ async fn start_sync_retries_after_transient_parent_ordering_error() -> Result<()
                 get(|| async {
                     Json(CacheSnapshotResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         group_id: None,
                         items: vec![],
                         next_seq: 1,
@@ -46,6 +47,7 @@ async fn start_sync_retries_after_transient_parent_ordering_error() -> Result<()
                 get(|| async {
                     Json(StreamSnapshotResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         group_id: None,
                         items: vec![],
                         next_seq: 1,
@@ -105,6 +107,7 @@ async fn start_sync_retries_after_transient_parent_ordering_error() -> Result<()
                 get(|| async {
                     Json(CacheChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![],
                         next_seq: 2,
                         group_id: None,
@@ -116,6 +119,7 @@ async fn start_sync_retries_after_transient_parent_ordering_error() -> Result<()
                 get(|| async {
                     Json(StreamChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![],
                         next_seq: 2,
                         group_id: None,

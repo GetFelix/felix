@@ -284,7 +284,7 @@ async fn a_tenant_named_as_encrypting_is_told_before_its_items_are_registered() 
     });
     broker.on_tenant_encrypts({
         let events = StdArc::clone(&events);
-        move |tenant| events.lock().unwrap().push(format!("encrypts {tenant}"))
+        move |tenant, _| events.lock().unwrap().push(format!("encrypts {tenant}"))
     });
     let source = HttpSource::new(build_test_client()?, format!("http://{addr}"));
     let mut state = SyncState::new();

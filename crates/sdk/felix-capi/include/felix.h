@@ -610,6 +610,25 @@ typedef struct FelixBrokerError {
   uint64_t limit_bytes;
 } FelixBrokerError;
 
+// Why a shard of a sharded subscription was lost, and what that skips. See
+// `felix_last_shard_loss`.
+typedef struct FelixShardLoss {
+  // What a failed call with the same cause would report, such as
+  // `FELIX_STATUS_CONNECTION`. Never `FELIX_STATUS_OK`.
+  FelixStatus status;
+  // Whether records are missed for good. When false the shard resumes where
+  // it stopped.
+  bool missed;
+  // Whether the missed offsets are known, so `first` and `end` are
+  // meaningful. They are not on an in-memory stream, which misses what is
+  // published until the shard recovers.
+  bool has_range;
+  // The first missed offset.
+  uint64_t first;
+  // The offset after the last missed one, where the shard goes on.
+  uint64_t end;
+} FelixShardLoss;
+
 // One record handed to a consumer by `felix_client_group_poll`.
 typedef struct FelixGroupRecord {
   // The offset to pass to ack, nack, extend and the other settles.
@@ -846,7 +865,8 @@ typedef struct FelixRecordResult {
 // `results` holds `count` entries, one per record in the order they were
 // passed, and is valid only while the callback runs. `status` is
 // `FELIX_STATUS_OK` when every record was accepted, else the status of the
-// first record that failed, with its message.
+// first record that failed, with its message. In the callback
+// `felix_last_record_broker_error` says what the broker said of each record.
 //
 // `results` is null, and `count` zero, when no record has an outcome of its
 // own: the batch was empty, or the call was cancelled or panicked, which
@@ -1120,7 +1140,8 @@ typedef void (*FelixTrimCallback)(void *user_data,
 
 // The shard's owner stopped answering and the shard is being re-established;
 // the other shards are unaffected. The message holds the error text, and the
-// status is still `FELIX_STATUS_OK`.
+// status is still `FELIX_STATUS_OK`. `felix_last_shard_loss` says why and
+// whether records are missed.
 #define FELIX_SHARD_LOST 2
 
 // The shard is delivering again, resuming after the last offset seen from
@@ -2048,6 +2069,20 @@ bool felix_last_cursor_error(struct FelixCursorError *out);
 // `out` is null or valid for a write of a `FelixBrokerError`.
 bool felix_last_broker_error(struct FelixBrokerError *out);
 
+// `felix_last_broker_error` for one record of a batch: fill `out` with what
+// the broker said when it refused the record at position `record`, and return
+// true. Records sent to different shards can be refused for different reasons.
+//
+// Call it in a `FelixBatchCallback`. It returns false, leaving `out`
+// untouched, anywhere else, for a record that was accepted, and for one that
+// failed without a broker's code. The strings are valid as those of
+// `felix_last_broker_error` are.
+//
+// # Safety
+//
+// `out` is null or valid for a write of a `FelixBrokerError`.
+bool felix_last_record_broker_error(size_t record, struct FelixBrokerError *out);
+
 // Write the first dropped offset to `out_resume_from` when the last call on
 // this thread failed with `FELIX_STATUS_LAGGED`, and return true. Returns
 // false, leaving it untouched, otherwise.
@@ -2060,6 +2095,47 @@ bool felix_last_broker_error(struct FelixBrokerError *out);
 //
 // `out_resume_from` is null or writable.
 bool felix_last_lag_error(uint64_t *out_resume_from);
+
+// Whether the last call on this thread reported `FELIX_STATUS_OUTCOME_UNKNOWN`
+// because it was cancelled, by its token or by freeing its handle.
+//
+// A producer goes on by itself with a batch whose call was cancelled, so that
+// batch must not be sent again. When this is false nobody cancelled: the
+// batch went out and no answer said whether it landed, and the producer
+// waits for the same batch again. A call that is cancelled as its answer
+// arrives reports the answer, so a cancelled token does not tell the two apart.
+//
+// Call it where the status is seen, as for `felix_last_cursor_error`.
+bool felix_last_write_was_cancelled(void);
+
+// Write the shard behind the failure of the last call on this thread to
+// `out_shard`, and return true.
+//
+// Only a call that opens every shard of a stream or cache answers this, such
+// as `felix_client_subscribe_sharded_from`. It says whose offset a
+// `FELIX_STATUS_CURSOR` is about. When several shards failed, it is the one
+// that the status and the details describe. Returns false, leaving
+// `out_shard` untouched, for any other failure.
+//
+// Call it where the status is seen, as for `felix_last_cursor_error`.
+//
+// # Safety
+//
+// `out_shard` is null or writable.
+bool felix_last_error_shard(uint32_t *out_shard);
+
+// Fill `out` with why a shard was lost and return true, inside the callback of
+// `felix_sharded_next` that received `FELIX_SHARD_LOST`. Returns false,
+// leaving `out` untouched, anywhere else.
+//
+// In that callback `felix_last_broker_error`, `felix_last_cursor_error` and
+// `felix_last_lag_error` also describe the loss, although the callback's
+// status is `FELIX_STATUS_OK`.
+//
+// # Safety
+//
+// `out` is null or valid for a write of a `FelixShardLoss`.
+bool felix_last_shard_loss(struct FelixShardLoss *out);
 
 // The message for the last call on this thread that did not return
 // `FELIX_STATUS_OK`, or null if that call succeeded.
@@ -2745,6 +2821,7 @@ FelixStatus felix_client_idempotent_producer(const struct FelixClient *client,
 // the shard's next batch, and that call fails without being sent when it
 // cannot. If the next call is instead refused with `FELIX_STATUS_ERROR` and
 // "failed without a definite answer", send the cancelled batch again then.
+// `felix_last_write_was_cancelled` tells such a cancel from a doubt.
 //
 // A refusal by the broker (for example, the shard no longer knows this
 // producer) ends the producer on that stream: every later call on it fails
@@ -3196,8 +3273,9 @@ FelixStatus felix_client_subscribe_sharded(const struct FelixClient *client,
 //
 // `shards` and `offsets` are `count` parallel entries, as
 // `felix_sharded_positions` writes them. Each listed shard resumes at its
-// offset plus one; a shard not listed starts at `start`, which is what a
-// shard that had delivered nothing should do. A shard listed twice is
+// offset plus one; a shard not listed starts at `start`. That skips or repeats
+// records of a shard that had delivered nothing, which
+// `felix_client_subscribe_sharded_from` does not. A shard listed twice is
 // `FELIX_STATUS_INVALID_ARGUMENT`. Otherwise this is
 // `felix_client_subscribe_sharded`.
 //
@@ -3218,6 +3296,30 @@ FelixStatus felix_client_resubscribe_sharded(const struct FelixClient *client,
                                              const struct FelixCancelToken *cancel,
                                              FelixShardedSubscribeCallback callback,
                                              void *user_data);
+
+// Resume a sharded subscription where another one stopped.
+//
+// `shards` and `offsets` are `count` parallel entries, as
+// `felix_sharded_resume_offsets` writes them. Each listed shard starts at its
+// offset; a shard not listed starts at `start`. A shard listed twice is
+// `FELIX_STATUS_INVALID_ARGUMENT`. Otherwise this is
+// `felix_client_subscribe_sharded`.
+//
+// # Safety
+//
+// As `felix_client_resubscribe_sharded`.
+FelixStatus felix_client_subscribe_sharded_from(const struct FelixClient *client,
+                                                const char *tenant_id,
+                                                const char *ns,
+                                                const char *stream,
+                                                const uint32_t *shards,
+                                                const uint64_t *offsets,
+                                                size_t count,
+                                                FelixStartKind start,
+                                                uint64_t start_offset,
+                                                const struct FelixCancelToken *cancel,
+                                                FelixShardedSubscribeCallback callback,
+                                                void *user_data);
 
 // Read the next item from any shard.
 //
@@ -3267,6 +3369,24 @@ FelixStatus felix_sharded_positions(const struct FelixShardedSubscription *subsc
                                     uint64_t *offsets,
                                     size_t cap,
                                     size_t *out_count);
+
+// Where each shard goes on, for `felix_client_subscribe_sharded_from`.
+//
+// Each entry is the first offset the caller has not been handed. A shard that
+// delivered nothing is listed where its subscription began, so resuming
+// neither skips nor repeats its records. One is absent only when the broker
+// gave no offset for it, as on an in-memory stream. Records reported as
+// missed count as handed out. The arguments are those of
+// `felix_sharded_positions`.
+//
+// # Safety
+//
+// As `felix_sharded_positions`.
+FelixStatus felix_sharded_resume_offsets(const struct FelixShardedSubscription *subscription,
+                                         uint32_t *shards,
+                                         uint64_t *offsets,
+                                         size_t cap,
+                                         size_t *out_count);
 
 // Free a sharded subscription, which stops every shard. Null is ignored.
 //
@@ -3564,8 +3684,9 @@ FelixStatus felix_client_connections_per_node(const struct FelixClient *client,
 //
 // A write: cancelled after it may have been sent, or when the broker stopped
 // waiting for it, it completes with `FELIX_STATUS_OUTCOME_UNKNOWN`. The trim
-// may have landed; send the call again and, if it did, the answer is a
-// refusal with the current tail.
+// may have landed. Sending the same call again is safe. If the trim did land,
+// the answer is `trimmed` true with `has_offset` false, or, from a shard where
+// a trim takes an offset, `trimmed` false with the current `tail`.
 //
 // # Safety
 //
@@ -3584,6 +3705,13 @@ FelixStatus felix_client_trim_before(const struct FelixClient *client,
                                      const struct FelixCancelToken *cancel,
                                      FelixTrimCallback callback,
                                      void *user_data);
+
+// The library's version, such as `0.9.0`. A binding that is not shipped with
+// the library can compare it with the version it was written for before it
+// makes any other call.
+//
+// The string is static: it is never null, never changes and is not freed.
+const char *felix_version(void);
 
 #ifdef __cplusplus
 }  // extern "C"

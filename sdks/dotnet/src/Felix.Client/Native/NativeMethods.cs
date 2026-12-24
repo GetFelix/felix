@@ -210,6 +210,9 @@ internal static unsafe partial class NativeMethods
     internal static partial byte felix_last_lag_error(ulong* resumeFrom);
 
     [LibraryImport(Lib)]
+    internal static partial byte felix_last_write_was_cancelled();
+
+    [LibraryImport(Lib)]
     internal static partial int felix_client_flush(
         nint client,
         nint cancel,
@@ -1083,6 +1086,22 @@ internal static unsafe partial class NativeMethods
     {
         ulong resumeFrom;
         return felix_last_lag_error(&resumeFrom) != 0 ? unchecked((long)resumeFrom) : null;
+    }
+
+    /// <summary>
+    /// Whether the last failure on this thread was a cancel that came too late to stop the write. False as well
+    /// when the native library is not loadable, as for <see cref="LastBroker"/>.
+    /// </summary>
+    internal static bool LastWriteWasCancelled()
+    {
+        try
+        {
+            return felix_last_write_was_cancelled() != 0;
+        }
+        catch (DllNotFoundException)
+        {
+            return false;
+        }
     }
 
     internal static string? Utf8(byte* ptr) => ptr is null ? null : Marshal.PtrToStringUTF8((nint)ptr);

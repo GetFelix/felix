@@ -233,11 +233,9 @@ not for the payload, and it is stored only when `FELIX_RECORD_PUBLISHERS` (or th
 one-way change to the storage format for the data directory, so decide before you
 write the data you will audit.
 
-**Client coverage differs.** The Rust, Python and TypeScript clients expose
-publisher identity, `offset_for_time` and range reads. The C ABI and the C# SDK
-expose publisher identity and `offset_for_time` but not range reads. From those,
-use the Kafka listener or `felixctl` to replay. Idempotent producers are in every
-client.
+**Every client can replay.** The Rust, Python, TypeScript, C#, Go and C clients
+expose publisher identity, the offset for a time, range reads and idempotent
+producers.
 
 ## Related
 

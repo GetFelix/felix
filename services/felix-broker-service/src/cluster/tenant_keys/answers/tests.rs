@@ -868,3 +868,278 @@ fn an_unwritten_copy_is_shown() {
         });
     });
 }
+
+/// A root key in a KMS that can be away, counting the keys it opened.
+struct Kms {
+    root: LocalCustody,
+    down: std::sync::atomic::AtomicBool,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl Kms {
+    fn new(root: LocalCustody) -> Arc<Self> {
+        Arc::new(Self {
+            root,
+            down: Default::default(),
+            asked: Default::default(),
+        })
+    }
+
+    fn down(&self, down: bool) {
+        self.down.store(down, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl KeyCustody for Kms {
+    fn root_id(&self) -> KeyId {
+        self.root.root_id()
+    }
+
+    fn wrap(&self, key: &SecretKey, context: &[u8]) -> Result<Vec<u8>, KeyError> {
+        self.root.wrap(key, context)
+    }
+
+    fn unwrap(&self, wrapped: &[u8], context: &[u8]) -> Result<SecretKey, KeyError> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(KeyError::Custody("the KMS timed out".to_owned()));
+        }
+        self.root.unwrap(wrapped, context)
+    }
+}
+
+/// Make the keys that did not open due now.
+fn reopen_now(answers: &mut Answers) {
+    assert!(answers.reopen.at.is_some(), "nothing waits to be opened");
+    answers.reopen.at = Some(Instant::now());
+}
+
+/// A KMS that is away as a tenant's key rotates leaves the tenant on its
+/// older key. Once it is back the same answer brings the new one, after a
+/// pause, with the key counter in it or not. Until then every answer is an
+/// error and the tenant stays behind.
+#[tokio::test]
+async fn a_key_that_failed_to_open_opens_from_an_unchanged_answer_later() {
+    for seq in [Some(7), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LocalCustody::generate().unwrap();
+        let (x, _) = sealed(&root, CLUSTER, "t1");
+        let (y, _) = sealed(&root, CLUSTER, "t1");
+        let kms = Kms::new(root);
+        let store = store_under(Arc::clone(&kms) as _);
+        let at = |snapshot: &Snapshot, seq: Option<u64>| match seq {
+            Some(seq) => parsed(&answer_at(snapshot, seq)),
+            None => parsed(&answer(snapshot)),
+        };
+        let mut answers = answers(&store, dir.path());
+        let before = snapshot(vec![("t1", tenant(&[&x], &x))]);
+        answers.start(at(&before, seq.map(|_| 1))).await.unwrap();
+
+        kms.down(true);
+        let rotated = snapshot(vec![("t1", tenant(&[&x, &y], &y))]);
+        answers.take(at(&rotated, seq)).await.unwrap_err();
+        kms.down(false);
+        let asked = kms.asked();
+        let err = answers.take(at(&rotated, seq)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("the KMS timed out"), "{err:#}");
+        assert_eq!(kms.asked(), asked, "asked again within the pause");
+        assert_eq!(current_kid(&store, "t1"), x.kid);
+        let behind: Vec<_> = seq
+            .map(|_| super::super::Behind {
+                tenant: "t1".to_owned(),
+                seq: 1,
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(store.applied_view(), (seq, behind));
+
+        reopen_now(&mut answers);
+        answers.take(at(&rotated, seq)).await.unwrap();
+        assert_eq!(current_kid(&store, "t1"), y.kid);
+        assert_eq!(store.applied_view(), (seq, Vec::new()));
+        answers.take(at(&rotated, seq)).await.unwrap();
+        assert_eq!(kms.asked(), asked + 1);
+    }
+}
+
+/// Keys that keep failing are tried less and less often, up to a bound, and
+/// a tenant whose key never opens is never counted as answered.
+#[tokio::test]
+async fn a_key_that_keeps_failing_is_tried_less_often() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let kms = Kms::new(root);
+    let store = store_under(Arc::clone(&kms) as _);
+    let mut answers = started(&store, dir.path(), answer_at(&snapshot(vec![]), 1)).await;
+    kms.down(true);
+    let listed = answer_at(&snapshot(vec![("t1", tenant(&[&x], &x))]), 2);
+    answers.take(parsed(&listed)).await.unwrap_err();
+    let mut waits = vec![answers.reopen.delay.as_secs()];
+    for _ in 0..5 {
+        reopen_now(&mut answers);
+        answers.take(parsed(&listed)).await.unwrap_err();
+        waits.push(answers.reopen.delay.as_secs());
+    }
+    assert_eq!(waits, [30, 60, 120, 240, 300, 300]);
+    assert!(!store.answered.read().contains("t1"));
+    assert_eq!(store.applied_view().1.len(), 1);
+}
+
+/// A key the control plane no longer lists that a KMS error left out at a
+/// start opens later, without a restart: a tenant's and an older version's.
+/// It opens the shards wrapped to it, and brings no new keyring.
+#[tokio::test]
+async fn a_kept_key_left_out_at_a_start_opens_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (gone, gone_id) = sealed(&root, CLUSTER, "gone");
+    let (old, old_id) = sealed(&root, CLUSTER, "t1");
+    let kms = Kms::new(root);
+    write(
+        dir.path(),
+        &snapshot(vec![
+            ("gone", tenant(&[&gone], &gone)),
+            ("t1", tenant(&[&old], &old)),
+        ]),
+    )
+    .unwrap();
+    let store = store_under(Arc::clone(&kms) as _);
+    // Only what the answer lists has to open at a start, and it lists none.
+    let mut answers = answers(&store, dir.path());
+    let listed = answer_at(&snapshot(vec![]), 1);
+    kms.down(true);
+    answers.start(parsed(&listed)).await.unwrap();
+    assert!(store.by_id("gone", gone_id).is_none());
+    assert!(store.by_id("t1", old_id).is_none());
+
+    kms.down(false);
+    let asked = kms.asked();
+    answers.take(parsed(&listed)).await.unwrap();
+    assert_eq!(kms.asked(), asked, "asked again within the pause");
+    reopen_now(&mut answers);
+    answers.take(parsed(&listed)).await.unwrap();
+    assert!(store.by_id("gone", gone_id).is_some());
+    assert!(store.by_id("t1", old_id).is_some());
+    assert!(
+        matches!(store.wrap_key("gone", None), WrapKey::NotYet(Wait::Answer)),
+        "a key no answer names made a keyring"
+    );
+    assert!(answers.reopen.at.is_none(), "nothing is left to open");
+}
+
+/// A key version the control plane lacks, left out for a KMS error, opens
+/// later too.
+#[tokio::test]
+async fn a_kept_version_left_out_for_a_kms_error_opens_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Arc::new(LocalCustody::generate().unwrap());
+    let other = LocalCustody::generate().unwrap();
+    let (old, old_id) = sealed(&other, CLUSTER, "t1");
+    let (now, now_id) = sealed(&root, CLUSTER, "t1");
+    write(
+        dir.path(),
+        &snapshot(vec![("t1", tenant(&[&old, &now], &now))]),
+    )
+    .unwrap();
+    // The older root's custody is the one that is away.
+    let kms = Kms::new(other);
+    let store = store_under(Arc::new(RootSet::new(
+        root,
+        vec![Arc::clone(&kms) as Arc<dyn KeyCustody>],
+    )));
+    kms.down(true);
+    let listed = answer_at(&snapshot(vec![("t1", tenant(&[&now], &now))]), 1);
+    let mut answers = started(&store, dir.path(), listed.clone()).await;
+    assert!(store.by_id("t1", now_id).is_some());
+    assert!(store.by_id("t1", old_id).is_none());
+    kms.down(false);
+    reopen_now(&mut answers);
+    answers.take(parsed(&listed)).await.unwrap();
+    assert!(store.by_id("t1", old_id).is_some());
+}
+
+/// A tenant whose key opens from an answer about it alone is behind until a
+/// whole answer says at which `seq`. The next one does, though it changes
+/// nothing, so the tenant's older versions can be retired.
+#[tokio::test]
+async fn a_tenant_that_recovers_alone_is_behind_only_until_the_next_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "t1");
+    let kms = Kms::new(root);
+    let store = store_under(Arc::clone(&kms) as _);
+    let mut answers = started(&store, dir.path(), answer_at(&snapshot(vec![]), 1)).await;
+    kms.down(true);
+    let keys = tenant(&[&x], &x);
+    let listed = answer_at(&snapshot(vec![("t1", keys.clone())]), 2);
+    answers.take(parsed(&listed)).await.unwrap_err();
+    kms.down(false);
+    let ask = answers.ask("t1");
+    answers.take_one(ask, Ok(Some(keys))).await.unwrap();
+    assert_eq!(store.applied_view().1.len(), 1, "it moves no seq");
+    answers.take(parsed(&listed)).await.unwrap();
+    assert_eq!(store.applied_view(), (Some(2), Vec::new()));
+}
+
+/// A tenant is deleted and made again without a key, and then a page from a
+/// member that lags names it as encrypting. An answer from before that page
+/// changes nothing. One at the same key count or later takes the name back,
+/// and the next open asks and finds the tenant plaintext, with no restart.
+#[tokio::test]
+async fn a_later_answer_takes_back_a_name_from_a_stale_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(LocalCustody::generate().unwrap());
+    let mut answers = started(&store, dir.path(), answer_at(&snapshot(vec![]), 4)).await;
+    store.forget_tenant("t1");
+    store.tenant_encrypts("t1", Some(5));
+    store.tenant_encrypts("t1", Some(3));
+    assert_eq!(store.status("t1"), TenantStatus::Unknown);
+    assert_eq!(answers.due(), ["t1"]);
+    let ask = answers.ask("t1");
+    answers.take_one(ask, Ok(None)).await.unwrap();
+    assert_eq!(store.status("t1"), TenantStatus::Unknown);
+
+    let mut none_at = async |seq: Option<u64>| {
+        let mut body = answer(&snapshot(vec![]));
+        if let Some(seq) = seq {
+            body["seq"] = serde_json::json!(seq);
+        }
+        answers.take(parsed(&body)).await.unwrap();
+        assert_eq!(store.status("t1"), TenantStatus::Unknown);
+        let due = answers.due();
+        for tenant in &due {
+            let ask = answers.ask(tenant);
+            answers.take_one(ask, Ok(None)).await.unwrap();
+        }
+        store.status("t1")
+    };
+    assert_eq!(none_at(Some(4)).await, TenantStatus::Unknown, "older");
+    assert_eq!(none_at(None).await, TenantStatus::Unknown, "not dated");
+    assert_eq!(none_at(Some(5)).await, TenantStatus::Plaintext);
+}
+
+/// A name is taken back only when it is dated, and never for a tenant whose
+/// keys the copy holds.
+#[tokio::test]
+async fn a_name_that_may_be_right_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (x, _) = sealed(&root, CLUSTER, "held");
+    let store = store(root);
+    let listed = answer_at(&snapshot(vec![("held", tenant(&[&x], &x))]), 1);
+    let mut answers = started(&store, dir.path(), listed).await;
+    store.tenant_encrypts("undated", Some(2));
+    store.tenant_encrypts("undated", None);
+    answers
+        .take(parsed(&answer_at(&snapshot(vec![]), 9)))
+        .await
+        .unwrap();
+    assert!(store.listed.read().contains_key("undated"));
+    assert!(store.listed.read().contains_key("held"));
+    assert_eq!(store.status("held"), TenantStatus::Encrypts);
+}

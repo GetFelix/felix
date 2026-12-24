@@ -89,6 +89,9 @@ pub enum Refused {
     /// The destination has no durable storage, and the shard is a durable
     /// stream's or a cache's.
     NoDurableStorage(String),
+    /// The tenant has an encryption key and the node has no encryption root
+    /// key, so it would not open the shard.
+    NoRootKey(String),
     /// The destination's region may not hold this stream's data: it is not
     /// the stream's region and has no bridge from it.
     RegionNotAllowed {
@@ -145,6 +148,7 @@ impl Refused {
             Self::AtCapacity(_) => "at_capacity",
             Self::InternalNode(_) => "internal_node",
             Self::NoDurableStorage(_) => "no_durable_storage",
+            Self::NoRootKey(_) => "no_encryption_root_key",
             Self::RegionNotAllowed { .. } => "region_not_allowed",
             Self::Moving => "already_moving",
             Self::LeaderUnavailable(_) => "leader_unavailable",
@@ -186,6 +190,10 @@ impl std::fmt::Display for Refused {
             Self::NoDurableStorage(node) => write!(
                 f,
                 "node {node} has no durable storage and holds only in-memory stream shards"
+            ),
+            Self::NoRootKey(node) => write!(
+                f,
+                "node {node} has no encryption root key and this shard's tenant has an encryption key"
             ),
             Self::RegionNotAllowed { node, region, home } => write!(
                 f,
@@ -273,6 +281,9 @@ pub fn start_move(
     if durable && !node.spec.has_durable_storage() {
         return Err(Refused::NoDurableStorage(destination.to_string()));
     }
+    if durable && lacks_root_key(catalog, existing, node) {
+        return Err(Refused::NoRootKey(destination.to_string()));
+    }
     if let Some(home) = home
         && !catalog.policy.regions.can_route(home, &node.spec.region)
     {
@@ -298,6 +309,15 @@ pub fn start_move(
         return Err(Refused::Moving);
     }
     raft_leader_move(catalog, existing, destination, replication_factor, home)
+}
+
+/// Whether `node`, outside `existing`'s set, may not take a copy because its
+/// tenant encrypts and it has no encryption root key. A member keeps the copy
+/// it has.
+fn lacks_root_key(catalog: &Catalog<'_>, existing: &ShardAssignment, node: &Node) -> bool {
+    !node.has_encryption_root_key()
+        && catalog.policy.encrypting.contains(&existing.key.tenant_id)
+        && !existing.nodes().any(|member| *member == node.node_id)
 }
 
 /// Release an in-memory shard from its owner to `destination`, as placement
@@ -498,7 +518,10 @@ fn zone_impact(
         .filter(|node| {
             home.is_none_or(|home| catalog.policy.regions.can_route(home, &node.spec.region))
         })
-        .filter(|node| !durable || node.spec.has_durable_storage())
+        .filter(|node| {
+            !durable
+                || (node.spec.has_durable_storage() && !lacks_root_key(catalog, existing, node))
+        })
         .collect();
     if !eligible.iter().any(|node| node.spec.zone.is_some()) {
         return None;

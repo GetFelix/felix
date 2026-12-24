@@ -469,7 +469,7 @@ written, but costs the re-sends.
 **Kafka and MQTT** go through the same broker functions, so they are enforced
 by the same rows. They still need their own mapping, or the refusal is answered
 wrongly. MQTT turns any broker error it does not name into an unknown outcome
-(`mqtt/writes.rs:735` `claim_failure`), and a forwarded refusal it does not
+(`mqtt/writes.rs:739` `claim_failure`), and a forwarded refusal it does not
 name into "not the owner".
 
 **Decided:** the refusal is a new `BrokerError`, `StorageRefused`, that says

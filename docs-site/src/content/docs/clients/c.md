@@ -10,7 +10,7 @@ a header, `felix.h`. Like the Python and TypeScript bindings it wraps
 Rust client's. See [Choosing a Client](/clients/overview/) for why bindings wrap
 one client instead of reimplementing it.
 
-It is a base for bindings: any language with a C FFI can bind to it, C# included. You can also call it from C directly.
+It is a base for bindings: any language with a C FFI can bind to it, as C# and Go do. You can also call it from C directly.
 
 ## Install
 
@@ -20,7 +20,12 @@ it: `libfelix-v0.8.0-<rid>.tar.gz` for `linux-x64`, `linux-arm64`, `osx-x64` and
 Later releases follow the same naming with their own tag.
 
 On Linux the libraries need glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
-Releases up to v0.8.0 need glibc 2.38. With the GitHub CLI:
+Releases up to v0.8.0 need glibc 2.38. On macOS they need macOS 11 on Apple silicon
+and 10.14 on Intel. The 0.8 releases are for a newer one: part of v0.8.0 is built for
+macOS 26 on Apple silicon and macOS 15 on Intel, and it is not tested on older versions.
+On Windows, `felix.dll` needs the
+[Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+With the GitHub CLI:
 
 ```bash
 gh release download -R GetFelix/felix -p 'libfelix-*-linux-x64.*'
@@ -1021,6 +1026,23 @@ call again with larger buffers if that exceeds `cap`. Pass the result to
 the rest start at `start` (a shard listed twice is
 `FELIX_STATUS_INVALID_ARGUMENT`).
 
+A shard that has delivered nothing is not in that map, so a restart skips or
+repeats its records, depending on `start`. `felix_sharded_resume_offsets` lists
+every shard, with the first offset not handed out yet, and
+`felix_client_subscribe_sharded_from` takes it. The arguments are the same. On an
+in-memory stream there are no offsets and the list is empty.
+
+Inside the callback that received `FELIX_SHARD_LOST`, `felix_last_shard_loss`
+says why the shard was lost and what that skips:
+
+- `status` is what a failed call with the same cause would report. The
+  `felix_last_broker_error`, `felix_last_cursor_error` and `felix_last_lag_error`
+  calls describe the loss too.
+- `missed` is false when the shard resumes where it stopped. When it is true,
+  records are gone. `first` and `end` give their offsets if `has_range` is set. An
+  in-memory stream has no offsets and misses what is published until the shard
+  recovers.
+
 ## Consumer groups
 
 Every group call names one shard and goes to the broker that leads it, following
@@ -1525,6 +1547,9 @@ returned, and they do not wait for each other's answers.
   in doubt the producer settles it itself before the shard's next batch. If the
   next call is instead refused with `FELIX_STATUS_ERROR` and "failed without a
   definite answer", send the cancelled batch again then.
+  `felix_last_write_was_cancelled`, called in the callback, is true for such a
+  cancel and false for a batch in doubt. Check it, not your token: a call
+  cancelled just as its answer arrives reports the answer.
 - The producer retries inside a call. If one attempt may have landed and the
   next is refused, the call reports `FELIX_STATUS_OUTCOME_UNKNOWN`, and the next
   call reports the refusal. The batch may still be in the log.
@@ -1945,6 +1970,10 @@ Read it inside the callback that receives the status, and copy the strings you
 keep. It returns false when no broker refused the call: the connection was lost,
 or the library itself refused an argument.
 
+For a batch of keyed records it describes the first record that failed. Each shard can refuse for a
+reason of its own, so `felix_last_record_broker_error(i, &why)` gives the same for the record at
+position `i`. Call it in the batch's callback only.
+
 ```c
 void on_published(void *user_data, FelixStatus status, const char *message,
                   bool has_offset, uint64_t offset) {
@@ -1979,6 +2008,10 @@ resume. It fills a `FelixCursorError`:
 - `has_trim_headers`, `trim_headers` and `trim_headers_len` hold the headers a
   [head trim](#trimming-a-shards-head) was written with, so a reader can tell
   who trimmed past it. They are empty when retention set the floor.
+
+A call that opens every shard, such as `felix_client_subscribe_sharded_from`, fails when one
+shard refuses. `felix_last_error_shard(&shard)` says which one, so you know whose offset to
+replace before you call again.
 
 Read it inside the callback that receives `FELIX_STATUS_CURSOR`. The details
 belong to the calling thread

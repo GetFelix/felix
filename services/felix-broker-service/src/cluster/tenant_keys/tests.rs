@@ -9,6 +9,7 @@ use super::answers::FILE_NAME;
 use super::*;
 use crate::test_support::{spawn_axum_with_shutdown, wait_for_listen};
 
+mod registered_root_key;
 mod retire;
 
 pub(super) const CLUSTER: &str = "group-a";
@@ -614,7 +615,9 @@ pub(super) async fn started(
 }
 
 /// The control plane's address, and what stops it when dropped.
-async fn serve(body: Arc<RwLock<serde_json::Value>>) -> (String, tokio::sync::oneshot::Sender<()>) {
+pub(super) async fn serve(
+    body: Arc<RwLock<serde_json::Value>>,
+) -> (String, tokio::sync::oneshot::Sender<()>) {
     async fn keys(State(body): State<Arc<RwLock<serde_json::Value>>>) -> Json<serde_json::Value> {
         Json(body.read().clone())
     }
@@ -642,7 +645,7 @@ async fn serve(body: Arc<RwLock<serde_json::Value>>) -> (String, tokio::sync::on
     (format!("http://{addr}"), stop)
 }
 
-fn source(base_url: String, root: &Path) -> Source {
+pub(super) fn source(base_url: String, root: &Path) -> Source {
     Source {
         client: crate::cluster::controlplane_client::build().unwrap(),
         base_url,
@@ -708,7 +711,7 @@ async fn a_refresh_takes_a_rotation_and_stops_on_shutdown() {
         tenant(&[&first], &first),
     )]))));
     let (base_url, _stop) = serve(Arc::clone(&body)).await;
-    let store = Arc::new(store(root));
+    let store = store(root);
     let answers = load(&store, &source(base_url.clone(), dir.path()))
         .await
         .unwrap();
@@ -889,7 +892,7 @@ async fn a_refresh_that_drops_a_tenant_leaves_it_sealed_and_the_copy_unchanged()
     ]);
     let body = Arc::new(RwLock::new(answer(&full)));
     let (base_url, _stop) = serve(Arc::clone(&body)).await;
-    let store = Arc::new(store(root));
+    let store = store(root);
     let answers = load(&store, &source(base_url.clone(), dir.path()))
         .await
         .unwrap();
@@ -924,7 +927,7 @@ async fn a_tenant_made_after_the_start_gets_no_plaintext_shard_while_it_is_unkno
     let (key, id) = sealed(&root, CLUSTER, "keyed");
     let body = Arc::new(RwLock::new(answer(&snapshot(vec![]))));
     let (base_url, _stop) = serve(Arc::clone(&body)).await;
-    let store = Arc::new(store(root));
+    let store = store(root);
     let answers = load(&store, &source(base_url.clone(), dir.path()))
         .await
         .unwrap();
@@ -1037,7 +1040,7 @@ async fn one_tenant_that_will_not_resolve_does_not_stop_another_tenants_rotation
     let (first, _) = sealed(&root, CLUSTER, "t2");
     let (second, second_id) = sealed(&root, CLUSTER, "t2");
     let (broken, _) = sealed(&other_root, CLUSTER, "bad");
-    let store = Arc::new(store(root));
+    let store = store(root);
     store
         .apply(&snapshot(vec![("t2", tenant(&[&first], &first))]))
         .unwrap();
@@ -1080,7 +1083,7 @@ async fn one_tenant_that_will_not_resolve_does_not_stop_another_tenants_rotation
 fn a_deleted_tenant_made_again_starts_unknown_and_can_be_plaintext() {
     let root = LocalCustody::generate().unwrap();
     let (other_cluster, _) = sealed(&root, "group-b", "t1");
-    let store = Arc::new(store(root));
+    let store = store(root);
     let status = store.status_handle();
     status.attach(&store);
     store.status("t1");
@@ -1107,7 +1110,7 @@ fn a_deleted_tenant_made_again_starts_unknown_and_can_be_plaintext() {
 #[tokio::test]
 async fn removing_a_tenant_from_the_broker_clears_what_the_store_learned() {
     let root = LocalCustody::generate().unwrap();
-    let store = Arc::new(store(root));
+    let store = store(root);
     let status = store.status_handle();
     status.attach(&store);
     let broker = felix_broker::Broker::new(felix_storage::EphemeralCache::new().into());
@@ -1124,7 +1127,7 @@ async fn removing_a_tenant_from_the_broker_clears_what_the_store_learned() {
 
 #[test]
 fn a_none_answer_from_before_a_tenant_was_deleted_does_not_make_it_plaintext() {
-    let store = Arc::new(store(LocalCustody::generate().unwrap()));
+    let store = store(LocalCustody::generate().unwrap());
     let status = store.status_handle();
     status.attach(&store);
     assert!(matches!(store.status("t1"), TenantStatus::Unknown));
@@ -1147,7 +1150,7 @@ async fn a_tenant_found_without_a_key_while_deleted_is_not_plaintext_once_made_a
     let dir = tempfile::tempdir().unwrap();
     let root = LocalCustody::generate().unwrap();
     let (key, _) = sealed(&root, CLUSTER, "t1");
-    let store = Arc::new(store(root));
+    let store = store(root);
     let status = store.status_handle();
     status.attach(&store);
     let broker = felix_broker::Broker::new(felix_storage::EphemeralCache::new().into());
@@ -1188,7 +1191,7 @@ async fn a_tenant_found_without_a_key_while_deleted_is_not_plaintext_once_made_a
 
 #[test]
 fn a_none_in_flight_while_a_tenant_appears_is_discarded() {
-    let store = Arc::new(store(LocalCustody::generate().unwrap()));
+    let store = store(LocalCustody::generate().unwrap());
     let status = store.status_handle();
     status.attach(&store);
     let asked_at = store.generation();
@@ -1562,9 +1565,11 @@ async fn a_tenant_whose_new_key_does_not_open_is_behind_and_the_others_move_on()
         (Some(2), vec![behind("t2", 1), behind("t3", 0)])
     );
 
-    // The same keys again: nothing applies anew, and the rest moves on.
+    // The same keys again: nothing applies anew, and the rest moves on. The
+    // answer is an error still, so the log goes on naming the tenants.
     let next = answer_at(&rotated, 3);
-    answers.take(parsed(&next)).await.unwrap();
+    let err = answers.take(parsed(&next)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("tenant t2: key"), "{err:#}");
     assert_eq!(
         store.applied_view(),
         (Some(3), vec![behind("t2", 1), behind("t3", 0)])
@@ -1572,8 +1577,8 @@ async fn a_tenant_whose_new_key_does_not_open_is_behind_and_the_others_move_on()
 }
 
 /// Without the key counter (`seq`) in the answer, too, a tenant whose key
-/// does not open is tried once per change of the answer, not at every
-/// refresh, and a retire named beside that key is not taken as applied.
+/// does not open is not tried at every refresh, and a retire named beside
+/// that key is not taken as applied.
 #[tokio::test]
 async fn a_tenant_that_failed_is_not_retried_by_an_unchanged_answer_without_seq() {
     let dir = tempfile::tempdir().unwrap();
@@ -1592,10 +1597,8 @@ async fn a_tenant_that_failed_is_not_retried_by_an_unchanged_answer_without_seq(
     ]);
     answers.take(parsed(&rotated)).await.unwrap_err();
     assert!(store.retired_seen().is_empty());
-    answers
-        .take(parsed(&rotated))
-        .await
-        .expect("an unchanged answer is not applied again");
+    let err = answers.take(parsed(&rotated)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("tried again in"), "{err:#}");
     assert!(store.retired_seen().is_empty());
 
     // A changed answer is, and the tenant catches up.
@@ -2402,7 +2405,7 @@ async fn a_tenant_named_as_encrypting_is_no_longer_plaintext_before_any_refresh(
     assert_eq!(store.status("t1"), TenantStatus::Plaintext);
 
     let ask = answers.ask("t1");
-    status.tenant_encrypts("t1");
+    status.tenant_encrypts("t1", None);
     let refused = |when: &str| {
         assert_eq!(store.status("t1"), TenantStatus::Unknown, "{when}");
         assert!(
@@ -2450,6 +2453,6 @@ fn naming_a_tenant_whose_key_is_held_keeps_it_open() {
     store
         .apply(&snapshot(vec![("t1", tenant(&[&key], &key))]))
         .unwrap();
-    store.tenant_encrypts("t1");
+    store.tenant_encrypts("t1", None);
     assert_eq!(store.status("t1"), TenantStatus::Encrypts);
 }

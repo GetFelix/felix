@@ -119,7 +119,7 @@ pub(crate) async fn shard_assignment_snapshot(
         .into_iter()
         .map(|before| (before.key.clone(), before))
         .collect();
-    let encrypting_tenants = encrypting_tenants(
+    let (encrypting_tenants, encrypting_tenants_seq) = encrypting_tenants(
         &state,
         snapshot
             .items
@@ -148,6 +148,7 @@ pub(crate) async fn shard_assignment_snapshot(
         items,
         next_seq: snapshot.next_seq,
         encrypting_tenants,
+        encrypting_tenants_seq,
     }))
 }
 
@@ -330,7 +331,7 @@ async fn changes_page(
     changes: ChangeSet<ShardAssignmentChange>,
     before: u64,
 ) -> Result<Json<ShardAssignmentChangesResponse>, ApiError> {
-    let encrypting_tenants = encrypting_tenants(
+    let (encrypting_tenants, encrypting_tenants_seq) = encrypting_tenants(
         state,
         changes
             .items
@@ -342,6 +343,7 @@ async fn changes_page(
         items: changes_with_routing(state, changes.items, before).await?,
         next_seq: changes.next_seq,
         encrypting_tenants,
+        encrypting_tenants_seq,
     }))
 }
 

@@ -42,7 +42,10 @@ internal static unsafe partial class Callbacks
                 TryFree(() => NativeMethods.felix_handed_free(handed));
                 state.Fail(new FelixException(
                     FelixStatus.OutcomeUnknown,
-                    "the hand-off was cancelled after the batch was handed over; it is still sent"));
+                    "the hand-off was cancelled after the batch was handed over; it is still sent")
+                {
+                    WriteCancelled = true,
+                });
             }
             else if (status == 0)
             {

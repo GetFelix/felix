@@ -1052,6 +1052,11 @@ pub(super) fn seat_open(existing: &ShardAssignment) -> Result<(), Blocked> {
 /// broker added, leads: with no target stored it never formed a group, so
 /// it holds no record and can form nothing if it comes back.
 ///
+/// A set with a member that must leave for want of an encryption root key is
+/// placed again the same way, full or not: that member never opens its copy,
+/// so the set gets no target either. Placement names the reason only for a
+/// group that never started ([`never_started`]).
+///
 /// Held by a pause and from the replacement budget, as a top-up is. `None`
 /// when the set is full or its group may have formed ([`never_formed`]).
 #[allow(clippy::too_many_arguments)]
@@ -1067,7 +1072,10 @@ fn fill_unformed<'a>(
     moves: &mut Moves,
 ) -> Option<Decision> {
     let needed = replication_factor.max(1) as usize;
-    if existing.nodes().count() >= needed || !never_formed(existing, needed) {
+    let cannot_open = existing
+        .nodes()
+        .any(|node| leaving(node) == Some(Leaving::NoRootKey));
+    if !cannot_open && (existing.nodes().count() >= needed || !never_formed(existing, needed)) {
         return None;
     }
     let held = |blocked| {
@@ -1130,17 +1138,29 @@ fn fill_unformed<'a>(
 /// `needed` brokers. `placed` lists every broker placed in the epoch, so
 /// fewer than `needed` on it means no set of the epoch was ever full.
 ///
+/// The rest is [`never_started`].
+fn never_formed(existing: &ShardAssignment, needed: usize) -> bool {
+    existing
+        .placed
+        .as_ref()
+        .is_some_and(|placed| placed.brokers.len() < needed)
+        && never_started(existing)
+}
+
+/// Whether no target was ever stored for `existing`'s group, so no broker
+/// can have formed it, whatever the size of its set.
+///
 /// A shard with no `placed` record (restored, or older than the record)
 /// does not count, nor one past a re-form, which starts from copies that
 /// hold records. Every other trace a group leaves is checked too, so a
 /// record that lost `placed`'s guarantee still holds: a target, a counter
 /// kept from a dropped one, a formed mark, reported voters or floor, an
 /// epoch seed, or an ordered target.
-fn never_formed(existing: &ShardAssignment, needed: usize) -> bool {
+pub(super) fn never_started(existing: &ShardAssignment) -> bool {
     existing
         .placed
         .as_ref()
-        .is_some_and(|placed| placed.epoch == 0 && placed.brokers.len() < needed)
+        .is_some_and(|placed| placed.epoch == 0)
         && existing.raft.target().is_none()
         && existing.raft.target_counter() == 0
         && existing.raft.formed().is_none()

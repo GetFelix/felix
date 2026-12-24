@@ -43,6 +43,7 @@ fn snapshots_carry_group_id_only_when_recorded() {
     let without = serde_json::to_value(StreamSnapshotResponse {
         items: Vec::new(),
         encrypting_tenants: Vec::new(),
+        encrypting_tenants_seq: None,
         next_seq: 3,
         tombstones: Vec::new(),
         group_id: None,
@@ -53,6 +54,7 @@ fn snapshots_carry_group_id_only_when_recorded() {
     let with = serde_json::to_value(CacheSnapshotResponse {
         items: Vec::new(),
         encrypting_tenants: Vec::new(),
+        encrypting_tenants_seq: None,
         next_seq: 3,
         tombstones: Vec::new(),
         group_id: Some("g-1".to_string()),
@@ -78,12 +80,14 @@ fn change_pages_carry_group_id_only_when_recorded() {
             serde_json::to_value(StreamChangesResponse {
                 items: Vec::new(),
                 encrypting_tenants: Vec::new(),
+                encrypting_tenants_seq: None,
                 next_seq: 3,
                 group_id: group_id.clone(),
             }),
             serde_json::to_value(CacheChangesResponse {
                 items: Vec::new(),
                 encrypting_tenants: Vec::new(),
+                encrypting_tenants_seq: None,
                 next_seq: 3,
                 group_id: group_id.clone(),
             }),

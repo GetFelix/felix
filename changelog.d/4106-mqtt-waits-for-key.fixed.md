@@ -1,0 +1,1 @@
+- An MQTT publish to a stream that waits for its tenant's encryption key is forwarded to the shard's owner, or waits as it does for a shard without a leader. Before, it was refused at once as `stream_unavailable` (#4106).

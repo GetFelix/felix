@@ -717,7 +717,7 @@ async fn a_retire_is_decided_by_the_state_it_applies_to(store: &MetadataStore) {
         "a retire raises the counter"
     );
     assert_eq!(
-        store.all_tenant_encryption_keys().await.expect("all")["rt"],
+        store.all_tenant_encryption_keys().await.expect("all").0["rt"],
         keys,
         "the snapshot brokers read names the tombstone"
     );

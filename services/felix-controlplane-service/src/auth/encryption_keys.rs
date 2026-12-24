@@ -70,19 +70,25 @@ pub async fn list_encryption_keys(
 ///
 /// Called after the items are read. The key and the items are in one log, so
 /// a member that shows an item made after a key also shows the key.
+///
+/// With them comes the key counter as of that read, so a broker can tell a
+/// page from a member that lags from a later answer that lists no key. `None`
+/// when no tenant is named, or before the counter starts.
 pub(crate) async fn encrypting_tenants(
     state: &AppState,
     tenants: impl Iterator<Item = &str>,
-) -> Result<Vec<String>, ApiError> {
+) -> Result<(Vec<String>, Option<u64>), ApiError> {
     let named: std::collections::BTreeSet<&str> = tenants.collect();
     if named.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
-    state
+    let (tenants, seq) = state
         .store
         .encrypting_tenants(&named)
         .await
-        .map_err(|err| api_internal("failed to read encryption keys", &err))
+        .map_err(|err| api_internal("failed to read encryption keys", &err))?;
+    let seq = (seq > 0 && !tenants.is_empty()).then_some(seq);
+    Ok((tenants, seq))
 }
 
 /// Every tenant's sealed encryption keys: what a broker reads at start, and
@@ -98,14 +104,8 @@ pub async fn all_encryption_keys(
     headers: HeaderMap,
 ) -> Result<Json<EncryptionKeysSnapshot>, ApiError> {
     require_cluster_action(&state, &headers, ACTION_NODE_VIEW).await?;
-    // Before the keys: a broker takes the answer as at least this fresh, so
-    // the keys must be no older than the counter it names.
-    let seq = state
-        .store
-        .tenant_keys_seq()
-        .await
-        .map_err(|err| api_internal("failed to read encryption keys", &err))?;
-    let tenants = state
+    // One read: a broker takes the keys to be exactly as fresh as the counter.
+    let (tenants, seq) = state
         .store
         .all_tenant_encryption_keys()
         .await

@@ -423,9 +423,10 @@ entry. A single broker allows Raft trims from the start.
 #### `raft_follower_read`
 
 Once finalized, a follower of a stream shard on Raft serves a resume from an
-offset or from `earliest`, a cursor subscribe, or a history page itself, after
-it has asked the leader for a read index and applied it. That keeps it from
-serving records below a head trim the leader already answered. The read index
+offset or from `earliest`, or a cursor subscribe, itself, after it has asked the
+leader for a read index and applied it. That keeps it from serving records below
+a head trim the leader already answered. Only the leader answers a page read
+(`stream_read`), before and after. The read index
 is a Raft message a broker built before it does not know. Until then a
 follower answers such a subscribe with a redirect to the shard's leader, or
 with a retryable `shard_unavailable` (`not_ready`) when it knows none. A tail
@@ -633,6 +634,13 @@ A broker with an encryption root key and `FELIX_DURABLE_STORAGE_DIR` refuses to
 start without `FELIX_NODE_ID`, `FELIX_NODE_ADVERTISE_ADDR` and a node credential,
 so that it registers with the control plane, which needs every broker's report
 before it retires an old tenant key. Set them before adding a root key.
+
+Give every broker with durable storage the root key before you add the first
+tenant key. One without it opens no shard of a tenant that has a key, rather
+than write it in the clear, so a shard with most of its replicas on such brokers
+stops at their next restart. New shards of the tenant are placed only on brokers
+that report a root key, and wait if there are fewer of those than the
+replication factor.
 
 Retiring a tenant key version (`DELETE /v1/tenants/{t}/encryption-keys/{kid}`)
 needs every control-plane member at metadata level 68 and every broker on a

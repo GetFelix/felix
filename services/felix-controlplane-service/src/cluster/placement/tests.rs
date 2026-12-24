@@ -23,6 +23,7 @@ mod reconciler;
 mod regions;
 mod rendezvous;
 mod replicas;
+mod root_key;
 mod startup;
 mod wakes;
 mod zones;

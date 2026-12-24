@@ -87,6 +87,25 @@ async fn purged_on(shards: &RaftShards) -> u64 {
     }
 }
 
+/// Run purge passes on `shards` until one reports `at`, and none past it. A
+/// first pass can stop short: it goes by the applied entry openraft last
+/// published, which can trail the commit.
+async fn purged_through(shards: &RaftShards, at: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let purged = purged_on(shards).await;
+        assert!(purged <= at, "purged to {purged}, past {at}");
+        if purged == at {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "purged to {purged} and no further, short of {at}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// `member` answers a resume from `offset` with "too old". A read it serves
 /// fails at once. Any other refusal means it cannot answer yet (a restarted
 /// member still learning who leads), so it is asked again.
@@ -161,11 +180,8 @@ async fn a_member_behind_a_purge_installs_the_snapshot_and_keeps_the_floor() {
         ..
     } = cut_and_trimmed().await;
     let orders = key("orders", 0);
-    assert_eq!(
-        purged_on(&members[2].shards).await,
-        floor - 1,
-        "a follower purges uncapped"
-    );
+    // A follower purges uncapped.
+    purged_through(&members[2].shards, floor - 1).await;
 
     let mut moved = replicated();
     moved.leader = "broker-c".to_string();
@@ -268,7 +284,7 @@ async fn no_member_is_read_below_the_floor_after_a_purge() {
         ..
     } = cut_and_trimmed().await;
     let orders = key("orders", 0);
-    assert_eq!(purged_on(&members[2].shards).await, floor - 1);
+    purged_through(&members[2].shards, floor - 1).await;
     let mut moved = replicated();
     moved.leader = "broker-c".to_string();
     for member in &members {

@@ -220,11 +220,11 @@ where a duplicate is tolerable, or route them through a service of yours that
 uses an idempotent producer.
 
 **Native mobile apps use the gateway protocol.** There is no Felix SDK for iOS or
-Android and no Go client yet. A mobile app speaks the gateway's JSON-over-WebSocket
+Android. A mobile app speaks the gateway's JSON-over-WebSocket
 protocol
 ([documented in the gateway repository](https://github.com/GetFelix/felix-gateway/blob/main/docs/protocol.md)),
 because the `felix-gateway-client` package targets browsers. Felix clients exist
-for Rust, Python, Node, C and C#.
+for Rust, Python, Node, C, C# and Go.
 
 **Sender identity needs `stamp_sender`.** Events carry no publisher. On a broker
 that binds tokens to client certificates, a gateway sharing its connections would

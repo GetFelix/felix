@@ -38,9 +38,10 @@ pub struct EncryptionKeysSnapshot {
     /// absent when it has none. A root rotation checks it before and after.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
-    /// The key counter, which every key add raises. A broker reports the
-    /// `seq` of the last answer it applied with its census. Absent until
-    /// the metadata group is at level 67 and the counter has started.
+    /// The key counter, which every key add raises, read together with
+    /// `tenants`. A broker reports the `seq` of the last answer it applied
+    /// with its census. Absent until the metadata group is at level 67 and
+    /// the counter has started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
 }

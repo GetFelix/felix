@@ -44,6 +44,13 @@ public sealed class FelixException : Exception
     public bool OutcomeUnknown => Status == FelixStatus.OutcomeUnknown;
 
     /// <summary>
+    /// For <see cref="FelixStatus.OutcomeUnknown"/>: whether that is because the call was cancelled, by its token
+    /// or by disposing its handle. A <see cref="FelixProducer"/> goes on by itself with a batch whose call was
+    /// cancelled, so do not publish it again. When this is false the producer waits for the same batch again.
+    /// </summary>
+    public bool WriteCancelled { get; internal init; }
+
+    /// <summary>
     /// The exception a call reports for a native status: cancellation becomes
     /// <see cref="OperationCanceledException"/>, everything else a <see cref="FelixException"/>.
     /// </summary>
@@ -65,6 +72,7 @@ public sealed class FelixException : Exception
             Cursor = cursor,
             Broker = Native.NativeMethods.LastBroker(),
             ResumeFrom = code == FelixStatus.Lagged ? Native.NativeMethods.LastLag() : null,
+            WriteCancelled = code == FelixStatus.OutcomeUnknown && Native.NativeMethods.LastWriteWasCancelled(),
         };
     }
 

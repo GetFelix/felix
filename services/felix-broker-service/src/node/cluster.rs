@@ -875,7 +875,7 @@ where
                 true,
                 Some(Arc::new({
                     let broker = Arc::clone(broker);
-                    move |tenant: &str| broker.tenant_encrypts(tenant)
+                    move |tenant: &str, seq| broker.tenant_encrypts(tenant, seq)
                 })),
                 sync_shutdown.clone(),
             ));

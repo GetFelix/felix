@@ -580,11 +580,12 @@ tasks:
           -- -max_total_time={{.SECONDS}}
 
   capi:header:
-    desc: Regenerate crates/sdk/felix-capi/include/felix.h from the source (cbindgen).
+    desc: Regenerate crates/sdk/felix-capi/include/felix.h from the source (cbindgen), and the Go SDK's copy.
     env:
       FELIX_CAPI_BLESS: "1"
     cmds:
       - cargo test -p felix-capi --test header
+      - cp crates/sdk/felix-capi/include/felix.h sdks/go/internal/native/felix.h
   capi:test:
     desc: >
       Build the C test against the header and both library forms and run it.

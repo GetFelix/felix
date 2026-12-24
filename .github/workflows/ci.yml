@@ -26,6 +26,10 @@ on:
         description: "Non-empty prints how often each action fired (TLC -coverage)"
         required: false
         default: ""
+      go_sdk:
+        description: "Run the Go SDK job instead of the model check"
+        type: boolean
+        default: false
 
 concurrency:
   # A manual model-check run stands alone. Pushes to main or a release branch
@@ -53,6 +57,7 @@ jobs:
       formal: ${{ github.event.pull_request.draft != true && steps.formal.outputs.code || 'false' }}
       docs: ${{ steps.docs.outputs.code }}
       dotnet: ${{ github.event.pull_request.draft != true && steps.dotnet.outputs.code || 'false' }}
+      go: ${{ github.event.pull_request.draft != true && steps.go.outputs.code || 'false' }}
       # Per job, from the crate graph (scripts/ci/affected.py); a pull request
       # runs only the jobs its change can affect, everything else runs all.
       test: ${{ steps.code.outputs.code == 'true' && github.event.pull_request.draft != true && (steps.affected.outputs.full == 'false' && steps.affected.outputs.test || 'true') || 'false' }}
@@ -95,6 +100,14 @@ jobs:
         with:
           ignore: '.*'
           keep: '^sdks/dotnet/|^docs-site/src/content/docs/(clients/(csharp\.md|resilient-clients\.mdx)|tutorials/)|^scripts/check_csharp_bindings\.py$|^scripts/(libfelix_cargo|package_libfelix|check_glibc|check_libfelix_linux)\.sh$|^scripts/ci/requirements/zigbuild\.txt$|^\.github/workflows/release-capi-archives\.yml$|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|server|testing/felix-cluster|testing/felix-conformance)/|^services/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
+
+      # The Go SDK binds the same C ABI. A change to the broker alone does not
+      # run it: the C# job covers the ABI against a changed broker.
+      - id: go
+        uses: ./.github/actions/code-changed
+        with:
+          ignore: '.*'
+          keep: '^sdks/go/|^docs-site/src/content/docs/clients/go\.md$|^scripts/(check_go_bindings|third_party_notices)\.py$|^scripts/ci/go_|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|testing/felix-cluster|testing/felix-conformance)/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
 
       # The docs checks need only Python, so a docs-only change runs them too.
       - id: docs
@@ -1278,6 +1291,136 @@ jobs:
           done
           exit "$status"
 
+  # The Go SDK: the unit tests against a fake library and the real one on each
+  # OS, then the tests that need a broker on Linux x64. No windows-11-arm: Go's
+  # race detector does not run there.
+  go:
+    needs: changes
+    if: needs.changes.outputs.go == 'true' && (github.event_name != 'workflow_dispatch' || inputs.go_sdk)
+    name: Go SDK (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+          - macos-15-intel
+          - windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: The bound header is the current one
+        if: matrix.os == 'ubuntu-latest'
+        run: diff crates/sdk/felix-capi/include/felix.h sdks/go/internal/native/felix.h
+
+      # Every function felix.h exports is called from sdks/go, or allowlisted there with a reason.
+      - name: Every C ABI export is bound
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 -I scripts/check_go_bindings.py
+
+      # The oldest release go.mod allows. The module has no dependencies to cache.
+      - uses: actions/setup-go@v7
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - name: Oldest supported Go
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: sdks/go
+        run: GOTOOLCHAIN=local go test -tags felixfake ./...
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      - name: Format and vet
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: sdks/go
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "run gofmt on: $unformatted" >&2; exit 1; fi
+          go vet -tags felixexternal ./...
+          go vet -tags felixfake ./...
+
+      # The fake library aborts when the binding breaks a rule of the ABI.
+      - name: Unit tests against the fake library
+        working-directory: sdks/go
+        run: |
+          go test -race -count=5 -tags felixfake ./...
+          GOEXPERIMENT=cgocheck2 go test -tags felixfake ./...
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # The Go modules that hold libfelix carry them, for all six platforms.
+      - name: Every crate in libfelix has a licence to pass on
+        if: matrix.os == 'ubuntu-latest'
+        run: scripts/ci/go_notices.sh "$RUNNER_TEMP/notices"
+
+      - name: Unit tests against libfelix
+        run: |
+          source sdks/go/build-native.sh
+          cd sdks/go
+          go test -race -count=1 ./...
+          go -C smoke run .
+
+      - name: Build the broker and cluster harness
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo build --locked -p felix-broker-service --bin felix-broker --features fault-injection
+          cargo build --locked -p felix-cluster --bin felix-cluster
+
+      - name: Tests against the fixture
+        id: go_scenarios
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          source sdks/go/build-native.sh
+          work="$(mktemp -d)"
+          RUST_LOG=warn target/debug/felix-cluster client-fixture \
+            --out "$work/fixture.json" --ca-file "$work/ca.pem" >"$work/fixture.log" 2>&1 &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 600); do
+            if [ -s "$work/fixture.json" ] && [ -s "$work/ca.pem" ] &&
+              python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$work/fixture.json" 2>/dev/null; then
+              break
+            fi
+            if ! kill -0 "$fixture_pid" 2>/dev/null; then cat "$work/fixture.log"; exit 1; fi
+            sleep 0.2
+          done
+          [ -s "$work/fixture.json" ] || { cat "$work/fixture.log"; exit 1; }
+          export FELIX_FIXTURE="$work/fixture.json"
+          export FELIX_CLUSTER_BIN="$PWD/target/debug/felix-cluster"
+          cd sdks/go
+          FELIX_CONFORMANCE_RESULTS="$GITHUB_WORKSPACE/go-conformance.json" \
+            go test -race -count=1 -v -timeout 25m -run Fixture ./...
+          # -short leaves out the tests that break the cluster.
+          GOEXPERIMENT=cgocheck2 go test -count=1 -short -run Fixture ./...
+          go -C smoke run . "$FELIX_FIXTURE"
+
+      # Gates like the C# verdict: a required scenario that failed, was skipped
+      # or has no test fails the job.
+      - name: Go conformance verdict
+        if: ${{ !cancelled() && steps.go_scenarios.outcome != 'skipped' && matrix.os == 'ubuntu-latest' }}
+        run: |
+          if [ ! -e go-conformance.json ]; then echo "go-conformance.json was not written" >&2; exit 1; fi
+          cargo run --locked -q -p felix-conformance -- verify go-conformance.json
+
   # The formal model of one shard's lease, replication and promotion, checked
   # with TLC. Bounded, so it finishes in minutes; each configuration says
   # whether it must pass or which invariant it must violate, so the trace
@@ -1312,7 +1455,7 @@ jobs:
   # Main and manual runs keep thirty shards over the registered set.
   formal-plan:
     needs: changes
-    if: needs.changes.outputs.formal == 'true'
+    if: needs.changes.outputs.formal == 'true' && !inputs.go_sdk
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -1546,7 +1689,7 @@ jobs:
   ci-ok:
     name: CI ok
     if: always()
-    needs: [changes, images, compose, test, sim, cluster, cluster-raft, checks, docs-evidence, docs-site, chart, python, typescript, dotnet, libfelix-glibc, spec-pairing, formal-plan, formal, formal-heavy, fuzz]
+    needs: [changes, images, compose, test, sim, cluster, cluster-raft, checks, docs-evidence, docs-site, chart, python, typescript, dotnet, go, libfelix-glibc, spec-pairing, formal-plan, formal, formal-heavy, fuzz]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

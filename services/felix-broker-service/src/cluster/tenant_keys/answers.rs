@@ -32,12 +32,18 @@
 //!    after this may drop it. After step 6, because a tombstone counts only
 //!    for a tenant the answer counts for.
 //!
+//! An answer that changes nothing stops after step 3, except that a key that
+//! did not open is tried again, after [`TENANT_RETRY`] and then less often up
+//! to [`REOPEN_MAX`]: a KMS that was away for a moment must not leave a tenant
+//! on its older key until some key changes. It is tried by taking the answer
+//! at hand through every step, so nothing counts that did not open.
+//!
 //! One tenant's answer says nothing about the others, so it moves no `seq`
 //! and retires nothing, and it is not kept when its key does not open: the
 //! whole answer that follows decides. The copy at a start is not an answer:
 //! see `TenantKeyStore::answered`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,7 +61,10 @@ const TENANTS_DROPPED_TOTAL: &str = "felix_tenant_keys_dropped_by_snapshot_total
 
 /// How long a tenant whose keys would not resolve waits before it is asked
 /// about again.
-const TENANT_RETRY: Duration = Duration::from_secs(30);
+pub(super) const TENANT_RETRY: Duration = Duration::from_secs(30);
+
+/// The longest wait before keys that keep failing to open are tried again.
+const REOPEN_MAX: Duration = Duration::from_secs(5 * 60);
 
 /// Takes each answer into the store and the copy, in the order the module
 /// comment gives.
@@ -74,6 +83,7 @@ pub(crate) struct Answers {
     /// Tenants the last whole answer left out, to warn once per change.
     left_out: Vec<String>,
     retry: Retry,
+    reopen: Reopen,
 }
 
 /// A whole answer merged with the copy.
@@ -95,6 +105,66 @@ struct Retry {
     generation: u64,
 }
 
+/// The keys that did not open the last time a whole answer went through every
+/// step, and when the next one does so again for them.
+#[derive(Default)]
+struct Reopen {
+    /// `None` while every key opens.
+    at: Option<Instant>,
+    delay: Duration,
+    /// Tenants the control plane lists whose keys did not open.
+    tenants: BTreeSet<String>,
+    /// Why they did not.
+    why: String,
+}
+
+impl Reopen {
+    fn due(&self) -> bool {
+        self.at.is_some_and(|at| at <= Instant::now())
+    }
+
+    /// Every key was tried now, and `opened` and `errors` say which did not
+    /// open. The wait doubles each time some still do not.
+    fn tried(&mut self, opened: &Opened, errors: &[anyhow::Error]) {
+        if opened.failed.is_empty() && opened.unopened.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        self.delay = if self.due() {
+            (self.delay * 2).min(REOPEN_MAX)
+        } else {
+            self.delay.max(TENANT_RETRY)
+        };
+        self.at = Some(Instant::now() + self.delay);
+        self.tenants = opened.failed.iter().cloned().collect();
+        self.why = joined(errors);
+    }
+
+    /// `tenant`'s keys opened by an answer about it alone. That answer moves
+    /// no `seq`, so the next whole one goes through every step.
+    fn opened(&mut self, tenant: &str) {
+        if self.tenants.contains(tenant) {
+            self.at = Some(Instant::now());
+        }
+    }
+
+    /// An error while a listed tenant's keys do not open, so an answer that
+    /// changes nothing is not taken for one that healed them.
+    fn still_failing(&self) -> Result<()> {
+        if self.tenants.is_empty() {
+            return Ok(());
+        }
+        let wait = self.at.map_or(Duration::ZERO, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        Err(anyhow::anyhow!(
+            "{} (tried again in {} s)",
+            self.why,
+            wait.as_secs()
+        ))
+    }
+}
+
 /// A question about one tenant, made before it is sent: a tenant deleted
 /// while the answer is on its way makes a "no key" answer stale.
 pub(crate) struct Ask {
@@ -114,6 +184,7 @@ impl Answers {
             unused: false,
             left_out: Vec::new(),
             retry: Retry::default(),
+            reopen: Reopen::default(),
         })
     }
 
@@ -139,6 +210,7 @@ impl Answers {
         } = self.merge(answer);
         self.unused = true;
         let (opened, errors) = self.open_keys(snapshot.clone(), kept.clone()).await?;
+        self.reopen.tried(&opened, &errors);
         if errors.is_empty() {
             snapshot = self.move_kept_to_current_root(snapshot, kept).await?;
         }
@@ -148,7 +220,7 @@ impl Answers {
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(refused(errors, ""))
+            Err(refused(&errors, ""))
         }
     }
 
@@ -162,7 +234,7 @@ impl Answers {
             .context("open tenant encryption keys")?
             .map_err(|errors| {
                 refused(
-                    errors,
+                    &errors,
                     " (the control plane did not answer: after a root rotation, start with it \
                      reachable or with the earlier root in \
                      FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES)",
@@ -171,7 +243,8 @@ impl Answers {
     }
 
     /// Take the control plane's whole answer in a running broker. The errors
-    /// name each tenant whose key did not open; the others are taken.
+    /// name each tenant whose key did not open; the others are taken. While
+    /// one still does not, an answer that changes nothing is an error too.
     pub(crate) async fn take(&mut self, answer: Answer) -> Result<()> {
         let Merged {
             fresh,
@@ -183,25 +256,28 @@ impl Answers {
         let snapshot = self
             .move_kept_to_current_root(snapshot, kept.clone())
             .await?;
+        if let Some(seq) = seq {
+            for tenant in self.store.drop_stale_names(&snapshot, seq) {
+                // Its "no key" answers were not taken; the next one is.
+                self.retry.at.remove(&tenant);
+            }
+        }
         let unchanged = self.copy.as_ref() == Some(&snapshot) && !self.unsaved && !self.unused;
-        if unchanged && !self.store.lacks_listed(&fresh) {
+        if unchanged && !self.store.lacks_listed(&fresh) && !self.reopen.due() {
             self.store.answered_same(&fresh);
             if let Some(seq) = seq {
                 self.store.answered_unchanged(seq, fresh.tenants.keys());
             }
             self.store.saw_retired(retired);
-            return Ok(());
+            return self.reopen.still_failing();
         }
         self.unused = true;
         let (opened, errors) = self.open_keys(snapshot.clone(), kept).await?;
+        self.reopen.tried(&opened, &errors);
         self.keep_and_use(snapshot, opened, seq)?;
         self.unused = false;
         self.store.saw_retired(retired);
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(joined(errors))
-        }
+        self.reopen.still_failing()
     }
 
     /// The tenants to ask about now: each that a shard open was refused for
@@ -252,7 +328,7 @@ impl Answers {
                 // listed again. Asked again only after a pause, so its shard
                 // opens retrying do not each cost a fetch.
                 if !self.store.mark_plaintext(&tenant, generation)
-                    && self.store.listed.read().contains(&tenant)
+                    && self.store.listed.read().contains_key(&tenant)
                 {
                     self.retry_later(tenant);
                 }
@@ -277,7 +353,7 @@ impl Answers {
         if !errors.is_empty() {
             self.unused = unused;
             self.retry_later(tenant);
-            return Err(joined(errors));
+            return Err(anyhow::anyhow!(joined(&errors)));
         }
         let mut copy = self.copy.clone().unwrap_or_default();
         if let Some(before) = copy.tenants.get(&tenant) {
@@ -289,6 +365,7 @@ impl Answers {
             return Err(err);
         }
         self.unused = unused;
+        self.reopen.opened(&tenant);
         Ok(())
     }
 
@@ -547,17 +624,17 @@ fn warn_dropped(dropped: &[String]) {
 }
 
 /// The error of a start whose keys do not open.
-fn refused(errors: Vec<anyhow::Error>, hint: &str) -> anyhow::Error {
+fn refused(errors: &[anyhow::Error], hint: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "tenant encryption keys do not open{hint}: {:#}",
+        "tenant encryption keys do not open{hint}: {}",
         joined(errors)
     )
 }
 
-/// `errors` as one, each with its causes.
-pub(super) fn joined(errors: Vec<anyhow::Error>) -> anyhow::Error {
+/// `errors` in one line, each with its causes.
+pub(super) fn joined(errors: &[anyhow::Error]) -> String {
     let lines: Vec<String> = errors.iter().map(|err| format!("{err:#}")).collect();
-    anyhow::anyhow!("{}", lines.join("; "))
+    lines.join("; ")
 }
 
 #[cfg(test)]

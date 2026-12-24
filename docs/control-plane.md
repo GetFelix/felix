@@ -1355,6 +1355,11 @@ the way it treats a region the shard may not use:
 
 A cluster whose only live brokers have no storage places no cache.
 
+For a tenant that has an encryption key, a broker that does not report
+`encryption_root_key` among its features gets no new durable shard either: it
+could not open one. `docs/encryption-at-rest-design.md`, "A broker without a
+root key", has the rules.
+
 Every cache is a Raft group on brokers with storage, so a broker without
 storage only routes a cache request to the group's leader. A durable stream
 is not registered on it at all: the catalog sync skips it, so a client reaches

@@ -20,6 +20,10 @@ pub(super) struct StreamSnapshotResponse {
     /// control plane that predates it: no claim.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) encrypting_tenants: Vec<String>,
+    /// The tenant key counter as of `encrypting_tenants`. Absent from a
+    /// control plane that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) encrypting_tenants_seq: Option<u64>,
 }
 
 /// Every incarnation of a stream up to and including `incarnation` is
@@ -49,6 +53,10 @@ pub(super) struct CacheSnapshotResponse {
     /// control plane that predates it: no claim.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) encrypting_tenants: Vec<String>,
+    /// The tenant key counter as of `encrypting_tenants`. Absent from a
+    /// control plane that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) encrypting_tenants_seq: Option<u64>,
 }
 
 /// Every incarnation of a cache up to and including `incarnation` is
@@ -96,6 +104,10 @@ pub(super) struct StreamChangesResponse {
     /// control plane that predates it: no claim.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) encrypting_tenants: Vec<String>,
+    /// The tenant key counter as of `encrypting_tenants`. Absent from a
+    /// control plane that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) encrypting_tenants_seq: Option<u64>,
 }
 
 /// Incremental change feed response for caches; used after snapshot seeding.
@@ -111,6 +123,10 @@ pub(super) struct CacheChangesResponse {
     /// control plane that predates it: no claim.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) encrypting_tenants: Vec<String>,
+    /// The tenant key counter as of `encrypting_tenants`. Absent from a
+    /// control plane that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) encrypting_tenants_seq: Option<u64>,
 }
 
 /// Incremental change feed response for tenants; used after snapshot seeding.

@@ -31,6 +31,12 @@ impl Cluster {
         self.control_plane().plan_if_down(down).await
     }
 
+    /// Why each shard that is not placed or that waits does so, for a failure
+    /// message.
+    pub async fn placement_waits(&self) -> Result<Vec<String>> {
+        self.control_plane().placement_waits().await
+    }
+
     /// Run the control plane's placement loop on `interval` and on the wakes a
     /// move's reports send, as a deployment does. For a test that measures a
     /// move rather than stepping it.

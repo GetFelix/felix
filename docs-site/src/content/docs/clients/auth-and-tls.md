@@ -7,15 +7,15 @@ Every Felix connection is encrypted with TLS (QUIC has no plaintext mode) and ev
 
 ## What to set
 
-| You want to | Rust | Python | TypeScript | C# | C |
-| --- | --- | --- | --- | --- | --- |
-| Give a fixed token | `ClientConfig.auth_token` | `token=` | `token` option | `Token` | `token` argument |
-| Give a tenant | `ClientConfig.auth_tenant_id` | `tenant_id=` | second argument to `Client.connect` | `TenantId` | `tenant_id` argument |
-| Get a fresh token when one is needed | `ClientConfig.token_provider`, usually a `RefreshingToken` | `token_provider=` (a function or an `async def`) | `tokenProvider` option | `TokenProvider` | `token_fetch` in `FelixConnectOptions` |
-| Trust a private CA | `root_store_from_pem_file`, passed to `quic_client_config` | `ca_file=` | `caFile` option | `CaFile` | `ca_file` argument |
-| Name the certificate you expect | `server_name` argument to `Client::connect` | `server_name=` | `serverName` option | `ServerName` | `server_name` argument |
-| Present a client certificate (mutual TLS) | `ClientIdentity` and `quic_client_config_with_identity` | `client_cert_file=` and `client_key_file=` | `clientCertFile` and `clientKeyFile` options | `ClientCertFile` and `ClientKeyFile` | `client_cert_file` and `client_key_file` in `FelixConnectOptions` |
-| Act as another tenant or principal on the same connections | `Client::with_identity` | `with_identity` | `withIdentity` | n/a | n/a |
+| You want to | Rust | Python | TypeScript | C# | Go | C |
+| --- | --- | --- | --- | --- | --- | --- |
+| Give a fixed token | `ClientConfig.auth_token` | `token=` | `token` option | `Token` | `Config.Token` | `token` argument |
+| Give a tenant | `ClientConfig.auth_tenant_id` | `tenant_id=` | second argument to `Client.connect` | `TenantId` | `Config.Tenant` | `tenant_id` argument |
+| Get a fresh token when one is needed | `ClientConfig.token_provider`, usually a `RefreshingToken` | `token_provider=` (a function or an `async def`) | `tokenProvider` option | `TokenProvider` | `Config.TokenProvider` | `token_fetch` in `FelixConnectOptions` |
+| Trust a private CA | `root_store_from_pem_file`, passed to `quic_client_config` | `ca_file=` | `caFile` option | `CaFile` | `Config.CAFile` | `ca_file` argument |
+| Name the certificate you expect | `server_name` argument to `Client::connect` | `server_name=` | `serverName` option | `ServerName` | `Config.ServerName` | `server_name` argument |
+| Present a client certificate (mutual TLS) | `ClientIdentity` and `quic_client_config_with_identity` | `client_cert_file=` and `client_key_file=` | `clientCertFile` and `clientKeyFile` options | `ClientCertFile` and `ClientKeyFile` | `Config.ClientCertFile` and `ClientKeyFile` | `client_cert_file` and `client_key_file` in `FelixConnectOptions` |
+| Act as another tenant or principal on the same connections | `Client::with_identity` | `with_identity` | `withIdentity` | n/a | `Client.WithIdentity` | n/a |
 
 A client certificate and its key go in as two PEM files, and you give both or neither. [Presenting a client certificate](#presenting-a-client-certificate) says when you need one.
 
@@ -37,6 +37,7 @@ The full example for each language, including the control plane's refresh exchan
 - [Python](/clients/python/#getting-and-refreshing-a-token)
 - [TypeScript](/clients/typescript/#getting-and-refreshing-a-token)
 - [C#](/clients/csharp/#getting-and-refreshing-a-token)
+- [Go](/clients/go/#getting-and-refreshing-a-token)
 - [C](/clients/c/#getting-and-refreshing-a-token)
 - [Authentication that lasts](/clients/resilient-clients/#authentication-that-lasts), with the same recipe side by side in every language.
 
@@ -69,7 +70,7 @@ with felix.Client(
     client.publish("t1", "app", "events", b"hello")
 ```
 
-If a file is missing, a file is not PEM, the key does not match the certificate, or you give only one of the two, the client reports an invalid argument before sending anything, and the message names the file. The language pages show the form for their client: [Rust](/clients/rust/#tls-and-alpn), [Python](/clients/python/#connecting), [TypeScript](/clients/typescript/#connecting), [C#](/clients/csharp/) and [C](/clients/c/).
+If a file is missing, a file is not PEM, the key does not match the certificate, or you give only one of the two, the client reports an invalid argument before sending anything, and the message names the file. The language pages show the form for their client: [Rust](/clients/rust/#tls-and-alpn), [Python](/clients/python/#connecting), [TypeScript](/clients/typescript/#connecting), [C#](/clients/csharp/), [Go](/clients/go/#connecting) and [C](/clients/c/).
 
 ## What the broker checks
 

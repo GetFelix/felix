@@ -439,6 +439,7 @@ where
     let tenant_key_status = Arc::new(crate::cluster::tenant_keys::Status::default());
     let mut durable_config = durable_config;
     let mut tenant_keys = None;
+    let mut reports_tenant_keys = config.encrypts();
     if let Some(durable) = durable_config.as_mut() {
         let encryption = tokio::select! {
             encryption = encryption::keyrings(&config, durable_root.as_deref(), &credential, &sync_shutdown, &tenant_key_status) => encryption?,
@@ -451,7 +452,8 @@ where
         };
         if let Some(encryption) = encryption {
             durable.log.keyrings = Some(encryption.keyrings);
-            tenant_keys = Some(encryption.keys);
+            tenant_keys = encryption.keys;
+            reports_tenant_keys = true;
         }
     }
     let stored =
@@ -693,7 +695,7 @@ where
                 node_id: config.membership.as_ref().map(|m| m.node_id.clone()),
                 ingress: ingress_router.clone(),
             },
-            config.encrypts().then(|| Arc::clone(&tenant_key_status)),
+            reports_tenant_keys.then(|| Arc::clone(&tenant_key_status)),
             async move { metrics_shutdown.cancelled().await },
         ))
     };

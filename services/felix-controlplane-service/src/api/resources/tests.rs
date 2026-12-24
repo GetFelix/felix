@@ -133,11 +133,28 @@ fn a_diskless_broker_does_not_count_toward_the_replication_factor() {
         node
     };
     let nodes = vec![node("a", false), node("bb", false), node("ccc", true)];
-    assert_eq!(crate::api::streams::durable_hosts(&nodes), 2);
+    assert_eq!(crate::api::streams::durable_hosts(&nodes, false), 2);
     let mut wide = stream(StreamRouting::Modulo);
     wide.replication_factor = 3;
-    let hosts = crate::api::streams::durable_hosts(&nodes);
+    let hosts = crate::api::streams::durable_hosts(&nodes, false);
     assert!(crate::api::streams::short_warning(&wide, hosts).is_some());
+}
+
+/// **A broker without an encryption root key does not count as a host for a
+/// tenant that encrypts**: placement never gives it a copy.
+#[test]
+fn a_keyless_broker_does_not_count_for_a_tenant_that_encrypts() {
+    let mut nodes: Vec<_> = ["a", "bb", "ccc"]
+        .iter()
+        .map(|id| crate::store::contract::nodes::node(id, 7000 + id.len() as u16))
+        .collect();
+    for node in &mut nodes[..2] {
+        node.status
+            .features
+            .insert(felix_common::fleet::ENCRYPTION_ROOT_KEY.name().to_string());
+    }
+    assert_eq!(crate::api::streams::durable_hosts(&nodes, false), 3);
+    assert_eq!(crate::api::streams::durable_hosts(&nodes, true), 2);
 }
 
 /// An old client sees the stream's own fields: the warnings field is absent

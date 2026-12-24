@@ -188,5 +188,6 @@ fn shard_moves_from_env() -> crate::cluster::placement::MovePolicy {
         paused: false,
         departed: defaults.departed,
         regions: defaults.regions,
+        encrypting: defaults.encrypting,
     }
 }

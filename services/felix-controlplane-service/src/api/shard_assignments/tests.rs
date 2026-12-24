@@ -526,6 +526,7 @@ async fn the_feeds_name_the_tenants_that_encrypt() {
             "{uri}"
         );
         assert_eq!(body.get("encrypting_tenants"), None, "{uri}: {body}");
+        assert_eq!(body.get("encrypting_tenants_seq"), None, "{uri}: {body}");
     }
     fx.store
         .add_tenant_encryption_key(
@@ -539,6 +540,8 @@ async fn the_feeds_name_the_tenants_that_encrypt() {
         )
         .await
         .expect("key");
+    let counter = fx.store.tenant_keys_seq().await.expect("counter");
+    assert!(counter > 0);
     for uri in feeds {
         let body = get(uri).await;
         assert_eq!(
@@ -546,5 +549,6 @@ async fn the_feeds_name_the_tenants_that_encrypt() {
             serde_json::json!(["t1"]),
             "{uri}: {body}"
         );
+        assert_eq!(body["encrypting_tenants_seq"], counter, "{uri}: {body}");
     }
 }

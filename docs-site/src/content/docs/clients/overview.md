@@ -3,7 +3,7 @@ title: "Choosing a Client"
 description: "Why Felix has one client implementation with bindings over it, what the conformance suite checks, and which client to reach for."
 ---
 
-Felix has Rust, Python and TypeScript clients, a C ABI over the Rust client that other language SDKs bind to, and a C# SDK on that ABI. Every one of them is a cluster client. This page explains
+Felix has Rust, Python and TypeScript clients, a C ABI over the Rust client that other language SDKs bind to, and C# and Go SDKs on that ABI. Every one of them is a cluster client. This page explains
 how they relate to each other, so you know what you are depending on. Each
 client's own page covers how to use it.
 
@@ -29,7 +29,7 @@ flowchart TB
         PY["Python<br/><small>felix-python (PyO3)</small>"]
         TS["TypeScript<br/><small>felix-typescript (napi-rs)</small>"]
         CS["C#<br/><small>Felix.Client (P/Invoke)</small>"]
-        GO["Go<br/><small>not started</small>"]
+        GO["Go<br/><small>sdks/go (cgo)</small>"]
     end
 
     CABI["C ABI<br/><small>felix-capi: libfelix + felix.h</small>"]
@@ -42,13 +42,11 @@ flowchart TB
     TS --> CORE
     CS --> CABI
     CABI --> CORE
-    GO -.-> CABI
+    GO --> CABI
     CORE --> WIRE
     WIRE -->|QUIC| BROKER
 
-    classDef planned fill:#fdf0e3,stroke:#b07d3a,color:#3d2a12
     classDef core fill:#e8f0fe,stroke:#4a6fa5,color:#1a2b40
-    class GO planned
     class CORE,WIRE,CABI core
 ```
 
@@ -66,7 +64,7 @@ every language gets the improvement, and no language can drift.
 ## Every client is a cluster client
 
 The Rust `Client` is the client; each binding is built on it, and the C
-ABI builds one in `felix_client_connect_with`, so C# gets the same. In every
+ABI builds one in `felix_client_connect_with`, so C# and Go get the same. In every
 language that means the client:
 
 - takes several broker addresses (seeds), discovers the other brokers from
@@ -334,8 +332,9 @@ are refused. To end streams that are already open, revoke the principal.
 
 Every client can replace the token while it runs: the Rust client through a
 token provider, C through the `token_fetch` callback, Python through
-`token_provider`, TypeScript through a `tokenProvider` function, and C# through
-`FelixClientOptions.TokenProvider`, which is built on that callback. They share
+`token_provider`, TypeScript through a `tokenProvider` function, C# through
+`FelixClientOptions.TokenProvider` and Go through `Config.TokenProvider`, which are
+built on that callback. They share
 one set of rules. The provider is called lazily, when a stream is about to
 authenticate and no token is held, the held one has passed two thirds of its
 life, or a broker refused it. It is never called concurrently, so rotating a
@@ -355,8 +354,9 @@ should write code for.
 | **[Rust](/clients/rust/)** | `felix-client` on crates.io | The reference client, and the one the others are built from. Applications use `Client`; `connect_with_policy` tunes its reconnect attempts, deadline and backoff. |
 | **[Python](/clients/python/)** | `felix-client` on PyPI | A PyO3 binding, with a synchronous and an asyncio surface over the same Rust client. `Client([...])` takes a list of seeds, and the cluster behaviour is the Rust client's. |
 | **[TypeScript](/clients/typescript/)** | `felix-client` on npm | A napi-rs addon. One asynchronous surface, because blocking Node's event loop is not something a library may do. `Client.connect([...])` takes an array of seeds, with the Rust client's cluster behaviour. |
-| **[C](/clients/c/)** | `libfelix` and `felix.h`, from the GitHub release archives or built from the repository | A C ABI over the Rust client, asynchronous through callbacks. `felix_client_connect_with` takes comma-separated seeds and builds a `Client`. The base for the C# SDK; download an archive from the release or build it from the repository. |
-| **[C#](/clients/csharp/)** | `Felix.Client` on NuGet | A P/Invoke binding over the C ABI, so `FelixClientOptions.Addrs` is a list of seeds for a `Client`. Every `felix.h` function is bound, including a token provider that renews the token: publish, subscribe to a shard or every shard, consumer groups, caches, counters and cache watches, atomic commits, idempotent producers, and publisher and timestamp metadata. The package bundles the native library for Linux, macOS and Windows on x64 and arm64. |
+| **[C](/clients/c/)** | `libfelix` and `felix.h`, from the GitHub release archives or built from the repository | A C ABI over the Rust client, asynchronous through callbacks. `felix_client_connect_with` takes comma-separated seeds and builds a `Client`. The base for the C# and Go SDKs; download an archive from the release or build it from the repository. |
+| **[C#](/clients/csharp/)** | `Felix.Client` on NuGet | A P/Invoke binding over the C ABI, so `FelixClientOptions.Addrs` is a list of seeds for a `Client`. It covers connecting with a token provider that renews the token, publish, subscribe to a shard or every shard, consumer groups, caches, counters and cache watches, atomic commits, idempotent producers, and publisher and timestamp metadata. The package bundles the native library for Linux, macOS and Windows on x64 and arm64. |
+| **[Go](/clients/go/)** | `go get github.com/GetFelix/felix/sdks/go`, or built from the repository until 0.9 is released | A cgo binding over the C ABI, so `Config.Addrs` is a list of seeds for a `Client`. Every call that waits takes a `context.Context`, and subscriptions are iterators. It covers what the C# client does, and also says which records a lost shard skipped. |
 
 Every client reports a broker's refusal as a typed error. The [error codes
 reference](/reference/error-codes/) lists each code, what to do about it and
@@ -372,16 +372,16 @@ does not lead are forwarded. In the v0.6.0 three-node, three-replica run that
 hop cut in-memory throughput 2.4× (256 B records, batches of 64: 2,034 to 864
 MB/s of payload, broker CPU up 34%) and durable quorum-acked throughput 4.4×
 (475 to 107 MB/s of payload). See [v0.6.0 performance](/features/v060-performance/). The Python and
-TypeScript clients, and the C ABI that C# binds, are built on `Client`
+TypeScript clients, and the C ABI that C# and Go bind, are built on `Client`
 and have no other kind. See [Every client is a cluster client](#every-client-is-a-cluster-client).
 The type is called `Client` in all of them (`FelixClient` in C); only Rust also
 exports the single-connection `Connection`.
 
-Python, TypeScript, the C ABI (driven from C) and C# all pass every required
+Python, TypeScript, the C ABI (driven from C), C# and Go all pass every required
 scenario in the catalogue, and CI is gated on each. That includes the `commit.*`
 scenarios: every client offers [atomic commits](/features/atomic-commits/) with the same typed
-refusals. Each leaves a couple of optional scenarios unclaimed, and its page
-says which.
+refusals. Optional scenarios can be left out, and the
+[Go page](/clients/go/#what-is-not-covered) lists the five that Go leaves out.
 
 ## What every client shares
 
@@ -392,18 +392,12 @@ Two pages compare the clients side by side:
 
 ## Other languages
 
-No Go client exists. The C# SDK lives in this repository and, like Python and TypeScript, wraps
-the Rust client rather than reimplementing it, binding through P/Invoke to
-`crates/sdk/felix-capi`, the C ABI described on the [C page](/clients/c/). It binds every function of the ABI, including the token provider; the [C# page](/clients/csharp/) says what that covers. The
-ABI covers connect, publishes, subscriptions, consumer groups on a shard, caches,
-counters and watches, atomic commits, conditional publishes and idempotent
-producers, asynchronous through callbacks so a `Task` needs no waiting thread.
-Groups also run across every shard of a stream, with stream-wide admin calls,
-and connect options ask brokers for each record's publisher and append time.
-Driven from C, it passes every required scenario of the conformance suite,
-which gates it in CI as it does Python and TypeScript.
+Every client but the Rust one is a binding. A language with a C FFI can bind the
+[C ABI](/clients/c/), as C# and Go do. It is asynchronous through callbacks, so a waiting call
+needs no thread. Driven from C, it passes every required scenario of the conformance suite,
+which gates it in CI as it does the others.
 
-If you want to write one sooner, everything you need is public: the
+If you want to write a client, everything you need is public: the
 [wire protocol](/architecture/wire-protocol/) if you are implementing
 natively, the conformance catalogue either way, and `crates/sdk/felix-python` or
 `crates/sdk/felix-typescript` as worked examples of the binding approach: a few

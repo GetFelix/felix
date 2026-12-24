@@ -16,7 +16,8 @@ namespace Felix;
 /// <para>
 /// A cancel after the batch was handed over fails with <see cref="FelixStatus.OutcomeUnknown"/> too, but the
 /// producer goes on with that batch. Do not send it again: it would be a new batch, written as well. If it ends in
-/// doubt the producer settles it itself before the shard's next batch.
+/// doubt the producer settles it itself before the shard's next batch. <see cref="FelixException.WriteCancelled"/>
+/// tells the two apart.
 /// </para>
 /// <para>
 /// A refusal by the broker (for example, the shard no longer knows this producer) ends the producer on

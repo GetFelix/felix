@@ -35,10 +35,10 @@ The broader production checklist (sizing, durability, limits) is
 
 ## Client identity
 
-- [ ] **Client certificates where the client can present one.**
+- [ ] **Client certificates.**
       `FELIX_TLS_CLIENT_CA` makes every QUIC, Kafka and MQTT client present a
-      certificate from that CA. Only the Rust client can today; the Python,
-      TypeScript, C and C# clients cannot connect to a broker with it set.
+      certificate from that CA. Every Felix client can:
+      [Presenting a client certificate](/clients/auth-and-tls/#presenting-a-client-certificate).
 - [ ] **Subject binding.** `FELIX_TLS_CLIENT_CERT_BIND_SUBJECT=true` (needs
       `FELIX_TLS_CLIENT_CA`) refuses a token unless the client certificate
       was issued to its subject: a `felix:principal:<sub>` URI SAN, or a DNS or

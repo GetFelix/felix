@@ -670,3 +670,70 @@ async fn a_stale_route_is_sent_again() {
         .expect("written once the owner takes it");
     assert_eq!(owner.sent().len(), 5);
 }
+
+/// **A stream that waits here for its tenant's encryption key takes
+/// publishes.** One another broker serves is forwarded to it. One served here
+/// is waited for within the budget: written once the key opens the stream,
+/// and otherwise refused as not owned, which a client sends again.
+#[tokio::test]
+async fn a_publish_waits_for_a_stream_that_waits_for_its_key() {
+    let park = async |broker: &Broker| {
+        let removed = broker
+            .remove_stream_from_catalog("acme", "ns", "plant", Some(0))
+            .await;
+        assert!(removed.expect("delete"));
+        let metadata = StreamMetadata {
+            durable: true,
+            incarnation: 1,
+            ..StreamMetadata::default()
+        };
+        assert!(
+            broker
+                .park_stream("acme", "ns", "plant", metadata.clone())
+                .await
+        );
+        metadata
+    };
+
+    let owner = ScriptedOwner::new([ok()]);
+    let (writes, broker, _dir) = forwarding(&owner, Duration::from_secs(2)).await;
+    park(&broker).await;
+    writes
+        .write(batch(0, 41, &["plant/a"]))
+        .await
+        .expect("forwarded");
+    assert_eq!(owner.sent().len(), 1);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let broker = super::broker(true, dir.path()).await;
+    broker.record_headers_when(|| true);
+    let metadata = park(&broker).await;
+    let engine = Arc::new(crate::shards::routing::StreamEngine::default());
+    let nobody = ScriptedOwner::new([]);
+    let writes = |budget| {
+        BrokerWrites::new(
+            Arc::clone(&broker),
+            Arc::clone(&engine),
+            Duration::from_secs(1),
+        )
+        .with_forwarding(Arc::clone(&nobody), budget)
+    };
+    assert_eq!(
+        writes(Duration::from_millis(200))
+            .write(batch(0, 41, &["plant/a"]))
+            .await,
+        Err(WriteError::Refused(Refusal::NotOwner))
+    );
+    let waiting = writes(Duration::from_secs(10));
+    let write = waiting.write(batch(0, 41, &["plant/a"]));
+    let key_arrives = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        broker
+            .register_stream("acme", "ns", "plant", metadata)
+            .await
+            .expect("stream");
+    };
+    let (result, ()) = tokio::join!(write, key_arrives);
+    result.expect("written once the stream opened");
+    assert_eq!(stored(&broker).await.len(), 1);
+}
