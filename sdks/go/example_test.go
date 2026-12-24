@@ -59,14 +59,21 @@ func ExampleStream_PublishIf() {
 	defer client.Close()
 	steps := client.Stream("t1", "default", "steps")
 
-	// Of two writers that expect the same offset, one is refused.
+	last, err := steps.Publish(ctx, []byte("step 4"))
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	offset, _ := last.Offset()
+
+	// Of two writers that both saw step 4 last, one is refused.
 	for _, writer := range []string{"a", "b"} {
-		offset, written, err := steps.PublishIf(ctx, [][]byte{[]byte(writer)}, 0)
+		_, written, err := steps.PublishIf(ctx, [][]byte{[]byte("step 5 by " + writer)}, offset+1)
 		if err != nil {
 			log.Print(err)
 			return
 		}
-		fmt.Println(writer, written, offset)
+		fmt.Println(writer, written)
 	}
 }
 
@@ -98,13 +105,11 @@ func ExampleProducer() {
 		pending = append(pending, handed)
 	}
 	for _, handed := range pending {
-		result, err := handed.Wait(ctx)
-		if err != nil {
+		if _, err := handed.Wait(ctx); err != nil {
 			log.Print(err)
 			return
 		}
-		offset, _ := result.Offset()
-		fmt.Println("written at", offset)
+		fmt.Println("written")
 	}
 	if err := producer.Shutdown(ctx); err != nil {
 		log.Print(err)

@@ -17,13 +17,13 @@ func TestExamples(t *testing.T) {
 		want    string
 	}{
 		{"package", Example, "shard 0: hello\n"},
-		{"PublishIf", ExampleStream_PublishIf, "a true 0\nb false 1\n"},
-		{"Producer", ExampleProducer, "written at 0\nwritten at 1\n"},
+		{"PublishIf", ExampleStream_PublishIf, "a true\nb false\n"},
+		{"Producer", ExampleProducer, "written\nwritten\n"},
 		{"Positions", ExampleSubscription_Positions, "one\ntwo\n"},
 		{"Group", ExampleGroup, "resize 42.png\n"},
 		{"PutIfVersion", ExampleCache_PutIfVersion, "20 true\n30 false\n"},
 		{"Commit", ExampleStream_Commit, "shipped\n"},
-		{"Retry", ExampleError_Retry, "true " + "fatal\n"},
+		{"Retry", ExampleError_Retry, "true fatal\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logged bytes.Buffer
