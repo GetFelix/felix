@@ -1,4 +1,4 @@
-use crate::api::streams::same_stream;
+use crate::api::streams::{Asked, same_stream};
 use crate::model::{
     ConsistencyLevel, DeliveryGuarantee, RetentionPolicy, Stream, StreamKind, StreamRouting,
 };
@@ -25,22 +25,30 @@ fn stream(routing: StreamRouting) -> Stream {
     }
 }
 
+/// A request that named `routing`, or not, and no consistency.
+fn routed(routing: Option<StreamRouting>) -> Asked {
+    Asked {
+        routing,
+        consistency: None,
+    }
+}
+
 /// A stream made as modulo before the fleet finalized jump hash, retried
 /// after: the server's choice changed, the caller's request did not.
 #[test]
 fn routing_left_to_the_server_does_not_count() {
     let existing = stream(StreamRouting::Modulo);
     let retried = stream(StreamRouting::JumpHash);
-    assert!(same_stream(&existing, &retried, None));
+    assert!(same_stream(&existing, &retried, routed(None)));
     assert!(!same_stream(
         &existing,
         &retried,
-        Some(StreamRouting::JumpHash)
+        routed(Some(StreamRouting::JumpHash))
     ));
     assert!(same_stream(
         &existing,
         &stream(StreamRouting::Modulo),
-        Some(StreamRouting::Modulo)
+        routed(Some(StreamRouting::Modulo))
     ));
 }
 
@@ -49,10 +57,10 @@ fn any_other_setting_counts() {
     let existing = stream(StreamRouting::Modulo);
     let mut wanted = existing.clone();
     wanted.shards = 3;
-    assert!(!same_stream(&existing, &wanted, None));
+    assert!(!same_stream(&existing, &wanted, routed(None)));
     let mut wanted = existing.clone();
     wanted.region = Some("eu".to_string());
-    assert!(!same_stream(&existing, &wanted, None));
+    assert!(!same_stream(&existing, &wanted, routed(None)));
 }
 
 /// A retry draws a new incarnation; the stream it would create is the one
@@ -67,7 +75,7 @@ fn the_incarnation_does_not_count() {
         incarnation: 8,
         ..stream(StreamRouting::Modulo)
     };
-    assert!(same_stream(&existing, &retried, None));
+    assert!(same_stream(&existing, &retried, routed(None)));
 }
 
 #[test]

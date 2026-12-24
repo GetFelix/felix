@@ -17,8 +17,7 @@ mod tenant;
 
 pub use cache::{Cache, CacheChange, CacheChangeOp, CacheKey, CachePatchRequest, CacheTombstone};
 pub(crate) use cache::{
-    default_cache_consistency, default_cache_replication_factor, default_cache_shards,
-    deleted_cache_payload,
+    default_cache_replication_factor, default_cache_shards, deleted_cache_payload,
 };
 pub use delete_fence::{FencedShard, IssuedTargets, StreamDeleteFence};
 pub use encryption_key::{
@@ -47,10 +46,10 @@ pub use shard::{
     ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, ShardState, ShardSwitch,
     ShardValidationError,
 };
-pub(crate) use stream::default_replication_factor;
 pub(crate) use stream::deleted_stream_payload;
 pub use stream::{
     ConsistencyLevel, DeliveryGuarantee, RetentionPolicy, Stream, StreamChange, StreamChangeOp,
     StreamKey, StreamKind, StreamPatchRequest, StreamRouting, StreamTombstone,
 };
+pub(crate) use stream::{default_replication_factor, new_consistency};
 pub use tenant::{Tenant, TenantChange, TenantChangeOp};

@@ -258,8 +258,8 @@ flowchart TB
 
 Each shard replicates on its own. Its leader sends records to that shard's
 followers. A stream created with `--consistency quorum` acknowledges a publish
-once a majority of that shard's copies hold it. (The default, `leader`,
-acknowledges once the leader alone has the record.) When a leader fails, only
+once a majority of that shard's copies hold it. (Under `leader`,
+the leader acknowledges once it alone has the record.) When a leader fails, only
 that shard's leadership changes, and its generation goes up. The other shards
 carry on. See
 [System design](/architecture/system-design/#clustered) and

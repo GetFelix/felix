@@ -109,8 +109,8 @@ nothing. That is a fence on the data itself and needs no separate lease.
 
 ### What consistency level gives what
 
-A cache and a stream each declare `Leader` (the default) or `Quorum` when
-they are created.
+A cache and a durable stream each declare `Quorum` (the default) or `Leader`
+when they are created.
 
 On `Leader`, the key's owner applies the write and answers, and replicas
 catch up afterwards. The owner serves only while it holds its lease from the
