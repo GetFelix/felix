@@ -125,11 +125,14 @@ docker run -p 8787:8787 \
   -e GATEWAY_FELIX_BROKERS=felix-broker:5000 \
   -e GATEWAY_FELIX_CONTROL_PLANE=https://felix-controlplane:8443 \
   -v "$PWD/scope.toml:/etc/felix-gateway/scope.toml:ro" \
-  ghcr.io/getfelix/felix-gateway:0.11.0
+  ghcr.io/getfelix/felix-gateway:<version>
 ```
 
-The gateway is versioned on its own, apart from Felix. Felix 0.8 needs gateway
-0.11.0 or later: its brokers refuse an older one at the handshake.
+Put the newest [gateway release](https://github.com/GetFelix/felix-gateway/releases)
+in place of `<version>`. The gateway is versioned on its own, apart from Felix, and
+Felix 0.8 needs a release after 0.11.0. Brokers refuse 0.10 and older at the handshake.
+0.11.0 was built on a 0.8 preview: it connects, but a subscribe from an offset
+delivers nothing.
 
 `GATEWAY_NAMESPACE` defaults to `default`. In the browser:
 
