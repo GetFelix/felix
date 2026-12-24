@@ -269,6 +269,24 @@ impl LeaderService for Echo {
     }
 }
 
+/// **A control plane of one member stays ready while nothing is written.** It
+/// never hears a peer, so the last quorum acknowledgement never moves.
+#[tokio::test]
+async fn an_idle_group_of_one_stays_ready() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = start_node(dir.path().into(), settings(1, dir.path().into()), None).await;
+    node.handle
+        .initialize(BTreeMap::from([(1, node.addr.to_string())]))
+        .await
+        .expect("initialize");
+    leader_of(&[&node]).await;
+
+    // Past the 5 s a leader of several may go without its quorum.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(node.handle.readiness(), Ok(()));
+    node.stop().await;
+}
+
 /// openraft's metrics keep naming a stopped node as leader. The handle must
 /// not: it reports no leadership and refuses leader-only requests at once.
 #[tokio::test]
