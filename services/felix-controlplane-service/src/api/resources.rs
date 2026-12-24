@@ -20,15 +20,15 @@ use crate::api::error::{
     ApiError, api_conflict, api_error, api_internal, api_not_found, api_validation_error,
 };
 use crate::api::streams::{
-    StreamCreators, jump_hash_finalized, new_stream, proposes_incarnation, same_stream, stream_key,
-    validate_stream_request,
+    Asked, StreamCreators, jump_hash_finalized, new_stream, proposes_incarnation, same_stream,
+    stream_key, validate_stream_request,
 };
 use crate::api::types::{
     BatchCache, BatchItemStatus, BatchStream, ResourceBatchRequest, ResourceBatchResponse,
 };
 use crate::auth::bearer::{Refusal, refused, tenant_scopes_for};
 use crate::auth::rbac::authorize::{ACTION_CACHE_MANAGE, ParsedObject, object_within_scope};
-use crate::model::{Cache, Stream, StreamRouting, validate_identifier};
+use crate::model::{Cache, ConsistencyLevel, Stream, validate_identifier};
 use crate::store::StoreError;
 
 /// Keeps one request from holding a long transaction or a huge log entry.
@@ -110,7 +110,7 @@ pub(crate) async fn create_resources(
         .streams
         .into_iter()
         .map(|item| {
-            let asked = item.routing;
+            let asked = Asked::of(&item);
             new_stream(
                 tenant_id.clone(),
                 namespace.clone(),
@@ -122,16 +122,18 @@ pub(crate) async fn create_resources(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let cache_incarnations = !body.caches.is_empty() && proposes_cache_incarnation(&state).await?;
-    let caches: Vec<Cache> = body
+    let caches: Vec<(Cache, Option<ConsistencyLevel>)> = body
         .caches
         .into_iter()
         .map(|item| {
-            new_cache(
+            let asked = item.consistency;
+            let cache = new_cache(
                 tenant_id.clone(),
                 namespace.clone(),
                 item,
                 cache_incarnations,
-            )
+            );
+            (cache, asked)
         })
         .collect();
 
@@ -260,8 +262,8 @@ struct Plan {
 
 async fn plan(
     state: &AppState,
-    streams: &[(Stream, Option<StreamRouting>)],
-    caches: &[Cache],
+    streams: &[(Stream, Asked)],
+    caches: &[(Cache, Option<ConsistencyLevel>)],
 ) -> Result<Plan, ApiError> {
     let mut plan = Plan {
         response: ResourceBatchResponse {
@@ -291,9 +293,9 @@ async fn plan(
             Err(err) => return Err(api_internal("failed to fetch stream", &err)),
         }
     }
-    for cache in caches {
+    for (cache, asked) in caches {
         match state.store.get_cache(&cache_key(cache)).await {
-            Ok(existing) if same_cache(&existing, cache) => {
+            Ok(existing) if same_cache(&existing, cache, *asked) => {
                 plan.response.caches.push(BatchCache {
                     status: BatchItemStatus::Unchanged,
                     cache: existing,

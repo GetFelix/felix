@@ -180,3 +180,18 @@ async fn the_openapi_document_is_served_without_a_ui() {
         .expect("response");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+/// Generated clients must be able to leave `consistency` to the server.
+#[test]
+fn consistency_is_optional_on_a_create() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).expect("serialize openapi");
+    for name in ["StreamCreateRequest", "CacheCreateRequest"] {
+        let schema = &doc["components"]["schemas"][name];
+        assert!(schema["properties"]["consistency"].is_object(), "{name}");
+        let required = schema["required"].as_array().expect("required");
+        assert!(
+            !required.iter().any(|field| field == "consistency"),
+            "{name}"
+        );
+    }
+}

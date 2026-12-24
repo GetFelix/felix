@@ -110,6 +110,18 @@ pub(crate) fn default_replication_factor() -> u32 {
     1
 }
 
+/// What a new stream or cache gets: the level its request names, or else
+/// `Quorum` when it keeps a log. An in-memory stream has one copy, where
+/// `Quorum` would only make the acknowledgement wait. A cache counts as
+/// durable.
+pub(crate) fn new_consistency(named: Option<ConsistencyLevel>, durable: bool) -> ConsistencyLevel {
+    named.unwrap_or(if durable {
+        ConsistencyLevel::Quorum
+    } else {
+        ConsistencyLevel::Leader
+    })
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
 pub struct StreamChange {
     pub seq: u64,
@@ -218,7 +230,7 @@ pub enum StreamKind {
     Cache,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, Copy, PartialEq, Eq)]
 pub enum ConsistencyLevel {
     Leader,
     Quorum,

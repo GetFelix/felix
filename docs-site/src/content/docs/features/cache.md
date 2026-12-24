@@ -216,7 +216,7 @@ assert_eq!(
 );
 ```
 
-A cache declares `Leader` (the default) or `Quorum` when it is created, as a
+A cache declares `Quorum` (the default) or `Leader` when it is created, as a
 stream does ([Control plane API](/api/control-plane-api/)). The level
 covers puts, deletes and counter adds.
 

@@ -230,7 +230,7 @@ the machine still up, keeps the id. On macOS it does not.
 
 ### Leader or Quorum
 
-| | `Leader` (default) | `Quorum` |
+| | `Leader` | `Quorum` (default for a durable stream) |
 | --- | --- | --- |
 | Acknowledged once | The leader has it | A majority of the shard's replicas, the leader included, has it |
 | Leader dies | A follower is promoted only if the leader's last replica report showed it caught up, and what the leader acknowledged after that report is lost. With no follower reported caught up, the shard is unavailable until the old leader returns with its disk. | A follower holding every acknowledged record is promoted. |

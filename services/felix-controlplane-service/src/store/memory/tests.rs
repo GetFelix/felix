@@ -1345,3 +1345,124 @@ async fn an_import_shows_no_stream_before_the_tenant_keys() {
     import.await.expect("join").expect("import");
     assert_eq!(store.streams.read().await.len(), 1);
 }
+
+/// A store with a `Leader` stream `orders` and cache `primary`.
+async fn with_leader_resources() -> MetadataStore {
+    let store = store_with_limits(100, 1000);
+    store
+        .create_tenant(Tenant {
+            tenant_id: "t1".to_string(),
+            display_name: "t1".to_string(),
+        })
+        .await
+        .expect("tenant");
+    store
+        .create_namespace(Namespace {
+            tenant_id: "t1".to_string(),
+            namespace: "default".to_string(),
+            display_name: "default".to_string(),
+        })
+        .await
+        .expect("namespace");
+    store
+        .create_stream(Stream {
+            tenant_id: "t1".to_string(),
+            namespace: "default".to_string(),
+            stream: "orders".to_string(),
+            kind: StreamKind::Stream,
+            shards: 1,
+            replication_factor: 1,
+            retention: RetentionPolicy {
+                max_age_seconds: None,
+                max_size_bytes: None,
+            },
+            consistency: ConsistencyLevel::Leader,
+            delivery: DeliveryGuarantee::AtLeastOnce,
+            durable: true,
+            region: None,
+            routing: Default::default(),
+            incarnation: 0,
+            mount: None,
+        })
+        .await
+        .expect("stream");
+    store
+        .create_cache(Cache {
+            tenant_id: "t1".to_string(),
+            namespace: "default".to_string(),
+            cache: "primary".to_string(),
+            display_name: "Primary".to_string(),
+            shards: 1,
+            replication_factor: 1,
+            consistency: ConsistencyLevel::Leader,
+            incarnation: 0,
+        })
+        .await
+        .expect("cache");
+    store
+}
+
+#[tokio::test]
+async fn a_patch_without_consistency_leaves_it_alone() {
+    let store = with_leader_resources().await;
+    let stream_key = StreamKey {
+        tenant_id: "t1".to_string(),
+        namespace: "default".to_string(),
+        stream: "orders".to_string(),
+    };
+    let patch = serde_json::from_value(serde_json::json!({
+        "retention": {"max_age_seconds": 60}
+    }))
+    .expect("patch");
+    let stream = store
+        .patch_stream(&stream_key, patch)
+        .await
+        .expect("patch stream");
+    assert_eq!(stream.consistency, ConsistencyLevel::Leader);
+
+    let cache_key = CacheKey {
+        tenant_id: "t1".to_string(),
+        namespace: "default".to_string(),
+        cache: "primary".to_string(),
+    };
+    let patch =
+        serde_json::from_value(serde_json::json!({"display_name": "Other"})).expect("patch");
+    let cache = store
+        .patch_cache(&cache_key, patch)
+        .await
+        .expect("patch cache");
+    assert_eq!(cache.consistency, ConsistencyLevel::Leader);
+}
+
+#[tokio::test]
+async fn a_snapshot_without_cache_consistency_restores_it_as_leader() {
+    let store = with_leader_resources().await;
+    let exported = crate::store::export::export_state_from(&store)
+        .await
+        .expect("export");
+    let mut snapshot = serde_json::to_value(exported).expect("serialize");
+    for entry in snapshot["caches"].as_array_mut().expect("caches") {
+        entry[1]
+            .as_object_mut()
+            .expect("cache")
+            .remove("consistency")
+            .expect("the field was there");
+    }
+    let restored = store_with_limits(100, 1000);
+    restored
+        .import_state(
+            serde_json::from_value(snapshot).expect("decode snapshot"),
+            false,
+        )
+        .await
+        .expect("import");
+    let cache = restored
+        .get_cache(&CacheKey {
+            tenant_id: "t1".to_string(),
+            namespace: "default".to_string(),
+            cache: "primary".to_string(),
+        })
+        .await
+        .expect("cache");
+    assert_eq!(cache.consistency, ConsistencyLevel::Leader);
+}

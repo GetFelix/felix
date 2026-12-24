@@ -629,6 +629,15 @@ Content-Type: application/json
   "consistency": "Leader", "delivery": "AtLeastOnce", "durable": true }
 ```
 
+Omitted, `consistency` is `"Quorum"` for a durable stream and `"Leader"` for
+one with `"durable": false`, which keeps one copy. A publish to a `"Quorum"`
+stream is acknowledged only once a majority of the shard's replicas hold it.
+`"Quorum"` protects against losing a broker only with a `replication_factor` of
+at least 3, and that still defaults to 1. With 2, a shard stops acknowledging
+while either broker is down: a `"Leader"` publish is answered for at most about
+a second more, and such a record is lost if the remaining broker stops leading
+before the other returns.
+
 `retention` bounds a durable stream's logs on every broker that holds one:
 `max_size_bytes` per shard log, `max_age_seconds` by the newest record of each
 segment. A bound left `null` is the broker's own (`FELIX_DURABLE_RETENTION_BYTES`,
@@ -711,10 +720,11 @@ tombstone, listed by `GET /v1/caches/snapshot` as `tombstones` with a `cache`
 field in place of `stream`, and carried on the cache's `Deleted` change as
 `deleted_through`.
 
-A cache takes `consistency` the same way, `"Leader"` when omitted. Under
-`"Quorum"`, puts, deletes and counter adds are acknowledged only once a
-majority of the shard's replicas hold them. Gets confirm the leader with a
-read-index round.
+A cache's `consistency` is `"Quorum"` when omitted. It does not change when a
+write is acknowledged: at either level a put, delete or counter add is
+acknowledged once the shard's Raft group has committed it, which takes a
+majority of the shard's replicas. Gets confirm the leader with a read-index
+round.
 
 ```http
 POST /v1/tenants/t1/namespaces/payments/caches
@@ -726,8 +736,10 @@ Content-Type: application/json
 
 Creating a stream or cache that already exists with the same configuration
 answers `200` with the existing one, so a create is safe to retry. A different
-configuration under the same name is `409`. A stream's `routing` counts only
-when the request names it.
+configuration under the same name is `409`. A stream's `routing`, and the
+`consistency` of a stream or cache, count only when the request names them, so a
+create that leaves them out finds the existing one whatever they are. Before 0.8
+an omitted cache `consistency` meant `Leader`; a cache created that way keeps it.
 
 A tenant admin's token already carries the manage actions: exchange expands
 `tenant.manage:tenant:t1` to `ns.manage:namespace:t1/*`,
