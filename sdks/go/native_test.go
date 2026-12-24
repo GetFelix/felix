@@ -235,6 +235,41 @@ func TestFixtureRoundTrip(t *testing.T) {
 	}
 }
 
+func TestFixtureTuning(t *testing.T) {
+	noLeaks(t)
+	f := loadFixture(t)
+	c, err := Connect(t.Context(), Config{
+		Addrs: f.Addrs, Tenant: f.Tenant, Token: f.Token, CAFile: f.CAFile,
+		Tuning: Tuning{
+			AckOnCommit: true, QueuePolicy: QueueBlock, ClientQueueCapacity: 64, BrokerQueueCapacity: 8,
+			PublishSharding: ShardingRoundRobin, PublishConnPool: 2, PublishStreamsPerConn: 2, PublishQueueDepth: 32,
+			NoPublishShardStreams: true, PublishInflightBytes: 2 << 20,
+			CacheConnPool: 2, CacheStreamsPerConn: 2, EventConnPool: 2, EventRouterMaxPending: 4096,
+			ClusterConnPool: 4, ClusterStreamsPerConn: 512, MaxFrameBytes: 8 << 20,
+			EventConnRecvWindow: 64 << 20, EventStreamRecvWindow: 16 << 20, EventSendWindow: 64 << 20,
+			CacheConnRecvWindow: 64 << 20, CacheStreamRecvWindow: 16 << 20, CacheSendWindow: 64 << 20,
+			ConnectTimeout: 8 * time.Second, FinishTimeout: 30 * time.Second,
+		},
+	})
+	must(t, err)
+	defer c.Close()
+	stream := c.Stream(f.Tenant, f.Namespace, f.Stream)
+	sub := subscribeShard(t, stream)
+	run := rand.Text()
+	at := publish(t, stream, run)
+	if ev := next(t, sub); string(ev.Payload) != run || offsetOf(t, ev) != at {
+		t.Errorf("got %q, want %q at %d", ev.Payload, run, at)
+	}
+	if stats, err := sub.Stats(); err != nil || stats != (SubscriptionStats{BrokerQueueCapacity: 8}) {
+		t.Errorf("%+v, %v", stats, err)
+	}
+
+	_, plain := f.connect(t)
+	if stats, err := subscribeShard(t, plain).Stats(); err != nil || stats.BrokerQueueCapacity != 0 {
+		t.Errorf("nothing was asked for: %+v, %v", stats, err)
+	}
+}
+
 func TestFixtureResumeAndRange(t *testing.T) {
 	scenario(t,
 		"pubsub.resume_from_offset",

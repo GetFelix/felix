@@ -152,15 +152,34 @@ static FelixStatus start_client(const FelixClient *parent, const char *name, con
     j->callback = callback;
     return fake_start(j);
 }
+static felixfake_connect last_connect;
+felixfake_connect felixfake_last_connect(void) {
+    fake_lock();
+    felixfake_connect last = last_connect;
+    fake_unlock();
+    return last;
+}
+static void keep_text(char out[64], const char *text) {
+    snprintf(out, 64, "%s", text ? text : "");
+}
 FelixStatus felix_client_connect_with(const char *addrs, const char *tenant_id, const char *token,
                                       const char *server_name, const char *ca_file,
                                       const FelixConnectOptions *options,
                                       const FelixCancelToken *cancel, FelixConnectCallback callback,
                                       void *user_data) {
-    (void)server_name, (void)ca_file;
     if (!addrs || !tenant_id || !(token || options->token_fetch))
         return fake_refuse("an argument is null");
     if (options->size != sizeof *options) return fake_refuse("options.size is wrong");
+    fake_lock();
+    last_connect.options = *options;
+    keep_text(last_connect.addrs, addrs);
+    keep_text(last_connect.tenant_id, tenant_id);
+    keep_text(last_connect.token, token);
+    keep_text(last_connect.server_name, server_name);
+    keep_text(last_connect.ca_file, ca_file);
+    keep_text(last_connect.client_cert_file, options->client_cert_file);
+    keep_text(last_connect.client_key_file, options->client_key_file);
+    fake_unlock();
     if (!strcmp(addrs, "refused")) return fake_refuse("the fake refuses this address");
     fake_tokens *own = options->token_fetch ? tokens_new(options->token_fetch, options->token_user_data,
                                                          options->token_release)

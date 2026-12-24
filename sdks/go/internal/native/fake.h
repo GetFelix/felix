@@ -18,6 +18,15 @@
 /* How many objects the fake has handed out or still uses. */
 int felixfake_live(void);
 
+/* What the last felix_client_connect_with was given. The options' own strings
+   are gone once it returns, so they are copied beside them. */
+typedef struct {
+    FelixConnectOptions options;
+    char addrs[64], tenant_id[64], token[64], server_name[64], ca_file[64];
+    char client_cert_file[64], client_key_file[64];
+} felixfake_connect;
+felixfake_connect felixfake_last_connect(void);
+
 /* Reference counted. The memory is never returned, so that a use after free is
    caught rather than being undefined. */
 typedef struct {

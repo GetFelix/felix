@@ -428,7 +428,8 @@ type SubscriptionStats struct {
 	// Reconnects is how many times it resumed after losing its connection.
 	Reconnects uint64
 	// BrokerQueueCapacity is the queue the broker granted, in batches, or 0
-	// from a broker that does not say.
+	// when [Tuning.BrokerQueueCapacity] asked for none or the broker does not
+	// say.
 	BrokerQueueCapacity uint32
 }
 
