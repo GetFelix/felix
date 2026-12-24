@@ -107,7 +107,7 @@ jobs:
         uses: ./.github/actions/code-changed
         with:
           ignore: '.*'
-          keep: '^sdks/go/|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|testing/felix-cluster|testing/felix-conformance)/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
+          keep: '^sdks/go/|^scripts/check_go_bindings\.py$|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|testing/felix-cluster|testing/felix-conformance)/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
 
       # The docs checks need only Python, so a docs-only change runs them too.
       - id: docs
@@ -1260,6 +1260,11 @@ jobs:
       - name: The bound header is the current one
         if: matrix.os == 'ubuntu-latest'
         run: diff crates/sdk/felix-capi/include/felix.h sdks/go/internal/native/felix.h
+
+      # Every function felix.h exports is called from sdks/go, or allowlisted there with a reason.
+      - name: Every C ABI export is bound
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 -I scripts/check_go_bindings.py
 
       # The oldest release go.mod allows. The module has no dependencies to cache.
       - uses: actions/setup-go@v7
