@@ -258,8 +258,9 @@ group: it has one owner that the control plane places.
 ### Consistency level
 
 What acknowledging a write means for a stream or cache. Under `Leader`, the
-default, the leader acknowledges once it has written the record. Under
-`Quorum`, it acknowledges once a majority of the replica set holds it. See
+leader acknowledges once it has written the record. Under `Quorum`, the default
+for a durable stream and a cache, it acknowledges once a majority of the replica
+set holds it. See
 [Semantics](/architecture/semantics/) and the
 [Leader vs Quorum](/demos/cluster-consistency/) demo.
 

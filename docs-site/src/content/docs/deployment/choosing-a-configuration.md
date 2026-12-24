@@ -222,8 +222,8 @@ record, so it costs one round trip where `Quorum` costs two. Readers and live
 subscribers see a record as soon as the leader has it, without waiting for the
 quorum mark.
 
-**Settings.** The same broker settings as the production default. `Leader` is
-what `felixctl` uses when you pass no `--consistency`, so name it anyway:
+**Settings.** The same broker settings as the production default. A durable
+stream is `Quorum` when you pass no `--consistency`, so name `leader`:
 
 ```bash
 felixctl stream create feed --shards 4 --replication 2 --consistency leader

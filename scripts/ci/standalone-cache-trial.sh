@@ -103,7 +103,7 @@ token '{"principal":"p:client","audience":"felix-controlplane","requested":["ns.
 token '{"principal":"p:client","audience":"felix-broker","requested":["cache.read","cache.write"]}' "$work/client.jwt"
 admin=(-H "Authorization: Bearer $(cat "$work/admin.jwt")")
 curl "${json[@]}" -o /dev/null "${admin[@]}" -X POST "$cp/namespaces" -d "{\"namespace\":\"$ns\",\"display_name\":\"$ns\"}"
-curl "${json[@]}" -o /dev/null "${admin[@]}" -X POST "$cp/namespaces/$ns/caches" -d "{\"cache\":\"$cache\",\"display_name\":\"$cache\"}"
+curl "${json[@]}" -o /dev/null "${admin[@]}" -X POST "$cp/namespaces/$ns/caches" -d "{\"cache\":\"$cache\",\"display_name\":\"$cache\",\"consistency\":\"Leader\"}"
 
 # No FELIX_NODE_ID: standalone. No FELIX_DURABLE_STORAGE_DIR: nothing on disk.
 # Both are removed rather than trusted to be unset in the caller. One QUIC
