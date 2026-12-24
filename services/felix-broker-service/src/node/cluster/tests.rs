@@ -576,6 +576,246 @@ async fn a_shard_assigned_after_a_tenants_first_key_is_refused_until_it_can_be_s
     server.abort();
 }
 
+/// **Every feed says at which key count it named a tenant**, and the broker
+/// keeps it: a key answer read at an earlier count leaves the name standing,
+/// and one at the same count without the tenant takes it back. Through the
+/// node's own wiring, with one tenant for each page that can name one: a
+/// snapshot and a change page of the caches, the streams and the assignments.
+#[tokio::test]
+async fn a_tenant_named_by_a_feed_is_taken_back_only_by_an_answer_as_new() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use axum::Json;
+    use axum::extract::Query;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use felix_storage::encryption::{TenantKeys, TenantStatus};
+
+    use crate::cluster::client_endpoints::ClientEndpoints;
+    use crate::node::encryption;
+    use crate::shards::raft::tests as raft;
+    use crate::test_support::fake_link::FakeLink;
+
+    /// The key counter each page names its tenant at.
+    const NAMED_AT: u64 = 2;
+    const TENANTS: [&str; 6] = [
+        "cache-snapshot",
+        "stream-snapshot",
+        "cache-change",
+        "stream-change",
+        "shard-snapshot",
+        "shard-change",
+    ];
+    let page = |items: serde_json::Value, next_seq: u64, tenant: &str| {
+        serde_json::json!({
+            "items": items, "next_seq": next_seq,
+            "encrypting_tenants": [tenant], "encrypting_tenants_seq": NAMED_AT,
+        })
+    };
+    let cache = |tenant: &str| {
+        serde_json::json!({
+            "tenant_id": tenant, "namespace": "ns", "cache": "c", "display_name": "c",
+        })
+    };
+    let stream = |tenant: &str| {
+        serde_json::json!({
+            "tenant_id": tenant, "namespace": "ns", "stream": "s", "shards": 1, "durable": false,
+        })
+    };
+    let created = |tenant: &str, what: &str, name: &str, item: serde_json::Value| {
+        let mut change = serde_json::json!({
+            "op": "created", "seq": 0, "key": { "tenant_id": tenant, "namespace": "ns" },
+        });
+        change["key"][what] = name.into();
+        change[what] = item;
+        serde_json::json!([change])
+    };
+    let shard = |tenant: &str| {
+        serde_json::json!({
+            "tenant_id": tenant, "namespace": "ns", "stream": "s", "shard": 0,
+            "leader": "broker-b", "replicas": ["broker-b"], "generation": 1,
+            "state": "active", "incarnation": 1,
+        })
+    };
+
+    // No tenant has a key, by an answer read at `answered_at`.
+    let answered_at = Arc::new(AtomicU64::new(NAMED_AT - 1));
+    let keys = {
+        let answered_at = Arc::clone(&answered_at);
+        move || {
+            let seq = answered_at.load(Ordering::SeqCst);
+            async move { Json(serde_json::json!({ "tenants": {}, "seq": seq })) }
+        }
+    };
+    let empty = |next_seq: u64| serde_json::json!({ "items": [], "next_seq": next_seq });
+    let mut routes = axum::Router::new()
+        .route("/v1/encryption-keys", get(keys))
+        .route(
+            "/v1/tenants/{tenant}/encryption-keys",
+            get(|| async { StatusCode::NOT_FOUND }),
+        );
+    // Each path's page for a reader at 0, and for one past it.
+    for (path, first, rest) in [
+        ("/v1/tenants/snapshot", empty(0), empty(0)),
+        ("/v1/namespaces/snapshot", empty(0), empty(0)),
+        ("/v1/tenants/changes", empty(0), empty(0)),
+        ("/v1/namespaces/changes", empty(0), empty(0)),
+        (
+            "/v1/caches/snapshot",
+            page(serde_json::json!([cache(TENANTS[0])]), 0, TENANTS[0]),
+            empty(0),
+        ),
+        (
+            "/v1/streams/snapshot",
+            page(serde_json::json!([stream(TENANTS[1])]), 0, TENANTS[1]),
+            empty(0),
+        ),
+        (
+            "/v1/caches/changes",
+            page(
+                created(TENANTS[2], "cache", "c", cache(TENANTS[2])),
+                1,
+                TENANTS[2],
+            ),
+            empty(1),
+        ),
+        (
+            "/v1/streams/changes",
+            page(
+                created(TENANTS[3], "stream", "s", stream(TENANTS[3])),
+                1,
+                TENANTS[3],
+            ),
+            empty(1),
+        ),
+    ] {
+        routes = routes.route(
+            path,
+            get(move |Query(query): Query<HashMap<String, String>>| {
+                let past = query.get("since").is_some_and(|since| since != "0");
+                let body = if past { rest.clone() } else { first.clone() };
+                async move { Json(body) }
+            }),
+        );
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+
+    let (root, secrets) = (
+        tempfile::tempdir().expect("tempdir"),
+        tempfile::tempdir().expect("tempdir"),
+    );
+    felix_keys::LocalCustody::generate()
+        .expect("root key")
+        .save(&secrets.path().join("root.key"))
+        .expect("save");
+    crate::cluster::controlplane_group::write(root.path(), "group-a").expect("group");
+    let config = BrokerConfig {
+        controlplane_url: Some(base_url.clone()),
+        controlplane_sync_interval_ms: 20,
+        encryption_root_key_file: Some(secrets.path().join("root.key")),
+        membership: Some(MembershipConfig {
+            node_id: "broker-a".to_string(),
+            advertise_addr: "127.0.0.1:7001".to_string(),
+            client_advertise_addr: None,
+            kafka_advertise_addr: None,
+            region: "local".to_string(),
+            zone: None,
+            internal: false,
+            durable_storage: true,
+            region_bridges: Vec::new(),
+            features: Default::default(),
+        }),
+        ..BrokerConfig::default()
+    };
+    let (status, stop) = (Arc::default(), CancellationToken::new());
+    let source = encryption::keyrings(&config, Some(root.path()), &None, &stop, &status)
+        .await
+        .expect("keyrings")
+        .expect("durable storage");
+    let store = source.keys.as_ref().expect("a root key");
+    store.seal_when(|| true);
+    let all = |wanted: TenantStatus| TENANTS.iter().all(|tenant| store.status(tenant) == wanted);
+    raft::until("every tenant to be known as plaintext", || {
+        all(TenantStatus::Plaintext)
+    })
+    .await;
+
+    let broker = Arc::new(Broker::new(EphemeralCache::new().into()));
+    encryption::follow_tenants(&broker, &status);
+    let link = FakeLink::default()
+        .reply(
+            "assignment_snapshot",
+            page(serde_json::json!([shard(TENANTS[4])]), 0, TENANTS[4]),
+        )
+        .reply(
+            "assignment_changes",
+            page(
+                serde_json::json!([{
+                    "op": "updated", "seq": 0, "assignment": shard(TENANTS[5]),
+                    "key": {
+                        "tenant_id": TENANTS[5], "namespace": "ns", "stream": "s", "shard": 0,
+                    },
+                }]),
+                1,
+                TENANTS[5],
+            ),
+        );
+    let catalog = tokio::spawn(crate::cluster::catalog_sync::start_sync_with_signal(
+        Arc::clone(&broker),
+        base_url,
+        Duration::from_millis(20),
+        None,
+        None,
+        Default::default(),
+        None,
+    ));
+    let tasks = spawn_shard_tasks(ShardTaskDeps {
+        config: &config,
+        cluster: &shard_state(&config),
+        link: &Some(link.clone()),
+        credential: &None,
+        client_endpoints: &Arc::new(ClientEndpoints::new()),
+        broker: &broker,
+        fleet: &raft::no_fleet(),
+        nodes: Default::default(),
+        engine_shards: None,
+        raft_members: None,
+        sync_shutdown: &stop,
+    })
+    .expect("shard tasks");
+    for tenant in TENANTS {
+        raft::until(&format!("{tenant} to be named"), || {
+            store.status(tenant) == TenantStatus::Unknown
+        })
+        .await;
+    }
+    // Named once: the fake feed would answer the same page again.
+    let _ = link.fail("assignment_changes").fail("assignment_snapshot");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        all(TenantStatus::Unknown),
+        "an answer older than the pages took a name back"
+    );
+
+    answered_at.store(NAMED_AT, Ordering::SeqCst);
+    for tenant in TENANTS {
+        raft::until(&format!("{tenant} to be taken back"), || {
+            store.status(tenant) == TenantStatus::Plaintext
+        })
+        .await;
+    }
+
+    stop.cancel();
+    catalog.abort();
+    let _ = tokio::join!(tasks.watch, tasks.feed);
+    server.abort();
+}
+
 /// **A broker without a root key opens no shard of a tenant that encrypts.**
 /// Through the node's own wiring. Its shards of a tenant without a key open
 /// in the clear, also while the control plane has no key routes. When the

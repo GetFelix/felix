@@ -123,3 +123,6 @@ pub(super) async fn reseal(
     version.sealed = sealed;
     Ok(keys.clone())
 }
+
+#[cfg(test)]
+mod tests;
