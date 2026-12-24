@@ -238,3 +238,38 @@ async fn forwards_past_the_served_limit_are_refused_as_overload() {
     pool.shutdown().await;
     listener.stop().await;
 }
+
+/// **A batch past the frame limit is refused as too large**, not as a failed
+/// handshake, which a client is told to retry. The peer never sees it, and the
+/// connection still serves the next request.
+#[tokio::test]
+async fn a_batch_past_the_frame_limit_is_too_large() {
+    let handler = Arc::new(CountingHandler::default());
+    let listener = Listener::start("broker-b", handler.clone()).await;
+    let pool = pool(config());
+    pool.request("broker-b", listener.addr, forward())
+        .await
+        .expect("connected");
+
+    let InternalMessage::ForwardPublish(mut batch) = forward() else {
+        unreachable!("a forward");
+    };
+    batch.payloads = vec![bytes::Bytes::from(vec![7; 1 << 20]); 65];
+    let answer = pool
+        .request(
+            "broker-b",
+            listener.addr,
+            InternalMessage::ForwardPublish(batch),
+        )
+        .await;
+    assert!(
+        matches!(answer, Err(PeerError::TooLarge { .. })),
+        "{answer:?}"
+    );
+    assert_eq!(handler.seen.load(Ordering::SeqCst), 1, "it was sent");
+
+    pool.request("broker-b", listener.addr, forward())
+        .await
+        .expect("still served");
+    listener.stop().await;
+}
