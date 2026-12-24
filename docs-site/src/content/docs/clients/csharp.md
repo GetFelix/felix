@@ -16,6 +16,7 @@ inspection of shards and subscriptions, queue and transport options, and the pub
 A few functions have no C# call yet. `ResubscribeShardedAsync` resumes the shards that delivered something, and starts the others at the
 start you give, which can miss records (`felix_client_subscribe_sharded_from` and `felix_sharded_resume_offsets` keep their place too).
 A lost shard comes with its status and message, without the offsets it skipped (`felix_last_shard_loss`).
+When one shard keeps a sharded subscription from opening, only the message says which (`felix_last_error_shard`).
 A keyed batch gives each record its status and message, and the broker's details only for the first one refused (`felix_last_record_broker_error`).
 
 ## Supported platforms
