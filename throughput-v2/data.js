@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798151235504,
+  "lastUpdate": 1798152281255,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90584,6 +90584,58 @@ window.BENCHMARK_DATA = {
             "range": "66727.39",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1651445.95\nmean: 1645749.21\nstdev: 66727.39\ncv: 4.05%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "29fd1ea396d42341d5d0390e2877dedd98815e41",
+          "message": "docs: bring the 0.8.1 changelog and versions to main (#4168)\n\n- The 0.8.1 section of the changelog. The nine pending notes that shipped in it are removed.\n- Install commands, image tags, download links and the default in `compose.yaml` move from 0.8.0 to 0.8.1.\n- The stored 0.8.0 release notes say #4061 is fixed in 0.8.1, as they do on the release branch.\n\nSpec-Unaffected: documentation and version pins only.",
+          "timestamp": "2026-12-24T22:36:54Z",
+          "tree_id": "900e6ccc073328e9d503e1e8c7725b0f4cbf5bec",
+          "url": "https://github.com/GetFelix/felix/commit/29fd1ea396d42341d5d0390e2877dedd98815e41"
+        },
+        "date": 1798152280469,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 353825.04,
+            "range": "27150.19",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 353825.04\nmean: 348489.73\nstdev: 27150.19\ncv: 7.79%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 353825.04,
+            "range": "27150.19",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 353825.04\nmean: 348489.73\nstdev: 27150.19\ncv: 7.79%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83404.04,
+            "range": "558.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83404.04\nmean: 83688.77\nstdev: 558.63\ncv: 0.67%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 834040.43,
+            "range": "5586.29",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 834040.43\nmean: 836887.75\nstdev: 5586.29\ncv: 0.67%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
