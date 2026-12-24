@@ -35,11 +35,22 @@ fn a_quorum_stream_is_a_majority_but_keeps_the_brokers_fsync_mode() {
 }
 
 #[test]
-fn a_raft_durable_stream_is_a_majority() {
-    let said = describe(&Facts {
+fn on_raft_only_a_quorum_stream_is_a_majority() {
+    let leader = Facts {
         raft: true,
         ack_durable_on_commit: false,
         ..facts()
+    };
+    let said = describe(&leader);
+    assert_eq!(said.ack_at, AckPoint::Write);
+    assert_eq!(
+        said.copies,
+        AckCopies::Leader,
+        "answered from the leader's log on its lease"
+    );
+    let said = describe(&Facts {
+        quorum_consistency: true,
+        ..leader
     });
     assert_eq!(said.ack_at, AckPoint::Write);
     assert_eq!(said.copies, AckCopies::Quorum);
@@ -81,8 +92,8 @@ fn on_commit_and_none_map_across() {
     assert_eq!(none.fsync, Some(AckFsync::None));
 }
 
-/// The facts are the weakest across the stream's shards, so one shard that is
-/// not on Raft, or has no replica, takes the whole claim back.
+/// The facts are the weakest across the stream's shards, so one shard
+/// without a replica takes the whole majority claim back.
 #[test]
 fn one_weak_shard_takes_the_majority_claim_back() {
     let strong = Facts {
@@ -100,8 +111,8 @@ fn one_weak_shard_takes_the_majority_claim_back() {
         ..strong
     });
     assert_eq!(in_memory.copies, AckCopies::Leader);
-    // Raft on only some shards is `raft: false`: the ack point falls back to
-    // the stream's own setting rather than claiming a majority.
+    // Raft on only some shards is `raft: false`: a `Leader` stream's ack point
+    // falls back to the broker's own setting.
     let mixed = describe(&Facts {
         raft: false,
         ack_durable_on_commit: false,

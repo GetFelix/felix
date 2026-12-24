@@ -332,12 +332,16 @@ pub(crate) fn stream_body(args: &StreamCreateArgs) -> Value {
             "max_age_seconds": args.retention_secs,
             "max_size_bytes": args.retention_bytes,
         },
-        "consistency": consistency(args.consistency),
         "delivery": delivery(args.delivery),
         "durable": args.durable,
     });
     if let Some(region) = &args.region {
         body["region"] = json!(region);
+    }
+    // Absent leaves the level to the control plane, which keeps an existing
+    // stream's on a repeated create.
+    if let Some(level) = args.consistency {
+        body["consistency"] = json!(consistency(level));
     }
     // Absent lets the control plane pick the cluster default.
     if let Some(asked) = args.routing {
@@ -379,13 +383,16 @@ pub(crate) fn stream_patch(args: &StreamSetArgs, current: &Value) -> Value {
 }
 
 pub(crate) fn cache_body(args: &CacheCreateArgs) -> Value {
-    json!({
+    let mut body = json!({
         "cache": args.cache,
         "display_name": args.display_name.as_deref().unwrap_or(&args.cache),
         "shards": args.shards,
         "replication_factor": args.replication,
-        "consistency": consistency(args.consistency),
-    })
+    });
+    if let Some(level) = args.consistency {
+        body["consistency"] = json!(consistency(level));
+    }
+    body
 }
 
 /// The body that starts a move. clap requires NAME, SHARD and --to unless

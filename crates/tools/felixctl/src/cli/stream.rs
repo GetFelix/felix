@@ -19,9 +19,11 @@ pub(crate) struct StreamCreateArgs {
     #[arg(long, value_enum, value_name = "KIND", default_value_t = KindArg::Stream)]
     pub(crate) kind: KindArg,
     /// `quorum` acknowledges a publish once a majority of the shard's copies
-    /// hold it
-    #[arg(long, value_enum, value_name = "LEVEL", default_value_t = ConsistencyArg::Leader)]
-    pub(crate) consistency: ConsistencyArg,
+    /// hold it, which survives a lost broker only with at least 3 copies
+    /// [default: quorum, or leader with --durable false; the control plane
+    /// decides]
+    #[arg(long, value_enum, value_name = "LEVEL")]
+    pub(crate) consistency: Option<ConsistencyArg>,
     /// The delivery guarantee readers get
     #[arg(long, value_enum, value_name = "GUARANTEE", default_value_t = DeliveryArg::AtLeastOnce)]
     pub(crate) delivery: DeliveryArg,

@@ -400,7 +400,7 @@ policies, so no token for it can be had yet. To get one you can use, initialize
 it through [bootstrap mode](/security/authentication/#bootstrap-mode-day-0).
 
 `stream create` defaults to one shard, a replication factor
-of 1, `leader` consistency, `at-least-once` delivery, a durable log and the
+of 1, `at-least-once` delivery, a durable log and the
 broker's own retention bounds:
 
 | Flag | Default | Meaning |
@@ -408,7 +408,7 @@ broker's own retention bounds:
 | `--shards` | 1 | Shard count, fixed at creation |
 | `--replication` | 1 | Brokers holding a copy of each shard, the leader included |
 | `--kind` | `stream` | The kind recorded for the stream, `stream` or `queue` |
-| `--consistency` | `leader` | `quorum` acknowledges once a majority of copies hold a record |
+| `--consistency` | `quorum`, or `leader` with `--durable false` | `quorum` acknowledges once a majority of copies hold a record; `leader` does not wait for them |
 | `--delivery` | `at-least-once` | or `at-most-once` |
 | `--durable` | `true` | `false` keeps records in memory only |
 | `--retention-secs`, `--retention-bytes` | broker's bound | Age and per-shard size bounds |
@@ -416,9 +416,21 @@ broker's own retention bounds:
 | `--routing` | cluster default | `modulo` or `jump-hash`. Without the flag a stream gets `jump-hash` once the `jump_hash_routing` fleet feature is finalized, `modulo` before |
 
 `cache create` takes `--shards`, `--replication`, `--consistency` and
-`--display-name`. Creating a stream or cache that already exists with the
-same settings succeeds and says so; with different settings it is refused
-with status 4. A tenant or namespace that already exists is refused too.
+`--display-name`. A cache's consistency is `quorum` unless named, and writes are
+acknowledged once committed at either level.
+
+Without `--consistency`, felixctl sends none and the control plane chooses. A
+control plane older than 0.8 refuses a `stream create` without it (`missing
+field consistency`), so pass the flag there, and makes such a cache `leader`.
+
+`quorum` protects a stream against losing a broker only with at least 3 copies,
+and `--replication` still defaults to 1. With 2 copies, a shard stops
+acknowledging while either broker is down.
+
+Creating a stream or cache that already exists with the same settings succeeds
+and says so; with different settings it is refused with status 4. Consistency
+counts only when `--consistency` is given. A tenant or namespace that already
+exists is refused too.
 
 `stream set` changes consistency, delivery, durability or retention and prints
 each field that changed. A retention bound not given keeps its value, and

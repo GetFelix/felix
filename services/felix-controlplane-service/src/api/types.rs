@@ -68,7 +68,14 @@ pub struct StreamCreateRequest {
     #[serde(default = "crate::model::default_replication_factor")]
     pub replication_factor: u32,
     pub retention: RetentionPolicy,
-    pub consistency: ConsistencyLevel,
+    /// `Quorum` holds each publish's acknowledgement until a majority of the
+    /// shard's replicas have it; `Leader` does not wait for them. Omitted
+    /// means `Quorum` for a durable stream and `Leader` for one kept in
+    /// memory, and on a repeated create it matches the stream's own level.
+    /// `Quorum` protects against losing a broker only with a
+    /// `replication_factor` of at least 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistency: Option<ConsistencyLevel>,
     pub delivery: DeliveryGuarantee,
     pub durable: bool,
     /// The region the stream's data belongs to. Placement keeps every copy
@@ -97,10 +104,11 @@ pub struct CacheCreateRequest {
     /// How many brokers hold each shard, leader included. Omitted means one.
     #[serde(default = "crate::model::default_cache_replication_factor")]
     pub replication_factor: u32,
-    /// `Quorum` holds each write's acknowledgement until a majority of the
-    /// shard's replicas have it. Omitted means `Leader`.
-    #[serde(default = "crate::model::default_cache_consistency")]
-    pub consistency: crate::model::ConsistencyLevel,
+    /// The level recorded for the cache. A write is acknowledged once the
+    /// shard's group has committed it at either level. Omitted means
+    /// `Quorum`, and on a repeated create it matches the cache's own level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistency: Option<crate::model::ConsistencyLevel>,
 }
 
 /// Matches the serde defaults, so a caller that fills in `..Default::default()`
@@ -113,7 +121,7 @@ impl Default for CacheCreateRequest {
             display_name: String::new(),
             shards: crate::model::default_cache_shards(),
             replication_factor: crate::model::default_cache_replication_factor(),
-            consistency: crate::model::default_cache_consistency(),
+            consistency: None,
         }
     }
 }

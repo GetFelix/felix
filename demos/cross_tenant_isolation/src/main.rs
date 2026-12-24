@@ -657,7 +657,7 @@ async fn create_stream(
             max_age_seconds: None,
             max_size_bytes: None,
         },
-        consistency: ConsistencyLevel::Leader,
+        consistency: Some(ConsistencyLevel::Leader),
         delivery: DeliveryGuarantee::AtLeastOnce,
         durable: false,
         region: None,

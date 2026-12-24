@@ -124,7 +124,7 @@ synced. `None` means the broker did not say, which is not the same as no
 guarantee. The answer describes the broker you asked, as it is configured now.
 `quorum` with `periodic` means a majority has the record written but not yet
 synced. The sync policy is each broker's own, so a cluster is expected to
-run one. The answer says nothing about reads.
+run one. Only a `Quorum` stream says `quorum`. The answer says nothing about reads.
 
 In 0.8.0 `copies` reads `Leader` for every durable stream, a replicated `Quorum`
 one included, so the check above is false
