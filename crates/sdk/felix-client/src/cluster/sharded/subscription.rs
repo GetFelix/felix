@@ -153,6 +153,8 @@ pub enum ShardEvent {
 pub struct ShardError {
     cause: anyhow::Error,
     missed: Option<Missed>,
+    /// What happens next, shown after the cause.
+    then: Option<String>,
 }
 
 /// Records a shard did not deliver and will not.
@@ -171,7 +173,11 @@ pub enum Missed {
 impl ShardError {
     /// Wrap `cause`. `missed` says what the loss skips, if anything.
     pub fn new(cause: anyhow::Error, missed: Option<Missed>) -> Self {
-        Self { cause, missed }
+        Self {
+            cause,
+            missed,
+            then: None,
+        }
     }
 
     /// What the loss skips. `None` when the shard resumes where it stopped.
@@ -190,7 +196,11 @@ impl std::ops::Deref for ShardError {
 
 impl std::fmt::Display for ShardError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#}", self.cause)
+        write!(f, "{:#}", self.cause)?;
+        match &self.then {
+            Some(then) => write!(f, "; {then}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -495,12 +505,12 @@ async fn forward_shard(
                         let floor = skipped.available;
                         lag_resume_from = Some(floor);
                         let missed = Missed::Range(skipped.requested..floor);
-                        let error = ShardError::new(
-                            err.context(format!(
+                        let error = ShardError {
+                            then: Some(format!(
                                 "resuming at {floor}, records before it are skipped"
                             )),
-                            Some(missed),
-                        );
+                            ..ShardError::new(err, Some(missed))
+                        };
                         if tx
                             .send(ShardEvent::ShardLost { shard, error })
                             .await

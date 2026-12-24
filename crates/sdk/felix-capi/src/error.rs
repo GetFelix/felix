@@ -8,7 +8,8 @@ use std::ffi::{CString, c_char};
 use std::ptr;
 
 use felix_client::{
-    BrokerError, CursorErrorReason, RetryClass, SubscribeCursorError, SubscriptionLagged,
+    BrokerError, CursorErrorReason, FailedShard, RetryClass, SubscribeCursorError,
+    SubscriptionLagged,
 };
 
 use crate::status::{FELIX_STATUS_CURSOR, FELIX_STATUS_LAGGED, FelixStatus};
@@ -159,6 +160,8 @@ pub(crate) struct Details {
     pub(crate) records: Option<Box<RecordRefusals>>,
     /// See `felix_last_write_was_cancelled`.
     pub(crate) write_cancelled: bool,
+    /// See `felix_last_error_shard`.
+    pub(crate) failed_shard: Option<u32>,
 }
 
 /// What the broker said of the records at each set of positions, which ascend.
@@ -191,6 +194,8 @@ impl Details {
             loss: None,
             records: None,
             write_cancelled: false,
+            // A context, which the chain does not give the type of.
+            failed_shard: err.downcast_ref::<FailedShard>().map(|failed| failed.shard),
         }
     }
 }
@@ -232,6 +237,7 @@ thread_local! {
             loss: None,
             records: None,
             write_cancelled: false,
+            failed_shard: None,
         })
     };
 }
@@ -390,6 +396,35 @@ pub extern "C" fn felix_last_write_was_cancelled() -> bool {
     LAST_DETAILS
         .try_with(|slot| slot.borrow().write_cancelled)
         .unwrap_or(false)
+}
+
+/// Write the shard behind the failure of the last call on this thread to
+/// `out_shard`, and return true.
+///
+/// Only a call that opens every shard of a stream or cache answers this, such
+/// as `felix_client_subscribe_sharded_from`. It says whose offset a
+/// `FELIX_STATUS_CURSOR` is about. When several shards failed, it is the one
+/// that the status and the details describe. Returns false, leaving
+/// `out_shard` untouched, for any other failure.
+///
+/// Call it where the status is seen, as for `felix_last_cursor_error`.
+///
+/// # Safety
+///
+/// `out_shard` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_last_error_shard(out_shard: *mut u32) -> bool {
+    if out_shard.is_null() {
+        return false;
+    }
+    let shard = LAST_DETAILS
+        .try_with(|slot| slot.borrow().failed_shard)
+        .unwrap_or(None);
+    if let Some(shard) = shard {
+        // SAFETY: non-null, and the caller promises it is writable.
+        unsafe { out_shard.write(shard) };
+    }
+    shard.is_some()
 }
 
 /// Fill `out` with why a shard was lost and return true, inside the callback of

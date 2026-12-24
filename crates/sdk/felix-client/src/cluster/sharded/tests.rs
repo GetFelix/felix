@@ -20,6 +20,10 @@ fn a_failed_open_keeps_the_error_that_trying_again_cannot_mend() {
         vec![(Some(0), moving()), (Some(2), trimmed.into())],
     );
     assert!(err.is::<SubscribeCursorError>(), "{err:#}");
+    assert_eq!(
+        err.downcast_ref::<FailedShard>(),
+        Some(&FailedShard { shard: 2 })
+    );
     let text = format!("{err:#}");
     assert!(
         text.contains("shard 0: ") && text.contains("moving"),

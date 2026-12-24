@@ -94,8 +94,8 @@ pub use error::{
     FELIX_CURSOR_IN_FUTURE, FELIX_CURSOR_TOO_OLD, FELIX_RETRY_AFTER, FELIX_RETRY_FATAL,
     FELIX_RETRY_NOW, FELIX_RETRY_OUTCOME_UNKNOWN, FELIX_RETRY_REDIRECT, FelixBrokerError,
     FelixCursorError, FelixRetry, FelixShardLoss, felix_last_broker_error, felix_last_cursor_error,
-    felix_last_error_message, felix_last_lag_error, felix_last_record_broker_error,
-    felix_last_shard_loss, felix_last_write_was_cancelled,
+    felix_last_error_message, felix_last_error_shard, felix_last_lag_error,
+    felix_last_record_broker_error, felix_last_shard_loss, felix_last_write_was_cancelled,
 };
 pub use event::{
     FELIX_SKIP_LOST_IN_REFORM, FELIX_SKIP_REMOVED, FELIX_SKIP_SKIPPED_BY_REFORM,

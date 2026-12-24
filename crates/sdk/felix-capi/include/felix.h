@@ -2106,6 +2106,22 @@ bool felix_last_lag_error(uint64_t *out_resume_from);
 // Call it where the status is seen, as for `felix_last_cursor_error`.
 bool felix_last_write_was_cancelled(void);
 
+// Write the shard behind the failure of the last call on this thread to
+// `out_shard`, and return true.
+//
+// Only a call that opens every shard of a stream or cache answers this, such
+// as `felix_client_subscribe_sharded_from`. It says whose offset a
+// `FELIX_STATUS_CURSOR` is about. When several shards failed, it is the one
+// that the status and the details describe. Returns false, leaving
+// `out_shard` untouched, for any other failure.
+//
+// Call it where the status is seen, as for `felix_last_cursor_error`.
+//
+// # Safety
+//
+// `out_shard` is null or writable.
+bool felix_last_error_shard(uint32_t *out_shard);
+
 // Fill `out` with why a shard was lost and return true, inside the callback of
 // `felix_sharded_next` that received `FELIX_SHARD_LOST`. Returns false,
 // leaving `out` untouched, anywhere else.

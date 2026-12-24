@@ -124,6 +124,8 @@ async fn a_resume_below_the_retained_floor_is_reported_and_continues_at_the_floo
                     if error.missed() == Some(&Missed::Range(STARTED..12)) =>
                 {
                     assert!(error.is::<crate::SubscribeCursorError>(), "{error}");
+                    let end = "; resuming at 12, records before it are skipped";
+                    assert!(error.to_string().ends_with(end), "{error}");
                     skipped = true
                 }
                 ShardEvent::Record { event, .. } if event.offset == Some(12) => at_floor = true,

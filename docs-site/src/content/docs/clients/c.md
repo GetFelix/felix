@@ -20,7 +20,10 @@ it: `libfelix-v0.8.0-<rid>.tar.gz` for `linux-x64`, `linux-arm64`, `osx-x64` and
 Later releases follow the same naming with their own tag.
 
 On Linux the libraries need glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
-Releases up to v0.8.0 need glibc 2.38. With the GitHub CLI:
+Releases up to v0.8.0 need glibc 2.38. On macOS they need macOS 11 on Apple silicon
+and 10.14 on Intel. On Windows, `felix.dll` needs the
+[Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+With the GitHub CLI:
 
 ```bash
 gh release download -R GetFelix/felix -p 'libfelix-*-linux-x64.*'
@@ -2003,6 +2006,10 @@ resume. It fills a `FelixCursorError`:
 - `has_trim_headers`, `trim_headers` and `trim_headers_len` hold the headers a
   [head trim](#trimming-a-shards-head) was written with, so a reader can tell
   who trimmed past it. They are empty when retention set the floor.
+
+A call that opens every shard, such as `felix_client_subscribe_sharded_from`, fails when one
+shard refuses. `felix_last_error_shard(&shard)` says which one, so you know whose offset to
+replace before you call again.
 
 Read it inside the callback that receives `FELIX_STATUS_CURSOR`. The details
 belong to the calling thread
