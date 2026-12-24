@@ -5,6 +5,7 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 
 use crate::closable::Closable;
+use crate::kept::Kept;
 use crate::producer::timeout_of;
 use crate::runtime::block_on;
 use crate::sharded_cache_watch::OwnedShardedWatchItem;
@@ -19,6 +20,7 @@ use crate::sharded_cache_watch::OwnedShardedWatchItem;
 #[pyclass(module = "felix")]
 pub struct ShardedCacheWatchHandle {
     inner: Arc<Closable<felix_client::ShardedCacheWatch>>,
+    kept: Kept<OwnedShardedWatchItem>,
     #[pyo3(get)]
     shards: u32,
     #[pyo3(get)]
@@ -31,6 +33,7 @@ impl ShardedCacheWatchHandle {
             shards: watch.shards(),
             retained_count: watch.retained_count(),
             inner: Arc::new(Closable::new(watch)),
+            kept: Kept::new(),
         }
     }
 }
@@ -43,24 +46,26 @@ impl ShardedCacheWatchHandle {
     fn recv(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Py<PyAny>>> {
         let inner = Arc::clone(&self.inner);
         let timeout = timeout_of(timeout)?;
-        let item = block_on(py, async move {
+        let read = async move {
             let Some(mut guard) = inner.lock().await else {
                 return Ok(None);
             };
             let Some(watch) = guard.as_mut() else {
                 return Ok(None);
             };
-            let read = async {
+            let recv = async {
                 match timeout {
                     Some(duration) => tokio::time::timeout(duration, watch.recv()).await.ok(),
                     None => Some(watch.recv().await),
                 }
             };
             // `None` here is a timeout or a close: both read as nothing.
-            let next = inner.until_closed(read).await.flatten().flatten();
+            let next = inner.until_closed(recv).await.flatten().flatten();
             Ok(next.map(OwnedShardedWatchItem::from))
-        })?;
-        item.map(|item| item.into_pyobject(py).map(|bound| bound.unbind()))
+        };
+        self.kept
+            .or_read(py, || block_on(py, read))?
+            .map(|item| item.into_pyobject(py).map(|bound| bound.unbind()))
             .transpose()
     }
 
@@ -69,7 +74,7 @@ impl ShardedCacheWatchHandle {
     /// missed.
     fn resume_offsets(&self, py: Python<'_>) -> PyResult<std::collections::BTreeMap<u32, u64>> {
         let inner = Arc::clone(&self.inner);
-        block_on(py, async move {
+        let mut offsets = block_on(py, async move {
             let Some(guard) = inner.lock().await else {
                 return Ok(Default::default());
             };
@@ -77,13 +82,21 @@ impl ShardedCacheWatchHandle {
                 .as_ref()
                 .map(felix_client::ShardedCacheWatch::resume_offsets)
                 .unwrap_or_default())
-        })
+        })?;
+        // The caller has not seen a kept change, so resuming must read it.
+        if let Some((shard, offset)) = self.kept.peek(OwnedShardedWatchItem::position).flatten() {
+            offsets
+                .entry(shard)
+                .and_modify(|resume_from| *resume_from = offset.min(*resume_from));
+        }
+        Ok(offsets)
     }
 
     /// Stop watching. Idempotent, and returns even while another thread is
     /// blocked in `recv`, which then returns `None`.
     fn close(&self) {
         self.inner.close();
+        self.kept.clear();
     }
 
     #[getter]

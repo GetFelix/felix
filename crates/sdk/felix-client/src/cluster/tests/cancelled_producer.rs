@@ -184,16 +184,29 @@ async fn an_abandoned_batch_in_doubt_is_re_sent_before_the_next() -> Result<()> 
 /// producer on it.
 async fn in_doubt_first() -> Result<(StubBroker, IdempotentProducer)> {
     let answered = AtomicUsize::new(0);
-    let script = move |request_id| match answered.fetch_add(1, Ordering::SeqCst) {
-        0 => Message::PublishError {
-            request_id,
-            message: "no majority".to_string(),
-            code: Some(ErrorCode::QuorumTimeout),
-            retry: Some(RetryClass::OutcomeUnknown),
-            detail: None,
+    producer_on(
+        move |request_id| match answered.fetch_add(1, Ordering::SeqCst) {
+            0 => no_majority(request_id),
+            _ => ok(request_id),
         },
-        _ => ok(request_id),
-    };
+    )
+    .await
+}
+
+/// An answer that leaves its batch in doubt.
+fn no_majority(request_id: u64) -> Message {
+    Message::PublishError {
+        request_id,
+        message: "no majority".to_string(),
+        code: Some(ErrorCode::QuorumTimeout),
+        retry: Some(RetryClass::OutcomeUnknown),
+        detail: None,
+    }
+}
+
+async fn producer_on(
+    script: impl Fn(u64) -> Message + Send + Sync + 'static,
+) -> Result<(StubBroker, IdempotentProducer)> {
     let (broker, cert) = StubBroker::start(script)?;
     let client = Arc::new(
         Connection::connect(
@@ -252,6 +265,73 @@ async fn a_refused_batch_does_not_abandon_the_one_in_doubt() -> Result<()> {
         .publish("t1", "default", "orders", b"charge".to_vec())
         .await?;
     assert_eq!(broker.sequences(), vec![(None, 0), (None, 0)]);
+    Ok(())
+}
+
+/// **A shorter re-send owns only what it sends.** The batches behind it stay
+/// with the caller that heard they are in doubt, so cancelling the re-send must
+/// not make the producer send them as well.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_dropped_shorter_resend_leaves_the_rest_to_their_caller() -> Result<()> {
+    let (broker, producer) = in_doubt_first().await?;
+    let run = vec![vec![b"one".to_vec()], vec![b"two".to_vec()]];
+    let handed = producer
+        .hand_off_batches("t1", "default", "orders", run)
+        .await?;
+    assert!(handed.done().await.is_err());
+
+    let unread = hand_off(&producer, "orders", "one").await?;
+    producer
+        .publish("t1", "default", "other", b"after".to_vec())
+        .await?;
+    drop(unread);
+    let sent = broker.sequences().len();
+
+    producer
+        .publish("t1", "default", "orders", b"two".to_vec())
+        .await?;
+    assert_eq!(broker.sequences()[sent..], [(None, 1)]);
+    Ok(())
+}
+
+/// **A shorter re-send that fails owns only what it sent.** Cancelled, it
+/// leaves the producer to settle those batches, and the ones behind them still
+/// to the caller that heard.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_dropped_failed_resend_is_settled_without_the_batches_behind_it() -> Result<()> {
+    let doubts = Arc::new(AtomicUsize::new(1));
+    let remaining = Arc::clone(&doubts);
+    let script = move |request_id| {
+        let doubt = remaining
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if doubt {
+            no_majority(request_id)
+        } else {
+            ok(request_id)
+        }
+    };
+    let (broker, producer) = producer_on(script).await?;
+    let run = vec![vec![b"one".to_vec()], vec![b"two".to_vec()]];
+    let handed = producer
+        .hand_off_batches("t1", "default", "orders", run)
+        .await?;
+    assert!(handed.done().await.is_err());
+
+    doubts.store(1, Ordering::SeqCst);
+    let unread = hand_off(&producer, "orders", "one").await?;
+    producer
+        .publish("t1", "default", "other", b"after".to_vec())
+        .await?;
+    drop(unread);
+    let sent = broker.sequences().len();
+
+    producer
+        .publish("t1", "default", "orders", b"two".to_vec())
+        .await?;
+    assert_eq!(broker.sequences()[sent..], [(None, 0), (None, 1)]);
     Ok(())
 }
 

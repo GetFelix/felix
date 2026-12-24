@@ -34,6 +34,17 @@ impl Connection {
         &self.publish_widths
     }
 
+    /// Whether this client took a publish that asked for no ack.
+    pub(crate) fn sent_unacked(&self) -> bool {
+        self.publish_admission.sent_unacked()
+    }
+
+    /// Whether the caller's handle is the only way left to publish here: no
+    /// other holder of the client, and no `Publisher` made from it.
+    pub(crate) fn is_unreachable_to_publishers(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) == 1 && Arc::strong_count(&self.publish_workers) == 1
+    }
+
     pub(crate) fn publisher_handle(&self) -> Publisher {
         let mut inner = PublisherInner::with_runtime_config(
             Arc::clone(&self.publish_workers),

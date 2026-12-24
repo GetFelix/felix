@@ -571,17 +571,23 @@ impl Driver {
         unheard: &Arc<AtomicBool>,
     ) -> Result<Vec<Option<u64>>> {
         // Nobody heard that these are in doubt, so nobody will re-send them.
+        // Only the leading run of such batches: the ones behind it may belong
+        // to a caller that did hear, and will send them itself.
         if let Some(Cursor::InDoubt {
-            unheard,
+            unheard: owners,
             routing_key: pending_key,
             batches: pending,
             settled,
             ..
         }) = cursors.get_mut(key)
-            && unheard.load(Ordering::Acquire)
+            && let count = owners
+                .iter()
+                .take_while(|owner| owner.load(Ordering::Acquire))
+                .count()
+            && count > 0
         {
-            let unheard = Arc::clone(unheard);
-            let (pending_key, pending) = (pending_key.clone(), pending.clone());
+            let unheard = Arc::clone(&owners[0]);
+            let (pending_key, pending) = (pending_key.clone(), pending[..count].to_vec());
             // A re-send of exactly the batches in doubt; a settled prefix
             // from their own call would be mistaken for part of it.
             settled.clear();
@@ -614,14 +620,15 @@ impl Driver {
             Some(Cursor::InDoubt { doubt, .. }) => (true, doubt.clone()),
             _ => (false, None),
         };
-        let (first, in_doubt, doubted) = match cursors.get(key) {
-            None => (0, 0, Vec::new()),
-            Some(Cursor::Next(sequence)) => (*sequence, 0, Vec::new()),
+        let (first, in_doubt, doubted, doubted_owners) = match cursors.get(key) {
+            None => (0, 0, Vec::new(), Vec::new()),
+            Some(Cursor::Next(sequence)) => (*sequence, 0, Vec::new(), Vec::new()),
             Some(Cursor::InDoubt {
                 sequence,
                 routing_key: pending_key,
                 batches: pending,
                 settled,
+                unheard: owners,
                 ..
             }) => {
                 // Another key on the same shard is a different record, however
@@ -653,7 +660,12 @@ impl Driver {
                     );
                 }
                 let overlap = pending.len().min(batches.len());
-                (*sequence, overlap, pending[overlap..].to_vec())
+                (
+                    *sequence,
+                    overlap,
+                    pending[overlap..].to_vec(),
+                    owners[overlap..].to_vec(),
+                )
             }
             Some(Cursor::Ended(refused)) => {
                 return Err(refused.clone()).context("this producer was ended on the stream");
@@ -678,7 +690,7 @@ impl Driver {
                         routing_key,
                         batches: doubted,
                         settled: Vec::new(),
-                        unheard: Arc::clone(unheard),
+                        unheard: doubted_owners,
                         doubt: earlier,
                     },
                 );
@@ -711,13 +723,16 @@ impl Driver {
                     }
                     _ => {
                         let mut unsettled = batches.split_off(acked.len());
+                        // This caller owns what it sent; the rest stay with theirs.
+                        let mut owners = vec![Arc::clone(unheard); unsettled.len()];
+                        owners.extend(doubted_owners);
                         unsettled.extend(doubted);
                         Cursor::InDoubt {
                             sequence: settled,
                             routing_key,
                             batches: unsettled,
                             settled: batches,
-                            unheard: Arc::clone(unheard),
+                            unheard: owners,
                             doubt: Doubt::of(&err),
                         }
                     }
@@ -933,6 +948,11 @@ impl Driver {
         batches: &[Vec<Vec<u8>>],
         first: u64,
     ) -> (Vec<Option<u64>>, Result<()>) {
+        if let Source::Cluster(cluster) = &self.source
+            && let Err(err) = cluster.ensure_publishing()
+        {
+            return (Vec::new(), Err(err));
+        }
         let publisher = client.publisher_handle();
         let (acked, result) = publisher
             .publish_idempotent_pipelined(
@@ -1161,9 +1181,9 @@ enum Cursor {
         /// The batches of the failing call that were acknowledged, so the
         /// same call made again re-sends only the rest.
         settled: Vec<Vec<Vec<u8>>>,
-        /// Whether the caller that sent them went away before it heard they
-        /// are in doubt.
-        unheard: Arc<AtomicBool>,
+        /// For each of `batches`, whether the caller that last sent it went
+        /// away before it heard it is in doubt.
+        unheard: Vec<Arc<AtomicBool>>,
         /// Why the first of them may have landed, when an attempt said so.
         doubt: Option<Doubt>,
     },

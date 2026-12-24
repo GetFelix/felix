@@ -220,7 +220,7 @@ The client already retries what is safe to retry. [Status codes](https://docs.ge
 
 ## Supported platforms
 
-Linux, macOS and Windows, each on x64 and arm64. The Linux library is built for glibc. Callbacks run on a library thread, so they must be short and must not unwind into the library.
+Linux, macOS and Windows, each on x64 and arm64. The Linux library needs glibc 2.28 or newer. Callbacks run on a library thread, so they must be short and must not unwind into the library.
 
 ## Documentation
 

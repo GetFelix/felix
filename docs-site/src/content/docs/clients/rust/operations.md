@@ -89,8 +89,10 @@ twice, as for `publish`; a failed read is asked again under the
 
 An `AckMode::None` publish returns once it is queued. Call
 `Client::finish()` before exiting: it waits until everything queued on
-every broker the client holds has been written, then closes the publish
-streams, so publishing through that client afterwards fails.
+every broker the client holds, on replaced connections too, has been written,
+then closes the publish streams, so publishing through that client afterwards
+fails. It returns an error if a replaced connection that ever sent such a publish
+cannot be flushed; the outcome of those records is then unknown.
 `Publisher::finish()` does the same for one `Connection`.
 
 Prefix watches on a multi-shard cache work the same way. `watch_cache_sharded`

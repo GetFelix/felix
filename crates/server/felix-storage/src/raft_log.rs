@@ -334,6 +334,49 @@ impl<K, S: RaftStore> Shared<K, S> {
     }
 }
 
+impl<C, K, S: RaftStore> RaftLog<C, K, S> {
+    /// Whether [`Self::mark_ahead`] has a marker to write for entries that
+    /// hold `trim` and `headers`. Cheap enough to ask before every append.
+    pub fn marks_due(&self, trim: bool, headers: bool) -> bool {
+        use std::sync::atomic::Ordering;
+        let shared = &self.shared;
+        shared.marking.get().is_some()
+            && ((trim && !shared.trim_marked.load(Ordering::Acquire))
+                || (headers && !shared.headers_marked.load(Ordering::Acquire))
+                || (!shared.encrypted_marked.load(Ordering::Acquire) && shared.log.seals()))
+    }
+
+    /// Write the data root's markers an append is about to need, so the
+    /// append finds them there and openraft's core does not wait on their
+    /// sync. `trim` and `headers` say what the entries hold. Call before
+    /// handing them to openraft.
+    ///
+    /// A failure is only logged: the append writes a missing marker itself
+    /// before it stores anything, and fails if it cannot.
+    pub async fn mark_ahead(&self, trim: bool, headers: bool) {
+        let shared = &self.shared;
+        let marked = async {
+            if trim {
+                shared.mark_head_trimmed().await?;
+            }
+            if headers {
+                shared.mark_headers_stored().await?;
+            }
+            if shared.log.seals() {
+                shared.mark_encrypted_storage().await?;
+            }
+            io::Result::Ok(())
+        };
+        if let Err(err) = marked.await {
+            tracing::warn!(
+                shard = %shared.label(),
+                error = %err,
+                "could not write a root marker ahead of its append"
+            );
+        }
+    }
+}
+
 impl<C, K, S: RaftStore> Clone for RaftLog<C, K, S> {
     fn clone(&self) -> Self {
         Self {

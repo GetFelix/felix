@@ -1450,8 +1450,18 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # On Linux, libfelix_cargo.sh links through zig against glibc 2.28.
+      - name: Install zig
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m pip install --require-hashes --only-binary :all: -r scripts/ci/requirements/zigbuild.txt
+
       - name: Build the native library
-        run: cargo build --locked --release -p felix-capi
+        run: scripts/libfelix_cargo.sh "${{ matrix.rid }}" build --locked --release -p felix-capi
+
+      - name: The library needs no glibc newer than 2.28
+        if: runner.os == 'Linux'
+        run: scripts/check_glibc.sh "target/release/${{ matrix.lib }}"
 
       # The release link ends in strip/linker post-processing that can leave a library
       # the OS loader rejects; a package must not ship one.

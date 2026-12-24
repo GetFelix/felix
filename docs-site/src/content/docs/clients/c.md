@@ -17,7 +17,10 @@ It is a base for bindings: any language with a C FFI can bind to it, as C# and G
 Every GitHub release attaches an archive per platform, with a `.sha256` beside
 it: `libfelix-v0.7.3-<rid>.tar.gz` for `linux-x64`, `linux-arm64`, `osx-x64` and
 `osx-arm64`, and `libfelix-v0.7.3-<rid>.zip` for `win-x64` and `win-arm64`.
-Later releases follow the same naming with their own tag. With the GitHub CLI:
+Later releases follow the same naming with their own tag.
+
+On Linux the libraries need glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
+Releases up to v0.8.0 need glibc 2.38. With the GitHub CLI:
 
 ```bash
 gh release download -R GetFelix/felix -p 'libfelix-*-linux-x64.*'
@@ -49,8 +52,6 @@ libfelix-v0.7.3-linux-x64/
   LINKING.txt     the link commands and this platform's static-link libraries
   LICENSE
 ```
-
-The Linux libraries need glibc 2.38 or later, as in Ubuntu 24.04 or Debian 13.
 
 Include `felix.h` and link dynamically or statically. `LINKING.txt` has the
 exact commands for your platform. On Linux and macOS, from the unpacked
@@ -718,7 +719,10 @@ key like any other.
 queue. Call `felix_client_flush` first: it completes once everything queued has
 been written. Publishing through that client ends there, and later publishes
 fail. The broker still does not answer such a publish, so a flush tells you the
-records were sent, not that they were accepted.
+records were sent, not that they were accepted. A flush also waits for connections
+the client has replaced. It fails if one that ever sent a `FELIX_ACK_NONE` publish
+cannot be flushed, such as one to a broker that died, even long after. The outcome
+of those records is then unknown: they may have been delivered.
 
 The batch calls take the payloads end to end in one buffer, with an array of
 lengths:
@@ -1535,7 +1539,9 @@ returned, and they do not wait for each other's answers.
 - A cancel after the batch was handed over also reports
   `FELIX_STATUS_OUTCOME_UNKNOWN`, but the producer goes on with that batch.
   **Do not send it again**: it would be a new batch, written as well. If it ends
-  in doubt the producer settles it itself before the shard's next batch.
+  in doubt the producer settles it itself before the shard's next batch. If the
+  next call is instead refused with `FELIX_STATUS_ERROR` and "failed without a
+  definite answer", send the cancelled batch again then.
   `felix_last_write_was_cancelled`, called in the callback, is true for such a
   cancel and false for a batch in doubt. Check it, not your token: a call
   cancelled just as its answer arrives reports the answer.
