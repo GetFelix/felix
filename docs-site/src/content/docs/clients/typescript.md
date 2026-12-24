@@ -19,7 +19,8 @@ messages to Felix and ships its own browser client.
 npm install felix-client
 ```
 
-This page describes the 0.7 API. Earlier releases lack some of it, so install 0.7.0 or later.
+This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install
+0.8.0 or later.
 
 The binary ships as one package per platform, declared as optional
 dependencies, so npm fetches only the one your machine needs. Nothing is

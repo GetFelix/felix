@@ -131,12 +131,43 @@ Content-Type: application/json
 
 ## Example
 
-On a local cluster, with `felixctl` pointed at the control plane
-([setup](/getting-started/felixctl/#try-it-against-a-local-cluster)):
+A new tenant is initialized through
+[bootstrap mode](/security/authentication/#bootstrap-mode-day-0), which gives it
+its identity provider and first admin. The admin is named by principal id, the
+SHA-256 of the `iss` and `sub` claims in their IdP token:
 
 ```bash
-felixctl tenant create acme --display-name 'Acme Corp'
-felixctl namespace create projects --tenant acme
+printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum | cut -d' ' -f1
+```
+
+With the bootstrap token you started the control plane with in
+`$FELIX_BOOTSTRAP_TOKEN`:
+
+```bash
+curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/acme/initialize \
+  -H "X-Felix-Bootstrap-Token: $FELIX_BOOTSTRAP_TOKEN" \
+  -H 'Content-Type: application/json' -d '{
+    "display_name": "Acme Corp",
+    "idp_issuers": [ { "issuer": "https://idp.example", "audiences": ["api://felix-controlplane"],
+                       "claim_mappings": { "subject_claim": "sub", "groups_claim": "groups" } } ],
+    "initial_admin_principals": ["<ADMIN_PRINCIPAL_ID>"]
+  }'
+```
+
+Then [exchange](/security/authentication/#token-exchange-oidc--felix) the
+admin's IdP token, in `$OIDC_TOKEN`, for a `felix-controlplane` token of `acme`
+and use it. Put your control plane's own address in `FELIX_CONTROLPLANE_URL`:
+
+```bash
+export FELIX_CONTROLPLANE_URL=http://felix-controlplane:8443
+export FELIX_CONTROLPLANE_TOKEN=$(curl -sS -X POST \
+  "$FELIX_CONTROLPLANE_URL/v1/tenants/acme/token/exchange" \
+  -H "Authorization: Bearer $OIDC_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"audience": "felix-controlplane"}' | jq -er .felix_token)
+export FELIX_AUTH_TENANT=acme FELIX_NAMESPACE=projects
+
+felixctl namespace create projects
 felixctl stream create events --shards 4 --replication 3 --consistency quorum
 felixctl cache create presence --shards 2
 

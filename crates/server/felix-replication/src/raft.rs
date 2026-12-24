@@ -79,6 +79,7 @@ pub use engine::{
     CacheCondition, CacheOp, CacheReplay, CacheReplayed, CacheReply, CacheWatchPoint,
     GroupWriteError, ProducerRequest, RaftEngine, RaftShard,
 };
+pub use group::ReadRefused;
 pub use group::driver::MembershipProgress;
 pub use group::placed::Placement;
 pub use membership::{Target, TargetVersion};

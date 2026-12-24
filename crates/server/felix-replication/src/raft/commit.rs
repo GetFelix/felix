@@ -17,6 +17,7 @@ use felix_storage::waiters::Waiters;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use super::network::ReadPoint;
 use super::offsets;
 use super::propose::{self, Leading, Lost};
 use super::types::Applied;
@@ -227,6 +228,13 @@ impl Commits {
     /// this member having applied an offset.
     pub(crate) fn applied_end(&self) -> u64 {
         self.end
+    }
+
+    /// Whether every entry through `point` was applied. Its offset alone is
+    /// not enough: see [`ReadPoint`].
+    pub(crate) fn applied_through(&self, point: ReadPoint) -> bool {
+        self.end >= point.end
+            && self.applied.map_or(0, |applied| applied.index.get()) >= point.index
     }
 
     /// The entry at `at`, holding `holds`, was applied, after every entry

@@ -56,6 +56,7 @@ fn raft_messages_need_the_raft_capability() {
     assert_eq!(PeerCapabilities::RAFT.bits(), 1 << 23);
     assert_eq!(PeerCapabilities::RAFT_BEATS.bits(), 1 << 28);
     assert_eq!(PeerCapabilities::RAFT_BASE_PULL.bits(), 1 << 30);
+    assert_eq!(PeerCapabilities::RAFT_READ_POINT.bits(), 1 << 33);
 }
 
 fn frame(kind: Kind, body: &[u8]) -> Bytes {
