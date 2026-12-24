@@ -8,10 +8,15 @@ over the Rust client with P/Invoke, so reconnection, redirect-following and erro
 classes are the Rust client's. Every call is a `Task`; no thread waits on a pending
 publish or read.
 
-It binds every function in `felix.h`: connect (with a token provider that renews the token), publish (single, batch, keyed records and named-shard), subscribe to one shard or
+It binds these parts of `felix.h`: connect (with a token provider that renews the token), publish (single, batch, keyed records and named-shard), subscribe to one shard or
 to all of them, consumer groups, caches, counters and cache watches, atomic commits and state
 reads, conditional publishes, idempotent producers and their hand-offs, endpoints, offset lookup by time,
 inspection of shards and subscriptions, queue and transport options, and the publisher and timestamp fields. It ships on NuGet, the same name as on PyPI and npm.
+
+A few functions have no C# call yet. `ResubscribeShardedAsync` resumes the shards that delivered something, and starts the others at the
+start you give, which can miss records (`felix_client_subscribe_sharded_from` and `felix_sharded_resume_offsets` keep their place too).
+A lost shard comes with its status and message, without the offsets it skipped (`felix_last_shard_loss`).
+A keyed batch gives each record its status and message, and the broker's details only for the first one refused (`felix_last_record_broker_error`).
 
 ## Supported platforms
 
@@ -844,7 +849,8 @@ await producer.PublishBatchesAsync("t1", "default", "orders", [[payloadA, payloa
   batch is refused without being sent until then.
 - A cancel after the batch was handed over fails with `OutcomeUnknown` too, but the producer goes on with
   that batch. **Do not send it again**: it would be a new batch, written as well. If it ends in doubt the
-  producer settles it itself before the shard's next batch.
+  producer settles it itself before the shard's next batch. `WriteCancelled` on the exception is true for such
+  a cancel and false for a batch in doubt. Check it, not your token: the token can fire just as the answer arrives.
 - The producer retries inside a call. If one attempt may have landed and the next is refused, the call
   fails with `OutcomeUnknown`, and the next call fails with the refusal. The batch may still be in the log.
 - A refusal (for example, the shard forgot the producer) ends the producer on that stream and the

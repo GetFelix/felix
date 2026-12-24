@@ -2094,6 +2094,18 @@ bool felix_last_record_broker_error(size_t record, struct FelixBrokerError *out)
 // `out_resume_from` is null or writable.
 bool felix_last_lag_error(uint64_t *out_resume_from);
 
+// Whether the last call on this thread reported `FELIX_STATUS_OUTCOME_UNKNOWN`
+// because it was cancelled, by its token or by freeing its handle.
+//
+// A producer goes on by itself with a batch whose call was cancelled, so that
+// batch must not be sent again. When this is false nobody cancelled: the
+// batch went out and no answer said whether it landed, and the producer
+// waits for the same batch again. A call that is cancelled as its answer
+// arrives reports the answer, so a cancelled token does not tell the two apart.
+//
+// Call it where the status is seen, as for `felix_last_cursor_error`.
+bool felix_last_write_was_cancelled(void);
+
 // Fill `out` with why a shard was lost and return true, inside the callback of
 // `felix_sharded_next` that received `FELIX_SHARD_LOST`. Returns false,
 // leaving `out` untouched, anywhere else.
@@ -2789,7 +2801,7 @@ FelixStatus felix_client_idempotent_producer(const struct FelixClient *client,
 // again**: the producer goes on with it, and sent again it is a new batch that
 // is written too. If it ends in doubt the producer settles it itself before
 // the shard's next batch, and that call fails without being sent when it
-// cannot.
+// cannot. `felix_last_write_was_cancelled` tells such a cancel from a doubt.
 //
 // A refusal by the broker (for example, the shard no longer knows this
 // producer) ends the producer on that stream: every later call on it fails
@@ -3672,6 +3684,13 @@ FelixStatus felix_client_trim_before(const struct FelixClient *client,
                                      const struct FelixCancelToken *cancel,
                                      FelixTrimCallback callback,
                                      void *user_data);
+
+// The library's version, such as `0.9.0`. A binding that is not shipped with
+// the library can compare it with the version it was written for before it
+// makes any other call.
+//
+// The string is static: it is never null, never changes and is not freed.
+const char *felix_version(void);
 
 #ifdef __cplusplus
 }  // extern "C"

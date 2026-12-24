@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use felix_client::{Handed, IdempotentProducer};
 use tokio_util::sync::CancellationToken;
 
-use super::{Lease, check_sizes, payloads, sizes, spawn, split, target, unknown};
+use super::{Lease, check_sizes, payloads, sizes, spawn, split, target};
 use crate::boundary::{Failure, guard, guard_void};
 use crate::cancel::{FelixCancelToken, user_token};
 use crate::client::Shared;
@@ -364,7 +364,8 @@ pub unsafe extern "C" fn felix_handed_free(handed: *mut FelixHanded) {
 }
 
 /// Wait for a handed-off call's answer and report it. A cancel leaves the
-/// call sent, so it reports an unknown outcome.
+/// call sent, so it reports an unknown outcome. An answer that is there wins:
+/// it may say that the caller has to send the batch again.
 pub(super) async fn await_answer<V, H, T, A, AF>(
     done: Completion<V>,
     handed: H,
@@ -379,8 +380,8 @@ pub(super) async fn await_answer<V, H, T, A, AF>(
 {
     tokio::select! {
         biased;
-        () = cancelled(&handle, user.as_ref()) => done.fail(unknown()),
         outcome = answer(handed) => report(done, outcome),
+        () = cancelled(&handle, user.as_ref()) => done.fail(Failure::write_cancelled()),
     }
 }
 

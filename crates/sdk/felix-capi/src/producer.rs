@@ -26,8 +26,7 @@ use crate::groups::{Done, FelixDoneCallback};
 use crate::publish::{FelixPublishCallback, Published, laid_end_to_end, routing_key};
 use crate::sharded::lock;
 use crate::status::{
-    FELIX_STATUS_CANCELLED, FELIX_STATUS_CLOSED, FELIX_STATUS_OK, FELIX_STATUS_OUTCOME_UNKNOWN,
-    FELIX_STATUS_TIMEOUT, FelixStatus,
+    FELIX_STATUS_CANCELLED, FELIX_STATUS_CLOSED, FELIX_STATUS_OK, FELIX_STATUS_TIMEOUT, FelixStatus,
 };
 
 mod handed;
@@ -254,7 +253,7 @@ pub unsafe extern "C" fn felix_client_idempotent_producer(
 /// again**: the producer goes on with it, and sent again it is a new batch that
 /// is written too. If it ends in doubt the producer settles it itself before
 /// the shard's next batch, and that call fails without being sent when it
-/// cannot.
+/// cannot. `felix_last_write_was_cancelled` tells such a cancel from a doubt.
 ///
 /// A refusal by the broker (for example, the shard no longer knows this
 /// producer) ends the producer on that stream: every later call on it fails
@@ -716,6 +715,7 @@ async fn run_call<V, T, H, A, AF>(
     let Queued { state, handed } = queued;
     let handed = tokio::select! {
         biased;
+        handed = handed => handed,
         () = cancelled(&handle, user.as_ref()) => {
             // Before the hand-off starts this stops it; after, the batch is
             // sent regardless.
@@ -725,10 +725,9 @@ async fn run_call<V, T, H, A, AF>(
             return if stopped {
                 done.status(FELIX_STATUS_CANCELLED)
             } else {
-                done.fail(unknown())
+                done.fail(Failure::write_cancelled())
             };
         }
-        handed = handed => handed,
     };
     let handed = match handed {
         Ok(Ok(handed)) => handed,
@@ -736,13 +735,6 @@ async fn run_call<V, T, H, A, AF>(
         Err(_) => return done.status(FELIX_STATUS_CANCELLED),
     };
     handed::await_answer(done, handed, handle, user, answer, report).await;
-}
-
-fn unknown() -> Failure {
-    Failure::new(
-        FELIX_STATUS_OUTCOME_UNKNOWN,
-        "the write was cancelled after it may have been sent".to_string(),
-    )
 }
 
 /// A batch's payloads. An empty batch has no sequence to take, so the call

@@ -147,8 +147,9 @@ impl From<&BrokerError> for BrokerDetail {
 /// The facts behind a failure that a status and a message cannot carry.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Details {
-    pub(crate) cursor: Option<CursorDetail>,
-    /// Boxed to keep `Failure`, which every call returns, small.
+    /// Boxed, as those below are, to keep `Failure`, which every call returns,
+    /// small.
+    pub(crate) cursor: Option<Box<CursorDetail>>,
     pub(crate) broker: Option<Box<BrokerDetail>>,
     /// The first dropped offset, for `FELIX_STATUS_LAGGED`.
     pub(crate) resume_from: Option<u64>,
@@ -156,6 +157,8 @@ pub(crate) struct Details {
     pub(crate) loss: Option<Box<FelixShardLoss>>,
     /// For a batch. Boxed as `broker` is.
     pub(crate) records: Option<Box<RecordRefusals>>,
+    /// See `felix_last_write_was_cancelled`.
+    pub(crate) write_cancelled: bool,
 }
 
 /// What the broker said of the records at each set of positions, which ascend.
@@ -179,7 +182,7 @@ impl Details {
     pub(crate) fn of(err: &anyhow::Error, status: FelixStatus) -> Self {
         Self {
             cursor: (status == FELIX_STATUS_CURSOR)
-                .then(|| find::<SubscribeCursorError>(err).map(CursorDetail::from))
+                .then(|| find::<SubscribeCursorError>(err).map(|cursor| Box::new(cursor.into())))
                 .flatten(),
             broker: find::<BrokerError>(err).map(|broker| Box::new(broker.into())),
             resume_from: (status == FELIX_STATUS_LAGGED)
@@ -187,6 +190,7 @@ impl Details {
                 .flatten(),
             loss: None,
             records: None,
+            write_cancelled: false,
         }
     }
 }
@@ -227,6 +231,7 @@ thread_local! {
             resume_from: None,
             loss: None,
             records: None,
+            write_cancelled: false,
         })
     };
 }
@@ -368,6 +373,23 @@ pub unsafe extern "C" fn felix_last_lag_error(out_resume_from: *mut u64) -> bool
         unsafe { out_resume_from.write(offset) };
     }
     resume_from.is_some()
+}
+
+/// Whether the last call on this thread reported `FELIX_STATUS_OUTCOME_UNKNOWN`
+/// because it was cancelled, by its token or by freeing its handle.
+///
+/// A producer goes on by itself with a batch whose call was cancelled, so that
+/// batch must not be sent again. When this is false nobody cancelled: the
+/// batch went out and no answer said whether it landed, and the producer
+/// waits for the same batch again. A call that is cancelled as its answer
+/// arrives reports the answer, so a cancelled token does not tell the two apart.
+///
+/// Call it where the status is seen, as for `felix_last_cursor_error`.
+#[unsafe(no_mangle)]
+pub extern "C" fn felix_last_write_was_cancelled() -> bool {
+    LAST_DETAILS
+        .try_with(|slot| slot.borrow().write_cancelled)
+        .unwrap_or(false)
 }
 
 /// Fill `out` with why a shard was lost and return true, inside the callback of

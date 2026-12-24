@@ -18,10 +18,7 @@ use crate::cancel::{FelixCancelToken, user_token};
 use crate::client::{FelixClient, Shared};
 use crate::completion::{Completion, Deliver, c_message, cancelled, is_cancelled};
 use crate::error::RecordRefusals;
-use crate::status::{
-    FELIX_STATUS_CANCELLED, FELIX_STATUS_ERROR, FELIX_STATUS_OK, FELIX_STATUS_OUTCOME_UNKNOWN,
-    FelixStatus,
-};
+use crate::status::{FELIX_STATUS_CANCELLED, FELIX_STATUS_ERROR, FELIX_STATUS_OK, FelixStatus};
 
 /// What the broker must have done before a publish completes.
 pub type FelixAckMode = i32;
@@ -639,11 +636,8 @@ pub(crate) fn spawn_write<V, T, F>(
         }
         tokio::select! {
             biased;
-            () = cancelled(&handle, user.as_ref()) => done.fail(Failure::new(
-                FELIX_STATUS_OUTCOME_UNKNOWN,
-                "the write was cancelled after it may have been sent",
-            )),
             outcome = write => report(done, outcome),
+            () = cancelled(&handle, user.as_ref()) => done.fail(Failure::write_cancelled()),
         }
     });
 }

@@ -1534,6 +1534,9 @@ returned, and they do not wait for each other's answers.
   `FELIX_STATUS_OUTCOME_UNKNOWN`, but the producer goes on with that batch.
   **Do not send it again**: it would be a new batch, written as well. If it ends
   in doubt the producer settles it itself before the shard's next batch.
+  `felix_last_write_was_cancelled`, called in the callback, is true for such a
+  cancel and false for a batch in doubt. Check it, not your token: a call
+  cancelled just as its answer arrives reports the answer.
 - The producer retries inside a call. If one attempt may have landed and the
   next is refused, the call reports `FELIX_STATUS_OUTCOME_UNKNOWN`, and the next
   call reports the refusal. The batch may still be in the log.

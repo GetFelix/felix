@@ -48,6 +48,7 @@ mod token;
 mod topology;
 mod trim;
 mod tuning;
+mod version;
 
 pub use admin::{
     FELIX_KIND_CACHE, FELIX_KIND_STREAM, FELIX_ROUTING_JUMP_HASH, FELIX_ROUTING_MODULO,
@@ -94,7 +95,7 @@ pub use error::{
     FELIX_RETRY_NOW, FELIX_RETRY_OUTCOME_UNKNOWN, FELIX_RETRY_REDIRECT, FelixBrokerError,
     FelixCursorError, FelixRetry, FelixShardLoss, felix_last_broker_error, felix_last_cursor_error,
     felix_last_error_message, felix_last_lag_error, felix_last_record_broker_error,
-    felix_last_shard_loss,
+    felix_last_shard_loss, felix_last_write_was_cancelled,
 };
 pub use event::{
     FELIX_SKIP_LOST_IN_REFORM, FELIX_SKIP_REMOVED, FELIX_SKIP_SKIPPED_BY_REFORM,
@@ -177,3 +178,4 @@ pub use tuning::{
     FELIX_SHARDING_DEFAULT, FELIX_SHARDING_HASH_STREAM, FELIX_SHARDING_ROUND_ROBIN,
     FelixPublishSharding, FelixSubQueuePolicy,
 };
+pub use version::felix_version;
