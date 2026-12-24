@@ -27,7 +27,7 @@ install on these platforms:
 
 | Platform | What it needs |
 | --- | --- |
-| Linux x64 and arm64 | glibc 2.38 or later, as in Ubuntu 24.04, Debian 13 or RHEL 10 |
+| Linux x64 and arm64 | glibc 2.28 or later, as in Ubuntu 20.04, Debian 10 or RHEL 8 |
 | macOS x64 and arm64 | Nothing more |
 | Windows x64 and arm64 | A MinGW compiler, and `felix.dll` beside your program |
 

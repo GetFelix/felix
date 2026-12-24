@@ -12,7 +12,7 @@ You need Go 1.26 or later and a C compiler:
 go get github.com/GetFelix/felix/sdks/go
 ```
 
-The C library comes with it, for Linux with glibc 2.38 or later, macOS and Windows, on x64 and arm64. On Windows, `felix.dll` has to be [beside your program](https://docs.getfelix.dev/clients/go/#install). For Alpine Linux or an older glibc, [link your own libfelix](https://docs.getfelix.dev/clients/go/#link-your-own-libfelix).
+The C library comes with it, for Linux with glibc 2.28 or later, macOS and Windows, on x64 and arm64. On Windows, `felix.dll` has to be [beside your program](https://docs.getfelix.dev/clients/go/#install). For Alpine Linux or an older glibc, [link your own libfelix](https://docs.getfelix.dev/clients/go/#link-your-own-libfelix).
 
 ## Quick start
 
