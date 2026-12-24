@@ -21,7 +21,7 @@ and how a new language has to pass a conformance suite.
 ## Installation
 
 ```bash
-cargo add felix-client@0.8.0
+cargo add felix-client@0.8.1
 ```
 
 This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install

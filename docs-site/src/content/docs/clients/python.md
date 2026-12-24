@@ -13,7 +13,7 @@ what the conformance suite does about it.
 ## Installing
 
 ```bash
-pip install felix-client==0.8.0
+pip install felix-client==0.8.1
 ```
 
 This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install

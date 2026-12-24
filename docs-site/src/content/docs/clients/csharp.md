@@ -34,7 +34,7 @@ against a broker run on Linux x64 only.
 ## Install
 
 ```bash
-dotnet add package Felix.Client --version 0.8.0
+dotnet add package Felix.Client --version 0.8.1
 ```
 
 This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install
