@@ -505,6 +505,8 @@ async fn a_sealing_log_marks_the_root_before_it_writes() {
     .expect("a Raft log");
     log.mark_with(opened.marks.clone(), LogMarkMode::Exact)
         .expect("marks");
+    log.mark_ahead(false, false).await;
+    assert!(marked(), "not marked ahead of the append");
     append_flushed(&mut log, &[normal(1, 1, "b")]).await;
     assert!(marked());
 }

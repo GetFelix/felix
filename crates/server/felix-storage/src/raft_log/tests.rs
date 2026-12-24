@@ -10,6 +10,8 @@ mod fuzz_seeds;
 #[cfg(feature = "sim")]
 mod install_crash_points;
 mod machine;
+#[cfg(feature = "sim")]
+mod marker_crashes;
 mod marks;
 mod memory;
 mod off_runtime;

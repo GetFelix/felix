@@ -708,7 +708,7 @@ took an offset of its own, so the tenant trims once more to reach the tail.
 
 *Let the purge reach the end of the log.* Sealing is not enough with today's
 purge bound. A member purges up to the entry before the first one at or past
-the floor (`raft/group.rs:1543` `purge_below_floor`, `:3877` `below_floor`,
+the floor (`raft/group.rs:1547` `purge_below_floor`, `:3895` `below_floor`,
 `segment/frame/reader.rs:199` `index_at_offset`). An entry that holds no record
 counts as "at" the floor when it follows the last record. After a trim to the
 tail, the trim entry is such an entry, and so is any group entry behind it. The
@@ -814,7 +814,7 @@ if it is due, and purges up to the last snapshot without keeping 1,024 entries.
 Deletes and expiries raise the number without any new put. Segments that are
 covered and only wait for a purge are not counted, so neither an idle shard nor
 a slow member makes it repeat. A leader purges no further than what every live
-member has, as for a stream (`raft/group.rs:1543` `purge_below_floor`), and a
+member has, as for a stream (`raft/group.rs:1547` `purge_below_floor`), and a
 follower purges its own log up to its own snapshot.
 
 What is left per shard is then about the 1 MiB it is charged anyway, plus live

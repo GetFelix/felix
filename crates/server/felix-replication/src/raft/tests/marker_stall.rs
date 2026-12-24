@@ -63,12 +63,15 @@ async fn first_append_keeps_the_leader(batch: Batch, marked: fn(&Path) -> bool) 
     });
     let engine = RaftEngine::new(cluster.runtime(&leader.broker));
     let appended = engine.shard(&shard(0)).expect("a member here");
-    tokio::time::timeout(PATIENCE, appended.propose(batch))
-        .await
-        .expect("in time")
-        .expect("written");
-    for (broker, core) in BROKERS.iter().zip(cores) {
-        let longest = core.await.expect("core");
+    let written = tokio::time::timeout(PATIENCE, appended.propose(batch)).await;
+    let mut answers = Vec::new();
+    for core in cores {
+        answers.push(core.await.expect("core"));
+    }
+    assert_eq!(cluster.elected(0).await, leader, "the leadership moved");
+    assert_eq!(term(&cluster), before, "an election was held");
+    written.expect("in time").expect("written");
+    for (broker, longest) in BROKERS.iter().zip(answers) {
         assert!(
             longest < Duration::from_millis(500),
             "{broker}'s core answered nothing for {longest:?}"
@@ -79,8 +82,6 @@ async fn first_append_keeps_the_leader(batch: Batch, marked: fn(&Path) -> bool) 
         assert!(Instant::now() < deadline, "a member is not marked");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(cluster.elected(0).await, leader, "the leadership moved");
-    assert_eq!(term(&cluster), before, "an election was held");
     for path in &paths {
         fault::delay_records_under(path, Duration::ZERO);
     }
