@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798105936578,
+  "lastUpdate": 1798110781053,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -114312,6 +114312,72 @@ window.BENCHMARK_DATA = {
             "range": "349.98",
             "unit": "us",
             "extra": "trials: 5\nmedian: 491.00\nmean: 696.20\nstdev: 349.98\ncv: 50.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a09372ec94a225b6f21054c87fc084f2652f1a59",
+          "message": "replication: keep the first trim's marker sync off the Raft core (#4147)\n\nFixes #4103\n\nA shard's first head trim, or first record with headers, synced a marker file\ninside openraft's append, on the group's core task and under the process-wide\nlock for durable records. On a slow disk the heartbeats stopped and the leader\nlost the lead. `encrypted-storage` is written at the same point, so it is\ncovered by the same change.\n\n**Fix.** The marker is now written before the entries reach openraft, off the\ncore: by the leader's proposer before its write call, and by a follower's append\nhandler (inside its turn, so order is unchanged) before `append_entries`. A\nsealing log also writes its marker when the group opens, which covers a new\nleader's own first entry. The log's append still writes a missing marker before\nit stores anything, so the ordering guarantee does not depend on the new calls.\n\n**Why not the other options.**\n- Writing it when the trim is proposed only is what this does for the leader,\n  but followers propose nothing, hence the second call site.\n- Writing it in the flush task would weaken durability: the entry is already\n  written by then, and writeback or another flush can make it durable before\n  the marker.\n- The process-wide lock is unchanged. It keeps two records in one directory from\n  sharing a writeback error. With the marker already written, the core does not\n  take it for these three markers.\n\nThe marker files and their order against the entry are the same, so an older\nbuild reads the log as before. The one difference: a marker can now be written\nfor an append openraft then refuses, which only over-marks a directory.\n\n**Tests.** `raft/tests/marker_stall.rs` delays node record syncs by 3 s on all\nthree members. Without the fix the trim case moves the leadership and both cases\nfind a core silent for 3 s or more; with it both pass.\n`raft_log/tests/marker_crashes.rs` cuts power before the marker, between marker\nand entry, before and after the flush, and fails each flush in turn. It fails if\nthe append stops writing the marker or writes it unsynced.\n\nDoc line citations overlap #4144, so whichever merges second has to redo them.\n\nSpec-Unaffected: marker files are not modelled; each is still durable before its entry, and no message, vote or commit rule changes",
+          "timestamp": "2026-12-24T02:44:54-08:00",
+          "tree_id": "af5e9658b9811aa0f654fd5eb7a5474584d42f09",
+          "url": "https://github.com/GetFelix/felix/commit/a09372ec94a225b6f21054c87fc084f2652f1a59"
+        },
+        "date": 1798110759476,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 94,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 94.00\nmean: 94.00\nstdev: 0.71\ncv: 0.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 129,
+            "range": "47.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 129.00\nmean: 149.60\nstdev: 47.22\ncv: 31.56%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 184,
+            "range": "378.91",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 408.00\nstdev: 378.91\ncv: 92.87%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 124,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 124.00\nmean: 124.40\nstdev: 0.89\ncv: 0.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 271,
+            "range": "13.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 271.00\nmean: 266.40\nstdev: 13.15\ncv: 4.93%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 1039,
+            "range": "865.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1039.00\nmean: 1132.20\nstdev: 865.85\ncv: 76.47%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
