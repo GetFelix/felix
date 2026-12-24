@@ -63,6 +63,7 @@ mod config;
 mod connection;
 mod error;
 mod frame_io;
+mod once;
 mod publish;
 mod subscribe;
 #[cfg(test)]

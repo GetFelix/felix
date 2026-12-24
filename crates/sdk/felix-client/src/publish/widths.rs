@@ -33,11 +33,10 @@ use bytes::Bytes;
 use felix_wire::Message;
 use felix_wire::routing::ShardRouting;
 use hashbrown::HashMap;
-use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use super::routing::{StreamKey, StreamKeyRef};
-use crate::cluster::finishing;
+use crate::once::Once;
 
 /// How long a learned width is used before it is asked again, against a
 /// broker that checks declared widths. Bounds how long fire-and-forget keyed
@@ -84,6 +83,21 @@ impl Width {
         }
     }
 
+    fn from_answer(key: StreamKeyRef<'_>, answer: Result<(u32, ShardRouting)>) -> Self {
+        match answer {
+            Ok((shards, routing)) if shards > 0 => Self::learned(key, shards, routing),
+            Ok(_) => Self::fallback(key),
+            Err(err) => {
+                tracing::debug!(
+                    stream = key.stream,
+                    error = %err,
+                    "could not learn the stream's width; taking it as one shard until it answers",
+                );
+                Self::fallback(key)
+            }
+        }
+    }
+
     fn learned(key: StreamKeyRef<'_>, shards: u32, routing: ShardRouting) -> Self {
         let declaration = Message::PublishWidth {
             tenant_id: key.tenant_id.to_string(),
@@ -107,7 +121,7 @@ impl Width {
 /// One stream's width, set once, and when it is next asked again.
 #[derive(Default)]
 struct Entry {
-    width: OnceCell<Arc<Width>>,
+    width: Arc<Once<Arc<Width>>>,
     /// Milliseconds since `StreamWidths::origin`. `u64::MAX` while a check is
     /// running, so only one runs.
     due: AtomicU64,
@@ -174,50 +188,61 @@ impl StreamWidths {
         stream: &str,
         key: &[u8],
     ) -> (u32, Arc<Width>) {
-        let stream_key = StreamKeyRef::new(tenant_id, namespace, stream);
-        let entry = self.entry(stream_key);
-        // Concurrent first publishes share one question, and whichever answer
-        // lands first is the one every later publish uses.
-        let width = Arc::clone(
-            entry
-                .width
-                .get_or_init(|| async {
-                    let width = self.ask(stream_key).await;
-                    let due = millis_since(self.origin) + self.check_after(&width);
-                    entry.due.store(due, Ordering::Relaxed);
-                    Arc::new(width)
-                })
-                .await,
-        );
-        self.check_again_if_due(&entry, stream_key, &width);
-        let shard = felix_wire::routing::shard_for_routing(width.routing, width.shards, Some(key));
-        (shard, width)
+        match self
+            .shard_of_by(None, tenant_id, namespace, stream, key)
+            .await
+        {
+            Some(found) => found,
+            // Only a runtime that is shutting down.
+            None => {
+                let key = StreamKeyRef::new(tenant_id, namespace, stream);
+                (0, Arc::new(Width::fallback(key)))
+            }
+        }
     }
 
     /// [`Self::shard_of`], or `None` if the broker has not said by `deadline`.
     /// The question stays open, so a later publish finds the answer.
     pub(crate) async fn shard_of_by(
-        self: &Arc<Self>,
+        &self,
         deadline: Option<Instant>,
         tenant_id: &str,
         namespace: &str,
         stream: &str,
         key: &[u8],
     ) -> Option<(u32, Arc<Width>)> {
-        let Some(at) = deadline else {
-            return Some(self.shard_of(tenant_id, namespace, stream, key).await);
+        let stream_key = StreamKeyRef::new(tenant_id, namespace, stream);
+        let entry = self.entry(stream_key);
+        // Concurrent first publishes share one question, and whichever answer
+        // lands first is the one every later publish uses.
+        let width = match entry.width.get() {
+            Some(width) => Arc::clone(width),
+            None => {
+                let asked = entry.width.get_or_make(deadline, |held| {
+                    let asked = (self.learn)(
+                        tenant_id.to_string(),
+                        namespace.to_string(),
+                        stream.to_string(),
+                    );
+                    let owned = StreamKey::new(tenant_id, namespace, stream);
+                    let (entry, origin) = (Arc::clone(&entry), self.origin);
+                    let (learned, unlearned) = (self.learned_after(), self.unlearned_after());
+                    async move {
+                        let width = Width::from_answer(owned.as_ref(), asked.await);
+                        let after = if width.learned { learned } else { unlearned };
+                        entry
+                            .due
+                            .store(millis_since(origin) + after, Ordering::Relaxed);
+                        held.set(Arc::new(width));
+                        Ok(())
+                    }
+                });
+                asked.await.ok()?
+            }
         };
-        let widths = Arc::clone(self);
-        let (tenant_id, namespace, stream, key) = (
-            tenant_id.to_string(),
-            namespace.to_string(),
-            stream.to_string(),
-            key.to_vec(),
-        );
-        finishing(at, async move {
-            widths.shard_of(&tenant_id, &namespace, &stream, &key).await
-        })
-        .await
+        self.check_again_if_due(&entry, stream_key, &width);
+        let shard = felix_wire::routing::shard_for_routing(width.routing, width.shards, Some(key));
+        Some((shard, width))
     }
 
     /// Drop what is kept for the stream, so its next keyed publish asks again.
@@ -226,27 +251,6 @@ impl StreamWidths {
             .write()
             .expect("stream widths")
             .remove(&StreamKeyRef::new(tenant_id, namespace, stream));
-    }
-
-    async fn ask(&self, key: StreamKeyRef<'_>) -> Width {
-        match (self.learn)(
-            key.tenant_id.to_string(),
-            key.namespace.to_string(),
-            key.stream.to_string(),
-        )
-        .await
-        {
-            Ok((shards, routing)) if shards > 0 => Width::learned(key, shards, routing),
-            Ok(_) => Width::fallback(key),
-            Err(err) => {
-                tracing::debug!(
-                    stream = key.stream,
-                    error = %err,
-                    "could not learn the stream's width; taking it as one shard until it answers",
-                );
-                Width::fallback(key)
-            }
-        }
     }
 
     /// Ask the width again in the background once it is due. A different
@@ -293,7 +297,7 @@ impl StreamWidths {
                         routing,
                     );
                     let fresh = Arc::new(Entry {
-                        width: OnceCell::new_with(Some(Arc::new(width))),
+                        width: Arc::new(Once::made(Arc::new(width))),
                         due: AtomicU64::new(now + fresh_again),
                     });
                     let mut known = known.write().expect("stream widths");
@@ -326,6 +330,10 @@ impl StreamWidths {
         if width.learned {
             return self.learned_after();
         }
+        self.unlearned_after()
+    }
+
+    fn unlearned_after(&self) -> u64 {
         self.learned_after().min(UNLEARNED_AFTER.as_millis() as u64)
     }
 

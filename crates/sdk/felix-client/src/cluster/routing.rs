@@ -8,6 +8,7 @@ use bytes::Bytes;
 use tokio::time::Instant;
 
 use super::{Client, Owner, ShardKey, StreamKey};
+use crate::once::Once;
 use crate::publish::Width;
 
 impl Client {
@@ -132,7 +133,7 @@ impl Client {
                         node_id: owner.node_id,
                         generation: owner.generation,
                         addr,
-                        client: tokio::sync::OnceCell::new_with(Some(client)),
+                        client: Arc::new(Once::made(client)),
                         width,
                     }),
                 );

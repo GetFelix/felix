@@ -80,7 +80,7 @@ pub use sharded::{
 
 pub(crate) use follow::resume_position;
 pub(crate) use retry::{
-    Attempt, CutShort, Doubt, Doubts, Next, Pace, Retrying, expired, finishing, last_attempt,
+    Attempt, CutShort, Doubt, Doubts, Next, Pace, Retrying, expired, last_attempt,
     lost_only_a_listener, next_step, route_went_stale, too_late, until, wants_reconnect,
 };
 
@@ -94,6 +94,7 @@ use tokio::time::Instant;
 
 use crate::client::Connection;
 use crate::config::ClientConfig;
+use crate::once::Once;
 use crate::publish::{LearnWidth, StreamWidths};
 
 /// How many times a subscribe or watch will follow a redirect before giving up.
@@ -411,29 +412,21 @@ struct Owner {
     /// mid-rebalance would otherwise take turns replacing each other.
     generation: u64,
     addr: SocketAddr,
-    client: tokio::sync::OnceCell<Arc<Connection>>,
+    client: Arc<Once<Arc<Connection>>>,
     /// The stream's width when this was learned; `None` for an owner learned
     /// from an unkeyed publish before the stream's width was known.
     width: Option<(u32, felix_wire::routing::ShardRouting)>,
 }
 
-impl Owner {
-    /// A client connected to this owner, connecting if none is yet.
-    async fn connect(&self, nodes: &nodes::Nodes) -> Result<Arc<Connection>> {
-        self.client
-            .get_or_try_init(|| async {
-                // The fetch is inside the timer: this runs on the publish
-                // path, and a slow provider must not hold an ack.
-                tokio::time::timeout(discovery::CONNECT_TIMEOUT, async {
-                    nodes.prefetch().await?;
-                    nodes.connect_to(self.addr).await
-                })
-                .await
-                .map_err(|_| anyhow::anyhow!("connecting to {} timed out", self.addr))?
-            })
-            .await
-            .cloned()
-    }
+async fn connect_owner(nodes: &nodes::Nodes, addr: SocketAddr) -> Result<Arc<Connection>> {
+    // The fetch is inside the timer: this runs on the publish path, and a slow
+    // provider must not hold an ack.
+    tokio::time::timeout(discovery::CONNECT_TIMEOUT, async {
+        nodes.prefetch().await?;
+        nodes.connect_to(addr).await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("connecting to {addr} timed out"))?
 }
 
 #[cfg(test)]

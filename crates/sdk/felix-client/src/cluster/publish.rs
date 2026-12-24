@@ -10,7 +10,7 @@ use bytes::Bytes;
 use felix_wire::{AckMode, RecordHeaders};
 use tokio::time::Instant;
 
-use super::retry::{Pace, expired, finishing, too_late, until};
+use super::retry::{Pace, expired, too_late, until};
 use super::{
     Attempt, Client, Doubts, Next, Retrying, ShardKey, lost_only_a_listener, next_step,
     wants_reconnect,
@@ -394,34 +394,18 @@ impl Client {
         // still reaches its owner. See `discovery`.
         let stream_key: super::StreamKey = (shard.0.clone(), shard.1.clone(), shard.2.clone());
         let state = self.discovery.state(&stream_key).await;
-        match deadline {
-            None => self.discovery.ensure(&stream_key, &state).await,
-            Some(at) => {
-                let discovery = self.discovery.clone();
-                let (stream_key, state) = (stream_key.clone(), Arc::clone(&state));
-                finishing(at, async move {
-                    discovery.ensure(&stream_key, &state).await;
-                })
-                .await
-                .ok_or_else(|| too_late("finding the shard's owner"))?;
-            }
-        }
+        self.discovery
+            .ensure(&stream_key, &state, deadline)
+            .await
+            .ok_or_else(|| too_late("finding the shard's owner"))?;
         let routed = match self.discovery.route(shard, &state).await {
             None => None,
             Some(owner) => {
-                let connected = match deadline {
-                    None => self.discovery.connect_owner(shard, &owner).await,
-                    Some(at) => {
-                        let discovery = self.discovery.clone();
-                        let (shard, owner) = (shard.clone(), Arc::clone(&owner));
-                        finishing(
-                            at,
-                            async move { discovery.connect_owner(&shard, &owner).await },
-                        )
-                        .await
-                        .ok_or_else(|| too_late("connecting to the shard's owner"))?
-                    }
-                };
+                let connected = self
+                    .discovery
+                    .connect_owner(shard, &owner, deadline)
+                    .await
+                    .ok_or_else(|| too_late("connecting to the shard's owner"))?;
                 connected.map(|client| (client, owner.node_id.clone(), owner.width))
             }
         };

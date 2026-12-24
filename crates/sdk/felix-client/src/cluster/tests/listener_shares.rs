@@ -480,6 +480,46 @@ async fn a_shard_stays_in_order_when_its_writer_dies() -> Result<()> {
     Ok(())
 }
 
+/// **A client's first publishes to its shards arrive in the order they were
+/// made.** Everything they wait for is made on first use: the shards' owners,
+/// the stream's width, and the writers, which the shards share. A publish let
+/// go late there would be passed by the next one.
+#[tokio::test]
+async fn a_shards_first_publishes_stay_in_order() -> Result<()> {
+    let (stubs, config, arrivals) = wide(4)?;
+    for _ in 0..10 {
+        arrivals.lock().unwrap().clear();
+        let client = connect(&stubs, config.clone()).await?;
+        let mut publishing = tokio::task::JoinSet::new();
+        for shard in 0..SHARDS {
+            let client = Arc::clone(&client);
+            publishing.spawn(async move {
+                let publish = |n: u32| {
+                    let client = Arc::clone(&client);
+                    Box::pin(async move {
+                        let (payload, ack) = (n.to_be_bytes().to_vec(), AckMode::PerMessage);
+                        let sent =
+                            client.publish_on_shard("t1", "default", "orders", shard, payload, ack);
+                        sent.await.is_err()
+                    })
+                };
+                in_order((0..4).map(publish).collect()).await
+            });
+        }
+        while let Some(failed) = publishing.join_next().await {
+            assert_eq!(failed?, 0);
+        }
+        let mut next: HashMap<u32, u32> = HashMap::new();
+        for arrival in arrivals.lock().unwrap().iter() {
+            let n = u32::from_be_bytes(arrival.payload[..4].try_into()?);
+            let next = next.entry(shard_of(arrival)).or_default();
+            assert_eq!(n, *next, "shard {}", shard_of(arrival));
+            *next += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Poll `publishes` first to last every time, so they are queued in that
 /// order, and count those that failed.
 async fn in_order<F: Future<Output = bool> + Unpin>(mut publishes: Vec<F>) -> usize {

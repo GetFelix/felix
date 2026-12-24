@@ -445,6 +445,10 @@ impl StreamKey {
             stream: stream.to_string(),
         }
     }
+
+    pub(super) fn as_ref(&self) -> StreamKeyRef<'_> {
+        StreamKeyRef::new(&self.tenant_id, &self.namespace, &self.stream)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

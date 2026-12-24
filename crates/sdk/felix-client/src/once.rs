@@ -1,0 +1,146 @@
+//! A value that is made once, on first use, for everybody who asks meanwhile.
+//!
+//! Whoever asks first starts a task that makes it, so giving up on the wait
+//! does not stop the work. The rest wait, and are let go **together**, once the
+//! first has seen the outcome. Publishes made one after another wait here for
+//! their writer. Let go one by one, the first would still be queued when a
+//! later one found the value ready, and be passed by it.
+
+use std::future::Future;
+use std::pin::pin;
+use std::sync::{Arc, OnceLock};
+
+use anyhow::Result;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::cluster::until;
+
+pub(crate) struct Once<T> {
+    value: OnceLock<T>,
+    /// One permit, held while the value is being made. Closed once the value
+    /// may be used, which wakes everybody waiting for the permit at once.
+    turn: Arc<Semaphore>,
+}
+
+/// Why [`Once::get_or_make`] has no value.
+pub(crate) enum Unmade<T: Send + Sync + 'static> {
+    Failed(anyhow::Error),
+    /// The work ended well without setting a value: there will be none.
+    Refused,
+    /// The deadline passed. Holds the work, if this caller started it.
+    Late(Option<Making<T>>),
+}
+
+/// The task that makes a value.
+pub(crate) struct Making<T: Send + Sync + 'static>(JoinHandle<(Result<()>, Turn<T>)>);
+
+/// Ends the turn when dropped, by whoever started the work, or by its task if
+/// nobody is left to take the outcome.
+struct Turn<T> {
+    once: Arc<Once<T>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl<T> Drop for Turn<T> {
+    fn drop(&mut self) {
+        // Without a value the permit goes to the next caller, who tries again.
+        if self.once.value.get().is_some() {
+            self.once.turn.close();
+        }
+    }
+}
+
+impl<T> Default for Once<T> {
+    fn default() -> Self {
+        Self {
+            value: OnceLock::new(),
+            turn: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+
+impl<T> Once<T> {
+    pub(crate) fn made(value: T) -> Self {
+        let made = Self::default();
+        made.set(value);
+        made.turn.close();
+        made
+    }
+
+    /// The value, unless somebody who asked for it earlier may still be
+    /// waiting.
+    pub(crate) fn get(&self) -> Option<&T> {
+        self.value.get().filter(|_| self.turn.is_closed())
+    }
+
+    /// The value as soon as it is there, for a caller that sends nothing.
+    pub(crate) fn peek(&self) -> Option<&T> {
+        self.value.get()
+    }
+
+    /// For the work given to [`Self::get_or_make`] to say what it made.
+    pub(crate) fn set(&self, value: T) {
+        let _ = self.value.set(value);
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> Once<T> {
+    /// The value, made by `make` if there is none and nobody is making it.
+    ///
+    /// A failure is the outcome of the one caller that started the work. The
+    /// next one waiting starts it again.
+    pub(crate) async fn get_or_make<F>(
+        self: &Arc<Self>,
+        deadline: Option<Instant>,
+        make: impl FnOnce(Arc<Self>) -> F,
+    ) -> Result<T, Unmade<T>>
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        if let Some(value) = self.get() {
+            return Ok(value.clone());
+        }
+        let turn = pin!(Arc::clone(&self.turn).acquire_owned());
+        match until(deadline, turn).await {
+            None => return Err(Unmade::Late(None)),
+            // Closed: the value is there.
+            Some(Err(_)) => {}
+            Some(Ok(permit)) => {
+                let turn = Turn {
+                    once: Arc::clone(self),
+                    _permit: permit,
+                };
+                let work = make(Arc::clone(self));
+                let mut making = tokio::spawn(async move { (work.await, turn) });
+                let Some(joined) = until(deadline, &mut making).await else {
+                    return Err(Unmade::Late(Some(Making(making))));
+                };
+                outcome(joined).map_err(Unmade::Failed)?;
+            }
+        }
+        self.peek().cloned().ok_or(Unmade::Refused)
+    }
+}
+
+impl<T: Send + Sync + 'static> Making<T> {
+    /// Wait for the work and say how it went.
+    pub(crate) async fn outcome(self) -> Result<()> {
+        outcome(self.0.await)
+    }
+}
+
+/// How the work went. Lets the others go.
+fn outcome<T>(joined: Result<(Result<()>, Turn<T>), tokio::task::JoinError>) -> Result<()> {
+    match joined {
+        Ok((made, _turn)) => made,
+        Err(stopped) => match stopped.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(stopped) => Err(stopped.into()),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -611,7 +611,8 @@ async fn a_hung_discovery_is_bounded_and_the_stream_stays_refreshable() -> Resul
     );
     let state = cluster.discovery.state(&key).await;
     let started = Instant::now();
-    cluster.discovery.ensure(&key, &state).await;
+    let asked = cluster.discovery.ensure(&key, &state, None).await;
+    assert!(asked.is_some());
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "{:?}",

@@ -25,17 +25,17 @@
 //! task. The cap bounds what they cost.
 
 use std::future::Future;
-use std::pin::{Pin, pin};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 
 use ahash::RandomState;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use hashbrown::HashMap;
-use tokio::sync::Mutex;
 
 use super::cutoff::{Cutoff, deadline};
 use super::writer::PublishWorker;
-use crate::cluster::{too_late, until};
+use crate::cluster::too_late;
+use crate::once::{Once, Unmade};
 
 /// Opens and authenticates one publish stream and starts its writer, given the
 /// shard it is for, or its slot in the pool.
@@ -60,12 +60,7 @@ struct Slots {
 
 /// One shard's stream. Empty until its first publish has opened it, or while
 /// an open that failed waits for the next publish to try again.
-#[derive(Default)]
-struct Slot {
-    worker: OnceLock<Arc<PublishWorker>>,
-    /// Held by the open in progress, so the shard has one at a time.
-    turn: Arc<Mutex<()>>,
-}
+type Slot = Once<Arc<PublishWorker>>;
 
 enum Lookup {
     Closed,
@@ -108,7 +103,6 @@ impl ShardStreams {
         shard: u32,
         cutoff: Option<&Cutoff>,
     ) -> Result<Option<Arc<PublishWorker>>> {
-        const OPENING: &str = "opening a publish stream";
         if self.cap == 0 {
             return Ok(None);
         }
@@ -127,39 +121,30 @@ impl ShardStreams {
                 None => return Ok(None),
             },
         };
-        let deadline = deadline(cutoff);
-        let turn = pin!(Arc::clone(&slot.turn).lock_owned());
-        let Some(turn) = until(deadline, turn).await else {
-            return Err(too_late(OPENING));
-        };
-        if let Some(worker) = slot.worker.get() {
-            return Ok(Some(Arc::clone(worker)));
-        }
-        // Closed while this waited for its turn.
-        if self.is_closed() {
-            return Err(finished());
-        }
-        let open = (self.open)(shard);
         let slots = Arc::clone(&self.slots);
-        let mut opening = tokio::spawn(async move {
-            let _turn = turn;
-            let worker = Arc::new(open.await?);
+        let open = Arc::clone(&self.open);
+        let opened = slot.get_or_make(deadline(cutoff), |slot| async move {
+            // Closed while this waited for its turn.
+            if slots.read().expect("shard streams").closed {
+                return Ok(());
+            }
+            let worker = Arc::new(open(shard).await?);
             let slots = slots.read().expect("shard streams");
             if slots.closed {
-                return Ok(None);
+                return Ok(());
             }
-            Ok(Some(Arc::clone(slot.worker.get_or_init(|| worker))))
+            slot.set(worker);
+            Ok(())
         });
-        match until(deadline, &mut opening).await {
-            Some(opened) => match opened.context("open a publish stream")?? {
-                Some(worker) => Ok(Some(worker)),
-                None => Err(finished()),
-            },
-            None => {
-                if let Some(cutoff) = cutoff {
-                    cutoff.leave(async move { opening.await?.map(drop) });
+        match opened.await {
+            Ok(worker) => Ok(Some(worker)),
+            Err(Unmade::Refused) => Err(finished()),
+            Err(Unmade::Failed(err)) => Err(err),
+            Err(Unmade::Late(opening)) => {
+                if let (Some(cutoff), Some(opening)) = (cutoff, opening) {
+                    cutoff.leave(opening.outcome());
                 }
-                Err(too_late(OPENING))
+                Err(too_late("opening a publish stream"))
             }
         }
     }
@@ -198,14 +183,14 @@ impl ShardStreams {
         slots
             .by_shard
             .values()
-            .filter_map(|slot| slot.worker.get().cloned())
+            .filter_map(|slot| slot.peek().cloned())
             .collect()
     }
 
     fn lookup(&self, key: &ShardStreamKeyRef<'_>) -> Lookup {
         let slots = self.slots.read().expect("shard streams");
         let slot = slots.by_shard.get(key);
-        if let Some(worker) = slot.and_then(|slot| slot.worker.get())
+        if let Some(worker) = slot.and_then(|slot| slot.get())
             && !worker.tx.is_closed()
         {
             return Lookup::Live(Arc::clone(worker));
@@ -214,7 +199,7 @@ impl ShardStreams {
             return Lookup::Closed;
         }
         match slot {
-            Some(slot) if slot.worker.get().is_none() => Lookup::Opening(Arc::clone(slot)),
+            Some(slot) if slot.get().is_none() => Lookup::Opening(Arc::clone(slot)),
             stale => Lookup::Stale(stale.cloned()),
         }
     }
