@@ -112,6 +112,10 @@ pub(crate) enum Request {
     /// A follower asking its leader for a read index before it serves a
     /// read that could start below a head trim's floor.
     ReadIndex,
+    /// [`Request::ReadIndex`] for a stream group, whose entries need not
+    /// each take an offset. Sent only to a peer that offered
+    /// `RAFT_READ_POINT`.
+    ReadPoint,
     /// A member serving a cache watch asking its leader to append a
     /// [`super::cache::CacheCommand::Watched`], so every member records.
     Watched,
@@ -161,6 +165,7 @@ impl fmt::Debug for RaftRequest {
             Request::TransferLeader(_) => "transfer-leader",
             Request::Written { .. } => "written",
             Request::ReadIndex => "read-index",
+            Request::ReadPoint => "read-point",
             Request::Watched => "watched",
             Request::BasePull { .. } => "base-pull",
         };
@@ -191,11 +196,15 @@ pub(crate) enum Reply {
     TransferLeader(TransferLeaderResponse<ShardTypes>),
     /// A written position was taken. It says nothing back.
     Written,
-    /// One past the index the asking follower must apply before it reads.
-    /// `None` when this member cannot give one: it does not lead, or a
-    /// majority did not confirm that it still does.
+    /// The offset the asking follower must have applied up to before it
+    /// reads ([`ReadPoint::end`]). `None` when this member cannot give one:
+    /// it does not lead, or a majority did not confirm that it still does.
     ReadIndex {
         index: Option<u64>,
+    },
+    /// The whole [`ReadPoint`], `None` as for [`Reply::ReadIndex`].
+    ReadPoint {
+        point: Option<ReadPoint>,
     },
     /// A watched ask was taken. Whether a mark follows shows in the log.
     Watched,
@@ -209,6 +218,28 @@ pub(crate) enum Reply {
         /// (`base_pull::BaseChunk::start`).
         start: felix_storage::raft_log::CarriedEnd,
     },
+}
+
+/// What a member must have applied before it serves a read: every entry
+/// through `index`, which ends at the offset `end`.
+///
+/// The offset alone does not say so. Past the offset-rule marker an entry
+/// that holds no record (a head trim, a group write, a blank) takes no
+/// offset, so a member that lacks it already stands at `end`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReadPoint {
+    pub index: u64,
+    pub end: u64,
+}
+
+impl ReadPoint {
+    /// The point that covers both.
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self {
+            index: self.index.max(other.index),
+            end: self.end.max(other.end),
+        }
+    }
 }
 
 /// Why a message got no answer. Raft treats each the same way: the member
@@ -245,6 +276,10 @@ pub enum Refused {
     /// crosses the wire.
     #[error("{0} was not sent: too many requests already in flight to its broker")]
     Shed(Box<Addressee>),
+    /// Never sent: the member's broker runs a build that predates the
+    /// message. Like [`Refused::Shed`], it never crosses the wire.
+    #[error("{0} was not sent: its broker predates the message")]
+    Predates(Box<Addressee>),
 }
 
 /// The member a message was for. Boxed in [`Refused`] to keep the error
@@ -323,7 +358,10 @@ impl RaftTransport for AgreeingPeers {
                 return Err(Refused::Unreachable("no peer to lead".into()));
             }
             Request::Written { .. } => Reply::Written,
-            Request::ReadIndex | Request::Watched | Request::BasePull { .. } => {
+            Request::ReadIndex
+            | Request::ReadPoint
+            | Request::Watched
+            | Request::BasePull { .. } => {
                 return Err(Refused::Unreachable("no peer leads".into()));
             }
         }))
@@ -522,7 +560,7 @@ impl Router {
             Ok(Err(Refused::Slow(_))) => self.reach.answered(&to.broker),
             // Nothing was sent, so the peer said nothing either way. Its
             // requests already in flight answer or time out and move `reach`.
-            Ok(Err(Refused::Shed(_))) => {}
+            Ok(Err(Refused::Shed(_) | Refused::Predates(_))) => {}
             Ok(_) => {
                 self.reach.answered(&to.broker);
                 if self.refusals.answered(&to.broker, self.reach.now()) {
@@ -572,6 +610,7 @@ pub(crate) fn named(reply: &Reply, pre_vote: bool) -> Option<u64> {
         | Reply::TransferLeader(_)
         | Reply::Written
         | Reply::ReadIndex { .. }
+        | Reply::ReadPoint { .. }
         | Reply::Watched
         | Reply::Base { .. } => None,
     }

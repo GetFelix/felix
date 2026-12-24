@@ -38,6 +38,7 @@ fn fixture(cap: usize) -> Fixture {
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pool = Arc::new(vec![fake_worker(), fake_worker()]);
     let publisher = Publisher {
+        cutoff: None,
         inner: Arc::new(PublisherInner::with_shard_streams(
             pool,
             cap,

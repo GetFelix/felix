@@ -59,6 +59,7 @@ pub struct MembershipConfig {
 pub(super) fn membership_from_env(
     controlplane_url: &Option<String>,
     controlplane_token: &str,
+    holds_root_key: bool,
 ) -> std::io::Result<Option<MembershipConfig>> {
     let Some(node_id) = std::env::var("FELIX_NODE_ID")
         .ok()
@@ -159,7 +160,7 @@ pub(super) fn membership_from_env(
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()),
-        features: reported_features(),
+        features: with_root_key(reported_features(), holds_root_key),
     }))
 }
 
@@ -179,6 +180,19 @@ pub(crate) fn reported_features() -> std::collections::BTreeSet<String> {
     // with the hybrid: a broker reports what their defaults reported.
     let (fences, election) = (true, false);
     cluster_features(fences, election)
+}
+
+/// `features`, and [`felix_common::fleet::ENCRYPTION_ROOT_KEY`] if the broker
+/// is configured with a root key: the control plane places an encrypting
+/// tenant's shards only on brokers that report it.
+fn with_root_key(
+    mut features: std::collections::BTreeSet<String>,
+    holds_root_key: bool,
+) -> std::collections::BTreeSet<String> {
+    if holds_root_key {
+        features.insert(felix_common::fleet::ENCRYPTION_ROOT_KEY.name().to_string());
+    }
+    features
 }
 
 /// The features a broker reports with the fence and election as given.

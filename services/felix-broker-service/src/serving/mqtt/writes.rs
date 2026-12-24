@@ -195,10 +195,11 @@ impl<P: PeerRequester + Send + Sync + 'static> Writes for BrokerWrites<P> {
             kind: ShardKind::Stream,
         };
         // Not the local handle: only a broker that holds a copy has one, and
-        // any broker forwards.
+        // any broker forwards. A stream that waits here for its tenant's
+        // encryption key is listed too, and may be open at its owner.
         let registered = self
             .broker
-            .stream_metadata(&batch.tenant_id, &target.namespace, &target.stream)
+            .listed_stream(&batch.tenant_id, &target.namespace, &target.stream)
             .await
             .filter(|stream| stream.durable && target.shard < stream.shards.max(1))
             .ok_or(WriteError::Refused(Refusal::StreamUnavailable))?;
@@ -279,8 +280,11 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
             .await;
         match resolved {
             Ok(handle) if handle.incarnation() == stream.incarnation => Ok(handle),
-            // The copy closed since the shard was routed here.
-            Err(BrokerError::ShardNotOpen { .. }) => Err(Sent::Leaderless),
+            // The copy closed since the shard was routed here, or waits for
+            // its tenant's encryption key.
+            Err(BrokerError::ShardNotOpen { .. } | BrokerError::TenantKeyUnavailable(_)) => {
+                Err(Sent::Leaderless)
+            }
             Ok(_) | Err(_) => Err(Sent::Refused(Refusal::StreamUnavailable)),
         }
     }
@@ -295,7 +299,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         }
         let registered = self
             .broker
-            .stream_metadata(&key.tenant_id, &key.namespace, &key.stream)
+            .listed_stream(&key.tenant_id, &key.namespace, &key.stream)
             .await;
         Some(match registered {
             Some(now) if now.incarnation == stream.incarnation => Sent::Leaderless,

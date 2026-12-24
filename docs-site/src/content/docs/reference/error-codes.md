@@ -60,7 +60,7 @@ A code this client does not know is kept as an unknown code with its retry class
 
 | Reason | Meaning | What to do |
 | --- | --- | --- |
-| `not_assigned` | Placement has not assigned the shard. | Retry. If it persists, check that the control plane is placing shards. |
+| `not_assigned` | Placement has not assigned the shard. The stream may have been created a moment ago, or may not exist: the broker cannot tell which. | Retry a few times. If it persists, check the stream's name, then that the control plane is placing shards. |
 | `owner_unavailable` | The owner is known but unreachable or not live. | Retry. The shard is served again once the owner returns or placement moves it. |
 | `not_ready` | The owner has not finished opening the shard. Also what a client sees when a forwarded write was refused because the owner's epoch was fenced, since the broker-to-broker answer does not say which. | Retry. |
 | `stale` | This broker's routing view is behind the request's. | Retry. The view catches up from the control plane. |
@@ -121,7 +121,7 @@ A subscribe that cannot start where it asked is answered with `subscribe_cursor_
 
 ## How each client surfaces them
 
-All clients pick the exception class from the code, except that an `outcome_unknown` class always wins. Whatever went wrong, "this may have been written" decides what the caller does next. Rows below show the default class; `internal` and `storage` become the outcome-unknown type when the broker sends them that way, as it does for a write.
+All clients pick the exception class from the code, except that an `outcome_unknown` class always wins. Whatever went wrong, "this may have been written" decides what the caller does next. Rows below show the default class; `internal` and `storage` become the outcome-unknown type when the broker sends them that way, as it does for a write. Go names a class as C# does, with `Err` in front: `Auth` is `ErrAuth`. The one exception is `Error`, which is `ErrFailed`.
 
 | Code | Rust | Python | TypeScript | C and C# status |
 | --- | --- | --- | --- | --- |
@@ -170,6 +170,10 @@ Every exception carries `code`, `retry` and `detail`, all `None` when the broker
 ### TypeScript
 
 Every error carries `code`, `retry`, `detail` and a `retryable` flag that follows `retry` when the broker sent one. `err.kind` is the client's own name for the class (`FELIX_AUTH`, `FELIX_SHARD_UNAVAILABLE` and so on) and is set whether or not the broker sent a code. See [Errors you can act on](/clients/typescript/#errors-you-can-act-on).
+
+### Go
+
+Every error is a `*felix.Error`. Test its class with `errors.Is(err, felix.ErrAuth)`. `Error.Broker.Code` is the broker's code when it sent one, and `Error.Retry` its retry class and pause. A subscription that missed records reports `ErrDropped`, or `ErrLagged` when it has to be opened again. See [Errors](/clients/go/#errors).
 
 ### C and C#
 

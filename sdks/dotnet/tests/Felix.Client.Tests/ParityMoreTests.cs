@@ -444,6 +444,25 @@ public class ParityMoreTests
         var error = await Assert.ThrowsAsync<FelixException>(() => state.Task);
         Assert.Equal(FelixStatus.OutcomeUnknown, error.Status);
         Assert.True(error.OutcomeUnknown);
+        Assert.True(error.WriteCancelled);
+    }
+
+    /// <summary>The producer waits for a batch in doubt to be sent again, whatever the token says by then.</summary>
+    [Fact]
+    public async Task ADoubtThatComesWithACancelIsNotReportedAsOne()
+    {
+        using var source = new CancellationTokenSource();
+        var state = new CallState<FelixHandedHandle>(source.Token);
+        source.Cancel();
+        unsafe
+        {
+            ((delegate* unmanaged[Cdecl]<nint, int, byte*, nint, void>)&Callbacks.OnHanded)(
+                state.Pin(), (int)FelixStatus.OutcomeUnknown, null, 0);
+        }
+
+        var error = await Assert.ThrowsAsync<FelixException>(() => state.Task);
+        Assert.True(error.OutcomeUnknown);
+        Assert.False(error.WriteCancelled);
     }
 
     [Fact]

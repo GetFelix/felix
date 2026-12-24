@@ -5,44 +5,47 @@
 //! Concurrent `publish_batch` calls do not promise that order. Dropping a
 //! `Handed` does not stop the call: it is sent either way.
 
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use tokio::sync::Mutex;
 
 use crate::errors::to_py_err;
 use crate::runtime::block_on;
 
-/// The queued call, taken by the one read that consumes it.
+type Answer = Pin<Box<dyn Future<Output = anyhow::Result<Option<u64>>> + Send>>;
+
+/// The queued call's answer, taken by the one read that gets it. A read that is
+/// interrupted or cancelled leaves it for the next.
 pub(crate) struct Slot {
-    handed: Mutex<Option<felix_client::Handed>>,
+    answer: Mutex<Option<Answer>>,
 }
 
 impl Slot {
     pub(crate) fn new(handed: felix_client::Handed) -> Arc<Self> {
         Arc::new(Self {
-            handed: Mutex::new(Some(handed)),
+            answer: Mutex::new(Some(Box::pin(handed.offset()))),
         })
     }
 
-    fn take(&self) -> PyResult<felix_client::Handed> {
-        self.handed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .ok_or_else(|| {
-                PyRuntimeError::new_err(
-                    "this call's answer was already read; offset() and done() work once between them",
-                )
-            })
-    }
-
     async fn offset(self: Arc<Self>) -> PyResult<Option<u64>> {
-        self.take()?.offset().await.map_err(to_py_err)
+        let mut held = self.answer.lock().await;
+        let answer = held.as_mut().ok_or_else(|| {
+            PyRuntimeError::new_err(
+                "this call's answer was already read; offset() and done() work once between them",
+            )
+        })?;
+        let outcome = answer.await;
+        *held = None;
+        outcome.map_err(to_py_err)
     }
 
+    // `Handed::done` is `Handed::offset` without the offset.
     async fn done(self: Arc<Self>) -> PyResult<()> {
-        self.take()?.done().await.map_err(to_py_err)
+        self.offset().await.map(drop)
     }
 }
 

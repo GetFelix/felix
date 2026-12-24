@@ -240,10 +240,10 @@ Use cases:
 Consistency is declared per stream:
 
 - `Leader`: the leader acknowledges once the record is durable locally. Lowest
-  latency, and the default.
+  latency, and the default for an in-memory stream.
 - `Quorum`: the leader waits until a majority of the shard's replicas (itself
   included) hold the record. A record acknowledged this way survives the loss of
-  its leader.
+  its leader. The default for a durable stream.
 
 A broker admits writes to the shards it leads only while it holds a lease from
 the control plane, so a broker that has been superseded stops acknowledging

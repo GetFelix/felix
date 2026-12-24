@@ -128,7 +128,7 @@ let quinn = quinn::ClientConfig::with_root_certificates(Arc::new(roots))?;
 let client = Client::connect(&seeds, "broker.example.com", ClientConfig::optimized_defaults(quinn)).await?;
 ```
 
-The Python, TypeScript, C and C# clients take the same two choices: the platform
+The Python, TypeScript, C, C# and Go clients take the same two choices: the platform
 trust store, or a CA file, plus the server name to verify. Each also presents
 a client certificate from a PEM certificate and key file, which a broker with
 `FELIX_TLS_CLIENT_CA` set requires. See [Auth and TLS](/clients/auth-and-tls/)
@@ -159,8 +159,11 @@ plane.
 
 ## Not built
 
-- **Encryption at rest.** Durable log segments and the control plane's Raft
-  store are plaintext on disk. Use filesystem or block-level encryption.
+- **Encryption at rest for the control plane's store.** It is plaintext on disk,
+  so use filesystem or block-level encryption. Brokers can encrypt durable
+  shards from 0.9, not released yet: off by default, with a
+  [root key](/reference/environment-variables/#felix_encryption_root_key_file)
+  on the brokers and the control plane and an encryption key for each tenant.
 - **End-to-end payload encryption.** The broker sees plaintext payloads. A
   client can encrypt its own payloads before publishing, since the broker
   treats them as opaque bytes, but Felix ships no key management for it.

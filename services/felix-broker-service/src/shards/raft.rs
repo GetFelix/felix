@@ -25,7 +25,8 @@ use felix_common::fleet::{self, FleetGate};
 use felix_common::random::{HashMap, HashSet};
 use felix_replication::engine::{TermHook, TermStart};
 use felix_replication::raft::{
-    GroupId, GroupRuntime, MemberId, NotBlank, OpenError, RaftEngine, Target, TargetVersion,
+    GroupId, GroupRuntime, MemberId, NotBlank, OpenError, RaftEngine, ReadRefused, Target,
+    TargetVersion,
 };
 use felix_router::NodeAt;
 use felix_storage::log::{FsyncMode, LogConfig};
@@ -2680,8 +2681,11 @@ impl RaftShards {
         shard: u32,
     ) -> Result<(), felix_broker::NotReadable> {
         self.runtime.read_barrier(key).await.map_err(|why| {
-            tracing::debug!(stream, shard, why, "a read was refused");
-            felix_broker::NotReadable::Settling
+            tracing::debug!(stream, shard, why = why.why(), "a read was refused");
+            match why {
+                ReadRefused::Settling(_) => felix_broker::NotReadable::Settling,
+                ReadRefused::OnLeader => felix_broker::NotReadable::OnLeader,
+            }
         })
     }
 }

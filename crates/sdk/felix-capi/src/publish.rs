@@ -17,10 +17,8 @@ use crate::boundary::{Failure, guard, required_str};
 use crate::cancel::{FelixCancelToken, user_token};
 use crate::client::{FelixClient, Shared};
 use crate::completion::{Completion, Deliver, c_message, cancelled, is_cancelled};
-use crate::status::{
-    FELIX_STATUS_CANCELLED, FELIX_STATUS_ERROR, FELIX_STATUS_OK, FELIX_STATUS_OUTCOME_UNKNOWN,
-    FelixStatus,
-};
+use crate::error::RecordRefusals;
+use crate::status::{FELIX_STATUS_CANCELLED, FELIX_STATUS_ERROR, FELIX_STATUS_OK, FelixStatus};
 
 /// What the broker must have done before a publish completes.
 pub type FelixAckMode = i32;
@@ -76,7 +74,8 @@ pub struct FelixRecordResult {
 /// `results` holds `count` entries, one per record in the order they were
 /// passed, and is valid only while the callback runs. `status` is
 /// `FELIX_STATUS_OK` when every record was accepted, else the status of the
-/// first record that failed, with its message.
+/// first record that failed, with its message. In the callback
+/// `felix_last_record_broker_error` says what the broker said of each record.
 ///
 /// `results` is null, and `count` zero, when no record has an outcome of its
 /// own: the batch was empty, or the call was cancelled or panicked, which
@@ -193,9 +192,21 @@ impl Recorded {
         None
     }
 
+    /// What the broker said of each refused piece.
+    fn refusals(&self) -> RecordRefusals {
+        let refusal = |piece: &Piece| {
+            let broker = piece.outcome.as_ref().err()?.details.broker.as_deref()?;
+            Some((piece.records.clone(), broker.clone()))
+        };
+        RecordRefusals(self.pieces.iter().filter_map(refusal).collect())
+    }
+
     pub(crate) fn report(self, done: Completion<Self>) {
         match self.first_failure() {
-            Some(failure) => done.with_failure(failure, self),
+            Some(mut failure) => {
+                failure.details.records = Some(Box::new(self.refusals()));
+                done.with_failure(failure, self);
+            }
             None => done.ok(self),
         }
     }
@@ -625,11 +636,8 @@ pub(crate) fn spawn_write<V, T, F>(
         }
         tokio::select! {
             biased;
-            () = cancelled(&handle, user.as_ref()) => done.fail(Failure::new(
-                FELIX_STATUS_OUTCOME_UNKNOWN,
-                "the write was cancelled after it may have been sent",
-            )),
             outcome = write => report(done, outcome),
+            () = cancelled(&handle, user.as_ref()) => done.fail(Failure::write_cancelled()),
         }
     });
 }

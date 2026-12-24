@@ -604,4 +604,4 @@ impl Default for BrokerConfig {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

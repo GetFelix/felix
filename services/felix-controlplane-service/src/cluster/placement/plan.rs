@@ -365,6 +365,12 @@ fn plan_once(
         .filter(|node| !node.spec.has_durable_storage())
         .map(|node| node.node_id.as_str())
         .collect();
+    let keyless: Vec<&str> = nodes
+        .iter()
+        .filter(|node| !node.has_encryption_root_key())
+        .map(|node| node.node_id.as_str())
+        .collect();
+    let encrypting = Arc::clone(&policy.encrypting);
     let mut moves = Moves::new(policy);
     moves.cluster_moves = cluster_moves;
     moves.recovering = recovering;
@@ -428,13 +434,38 @@ fn plan_once(
                 .get(id)
                 .is_some_and(|region| regions.can_route(home, region)),
         };
-        let allowed = |id: &str| in_region(id) && (!durable || !diskless.contains(&id));
-        // Whether the only live nodes the region allows have no storage, so
-        // that is what an unplaced shard reports.
-        let only_diskless = durable
-            && eligible
+        let stores = |id: &str| in_region(id) && (!durable || !diskless.contains(&id));
+        // A node without an encryption root key opens no shard of a tenant
+        // that encrypts, so it is given none. A group that may have formed
+        // keeps the members it has; one that never did cannot form with such
+        // a member, so that seat is given away.
+        let keeps = current
+            .get(&key)
+            .copied()
+            .filter(|existing| !raft_leaders::never_started(existing));
+        let encrypts = durable && encrypting.contains(&key.tenant_id);
+        let barred = |id: &str| {
+            encrypts
+                && keyless.contains(&id)
+                && !keeps.is_some_and(|existing| existing.nodes().any(|node| node == id))
+        };
+        let allowed = |id: &str| stores(id) && !barred(id);
+        // Why the live nodes the region allows cannot take the shard, for
+        // one that is left unplaced.
+        let excluded = {
+            let mut in_region = eligible
                 .iter()
-                .any(|node| in_region(&node.node_id) && diskless.contains(&node.node_id.as_str()));
+                .map(|node| node.node_id.as_str())
+                .filter(|id| in_region(id))
+                .peekable();
+            if in_region.peek().is_none() {
+                None
+            } else if in_region.any(stores) {
+                Some(Unplaceable::NoRootKey)
+            } else {
+                Some(Unplaceable::NoDurableStorage)
+            }
+        };
         let eligible: Vec<&Node> = eligible
             .iter()
             .copied()
@@ -465,7 +496,7 @@ fn plan_once(
                 &mut leaders,
                 cap,
                 shares,
-                &|| unplaced(&eligible, home, is_empty_cluster, only_diskless),
+                &|| unplaced(&eligible, home, is_empty_cluster, excluded.clone()),
             );
             shards.push(ShardPlan { key, decision });
             note_spread(&mut unspread, shards.last(), &current, &eligible);
@@ -485,9 +516,13 @@ fn plan_once(
                 });
                 continue;
             }
-            // Internal first: its gauge counts it whether it is draining or not.
+            // No root key first: it holds the group unformed whatever else is
+            // true of the node. Then internal: its gauge counts it whether
+            // it is draining or not.
             let leaving = |id: &str| {
-                if is_internal(id) {
+                if barred(id) {
+                    Some(super::Leaving::NoRootKey)
+                } else if is_internal(id) {
                     Some(super::Leaving::Internal)
                 } else if is_draining(id) {
                     Some(super::Leaving::Draining)
@@ -565,9 +600,7 @@ fn plan_once(
                 );
                 Decision::Place(leader.to_string(), replicas)
             }
-            None => {
-                Decision::Unplaceable(unplaced(&eligible, home, is_empty_cluster, only_diskless))
-            }
+            None => Decision::Unplaceable(unplaced(&eligible, home, is_empty_cluster, excluded)),
         };
         shards.push(ShardPlan { key, decision });
         note_spread(&mut unspread, shards.last(), &current, &eligible);
@@ -622,11 +655,15 @@ fn unplaced(
     eligible: &[&Node],
     home: Option<&String>,
     is_empty_cluster: bool,
-    only_diskless: bool,
+    excluded: Option<Unplaceable>,
 ) -> Unplaceable {
+    if eligible.is_empty()
+        && let Some(why) = excluded
+    {
+        return why;
+    }
     match home {
         _ if !eligible.is_empty() => Unplaceable::AllNodesAtCapacity,
-        _ if only_diskless => Unplaceable::NoDurableStorage,
         Some(region) if !is_empty_cluster => Unplaceable::NoNodeInRegion {
             region: region.clone(),
         },

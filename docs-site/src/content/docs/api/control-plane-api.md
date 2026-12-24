@@ -330,15 +330,21 @@ sealed form.
   metadata group has not recorded its identity. The first key turns
   encryption on: a stream or cache created after this answers is encrypted
   from its first segment, once every broker and control-plane member is on 0.9
-  and `encrypted_storage` is finalized. These shards are still written in the
-  clear:
-  - any shard on a broker that has no root key
+  and `encrypted_storage` is finalized. A durable broker without a root key
+  opens no shard of the tenant from then on and is given no new one, so give
+  enough brokers for the replication factor the root key first, and better all
+  of them. These shards are still written in the clear:
   - a shard that opens on a broker before its heartbeat has told it that
     `encrypted_storage` is finalized
   - a shard that was already open, or that was assigned before the key was
-    added and opens before the broker's next successful key refresh. That is
-    normally one `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`, and longer on a broker
-    that cannot reach the control plane.
+    added and opens before the broker's next key refresh that lists the key.
+    That is normally one `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`, and longer on a
+    broker that cannot reach the control plane, or is answered by a member that
+    lags ([#4123](https://github.com/GetFelix/felix/issues/4123))
+  - a shard on a broker without a root key that was down when the key was added
+    and then starts from its saved view while the control plane is away. It has
+    not heard of the key
+    ([#4124](https://github.com/GetFelix/felix/issues/4124)).
 
   Such a shard stays in the clear until it is next opened by a broker that has
   the root key, has heard the finalize and knows the tenant has a key.
@@ -470,7 +476,7 @@ A broker reports twenty-eight features: `generation_start`, `majority_ack`,
 `group_cursor_dependencies`, `cache_incarnations`, `head_trim`,
 `raft_head_trim`, `record_headers`, `raft_record_headers`,
 `raft_atomic_commit`, `raft_stream_purge`, `raft_consumer_groups`,
-`raft_follower_read`, `raft_written_commit`, `raft_conditional_batches`, `raft_alone_reform`, `raft_abandon`, `raft_memory_shards`, `raft_snapshot_offsets`, `raft_reform_offsets`, `raft_batch_entries`, `raft_cache_batch_entries` and `encrypted_storage`. It also reports three capabilities that gate other finalizes: `fences_every_change`, `start_holders` and `non_voting`. The last two, like `peer_election`, are reports an operator cannot finalize.
+`raft_follower_read`, `raft_written_commit`, `raft_conditional_batches`, `raft_alone_reform`, `raft_abandon`, `raft_memory_shards`, `raft_snapshot_offsets`, `raft_reform_offsets`, `raft_batch_entries`, `raft_cache_batch_entries` and `encrypted_storage`. It also reports three capabilities that gate other finalizes: `fences_every_change`, `start_holders` and `non_voting`. The last two, like `peer_election`, are reports an operator cannot finalize. So is `encryption_root_key`, which a broker started with an encryption root key adds, and which decides where shards of a tenant with an encryption key are placed.
 Every feature but `publisher_principal`, `raft_written_commit`, `raft_batch_entries`, `raft_cache_batch_entries` and `encrypted_storage` is the 0.8 baseline: registration answers 409 `below_baseline`, before anything is finalized, for a broker that does not report all of them, since such a broker predates 0.8.
 `generation_start`, `majority_ack`, `lease_free_reads` and `fenced_caches` change nothing on a Raft shard. They stay reported and finalizable, and a new cluster finalizes them.
 Two more, `joint_fence` and `replica_election`, belonged to the 0.7 replica election, which is gone with the 0.7 replication protocol. No broker reports the capability they need, so the finalize is refused (see
@@ -642,7 +648,7 @@ stream is acknowledged only once a majority of the shard's replicas hold it.
 `"Quorum"` protects against losing a broker only with a `replication_factor` of
 at least 3, and that still defaults to 1. With 2, a shard stops acknowledging
 while either broker is down: a `"Leader"` publish is answered for at most about
-a second more, and such a record is lost if the remaining broker stops leading
+a second more, and such a record can be lost if the remaining broker stops leading
 before the other returns.
 
 `retention` bounds a durable stream's logs on every broker that holds one:
@@ -650,6 +656,9 @@ before the other returns.
 segment. A bound left `null` is the broker's own (`FELIX_DURABLE_RETENTION_BYTES`,
 `FELIX_DURABLE_RETENTION_SECONDS`), zero is refused, and a `PATCH` takes effect
 without restarting a broker.
+
+A `PATCH` of `consistency` takes effect on each broker once that broker has read
+it from the control plane. Acks already in flight keep the old level.
 
 A stream may also name a `region`, such as `"region": "eu-west-1"`, and is
 then placed only on brokers in that region or in one the control plane's
@@ -661,7 +670,9 @@ operator move to a broker outside the allowed regions is refused with `409`
 and code `region_not_allowed`. A move to a broker registered with
 `FELIX_NODE_ROLE=internal` is refused with `409` and code `internal_node`.
 A move of a durable stream's or a cache's shard to a broker registered without
-durable storage is refused with `409` and code `no_durable_storage`.
+durable storage is refused with `409` and code `no_durable_storage`. If the
+tenant has an encryption key, a move to a broker without an encryption root key
+is refused with `409` and code `no_encryption_root_key`.
 `PATCH /v1/nodes/{id}` with `"internal": true|false` sets or clears that role and
 needs `node.manage` on `cluster:*`; `labels` edits never change it.
 
@@ -847,7 +858,7 @@ Content-Type: application/json
 {
   "display_name": "Tenant One",
   "idp_issuers": [...],
-  "initial_admin_principals": ["p:alice"]
+  "initial_admin_principals": ["<principal id>"]
 }
 ```
 
@@ -987,8 +998,11 @@ the in-memory backend and a Raft group that has not recorded it yet.
 
 Snapshot and change-feed pages for streams, caches and shard assignments also
 carry `encrypting_tenants`, the tenants of the page's items that have an
-encryption key, so a broker that encrypts refuses to open their shards until
-it holds the key. It is left out while empty.
+encryption key, so a broker refuses to open their shards until it holds the
+key. It is left out while empty. `encrypting_tenants_seq` beside it is the key
+counter at that read, as `seq` in `GET /v1/encryption-keys`: an answer there at
+the same count or later that does not list one of these tenants was read after
+the tenant was deleted. It is left out before metadata level 67.
 
 A broker loads each snapshot once, then asks for changes from the snapshot's
 `next_seq`. The snapshot's items and `next_seq` are read at one point, so the
@@ -1013,9 +1027,10 @@ has committed it. On Raft, the instance that receives a read answers it, so a
 follower can be a moment behind the leader.
 Brokers see changes later still, by up to the poll interval above.
 
-Audit records cover bootstrap only: every initialization attempt, accepted or
-rejected, is logged with the tenant and the outcome. Other operations are
-traced but not audit-logged.
+The [audit log](/security/audit-log/) records every request that changes
+something, bootstrap included, and every request refused for its credential.
+Refusals over the rate limit are only counted.
+The reports brokers send every few seconds are recorded only when refused.
 
 ## Running it well
 

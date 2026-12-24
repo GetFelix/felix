@@ -10,12 +10,14 @@ Felix's clients absorb most of that. This page covers what they leave
 to you. Each section says what the client already does, then shows the code an
 application adds, in every language that has the API. The per-language pages
 ([Rust](/clients/rust/), [Python](/clients/python/),
-[TypeScript](/clients/typescript/), [C#](/clients/csharp/), [C](/clients/c/))
-are the reference for everything else.
+[TypeScript](/clients/typescript/), [C#](/clients/csharp/), [Go](/clients/go/), [C](/clients/c/))
+are the reference for everything else. The Go client has no tabs here yet; its page
+has its own examples.
 
 The examples read credentials from the environment or a file. They rely on
-the client's own timeouts (10 s to connect to a broker, 30 s for a publish
-acknowledgement, 30 s for a token fetch) and pass a cancellation token where
+the client's own timeouts (10 s to connect to a broker, 30 s for it
+to authenticate a stream, 30 s for a publish acknowledgement, 30 s for a token
+fetch) and pass a cancellation token where
 the client takes one. Names such as `handle`, `charge` and `checkpoint` stand
 for your own code.
 
@@ -188,10 +190,18 @@ group poll, which claims records, retries only on a broker's refusal that says
 nothing was applied.
 
 - **Attempts** is how many times a call tries to reach a broker. Each attempt
-  tries every broker the client knows. The default is 5.
+  tries every broker the client knows. Left unset it is 5, and a
+  call also waits out a failover: one refused because its shard has no leader
+  ready is retried for 30 s, or until the deadline if that comes first, however
+  many attempts that takes. The broker applied nothing, so no write is
+  repeated. A stream with no broker assigned gets only the 5 attempts, because a
+  stream that does not exist gives the same answer. Set it to any number, 5
+  included, and a call makes only that many.
 - **Deadline** is a ceiling on one call across every attempt and every wait.
-  It is off by default. It is checked before each backoff sleep, so a call can
-  last the deadline plus one attempt's own timeout.
+  It is off by default. A publish ends by it, and one still waiting for the
+  broker's answer then fails with an unknown outcome. Every other call, and an
+  idempotent producer, checks it before each backoff sleep, so it can last the
+  deadline plus one attempt's own timeout.
 - **Backoff** and **max backoff** shape the wait between attempts: the first
   retry waits a random time up to the backoff, the ceiling doubles each
   attempt up to the maximum, and the jitter keeps every client of a cluster
@@ -210,6 +220,7 @@ plus the backoff you can afford, or leave it off to wait out a failover.
 | Python | `reconnect_attempts` | `reconnect_deadline` (seconds) | `reconnect_backoff`, `reconnect_max_backoff` (seconds) |
 | TypeScript | `reconnectAttempts` | `reconnectDeadline` (milliseconds) | `reconnectBackoff`, `reconnectMaxBackoff` (milliseconds) |
 | C# | `ReconnectAttempts` | `ReconnectDeadline` (`TimeSpan`) | `ReconnectBackoff`, `ReconnectMaxBackoff` (`TimeSpan`) |
+| Go | `Reconnect.Attempts` | `Reconnect.Deadline` (`time.Duration`) | `Reconnect.Backoff`, `Reconnect.MaxBackoff` (`time.Duration`) |
 | C | `reconnect_attempts` | `reconnect_deadline_ms` | `reconnect_backoff_ms`, `reconnect_max_backoff_ms` |
 
 :::note[New in 0.7]
@@ -229,7 +240,7 @@ use felix_client::{Client, ReconnectPolicy};
 
 // `seeds` is the Vec<Seed> built in the previous section.
 let policy = ReconnectPolicy {
-    attempts: 8,
+    attempts: Some(8),
     backoff: Duration::from_millis(250),
     max_backoff: Duration::from_secs(4),
     // The longest any one call may spend retrying.
@@ -340,7 +351,8 @@ Each language page has the full exchange and refresh example for the control
 plane: [Rust](/clients/rust/#getting-and-refreshing-a-token),
 [Python](/clients/python/#getting-and-refreshing-a-token),
 [TypeScript](/clients/typescript/#getting-and-refreshing-a-token),
-[C#](/clients/csharp/#getting-and-refreshing-a-token) and
+[C#](/clients/csharp/#getting-and-refreshing-a-token),
+[Go](/clients/go/#getting-and-refreshing-a-token) and
 [C](/clients/c/#getting-and-refreshing-a-token). A refresh token works once, so
 the provider must store the replacement before it returns.
 
@@ -606,6 +618,7 @@ How each client shows the class:
 | Python | `err.retry`, `err.code`, `err.detail`, plus an exception class per kind. |
 | TypeScript | `err.retry`, `err.code`, `err.detail`, `err.retryable`, plus a class per kind. `retryable` is also true for a connection error. |
 | C# | `FelixException.Status`, `IsRetryable` and `OutcomeUnknown`. The class is folded into the status, and `IsRetryable` is also true for a connection error. |
+| Go | `Error.Retry`, `Error.Code` (with `errors.Is`) and `Error.Broker`. |
 | C | The `FelixStatus` of the callback. The class is folded into the status. |
 
 A lost acknowledgement is an unknown outcome. A publish that was written
@@ -2262,8 +2275,11 @@ care about first.
   closing the client does not stop them.
 - Flush what you wrote. A publish with `AckMode::None` returns once it is
   queued, and records still queued are lost with the process. Rust's `finish()`
-  waits for everything queued on every broker and then ends publishing through
-  that client. An idempotent producer's `close` waits for the batches it was
+  waits for everything queued on every broker, including on connections the
+  client has since replaced, and then ends publishing through that client. It
+  fails if a replaced connection that ever sent such a publish cannot be
+  flushed, such as one to a broker that died, even long after. The outcome of
+  its records is then unknown: they may have been delivered. An idempotent producer's `close` waits for the batches it was
   handed, and a close with a timeout gives up after that long.
 - Close the client last. Whatever it still has pending is cancelled or
   fails, and a publish that may have been sent is reported as an unknown

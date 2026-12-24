@@ -179,6 +179,7 @@ export default defineConfig({
             { label: 'TypeScript', slug: 'clients/typescript' },
             { label: 'C', slug: 'clients/c' },
             { label: 'C#', slug: 'clients/csharp' },
+            { label: 'Go', slug: 'clients/go' },
             { label: 'Browsers (felix-gateway)', slug: 'clients/browsers' },
           ],
         },

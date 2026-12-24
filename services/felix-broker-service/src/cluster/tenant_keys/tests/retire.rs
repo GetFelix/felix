@@ -14,18 +14,20 @@ use super::*;
 use crate::cluster::credential::NodeCredential;
 use crate::cluster::tenant_keys::census_report::{Reporter, body};
 
-const TENANT: &str = "t1";
+pub(super) const TENANT: &str = "t1";
 const NODE: &str = "broker-e";
 
-struct ControlPlane {
-    store: Arc<MetadataStore>,
-    base_url: String,
-    client: reqwest::Client,
+pub(super) struct ControlPlane {
+    pub(super) store: Arc<MetadataStore>,
+    pub(super) base_url: String,
+    pub(super) client: reqwest::Client,
+    pub(super) liveness: NodeLivenessConfig,
+    pub(super) wakes: Arc<felix_controlplane_service::cluster::placement::PlacementWakes>,
     keys: felix_token::TenantSigningKeys,
 }
 
 impl ControlPlane {
-    async fn start(root: &LocalCustody) -> Self {
+    pub(super) async fn start(root: &LocalCustody) -> Self {
         let store = Arc::new(MetadataStore::in_memory(StoreConfig {
             changes_limit: 1000,
             change_retention_max_rows: Some(1000),
@@ -45,6 +47,14 @@ impl ControlPlane {
         // The control plane holds only the root's public half.
         let public: Arc<dyn KeyCustody> =
             Arc::new(LocalCustody::from_public_file_bytes(&root.public_file_bytes()).unwrap());
+        let liveness = NodeLivenessConfig {
+            heartbeat_interval_ms: 1_000,
+            expiry_timeout_ms: 60_000,
+            regrant_margin_ms: None,
+            sweep_interval_ms: 60_000,
+            shard_reconcile_interval_ms: 60_000,
+        };
+        let wakes = Arc::default();
         let state = AppState {
             region: Region {
                 region_id: "us-west-2".to_string(),
@@ -62,18 +72,12 @@ impl ControlPlane {
             bootstrap_enabled: false,
             bootstrap_tokens: Vec::new(),
             operator_token_digests: Vec::new(),
-            node_liveness: NodeLivenessConfig {
-                heartbeat_interval_ms: 1_000,
-                expiry_timeout_ms: 60_000,
-                regrant_margin_ms: None,
-                sweep_interval_ms: 60_000,
-                shard_reconcile_interval_ms: 60_000,
-            },
+            node_liveness: liveness.clone(),
             readiness: Arc::new(felix_controlplane_service::api::readiness::Readiness::new(
                 Arc::new(felix_controlplane_service::api::readiness::AlwaysReady),
             )),
             in_flight: Default::default(),
-            placement_wakes: Default::default(),
+            placement_wakes: Arc::clone(&wakes),
             move_policy: Default::default(),
             new_cluster: Default::default(),
             audit: Default::default(),
@@ -88,12 +92,14 @@ impl ControlPlane {
         Self {
             store,
             base_url: format!("http://{addr}"),
+            liveness,
+            wakes,
             client: crate::cluster::controlplane_client::build().unwrap(),
             keys,
         }
     }
 
-    fn token(&self, scopes: &[&str]) -> String {
+    pub(super) fn token(&self, scopes: &[&str]) -> String {
         felix_token::mint_token_for(
             &self.keys,
             TENANT,
@@ -114,7 +120,7 @@ impl ControlPlane {
             .expect("request")
     }
 
-    async fn rotate(&self) {
+    pub(super) async fn rotate(&self) {
         let manager = self.token(&["tenant.manage:tenant:t1"]);
         let response = self
             .call(

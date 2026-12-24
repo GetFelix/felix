@@ -10,39 +10,47 @@ a header, `felix.h`. Like the Python and TypeScript bindings it wraps
 Rust client's. See [Choosing a Client](/clients/overview/) for why bindings wrap
 one client instead of reimplementing it.
 
-It is a base for bindings: any language with a C FFI can bind to it, C# included. You can also call it from C directly.
+It is a base for bindings: any language with a C FFI can bind to it, as C# and Go do. You can also call it from C directly.
 
 ## Install
 
 Every GitHub release attaches an archive per platform, with a `.sha256` beside
-it: `libfelix-v0.7.3-<rid>.tar.gz` for `linux-x64`, `linux-arm64`, `osx-x64` and
-`osx-arm64`, and `libfelix-v0.7.3-<rid>.zip` for `win-x64` and `win-arm64`.
-Later releases follow the same naming with their own tag. With the GitHub CLI:
+it: `libfelix-v0.8.0-<rid>.tar.gz` for `linux-x64`, `linux-arm64`, `osx-x64` and
+`osx-arm64`, and `libfelix-v0.8.0-<rid>.zip` for `win-x64` and `win-arm64`.
+Later releases follow the same naming with their own tag.
+
+On Linux the libraries need glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
+Releases up to v0.8.0 need glibc 2.38. On macOS they need macOS 11 on Apple silicon
+and 10.14 on Intel. The 0.8 releases are for a newer one: part of v0.8.0 is built for
+macOS 26 on Apple silicon and macOS 15 on Intel, and it is not tested on older versions.
+On Windows, `felix.dll` needs the
+[Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+With the GitHub CLI:
 
 ```bash
 gh release download -R GetFelix/felix -p 'libfelix-*-linux-x64.*'
 ```
 
-Or with a plain URL, here for v0.7.3 on Linux x64:
+Or with a plain URL, here for v0.8.0 on Linux x64:
 
 ```bash
-curl -fLO https://github.com/GetFelix/felix/releases/download/v0.7.3/libfelix-v0.7.3-linux-x64.tar.gz
-curl -fLO https://github.com/GetFelix/felix/releases/download/v0.7.3/libfelix-v0.7.3-linux-x64.tar.gz.sha256
+curl -fLO https://github.com/GetFelix/felix/releases/download/v0.8.0/libfelix-v0.8.0-linux-x64.tar.gz
+curl -fLO https://github.com/GetFelix/felix/releases/download/v0.8.0/libfelix-v0.8.0-linux-x64.tar.gz.sha256
 ```
 
 Check the checksum, then unpack (on macOS use `shasum -a 256 -c`; on Windows
 compare `Get-FileHash` with the `.sha256` file and use `Expand-Archive`):
 
 ```bash
-sha256sum -c libfelix-v0.7.3-linux-x64.tar.gz.sha256
-tar xzf libfelix-v0.7.3-linux-x64.tar.gz
-cd libfelix-v0.7.3-linux-x64
+sha256sum -c libfelix-v0.8.0-linux-x64.tar.gz.sha256
+tar xzf libfelix-v0.8.0-linux-x64.tar.gz
+cd libfelix-v0.8.0-linux-x64
 ```
 
 The archive holds:
 
 ```text
-libfelix-v0.7.3-linux-x64/
+libfelix-v0.8.0-linux-x64/
   include/felix.h
   lib/            libfelix.so and libfelix.a (.dylib on macOS; felix.dll,
                   felix.dll.lib and felix.lib on Windows)
@@ -716,7 +724,10 @@ key like any other.
 queue. Call `felix_client_flush` first: it completes once everything queued has
 been written. Publishing through that client ends there, and later publishes
 fail. The broker still does not answer such a publish, so a flush tells you the
-records were sent, not that they were accepted.
+records were sent, not that they were accepted. A flush also waits for connections
+the client has replaced. It fails if one that ever sent a `FELIX_ACK_NONE` publish
+cannot be flushed, such as one to a broker that died, even long after. The outcome
+of those records is then unknown: they may have been delivered.
 
 The batch calls take the payloads end to end in one buffer, with an array of
 lengths:
@@ -1014,6 +1025,23 @@ call again with larger buffers if that exceeds `cap`. Pass the result to
 `felix_client_resubscribe_sharded`: listed shards continue after their offset,
 the rest start at `start` (a shard listed twice is
 `FELIX_STATUS_INVALID_ARGUMENT`).
+
+A shard that has delivered nothing is not in that map, so a restart skips or
+repeats its records, depending on `start`. `felix_sharded_resume_offsets` lists
+every shard, with the first offset not handed out yet, and
+`felix_client_subscribe_sharded_from` takes it. The arguments are the same. On an
+in-memory stream there are no offsets and the list is empty.
+
+Inside the callback that received `FELIX_SHARD_LOST`, `felix_last_shard_loss`
+says why the shard was lost and what that skips:
+
+- `status` is what a failed call with the same cause would report. The
+  `felix_last_broker_error`, `felix_last_cursor_error` and `felix_last_lag_error`
+  calls describe the loss too.
+- `missed` is false when the shard resumes where it stopped. When it is true,
+  records are gone. `first` and `end` give their offsets if `has_range` is set. An
+  in-memory stream has no offsets and misses what is published until the shard
+  recovers.
 
 ## Consumer groups
 
@@ -1512,9 +1540,16 @@ returned, and they do not wait for each other's answers.
 - A failure other than a broker refusal leaves the batch in doubt: the sequence
   has not advanced and the batch may have landed. Call again with the same
   payloads and key to settle it. A different batch is refused without being sent
-  until then. A cancel after the batch was handed over reports
-  `FELIX_STATUS_OUTCOME_UNKNOWN` and the batch is still sent, so settle it the
-  same way.
+  until then.
+- A cancel after the batch was handed over also reports
+  `FELIX_STATUS_OUTCOME_UNKNOWN`, but the producer goes on with that batch.
+  **Do not send it again**: it would be a new batch, written as well. If it ends
+  in doubt the producer settles it itself before the shard's next batch. If the
+  next call is instead refused with `FELIX_STATUS_ERROR` and "failed without a
+  definite answer", send the cancelled batch again then.
+  `felix_last_write_was_cancelled`, called in the callback, is true for such a
+  cancel and false for a batch in doubt. Check it, not your token: a call
+  cancelled just as its answer arrives reports the answer.
 - The producer retries inside a call. If one attempt may have landed and the
   next is refused, the call reports `FELIX_STATUS_OUTCOME_UNKNOWN`, and the next
   call reports the refusal. The batch may still be in the log.
@@ -1590,8 +1625,8 @@ static FelixStatus hand_off_two(const FelixProducer *producer, void *state) {
 - The batch is sent whether or not the answer is read, and `felix_handed_free` does not stop it. A wait still
   pending when the handle is freed completes with `FELIX_STATUS_OUTCOME_UNKNOWN`.
 - A cancel before the producer's task has the batch stops it (`FELIX_STATUS_CANCELLED`). After, the batch is still
-  sent, and the call, or the wait for its answer, completes with `FELIX_STATUS_OUTCOME_UNKNOWN`: settle it as
-  `felix_producer_publish` describes.
+  sent, and the call, or the wait for its answer, completes with `FELIX_STATUS_OUTCOME_UNKNOWN`. Do not hand it
+  off again.
 - A closed producer completes the hand-off with `FELIX_STATUS_CLOSED`.
 
 ## Connecting to a cluster
@@ -1633,10 +1668,10 @@ down.
 
 ### Reconnecting
 
-Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy, so a client that sets none of them behaves as it always did.
+Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy.
 
-- Attempts is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The default is 5, and the minimum is 1.
-- Deadline is a ceiling on one call across every attempt and every wait between them. It is off by default, and it is checked between attempts, before each backoff sleep, so a call can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes.
+- Attempts is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The minimum is 1. Left unset (zero), it is 5, and a call also waits out a failover: when it is refused because its shard has no leader ready, or because its broker is shutting down, it is retried for 30 s, or until the deadline if that comes first, however many attempts that takes. The broker applied nothing, so no write is repeated. A stream with no broker assigned gets only the 5 attempts, because a stream that does not exist gives the same answer. Set it to any number, 5 included, and a call makes only that many attempts.
+- Deadline is a ceiling on one call across every attempt and every wait between them. It is off by default. A publish ends by it: asking how many shards the stream has, every attempt and every wait count. A publish still waiting for the broker's answer then fails with an unknown outcome, because the broker may have the record. Every other call, and an idempotent producer, checks the deadline between attempts, before each backoff sleep, so it can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes. With or without a deadline, the client stops waiting for a broker that stays connected and never answers after 30 s, both for a publish and for the `Auth` that opens each stream.
 - Backoff is the ceiling of the first wait between attempts. It doubles each attempt up to the max backoff, and each wait is a random fraction of its ceiling, so the clients of a cluster do not all retry in step. The default is 200 ms.
 - Max backoff is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger. A wait the broker asks for that is longer than this is returned to the caller instead of slept on.
 
@@ -1935,6 +1970,10 @@ Read it inside the callback that receives the status, and copy the strings you
 keep. It returns false when no broker refused the call: the connection was lost,
 or the library itself refused an argument.
 
+For a batch of keyed records it describes the first record that failed. Each shard can refuse for a
+reason of its own, so `felix_last_record_broker_error(i, &why)` gives the same for the record at
+position `i`. Call it in the batch's callback only.
+
 ```c
 void on_published(void *user_data, FelixStatus status, const char *message,
                   bool has_offset, uint64_t offset) {
@@ -1969,6 +2008,10 @@ resume. It fills a `FelixCursorError`:
 - `has_trim_headers`, `trim_headers` and `trim_headers_len` hold the headers a
   [head trim](#trimming-a-shards-head) was written with, so a reader can tell
   who trimmed past it. They are empty when retention set the floor.
+
+A call that opens every shard, such as `felix_client_subscribe_sharded_from`, fails when one
+shard refuses. `felix_last_error_shard(&shard)` says which one, so you know whose offset to
+replace before you call again.
 
 Read it inside the callback that receives `FELIX_STATUS_CURSOR`. The details
 belong to the calling thread

@@ -1,1 +1,0 @@
-- The control plane's metadata store is now one type, `MetadataStore`, over a write port with an in-memory and a Raft adapter. The `ControlPlaneStore`, `AuthStore` and `ControlPlaneAuthStore` traits and the `RaftStore` forwarders are gone, and a Raft member still refuses reads until it has caught up. REST responses and Raft entries are unchanged (#3831).

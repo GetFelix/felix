@@ -1,6 +1,9 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Mutex;
 
+use felix_client::{BrokerError, RetryClass};
+use felix_wire::ErrorCode;
+
 use super::*;
 use crate::status::{FELIX_STATUS_AUTH, FELIX_STATUS_INVALID_ARGUMENT};
 
@@ -86,11 +89,24 @@ struct Row {
     message: Option<String>,
 }
 
+/// The broker's code for the record at each position.
+type Codes = Vec<Option<String>>;
+
 #[derive(Debug, PartialEq)]
 struct Seen {
     status: FelixStatus,
     message: Option<String>,
     rows: Option<Vec<Row>>,
+    codes: Codes,
+}
+
+fn code_of(record: usize) -> Option<String> {
+    let mut out = std::mem::MaybeUninit::uninit();
+    // SAFETY: `out` is writable, and read only when it was written.
+    unsafe {
+        crate::felix_last_record_broker_error(record, out.as_mut_ptr())
+            .then(|| text(out.assume_init_ref().code).expect("never null"))
+    }
 }
 
 fn text(message: *const c_char) -> Option<String> {
@@ -126,6 +142,7 @@ unsafe extern "C" fn record(
         status,
         message: text(message),
         rows,
+        codes: (0..=count).map(code_of).collect(),
     });
 }
 
@@ -201,6 +218,46 @@ fn pieces_report_per_record() {
     assert_eq!(seen.rows, Some(vec![ok(7), failed(), ok(8), failed()]));
 }
 
+/// Shards can refuse for different reasons, and each record gets its own.
+#[test]
+fn each_record_has_its_shards_refusal() {
+    let refused = |code, retry| {
+        let refusal = BrokerError::new(code, retry, "refused");
+        Err(Failure::from(anyhow::Error::new(refusal)))
+    };
+    let piece = |records, outcome| Piece { records, outcome };
+    let seen = deliver(Recorded {
+        count: 6,
+        pieces: vec![
+            piece(
+                vec![2, 4],
+                refused(ErrorCode::Overloaded, RetryClass::RetryAfter),
+            ),
+            piece(vec![0], Ok(Some(7))),
+            piece(
+                vec![1, 5],
+                refused(ErrorCode::InvalidRequest, RetryClass::Fatal),
+            ),
+            piece(vec![3], Err(denied())),
+        ],
+    });
+    let code = |code: &str| Some(code.to_string());
+    let (busy, invalid) = (code("overloaded"), code("invalid_request"));
+    assert_eq!(
+        seen.codes,
+        [
+            None,
+            invalid.clone(),
+            busy.clone(),
+            None,
+            busy,
+            invalid,
+            None
+        ]
+    );
+    assert_eq!(code_of(1), None, "read after the callback returned");
+}
+
 #[test]
 fn an_accepted_record_without_an_offset_has_none() {
     let seen = deliver(Recorded::whole(1, Ok(None)));
@@ -240,6 +297,7 @@ fn an_empty_batch_has_no_results() {
             status: FELIX_STATUS_OK,
             message: None,
             rows: None,
+            codes: vec![None],
         }
     );
 }

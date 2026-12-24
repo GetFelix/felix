@@ -72,6 +72,7 @@ pub(super) struct StubBroker {
     pub(super) addr: SocketAddr,
     seen: Seen,
     connections: Arc<Mutex<Vec<QuicConnection>>>,
+    accepted: Arc<tokio::sync::watch::Sender<usize>>,
     /// Refuse every new connection, as an address nothing listens on does.
     refusing: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
@@ -123,7 +124,9 @@ impl StubBroker {
         let script: Script = Arc::new(script);
         let connections = Arc::new(Mutex::new(Vec::new()));
         let counts = seen.clone();
-        let accepted = Arc::clone(&connections);
+        let kept = Arc::clone(&connections);
+        let accepted = Arc::new(tokio::sync::watch::channel(0).0);
+        let count = Arc::clone(&accepted);
         let refusing = Arc::new(AtomicBool::new(false));
         let refuse = Arc::clone(&refusing);
         let task = tokio::spawn(async move {
@@ -135,7 +138,8 @@ impl StubBroker {
                 let Ok(connection) = incoming.accept().await else {
                     continue;
                 };
-                accepted.lock().unwrap().push(connection.clone());
+                kept.lock().unwrap().push(connection.clone());
+                count.send_modify(|count| *count += 1);
                 let script = Arc::clone(&script);
                 let counts = counts.clone();
                 tokio::spawn(async move {
@@ -151,6 +155,7 @@ impl StubBroker {
             addr,
             seen,
             connections,
+            accepted,
             refusing,
             task,
         })
@@ -242,6 +247,35 @@ impl StubBroker {
         self.seen.cache_unanswered.store(true, Ordering::SeqCst);
     }
 
+    /// Undo [`Self::leave_cache_unanswered`].
+    pub(super) fn answer_cache(&self) {
+        self.seen.cache_unanswered.store(false, Ordering::SeqCst);
+    }
+
+    /// While this is set, keep a stream that is to be dropped by
+    /// [`Self::leave_cache_unanswered`].
+    pub(super) fn hold_cache(&self, held: bool) {
+        self.seen.cache_held.send_replace(held);
+    }
+
+    /// Hold the answer to every `Auth` while this is set.
+    pub(super) fn hold_auth(&self, held: bool) {
+        self.seen.auth_held.send_replace(held);
+    }
+
+    /// Close each publish stream in place of its next answer, leaving the
+    /// connection up.
+    pub(super) fn end_publish_streams(&self, ended: bool) {
+        self.seen.publishes_ended.store(ended, Ordering::SeqCst);
+    }
+
+    /// Wait until it has accepted `count` connections.
+    pub(super) async fn until_accepted(&self, count: usize) {
+        let mut accepted = self.accepted.subscribe();
+        let reached = accepted.wait_for(|accepted| *accepted >= count);
+        reached.await.expect("the stub stopped");
+    }
+
     /// Refuse a larger frame from now on without reading it, and stop reading
     /// its stream.
     pub(super) fn limit_frames(&self, bytes: usize) {
@@ -288,6 +322,16 @@ impl StubBroker {
         self.seen.acks_held.send_replace(false);
     }
 
+    /// Stop reading at the next publish that asks for no ack, so its stream
+    /// is not closed either, until [`Self::release_unacked`].
+    pub(super) fn hold_unacked(&self) {
+        self.seen.unacked_held.send_replace(true);
+    }
+
+    pub(super) fn release_unacked(&self) {
+        self.seen.unacked_held.send_replace(false);
+    }
+
     /// Answer `stream_shards` with `shards` from now on: the stream was
     /// created again at that width. At 0 the stream is gone, and every
     /// publish to it is refused with `not_found`.
@@ -300,6 +344,12 @@ impl StubBroker {
     /// broker has not heard of yet: publishes get `shard_unavailable`.
     pub(super) fn hide_width(&self, hidden: bool) {
         self.seen.width_hidden.store(hidden, Ordering::SeqCst);
+    }
+
+    /// Answer only the first `count` `stream_shards` questions, holding the
+    /// rest until this is raised.
+    pub(super) fn answer_widths(&self, count: usize) {
+        self.seen.widths_answered.send_replace(count);
     }
 
     /// Advertise `FEATURE_PUBLISH_WIDTH` to streams authenticated from now on.
@@ -392,6 +442,8 @@ struct Seen {
     tokens: Arc<Mutex<Vec<String>>>,
     /// True while publish answers are held back.
     acks_held: Arc<tokio::sync::watch::Sender<bool>>,
+    /// True while publishes that ask for no ack are not taken.
+    unacked_held: Arc<tokio::sync::watch::Sender<bool>>,
     /// The width `stream_shards` answers with.
     width: Arc<AtomicU32>,
     width_hidden: Arc<AtomicBool>,
@@ -402,6 +454,8 @@ struct Seen {
     widths_declared: Arc<AtomicUsize>,
     /// Milliseconds each `stream_shards` answer waits before it is sent.
     width_latency: Arc<AtomicU64>,
+    /// How many `stream_shards` questions may be answered.
+    widths_answered: Arc<tokio::sync::watch::Sender<usize>>,
     /// The producer id `producer_init` hands out next.
     next_producer: Arc<AtomicU64>,
     /// The producer id and sequence of each idempotent batch, in order.
@@ -415,6 +469,10 @@ struct Seen {
     record_headers: Arc<AtomicBool>,
     /// Take each cache request, then drop its stream without an answer.
     cache_unanswered: Arc<AtomicBool>,
+    cache_held: Arc<tokio::sync::watch::Sender<bool>>,
+    /// True while `Auth` answers are held back.
+    auth_held: Arc<tokio::sync::watch::Sender<bool>>,
+    publishes_ended: Arc<AtomicBool>,
     /// The largest frame it reads.
     frame_limit: Arc<AtomicUsize>,
     /// The record headers blocks of each acked batch, in arrival order.
@@ -444,12 +502,14 @@ impl Default for Seen {
             cache_owners: Arc::default(),
             tokens: Arc::default(),
             acks_held: Arc::new(tokio::sync::watch::channel(false).0),
+            unacked_held: Arc::new(tokio::sync::watch::channel(false).0),
             width: Arc::new(AtomicU32::new(STREAM_SHARDS)),
             width_hidden: Arc::default(),
             checks_width: Arc::default(),
             width_asks: Arc::default(),
             widths_declared: Arc::default(),
             width_latency: Arc::default(),
+            widths_answered: Arc::new(tokio::sync::watch::channel(usize::MAX).0),
             next_producer: Arc::new(AtomicU64::new(1)),
             producers: Arc::default(),
             batches: Arc::default(),
@@ -457,6 +517,9 @@ impl Default for Seen {
             ack_durability: Arc::default(),
             record_headers: Arc::default(),
             cache_unanswered: Arc::default(),
+            cache_held: Arc::new(tokio::sync::watch::channel(false).0),
+            auth_held: Arc::new(tokio::sync::watch::channel(false).0),
+            publishes_ended: Arc::default(),
             frame_limit: Arc::new(AtomicUsize::new(crate::config::DEFAULT_MAX_FRAME_BYTES)),
             blocks: Arc::default(),
             offers: Arc::default(),
@@ -582,6 +645,9 @@ async fn serve_stream(
             }
             let mut held = seen.acks_held.subscribe();
             held.wait_for(|held| !held).await?;
+            if seen.publishes_ended.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             let mut send = send.lock().await;
             match script(id) {
                 refusal @ Message::PublishRefused { .. } => {
@@ -594,6 +660,7 @@ async fn serve_stream(
         if frame.header.flags & felix_wire::FLAG_BINARY_PUBLISH_BATCH != 0 {
             // A publish that asks for no answer.
             let batch = felix_wire::binary::decode_publish_batch(&frame)?;
+            seen.unacked_held.subscribe().wait_for(|held| !held).await?;
             seen.batches
                 .lock()
                 .unwrap()
@@ -608,6 +675,8 @@ async fn serve_stream(
                 ..
             } => {
                 seen.tokens.lock().unwrap().push(token);
+                let mut held = seen.auth_held.subscribe();
+                held.wait_for(|held| !held).await?;
                 seen.offers
                     .lock()
                     .unwrap()
@@ -774,7 +843,8 @@ async fn serve_stream(
                 declared = Some(shards);
             }
             Message::StreamShards { request_id, .. } => {
-                seen.width_asks.fetch_add(1, Ordering::SeqCst);
+                let asked = seen.width_asks.fetch_add(1, Ordering::SeqCst);
+                let mut answered = seen.widths_answered.subscribe();
                 let answer = Message::StreamShardsView {
                     shards: match seen.width_hidden.load(Ordering::SeqCst) {
                         true => 0,
@@ -790,6 +860,7 @@ async fn serve_stream(
                 let send = Arc::clone(&send);
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(latency)).await;
+                    let _ = answered.wait_for(|allowed| asked < *allowed).await;
                     let _ = write_message(&mut *send.lock().await, answer).await;
                 });
             }
@@ -821,6 +892,8 @@ async fn serve_stream(
                 if seen.cache_unanswered.load(Ordering::SeqCst) =>
             {
                 seen.cache_requests.fetch_add(1, Ordering::SeqCst);
+                let mut held = seen.cache_held.subscribe();
+                held.wait_for(|held| !held).await?;
                 return Err(anyhow::anyhow!("stub drops the stream"));
             }
             // The script's error is the answer; anything else is success.

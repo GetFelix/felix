@@ -1398,6 +1398,9 @@ the same as "no guarantee".
 | `copies` | `leader`, `quorum` | `leader`: the owning broker holds it, and replicas may still be catching up. `quorum`: a majority of the shard's replica set, the leader included, holds it. Reported only when the stream is set to `Quorum` and has a log, and every one of its shards has a replica besides its leader in this broker's routing snapshot; otherwise `leader`. |
 | `fsync` | `none`, `periodic`, `on_commit` | The sync policy of the log, absent for a stream with no log. `none`: survives a process crash, not a machine crash. `periodic`: a machine crash can lose what was acknowledged since the last sync. `on_commit`: synced before the ack. |
 
+In 0.8.0 a broker reports `leader` for every durable stream, a replicated
+`Quorum` one included ([#4004](https://github.com/GetFelix/felix/issues/4004)).
+
 What it does not say:
 
 - It is the weakest across the stream's shards: one shard another broker owns, or without a replica, makes the whole view the weaker answer. It describes the broker that answered, as it is configured now. `fsync` is that

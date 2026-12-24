@@ -1355,6 +1355,11 @@ the way it treats a region the shard may not use:
 
 A cluster whose only live brokers have no storage places no cache.
 
+For a tenant that has an encryption key, a broker that does not report
+`encryption_root_key` among its features gets no new durable shard either: it
+could not open one. `docs/encryption-at-rest-design.md`, "A broker without a
+root key", has the rules.
+
 Every cache is a Raft group on brokers with storage, so a broker without
 storage only routes a cache request to the group's leader. A durable stream
 is not registered on it at all: the catalog sync skips it, so a client reaches
@@ -1645,10 +1650,9 @@ held unformed and why (too few live brokers, a pause, the per-pass budget).
 The replication count (`felix_shards_under_replicated`, `GET
 /v1/placement/replication`) counts a Raft shard's copies its group reports
 voting, so a learner that has not caught up is not a copy. A stream learner
-started by a re-form cannot catch up yet across the re-form's gap
-([#3005](https://github.com/GetFelix/felix/issues/3005)), so until that is
-fixed a re-formed stream group stays short of its factor and is reported
-under-replicated. A shard whose newest member never votes shows as
+started by a re-form first pulls the records below the re-form's gap from
+the leader's copy, then installs the leader's snapshot. The re-formed group
+is reported under-replicated until its learners vote. A shard whose newest member never votes shows as
 waiting "for the group to report voters that keep a majority of the next
 set" on every pass, and leader balance skips that shard only; other shards
 are placed as usual.

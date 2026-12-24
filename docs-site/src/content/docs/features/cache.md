@@ -216,25 +216,20 @@ assert_eq!(
 );
 ```
 
-A cache declares `Quorum` (the default) or `Leader` when it is created, as a
-stream does ([Control plane API](/api/control-plane-api/)). The level
-covers puts, deletes and counter adds.
+A cache declares `Quorum` (the default) or `Leader` when it is created
+([Control plane API](/api/control-plane-api/)). The level is recorded with the
+cache and does not change how it behaves. At either level a put, delete or
+counter add is acknowledged once the shard's Raft group has committed it, which
+takes a majority of the copies. A get or counter get answers only after the
+leader has confirmed it still leads, so a failover cannot take the value back.
 
-- **`Leader`**: the owner applies the change and answers. Replicas catch up
-  afterwards.
-- **`Quorum`**: a write is acknowledged once a majority of the shard's replicas
-  holds it. A get or counter get answers only once a majority holds everything
-  its value reflects and the owner has confirmed it still leads, so a failover
-  cannot take the value back.
+An operation that cannot reach a majority in time fails with `quorum_timeout`,
+and one whose leader loses the shard mid-operation fails with `leadership_lost`.
+Neither means the write failed. The broker just cannot vouch for it, so retry. A
+member that does not lead the shard refuses operations with `shard_unavailable`
+(reason `not_ready`) until a leader is known.
 
-A `Quorum` operation that cannot reach a majority in time fails with
-`quorum_timeout`, and one whose owner loses the shard mid-operation fails with
-`leadership_lost`. Neither means the write failed. The broker just cannot
-vouch for it, so retry. A member that does not lead the shard refuses
-operations with `shard_unavailable` (reason `not_ready`) until a leader is
-known.
-
-A `Quorum` read on a Raft shard confirms leadership with a read-index round
+A read on a Raft shard confirms leadership with a read-index round
 answered by a majority, which makes the read linearizable without clocks.
 Writes need the owner's lease in every mode. A watch sees only committed changes, and ends when its broker
 learns it was replaced. [Upgrades](/deployment/upgrades/) has the finalize runbook, and

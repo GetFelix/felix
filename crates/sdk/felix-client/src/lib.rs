@@ -63,6 +63,7 @@ mod config;
 mod connection;
 mod error;
 mod frame_io;
+mod once;
 mod publish;
 mod subscribe;
 #[cfg(test)]
@@ -82,9 +83,9 @@ pub use client::{
     StreamPage, SubscriptionsPage,
 };
 pub use cluster::{
-    BatchReport, Client, ClusterCacheWatch, ClusterSubscription, ReconnectPolicy, Seed, ShardEvent,
-    ShardOffsets, ShardPublish, ShardedCacheWatch, ShardedCacheWatchItem, ShardedGroup,
-    ShardedGroupRecord, ShardedSubscription,
+    BatchReport, Client, ClusterCacheWatch, ClusterSubscription, FailedShard, Missed,
+    ReconnectPolicy, Seed, ShardError, ShardEvent, ShardOffsets, ShardPublish, ShardedCacheWatch,
+    ShardedCacheWatchItem, ShardedGroup, ShardedGroupRecord, ShardedSubscription,
 };
 pub use commit::{CommitError, CommitOp, CommitReceipt, StateValue};
 pub use config::{ClientConfig, ClientSubQueuePolicy};

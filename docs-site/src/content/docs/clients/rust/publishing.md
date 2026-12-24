@@ -126,6 +126,10 @@ guarantee. The answer describes the broker you asked, as it is configured now.
 synced. The sync policy is each broker's own, so a cluster is expected to
 run one. Only a `Quorum` stream says `quorum`. The answer says nothing about reads.
 
+In 0.8.0 `copies` reads `Leader` for every durable stream, a replicated `Quorum`
+one included, so the check above is false
+([#4004](https://github.com/GetFelix/felix/issues/4004)).
+
 ### At-least-once may duplicate
 
 By default, if the outcome of a publish is ambiguous (the broker may or may not
@@ -482,15 +486,17 @@ success. The codes and their classes are listed under
   cached shard owner drop that owner and go straight to the entry broker, even
   from `publish`, since nothing was applied. From the entry broker every
   publish backs off and goes again, within the policy's attempts and deadline.
+  With `attempts` unset that lasts for 30 s, long enough for a failover. A
+  shard that is `not_assigned` gets five attempts: its stream may not exist.
   `stale_width` backs off too on the retrying paths, since it does not say the
   owner is wrong; `publish` returns it. `stale_claim` is never retried; the client marks it `fatal`.
-- `RetryAfter` backs off for at least `retry_after_ms`, if that is no more
-  than the policy's `max_backoff`. A longer wait (a tenant far over its
-  publish quota) is not slept on: the refusal is returned at once, with
-  `retry_after_ms` in its detail, so a publish never blocks for longer than
-  the policy's attempts times `max_backoff` in backoff. `not_found` is retried
-  for 5 s from the first one, which is long enough for a newly promoted broker
-  to hear about the stream from the control plane.
+- `RetryAfter` backs off for at least `retry_after_ms`, if that is no more than
+  the policy's `max_backoff`. A longer wait (a tenant far over its publish
+  quota) is not slept on: the refusal is returned at once, with
+  `retry_after_ms` in its detail, so no single wait is longer than
+  `max_backoff`. `not_found` is retried for 5 s from the first one, which is
+  long enough for a newly promoted broker to hear about the stream from the
+  control plane.
 - `publish` replaces its connection only for `draining` or when no broker
   answered; any other coded answer came from a live broker.
 - A publish that runs out of attempts returns the broker's last refusal (still

@@ -1,6 +1,6 @@
 //! A redirect to a broker that will not connect is not followed again.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use felix_wire::Message;
@@ -46,7 +46,7 @@ async fn a_dead_redirect_target_is_skipped_for_another_broker() -> Result<()> {
     // and names the dead address again: the client must not dial it.
     cluster.group_routes.write().await.clear();
     let entry_before = entry.group_requests();
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     cluster
         .group_ack("t1", "default", "orders", 0, "workers", 2)
         .await?;
@@ -82,7 +82,7 @@ async fn a_down_target_is_dialled_when_nothing_else_is_left() -> Result<()> {
         .down_redirects
         .lock()
         .unwrap()
-        .insert(leader_addr, Instant::now());
+        .insert(leader_addr, tokio::time::Instant::now());
 
     cluster
         .group_ack("t1", "default", "orders", 0, "workers", 1)
@@ -160,7 +160,7 @@ async fn a_down_target_is_dialled_when_the_stand_ins_are_dead_too() -> Result<()
         .down_redirects
         .lock()
         .unwrap()
-        .insert(leader_addr, Instant::now());
+        .insert(leader_addr, tokio::time::Instant::now());
     cluster
         .group_ack("t1", "default", "orders", 0, "workers", 1)
         .await?;

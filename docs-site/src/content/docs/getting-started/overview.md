@@ -101,14 +101,14 @@ flowchart TB
   subscriber registry, fanout, cache index, consumer groups.
 - **`felix-storage`** writes the durable log to disk as append-only segments.
   See [Durable Storage](/architecture/durable-storage/).
-- **`felix-replication`** replicates each shard's log. On `main` a durable
+- **`felix-replication`** replicates each shard's log. A durable
   shard is one Raft group, whose commit is the majority a `Quorum` write
   waits for.
 - **`felix-client`** is the Rust SDK: publisher, subscription, and cache APIs
   over pooled connections, with reconnection and redirect-following in the
   cluster client. Python (`crates/sdk/felix-python`) and TypeScript
   (`crates/sdk/felix-typescript`) ship too, both as bindings over this client.
-  A C# SDK (`sdks/dotnet`, `Felix.Client` on NuGet) binds the C ABI over the same client; Go is not started.
+  A C# SDK (`sdks/dotnet`, `Felix.Client` on NuGet) and a Go SDK (`sdks/go`, new in 0.9) bind the C ABI over the same client.
 - **The control plane** (`services/felix-controlplane-service`) holds metadata (tenants,
   namespaces, streams, caches, nodes) behind a REST API, and assigns every
   shard to a broker. Brokers watch its assignment feed. It is not on the data
@@ -144,7 +144,13 @@ keeps heartbeating.
 Today: TLS 1.3 on every connection, OIDC token exchange at the control plane,
 tenant-scoped tokens, RBAC enforced at the broker, and mutually authenticated
 broker-to-broker QUIC once `FELIX_INTERNAL_TLS_CERT`, `_KEY` and `_CA` are set.
-Not yet: end-to-end payload encryption, encryption at rest, audit logging.
+The control plane keeps an [audit log](/security/audit-log/) of its own
+changes and refused requests.
+From 0.9, not released yet, brokers can encrypt durable shards at rest. It is
+off by default, and needs a
+[root key](/reference/environment-variables/#felix_encryption_root_key_file) on
+the brokers and the control plane and an encryption key for each tenant.
+Not yet: end-to-end payload encryption, audit logging of data access.
 Details in [Security](/security/).
 
 ## Running it

@@ -19,7 +19,8 @@ messages to Felix and ships its own browser client.
 npm install felix-client
 ```
 
-This page describes the 0.7 API. Earlier releases lack some of it, so install 0.7.0 or later.
+This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install
+0.8.0 or later.
 
 The binary ships as one package per platform, declared as optional
 dependencies, so npm fetches only the one your machine needs. Nothing is
@@ -344,10 +345,10 @@ seed is down.
 
 ### Reconnecting
 
-Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy, so a client that sets none of them behaves as it always did.
+Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy.
 
-- **Attempts** is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The default is 5, and the minimum is 1.
-- **Deadline** is a ceiling on one call across every attempt and every wait between them. It is off by default, and it is checked between attempts, before each backoff sleep, so a call can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes.
+- **Attempts** is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The minimum is 1. Left unset, it is 5, and a call also waits out a failover: when it is refused because its shard has no leader ready, or because its broker is shutting down, it is retried for 30 s, or until the deadline if that comes first, however many attempts that takes. The broker applied nothing, so no write is repeated. A stream with no broker assigned gets only the 5 attempts, because a stream that does not exist gives the same answer. Set it to any number, 5 included, and a call makes only that many attempts.
+- **Deadline** is a ceiling on one call across every attempt and every wait between them. It is off by default. A publish ends by it: asking how many shards the stream has, every attempt and every wait count. A publish still waiting for the broker's answer then fails with an unknown outcome, because the broker may have the record. Every other call, and an idempotent producer, checks the deadline between attempts, before each backoff sleep, so it can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes. With or without a deadline, the client stops waiting for a broker that stays connected and never answers after 30 s, both for a publish and for the `Auth` that opens each stream.
 - **Backoff** is the ceiling of the first wait between attempts. It doubles each attempt up to the max backoff, and each wait is a random fraction of its ceiling, so every client of a cluster does not retry in step. The default is 200 ms.
 - **Max backoff** is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger. A wait the broker asks for that is longer than this is returned to the caller instead of slept on.
 
@@ -360,7 +361,7 @@ const client = await Client.connect(
   { token, reconnectAttempts: 10, reconnectDeadline: 30_000, reconnectBackoff: 250, reconnectMaxBackoff: 4_000 },
 );
 try {
-  // Stops retrying once 30 s have passed, checked between attempts, and reports the last error.
+  // Over within 30 s, retries included. Reports the last error if none worked.
   await client.publish("t1", "default", "orders", Buffer.from("hello"), undefined, "per_message", true);
 } catch (err) {
   console.error("publish gave up:", err);
@@ -533,9 +534,10 @@ await producer.publishBatches("t1", "default", "orders", [
   have been appended before.
 - Abandoning a promise does not cancel the send. Once a call has handed its
   batch to the producer, the batch is sent and answered whether or not anyone waits.
-  Racing a call against a timeout leaves the batch in doubt when the timeout
-  wins, so settle it with the same call before sending anything else on that
-  shard.
+  When a timeout wins a race against a call, the batch may still land, so do
+  not send it again yet: a batch that already landed would be written twice.
+  Keep the promise, and send the same batch again only if it rejects with
+  something other than `PublishRefusedError`.
 - Calls reach the broker in the order they were made. Await each call when order
   matters; calls started together, as with `Promise.all`, have no order between
   them.

@@ -15,6 +15,7 @@ use crate::publish::{Acked, PublishSharding, Publisher, PublisherInner};
 async fn unacked_publish_goes_out_as_a_binary_frame() {
     let (tx, mut rx) = mpsc::channel::<PublishRequest>(2);
     let publisher = Publisher {
+        cutoff: None,
         inner: Arc::new(PublisherInner::new(
             Arc::new(vec![PublishWorker {
                 tx,
@@ -79,6 +80,7 @@ async fn publish_batch_binary_appends_bench_ts_when_enabled() -> Result<()> {
     });
 
     let publisher = Publisher {
+        cutoff: None,
         inner: Arc::new({
             let mut inner = PublisherInner::with_admission(
                 Arc::new(vec![PublishWorker {

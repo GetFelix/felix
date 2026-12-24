@@ -125,11 +125,16 @@ docker run -p 8787:8787 \
   -e GATEWAY_FELIX_BROKERS=felix-broker:5000 \
   -e GATEWAY_FELIX_CONTROL_PLANE=https://felix-controlplane:8443 \
   -v "$PWD/scope.toml:/etc/felix-gateway/scope.toml:ro" \
-  ghcr.io/getfelix/felix-gateway:0.8.0
+  ghcr.io/getfelix/felix-gateway:<version>
 ```
 
-The gateway is versioned on its own, apart from Felix. Release 0.8.0 is
-tested against Felix 0.6.2.
+The gateway is versioned on its own, apart from Felix. Felix 0.8 needs a
+[gateway release](https://github.com/GetFelix/felix-gateway/releases) newer than
+0.11.0: put its number in place of `<version>`, without a `v`. If 0.11.0 is still the
+newest one, the release you need is not out yet
+([felix-gateway#89](https://github.com/GetFelix/felix-gateway/issues/89)). 0.11.0
+connects, but a subscribe from an offset delivers nothing, and brokers refuse 0.10 and
+older at the handshake.
 
 `GATEWAY_NAMESPACE` defaults to `default`. In the browser:
 
@@ -215,11 +220,11 @@ where a duplicate is tolerable, or route them through a service of yours that
 uses an idempotent producer.
 
 **Native mobile apps use the gateway protocol.** There is no Felix SDK for iOS or
-Android and no Go client yet. A mobile app speaks the gateway's JSON-over-WebSocket
+Android. A mobile app speaks the gateway's JSON-over-WebSocket
 protocol
 ([documented in the gateway repository](https://github.com/GetFelix/felix-gateway/blob/main/docs/protocol.md)),
 because the `felix-gateway-client` package targets browsers. Felix clients exist
-for Rust, Python, Node, C and C#.
+for Rust, Python, Node, C, C# and Go.
 
 **Sender identity needs `stamp_sender`.** Events carry no publisher. On a broker
 that binds tokens to client certificates, a gateway sharing its connections would

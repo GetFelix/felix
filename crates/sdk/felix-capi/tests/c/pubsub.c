@@ -907,6 +907,11 @@ static void offline(void) {
       on_sharded_subscribe, &w);
   CHECK(status == FELIX_STATUS_INVALID_ARGUMENT, "null client gave %d",
         (int)status);
+  status = felix_client_subscribe_sharded_from(
+      NULL, "t", "n", "s", NULL, NULL, 0, FELIX_START_LATEST, 0, NULL,
+      on_sharded_subscribe, &w);
+  CHECK(status == FELIX_STATUS_INVALID_ARGUMENT, "null client gave %d",
+        (int)status);
   status = felix_client_offset_for_time(NULL, "t", "n", "s", 0, 1, NULL,
                                         on_offset, &w);
   CHECK(status == FELIX_STATUS_INVALID_ARGUMENT, "null client gave %d",
@@ -920,6 +925,9 @@ static void offline(void) {
         (int)status);
   status = felix_sharded_positions(NULL, NULL, NULL, 0, NULL);
   CHECK(status == FELIX_STATUS_INVALID_ARGUMENT, "null positions gave %d",
+        (int)status);
+  status = felix_sharded_resume_offsets(NULL, NULL, NULL, 0, NULL);
+  CHECK(status == FELIX_STATUS_INVALID_ARGUMENT, "null resume offsets gave %d",
         (int)status);
   status = felix_client_idempotent_producer(NULL, NULL, on_producer, &w);
   CHECK(status == FELIX_STATUS_INVALID_ARGUMENT, "null producer client gave %d",
@@ -5125,9 +5133,10 @@ static bool heal_and_recover(const struct fixture *f, const char *addr,
   clock_gettime(CLOCK_MONOTONIC, &began);
   FelixClient *client = NULL;
   while (seconds_since(&began) < 90.0) {
-    if (!client &&
-        connect_sync(addr, f->tenant, f->token, f->ca_file, &client) !=
-            FELIX_STATUS_OK) {
+    /* A set number of attempts: the default can wait 30 s for a shard, longer
+       than wait_for does. This loop is the wait. */
+    if (!client && connect_reconnecting(addr, f->tenant, f->token, f->ca_file,
+                                        5, 0, &client) != FELIX_STATUS_OK) {
       client = NULL;
     }
     if (client) {
@@ -5239,8 +5248,10 @@ static void faults(const struct fixture *f, const char *run) {
           "fence answered %d: %s", code, body);
     if (code == 200 && control_addr(body, addr, sizeof addr)) {
       FelixClient *client = NULL;
-      FelixStatus status =
-          connect_sync(addr, f->tenant, f->token, f->ca_file, &client);
+      /* A set number of attempts, so the refusal comes back at once. By
+         default the client waits 30 s for the shard to have a leader. */
+      FelixStatus status = connect_reconnecting(
+          addr, f->tenant, f->token, f->ca_file, 5, 0, &client);
       CHECK(status == FELIX_STATUS_OK, "connect to the owner gave %d",
             (int)status);
       if (client) {

@@ -85,8 +85,9 @@ fn every_call_checks_its_pointers() {
     }
 }
 
+/// What each callback saw, and whether each was told of a cancel.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<(FelixStatus, bool, u64)>>);
+struct Recorder(Mutex<Vec<(FelixStatus, bool, u64)>>, Mutex<Vec<bool>>);
 
 unsafe extern "C" fn published(
     user_data: *mut c_void,
@@ -97,6 +98,8 @@ unsafe extern "C" fn published(
 ) {
     // SAFETY: `user_data` is a `Recorder` the test keeps alive.
     let recorder = unsafe { &*(user_data as *const Recorder) };
+    let cancelled = crate::error::felix_last_write_was_cancelled();
+    recorder.1.lock().expect("recorder").push(cancelled);
     recorder
         .0
         .lock()
@@ -176,6 +179,33 @@ async fn a_cancel_while_waiting_reports_an_unknown_outcome() {
     let seen = recorder.seen().await;
     assert_eq!(seen, [(FELIX_STATUS_OUTCOME_UNKNOWN, false, 0)]);
     assert_ne!(seen[0].0, FELIX_STATUS_CANCELLED);
+    assert_eq!(*recorder.1.lock().expect("recorder"), [true]);
+}
+
+/// The caller has to send a batch in doubt again, and leave a cancelled one to
+/// the producer. So a doubt is not reported as a cancel that came with it.
+#[tokio::test]
+async fn an_answer_that_is_there_wins_over_a_cancel() {
+    let recorder = Arc::new(Recorder::default());
+    let user = CancellationToken::new();
+    user.cancel();
+    await_answer(
+        completion(&recorder),
+        (),
+        CancellationToken::new(),
+        Some(user),
+        |()| async {
+            let doubt = Failure::new(FELIX_STATUS_OUTCOME_UNKNOWN, "no majority");
+            Err::<Option<u64>, _>(doubt)
+        },
+        |done, outcome| done.result(outcome.map(Published)),
+    )
+    .await;
+    assert_eq!(
+        recorder.seen().await,
+        [(FELIX_STATUS_OUTCOME_UNKNOWN, false, 0)]
+    );
+    assert_eq!(*recorder.1.lock().expect("recorder"), [false]);
 }
 
 #[tokio::test]

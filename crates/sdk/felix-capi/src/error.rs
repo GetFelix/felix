@@ -8,7 +8,8 @@ use std::ffi::{CString, c_char};
 use std::ptr;
 
 use felix_client::{
-    BrokerError, CursorErrorReason, RetryClass, SubscribeCursorError, SubscriptionLagged,
+    BrokerError, CursorErrorReason, FailedShard, RetryClass, SubscribeCursorError,
+    SubscriptionLagged,
 };
 
 use crate::status::{FELIX_STATUS_CURSOR, FELIX_STATUS_LAGGED, FelixStatus};
@@ -79,6 +80,27 @@ pub struct FelixBrokerError {
     pub limit_bytes: u64,
 }
 
+/// Why a shard of a sharded subscription was lost, and what that skips. See
+/// `felix_last_shard_loss`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FelixShardLoss {
+    /// What a failed call with the same cause would report, such as
+    /// `FELIX_STATUS_CONNECTION`. Never `FELIX_STATUS_OK`.
+    pub status: FelixStatus,
+    /// Whether records are missed for good. When false the shard resumes where
+    /// it stopped.
+    pub missed: bool,
+    /// Whether the missed offsets are known, so `first` and `end` are
+    /// meaningful. They are not on an in-memory stream, which misses what is
+    /// published until the shard recovers.
+    pub has_range: bool,
+    /// The first missed offset.
+    pub first: u64,
+    /// The offset after the last missed one, where the shard goes on.
+    pub end: u64,
+}
+
 /// A broker's refusal, held until the thread's next Felix call.
 #[derive(Debug, Clone)]
 pub(crate) struct BrokerDetail {
@@ -87,6 +109,21 @@ pub(crate) struct BrokerDetail {
     retry_after_ms: Option<u64>,
     reason: Option<CString>,
     limit_bytes: Option<u64>,
+}
+
+impl BrokerDetail {
+    /// Borrows the strings, so it is valid as long as `self` is.
+    fn view(&self) -> FelixBrokerError {
+        FelixBrokerError {
+            code: self.code.as_ptr(),
+            retry: self.retry,
+            has_retry_after: self.retry_after_ms.is_some(),
+            retry_after_ms: self.retry_after_ms.unwrap_or(0),
+            reason: self.reason.as_ref().map_or(ptr::null(), |r| r.as_ptr()),
+            has_limit: self.limit_bytes.is_some(),
+            limit_bytes: self.limit_bytes.unwrap_or(0),
+        }
+    }
 }
 
 impl From<&BrokerError> for BrokerDetail {
@@ -111,11 +148,34 @@ impl From<&BrokerError> for BrokerDetail {
 /// The facts behind a failure that a status and a message cannot carry.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Details {
-    pub(crate) cursor: Option<CursorDetail>,
-    /// Boxed to keep `Failure`, which every call returns, small.
+    /// Boxed, as those below are, to keep `Failure`, which every call returns,
+    /// small.
+    pub(crate) cursor: Option<Box<CursorDetail>>,
     pub(crate) broker: Option<Box<BrokerDetail>>,
     /// The first dropped offset, for `FELIX_STATUS_LAGGED`.
     pub(crate) resume_from: Option<u64>,
+    /// For a `FELIX_SHARD_LOST` item. Boxed as `broker` is.
+    pub(crate) loss: Option<Box<FelixShardLoss>>,
+    /// For a batch. Boxed as `broker` is.
+    pub(crate) records: Option<Box<RecordRefusals>>,
+    /// See `felix_last_write_was_cancelled`.
+    pub(crate) write_cancelled: bool,
+    /// See `felix_last_error_shard`.
+    pub(crate) failed_shard: Option<u32>,
+}
+
+/// What the broker said of the records at each set of positions, which ascend.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordRefusals(pub(crate) Vec<(Vec<usize>, BrokerDetail)>);
+
+impl RecordRefusals {
+    fn of(&self, record: usize) -> Option<&BrokerDetail> {
+        let (_, broker) = self
+            .0
+            .iter()
+            .find(|(records, _)| records.binary_search(&record).is_ok())?;
+        Some(broker)
+    }
 }
 
 impl Details {
@@ -125,12 +185,17 @@ impl Details {
     pub(crate) fn of(err: &anyhow::Error, status: FelixStatus) -> Self {
         Self {
             cursor: (status == FELIX_STATUS_CURSOR)
-                .then(|| find::<SubscribeCursorError>(err).map(CursorDetail::from))
+                .then(|| find::<SubscribeCursorError>(err).map(|cursor| Box::new(cursor.into())))
                 .flatten(),
             broker: find::<BrokerError>(err).map(|broker| Box::new(broker.into())),
             resume_from: (status == FELIX_STATUS_LAGGED)
                 .then(|| find::<SubscriptionLagged>(err).map(|lag| lag.resume_from))
                 .flatten(),
+            loss: None,
+            records: None,
+            write_cancelled: false,
+            // A context, which the chain does not give the type of.
+            failed_shard: err.downcast_ref::<FailedShard>().map(|failed| failed.shard),
         }
     }
 }
@@ -169,6 +234,10 @@ thread_local! {
             cursor: None,
             broker: None,
             resume_from: None,
+            loss: None,
+            records: None,
+            write_cancelled: false,
+            failed_shard: None,
         })
     };
 }
@@ -247,17 +316,40 @@ pub unsafe extern "C" fn felix_last_broker_error(out: *mut FelixBrokerError) -> 
                 return false;
             };
             // SAFETY: non-null, and the caller promises it is writable.
-            unsafe {
-                out.write(FelixBrokerError {
-                    code: broker.code.as_ptr(),
-                    retry: broker.retry,
-                    has_retry_after: broker.retry_after_ms.is_some(),
-                    retry_after_ms: broker.retry_after_ms.unwrap_or(0),
-                    reason: broker.reason.as_ref().map_or(ptr::null(), |r| r.as_ptr()),
-                    has_limit: broker.limit_bytes.is_some(),
-                    limit_bytes: broker.limit_bytes.unwrap_or(0),
-                });
-            }
+            unsafe { out.write(broker.view()) };
+            true
+        })
+        .unwrap_or(false)
+}
+
+/// `felix_last_broker_error` for one record of a batch: fill `out` with what
+/// the broker said when it refused the record at position `record`, and return
+/// true. Records sent to different shards can be refused for different reasons.
+///
+/// Call it in a `FelixBatchCallback`. It returns false, leaving `out`
+/// untouched, anywhere else, for a record that was accepted, and for one that
+/// failed without a broker's code. The strings are valid as those of
+/// `felix_last_broker_error` are.
+///
+/// # Safety
+///
+/// `out` is null or valid for a write of a `FelixBrokerError`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_last_record_broker_error(
+    record: usize,
+    out: *mut FelixBrokerError,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    LAST_DETAILS
+        .try_with(|slot| {
+            let slot = slot.borrow();
+            let Some(broker) = slot.records.as_ref().and_then(|r| r.of(record)) else {
+                return false;
+            };
+            // SAFETY: non-null, and the caller promises it is writable.
+            unsafe { out.write(broker.view()) };
             true
         })
         .unwrap_or(false)
@@ -287,6 +379,79 @@ pub unsafe extern "C" fn felix_last_lag_error(out_resume_from: *mut u64) -> bool
         unsafe { out_resume_from.write(offset) };
     }
     resume_from.is_some()
+}
+
+/// Whether the last call on this thread reported `FELIX_STATUS_OUTCOME_UNKNOWN`
+/// because it was cancelled, by its token or by freeing its handle.
+///
+/// A producer goes on by itself with a batch whose call was cancelled, so that
+/// batch must not be sent again. When this is false nobody cancelled: the
+/// batch went out and no answer said whether it landed, and the producer
+/// waits for the same batch again. A call that is cancelled as its answer
+/// arrives reports the answer, so a cancelled token does not tell the two apart.
+///
+/// Call it where the status is seen, as for `felix_last_cursor_error`.
+#[unsafe(no_mangle)]
+pub extern "C" fn felix_last_write_was_cancelled() -> bool {
+    LAST_DETAILS
+        .try_with(|slot| slot.borrow().write_cancelled)
+        .unwrap_or(false)
+}
+
+/// Write the shard behind the failure of the last call on this thread to
+/// `out_shard`, and return true.
+///
+/// Only a call that opens every shard of a stream or cache answers this, such
+/// as `felix_client_subscribe_sharded_from`. It says whose offset a
+/// `FELIX_STATUS_CURSOR` is about. When several shards failed, it is the one
+/// that the status and the details describe. Returns false, leaving
+/// `out_shard` untouched, for any other failure.
+///
+/// Call it where the status is seen, as for `felix_last_cursor_error`.
+///
+/// # Safety
+///
+/// `out_shard` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_last_error_shard(out_shard: *mut u32) -> bool {
+    if out_shard.is_null() {
+        return false;
+    }
+    let shard = LAST_DETAILS
+        .try_with(|slot| slot.borrow().failed_shard)
+        .unwrap_or(None);
+    if let Some(shard) = shard {
+        // SAFETY: non-null, and the caller promises it is writable.
+        unsafe { out_shard.write(shard) };
+    }
+    shard.is_some()
+}
+
+/// Fill `out` with why a shard was lost and return true, inside the callback of
+/// `felix_sharded_next` that received `FELIX_SHARD_LOST`. Returns false,
+/// leaving `out` untouched, anywhere else.
+///
+/// In that callback `felix_last_broker_error`, `felix_last_cursor_error` and
+/// `felix_last_lag_error` also describe the loss, although the callback's
+/// status is `FELIX_STATUS_OK`.
+///
+/// # Safety
+///
+/// `out` is null or valid for a write of a `FelixShardLoss`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_last_shard_loss(out: *mut FelixShardLoss) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let loss = LAST_DETAILS
+        .try_with(|slot| slot.borrow().loss.clone())
+        .unwrap_or(None);
+    let Some(loss) = loss else {
+        return false;
+    };
+    // SAFETY: non-null, and the caller promises it is writable.
+    unsafe { out.write(*loss) };
+    true
 }
 
 /// The message for the last call on this thread that did not return

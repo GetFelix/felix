@@ -40,7 +40,7 @@ async fn a_tenant_has_none_until_one_is_added(store: &MetadataStore) {
     tenant(store, &tenant_id).await;
     let none = store.get_tenant_encryption_keys(&tenant_id).await;
     assert!(matches!(none, Err(StoreError::NotFound(_))), "{none:?}");
-    let all = store.all_tenant_encryption_keys().await.expect("all keys");
+    let (all, _) = store.all_tenant_encryption_keys().await.expect("all keys");
     assert!(!all.contains_key(&tenant_id), "{all:?}");
 }
 
@@ -74,7 +74,7 @@ async fn each_added_key_becomes_current_and_the_old_ones_stay(store: &MetadataSt
             .expect("read back"),
         second
     );
-    let all = store.all_tenant_encryption_keys().await.expect("all keys");
+    let (all, _) = store.all_tenant_encryption_keys().await.expect("all keys");
     assert_eq!(all.get(&tenant_id), Some(&second));
 }
 

@@ -63,10 +63,9 @@ Inputs go on an in-memory stream because an input 40 ms old is worthless and
 the next one replaces it. Each input repeats the previous two, so a dropped
 record is almost always covered by the next.
 
-Browsers reach Felix through [felix-gateway](/clients/browsers/) 0.8.0, the
-version the game is built against, using three opt-in features: binary event
-frames, `state_get` for the `keyframe` key, and `read` for the kill cam's range
-reads.
+Browsers reach Felix through [felix-gateway](/clients/browsers/), using three
+opt-in features: binary event frames, `state_get` for the `keyframe` key, and
+`read` for the kill cam's range reads.
 The gateway stamps each input with the session's principal, and the simulator
 accepts an input only when that stamp matches the publisher the broker
 recorded on the event. In the design, each session's token is narrowed to one

@@ -84,6 +84,11 @@ impl<V: Deliver> Completion<V> {
         self.finish(status, message, Some(value), Details::default());
     }
 
+    /// A value that comes with an explanation, although nothing failed.
+    pub(crate) fn with_details(self, message: Option<String>, value: V, details: Details) {
+        self.finish(FELIX_STATUS_OK, message, Some(value), details);
+    }
+
     /// [`Self::with_status`] for a value whose outcome is a failure, so the
     /// callback can read what is behind it.
     pub(crate) fn with_failure(self, failure: Failure, value: V) {

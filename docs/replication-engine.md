@@ -121,7 +121,7 @@ memory or on a standalone broker without durable storage, has no follower to
 wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:835` `check_acknowledgeable`
-- MQTT: `serving/mqtt/writes.rs:524` `check_acknowledgeable`
+- MQTT: `serving/mqtt/writes.rs:528` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:334` `check_acknowledgeable`
 - Forwarded writes: `serving/forward/owner.rs:303` `check_acknowledgeable`
 
@@ -150,7 +150,7 @@ fence.
 
 `FELIX_INTERNAL_ELECTION` is retired with the hybrid: a broker reports an
 election feature of `false` whatever the variable says
-(`services/felix-broker-service/src/config/membership.rs:178` `FELIX_INTERNAL_ELECTION`).
+(`services/felix-broker-service/src/config/membership.rs:179` `FELIX_INTERNAL_ELECTION`).
 
 ### 4. Membership change
 
@@ -1054,6 +1054,10 @@ per group member, from 100 to 5,000 members.
 | 1,000 | 302 MB | 12.3% |
 | 4,000 | 836 MB | 63.7% |
 | 5,000 (idle only) | 982 MB | 85.6% |
+
+The brokers shared one machine and synced with the control plane every 200 ms,
+where the default is 2 s, so the CPU column is not a figure for the default
+settings (#4065).
 
 With one broker killed under load at 4,000 members, the survivors peaked at
 970 MB. Not measured yet: per-group memory with traffic, file descriptors,

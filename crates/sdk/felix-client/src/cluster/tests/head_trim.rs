@@ -232,7 +232,7 @@ async fn a_trim_behind_a_commit_in_flight_is_sent_again() -> Result<()> {
 async fn a_trim_behind_a_commit_that_never_settles_is_given_up() -> Result<()> {
     let by_attempts = policy();
     let by_deadline = ReconnectPolicy {
-        attempts: 1_000_000,
+        attempts: Some(1_000_000),
         deadline: Some(Duration::from_millis(300)),
         ..policy()
     };

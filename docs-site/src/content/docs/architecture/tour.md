@@ -137,25 +137,22 @@ not a write-ahead log. It depends on four properties:
 > [Durable Storage](/architecture/durable-storage/) and
 > [the segment format](/architecture/storage-format/).
 
-### 6. Replication ships it, if the stream asked
+### 6. The shard's Raft group replicates it
 
-For a `Quorum` stream the publish is not acknowledged until a majority of the
-shard's replicas (counting the leader) hold the record.
+Each durable shard is its own Raft group, and a publish commits through that
+group. A `Quorum` stream's publish is acknowledged once a majority of the
+shard's copies (counting the leader) holds the record. A `Leader` stream's is
+acknowledged from the leader's own log while the group's leader lease holds, and
+as a `Quorum` one is when it does not.
 
-The leader ships records at their offsets; a follower checks each batch begins
-at its tail, and answers a gap or a divergence explicitly instead of accepting
-it. A `Quorum` shard acknowledges when a majority of its copies has committed
-the write in the leader's term, and neither the lease nor the control-plane
-report is on the write's path. A superseded leader cannot collect that
-majority, because a majority has already voted for its successor's term.
+A superseded leader cannot collect a majority, because a majority has already
+voted for its successor's term. When a leader is lost the group elects another
+among its copies, without the control plane. A shard with no majority left is
+unavailable and is not reopened empty. A silently empty shard is data loss, and
+nothing downstream would report it.
 
-On failover, only a replica that actually holds the log is promoted. A shard
-whose leader is gone and whose replicas are behind is left unavailable and is
-not reopened empty. A silently empty shard is data loss, and nothing
-downstream would report it.
-
-> `docs/replication-design.md` argues this in full, including why per-shard Raft
-> was rejected.
+> [`docs/per-shard-raft.md`](https://github.com/GetFelix/felix/blob/main/docs/per-shard-raft.md)
+> is the engine's design.
 
 ### 7. Fanout happens after durability
 
