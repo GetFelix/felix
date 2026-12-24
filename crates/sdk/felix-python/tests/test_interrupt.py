@@ -188,6 +188,75 @@ def test_a_record_that_arrives_as_ctrl_c_does_is_read_next(fixture):
     )
 
 
+# Each interrupts a read just before `write` lands, so the read has the item in
+# hand when it finds the signal. A wait looks for signals every 50 ms from its
+# start, and the delays put the signal at several points between two looks.
+ARRIVAL = """
+def interrupted(read, write):
+    def run():
+        time.sleep(delay)
+        os.kill(os.getpid(), signal.SIGINT)
+        write()
+
+    writer = threading.Thread(target=run)
+    writer.start()
+    try:
+        got = read()
+    except KeyboardInterrupt:
+        writer.join()
+        time.sleep(0.2)
+        return
+    raise AssertionError(f"returned {got!r}")
+
+key = f"arrival-{time.time_ns()}"
+client = connect()
+for index, delay in enumerate((0.205, 0.21, 0.215, 0.22, 0.225, 0.23)):
+    name = f"{key}-{index}"
+"""
+
+ARRIVALS = {
+    "subscription": """
+    with client.subscribe(*scope()) as events:
+        interrupted(events.next_event, lambda: client.publish(*scope(), name.encode()))
+        event = events.next_event(timeout=20)
+        assert event is not None and event.payload == name.encode(), event
+""",
+    "sharded_subscription": """
+    with client.subscribe_sharded(*scope()) as events:
+        interrupted(
+            events.next_event,
+            lambda: client.publish(*scope(), name.encode(), key=name.encode()),
+        )
+        seen = events.positions()
+        record = events.next_event(timeout=20)
+        assert record is not None and record.event.payload == name.encode(), record
+        assert seen.get(record.shard, -1) < record.event.offset, seen
+        assert events.positions()[record.shard] == record.event.offset
+""",
+    "cache_watch": """
+    with client.watch_cache(*scope("cache"), felix.CacheWatchFilter.key(name)) as watch:
+        interrupted(watch.recv, lambda: client.cache_put(*scope("cache"), name, b"v"))
+        resume_from = watch.resume_from
+        change = watch.recv(timeout=20)
+        assert change is not None and change.key == name, change
+        assert resume_from <= change.offset < watch.resume_from
+""",
+    "sharded_cache_watch": """
+    with client.watch_cache_sharded(*scope("cache"), name) as watch:
+        interrupted(watch.recv, lambda: client.cache_put(*scope("cache"), name, b"v"))
+        resume = watch.resume_offsets()
+        item = watch.recv(timeout=20)
+        assert item is not None and item.change.key == name, item
+        assert resume[item.shard] <= item.change.offset < watch.resume_offsets()[item.shard]
+""",
+}
+
+
+@pytest.mark.parametrize("handle", ARRIVALS)
+def test_an_item_a_read_already_took_is_read_next(handle, fixture):
+    _run(ARRIVAL + ARRIVALS[handle], fixture)
+
+
 def test_ctrl_c_ends_a_with_block_on_an_idle_subscription(fixture):
     _interrupt(
         """
