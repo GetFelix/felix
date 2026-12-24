@@ -85,6 +85,25 @@ impl Cluster {
         Ok(())
     }
 
+    /// Run `node_id` from `binary` at its next start, `None` for the build
+    /// alongside the harness: how a test upgrades or rolls back one broker.
+    pub fn set_node_binary(
+        &mut self,
+        node_id: &str,
+        binary: Option<std::path::PathBuf>,
+    ) -> Result<()> {
+        let index = self
+            .nodes
+            .iter()
+            .position(|node| node.node_id == node_id)
+            .ok_or_else(|| anyhow!("unknown node {node_id}"))?;
+        if self.config.node_binaries.len() <= index {
+            self.config.node_binaries.resize(index + 1, None);
+        }
+        self.config.node_binaries[index] = binary;
+        Ok(())
+    }
+
     /// Run every broker's Kafka listener as `listener` from its next start.
     pub fn set_kafka_listener(&mut self, listener: crate::KafkaListener) {
         self.config.kafka_listener = listener;

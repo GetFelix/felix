@@ -254,6 +254,18 @@ impl Cluster {
         self.injected().active.clone()
     }
 
+    /// Drop every connection `from` dialled to `to`, both directions of it,
+    /// while the ones `to` dialled to `from` still work. So `to` gets none of
+    /// the entries `from` sends as leader, and can still ask it things. Needs
+    /// `proxy_links`.
+    pub fn cut_dialled(&self, from: &str, to: &str, cut: bool) -> Result<()> {
+        let (from, to) = (Endpoint::node(from), Endpoint::node(to));
+        self.links_between(&from, &to)?
+            .rules()
+            .set_dial_cut(&from, &to, cut);
+        Ok(())
+    }
+
     /// Datagrams the peer proxies passed while a link fault was in effect
     /// without knowing which broker sent them. Each one skipped whatever
     /// [`Fault::Drop`] or [`Fault::Delay`] applied to its sender, so a test

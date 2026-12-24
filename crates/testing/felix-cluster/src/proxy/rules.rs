@@ -14,6 +14,8 @@ use crate::fault::Endpoint;
 /// case worth having: `a -> b` dropped says nothing about `b -> a`.
 pub(crate) struct Rules {
     links: Mutex<Vec<Link>>,
+    /// Connections cut, as (dialler, dialled).
+    dial_cuts: Mutex<Vec<(Endpoint, Endpoint)>>,
     /// False while no link is faulted, so a healthy cluster pays one atomic
     /// load per packet rather than a lock.
     any: AtomicBool,
@@ -45,6 +47,7 @@ impl Rules {
     pub(crate) fn new() -> Self {
         Self {
             links: Mutex::new(Vec::new()),
+            dial_cuts: Mutex::new(Vec::new()),
             any: AtomicBool::new(false),
             changed: watch::channel(0).0,
             unattributed: AtomicU64::new(0),
@@ -59,6 +62,22 @@ impl Rules {
     /// Hold everything from `from` to `to` for `delay`. Zero clears it.
     pub(crate) fn set_delay(&self, from: &Endpoint, to: &Endpoint, delay: Duration) {
         self.update(from, to, |link| link.delay = delay);
+    }
+
+    /// Cut, or restore, the connections `dialler` opens to `dialled`.
+    pub(crate) fn set_dial_cut(&self, dialler: &Endpoint, dialled: &Endpoint, cut: bool) {
+        let mut cuts = self.dial_cuts.lock().expect("rules lock");
+        cuts.retain(|(a, b)| a != dialler || b != dialled);
+        if cut {
+            cuts.push((dialler.clone(), dialled.clone()));
+        }
+    }
+
+    /// Whether a datagram of a connection `dialler` opened to `dialled` is
+    /// cut. An unattributed dialler is on no cut.
+    pub(crate) fn dial_cut(&self, dialler: Option<&Endpoint>, dialled: &Endpoint) -> bool {
+        let cuts = self.dial_cuts.lock().expect("rules lock");
+        cuts.iter().any(|(a, b)| Some(a) == dialler && b == dialled)
     }
 
     /// The verdict for traffic from `from` to `to`. An end the proxy could

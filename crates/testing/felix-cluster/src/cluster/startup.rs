@@ -82,7 +82,7 @@ impl Cluster {
         for index in 0..config.nodes {
             nodes.push(
                 spawn_broker(
-                    &binary,
+                    config.binary_for(index, &binary),
                     &control_plane.base_url,
                     &credentials,
                     &config,
@@ -239,7 +239,7 @@ impl Cluster {
     ) -> Result<()> {
         let control_plane_url = self.control_plane_base_url()?;
         let replacement = spawn_broker(
-            &self.binary,
+            self.config.binary_for(index, &self.binary),
             &control_plane_url,
             &self.credentials,
             &self.config,

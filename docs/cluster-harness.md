@@ -581,6 +581,14 @@ their pre-votes out together. A release build ignores it.
 > finalized and every gate opens; after that the old build is refused, and
 > the upgraded one rejoins with the gate open.
 
+`ClusterConfig::node_binaries` and `Cluster::set_node_binary` run a broker
+from another binary, such as a released one. `tests/upgrade` uses them for a
+rolling upgrade from 0.8.0 and runs only when `FELIX_UPGRADE_OLD_BROKER` names
+that release's `felix-broker`, as `.github/workflows/upgrade-080.yml` does.
+`Cluster::cut_dialled` cuts the connections one broker dials to another and
+leaves the reverse ones, so a follower stops getting entries but can still ask
+its leader for a read index.
+
 ## The failover demo
 
 ```bash

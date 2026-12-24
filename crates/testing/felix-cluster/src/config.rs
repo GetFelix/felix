@@ -38,6 +38,10 @@ pub struct ClusterConfig {
     /// `broker_env`. A broker past the end of the list gets none: how a test
     /// builds a fleet whose brokers are not all configured alike.
     pub node_env: Vec<Vec<(String, String)>>,
+    /// The `felix-broker` binary for the broker at each index, for a fleet of
+    /// mixed versions. A broker past the end of the list, or with `None`, runs
+    /// the one built alongside the harness.
+    pub node_binaries: Vec<Option<std::path::PathBuf>>,
     /// Extra TCP listeners every broker binds, as `(env var, value template)`;
     /// `{port}` in the template becomes a port the harness picks. Picked afresh
     /// on every spawn, so a broker that loses the port to another process is
@@ -94,6 +98,7 @@ impl Default for ClusterConfig {
             zones: Vec::new(),
             broker_env: Vec::new(),
             node_env: Vec::new(),
+            node_binaries: Vec::new(),
             tcp_listeners: Vec::new(),
             kafka: false,
             kafka_listener: KafkaListener::default(),
@@ -124,6 +129,17 @@ pub struct KafkaListener {
 
 impl ClusterConfig {
     /// Whether a start waits for every Raft shard's placed leader to lead.
+    pub(crate) fn binary_for<'a>(
+        &'a self,
+        index: usize,
+        built: &'a std::path::PathBuf,
+    ) -> &'a std::path::PathBuf {
+        match self.node_binaries.get(index) {
+            Some(Some(binary)) => binary,
+            _ => built,
+        }
+    }
+
     pub(crate) fn awaits_placed_raft_leaders(&self) -> bool {
         !self.pending_raft_hand_overs
     }

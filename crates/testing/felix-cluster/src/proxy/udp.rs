@@ -146,6 +146,9 @@ async fn serve(socket: std::net::UdpSocket, context: Arc<Shared>) {
             },
         };
         let from = session.sender.endpoint(&context.resolve);
+        if context.rules.dial_cut(from.as_ref(), &context.target) {
+            continue;
+        }
         if let Verdict::Deliver(delay) = context.rules.verdict(from.as_ref(), Some(&context.target))
         {
             let datagram = Bytes::copy_from_slice(&buf[..len]);
@@ -251,6 +254,9 @@ async fn replies(
             },
         };
         let to = sender.endpoint(&context.resolve);
+        if context.rules.dial_cut(to.as_ref(), &context.target) {
+            continue;
+        }
         if let Verdict::Deliver(delay) = context.rules.verdict(Some(&context.target), to.as_ref()) {
             let datagram = Bytes::copy_from_slice(&buf[..len]);
             if to_source.send((Instant::now() + delay, datagram)).is_err() {

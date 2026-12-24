@@ -1,0 +1,84 @@
+name: Rolling upgrade from 0.8.0
+
+# Runs the released v0.8.0 broker beside brokers built from this tree, in one
+# cluster: a rolling upgrade, a rollback, and each pairing of leader and
+# follower (crates/testing/felix-cluster/tests/upgrade). The push filter is
+# there because a dispatch workflow is only listed once it is on main; drop it
+# then.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["test/upgrade-080-081"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upgrade-080-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_TAG: v0.8.0
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # The released broker is a release build; this is close enough to it
+      # without the build time fat LTO adds.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Fetch and verify the released broker
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/released"
+          mkdir -p "$dir"
+          archive="felix-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" -D "$dir" \
+            -p SHA256SUMS -p "$archive"
+          (cd "$dir" && grep " \*\?${archive}\$" SHA256SUMS | sha256sum -c -)
+          tar -C "$dir" -xzf "$dir/$archive"
+          broker="$dir/felix-${RELEASE_TAG}-linux-x86_64/felix-broker"
+          sha256sum "$broker"
+          echo "FELIX_UPGRADE_OLD_BROKER=$broker" >> "$GITHUB_ENV"
+
+      - name: Build this tree's broker and the tests
+        run: |
+          set -euo pipefail
+          git log -1 --format='built from %H'
+          cargo build --release --locked -p felix-broker-service --bin felix-broker
+          cargo test --release --locked -p felix-cluster --test upgrade --no-run
+          sha256sum target/release/felix-broker
+
+      - name: Run
+        env:
+          FELIX_TEST_CLUSTER_LOG_DIR: ${{ runner.temp }}/cluster-logs
+        run: |
+          cargo test --release --locked -p felix-cluster --test upgrade -- \
+            --nocapture --test-threads=1
+
+      - name: Keep the broker logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: upgrade-cluster-logs
+          path: ${{ runner.temp }}/cluster-logs
+          if-no-files-found: ignore
+          retention-days: 7
