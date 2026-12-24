@@ -13,6 +13,7 @@ use felix_storage::raft_copy::{CopyMarks, LogMarkMode, MarkLog};
 use felix_storage::raft_log::FrameStore;
 use felix_storage::raft_log::{LogPoint, LogPositions, RaftLog, SnapshotStore, TailBudget};
 use felix_storage::waiters::Waiters;
+use openraft::entry::EntryPayload;
 use openraft::error::{ForwardReason, InitializeError, LinearizableReadError, RaftError};
 use openraft::raft::{SnapshotResponse, VoteResponse};
 use openraft::storage::{RaftLogReader, Snapshot};
@@ -1845,6 +1846,19 @@ impl Group {
                 if let Some(turn) = &turn {
                     turn.wait().await;
                 }
+                // Here, off the Raft core, so a slow marker sync does not
+                // stop this member's core. Inside the turn, so appends
+                // still reach openraft in order.
+                if entries {
+                    let (mut trim, mut headers) = (false, false);
+                    for entry in &rpc.entries {
+                        if let EntryPayload::Normal(command) = &entry.payload {
+                            trim |= command.trim.is_some();
+                            headers |= command.headers.is_some();
+                        }
+                    }
+                    self.log.mark_ahead(trim, headers).await;
+                }
                 let answer = self.raft.append_entries(rpc).await;
                 drop(turn);
                 // A member that took entries is no longer blank: a base it
@@ -2956,6 +2970,7 @@ impl Group {
                 }),
                 Box::new(propose::ProposeLog {
                     store: self.log.frame_store().clone(),
+                    raft_log: self.log.clone(),
                     positions: self.log.positions(),
                     bucket: OffsetBucket::new(tokio::time::Instant::now()),
                 }),

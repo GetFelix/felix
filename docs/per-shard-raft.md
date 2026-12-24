@@ -5396,6 +5396,13 @@ log stores a trim record, the leader's append and a follower's copy alike,
 so a copy holding a trim refuses to join a fleet that has not finalized
 `head_trim` (`felix_storage::run_state::head_trimmed`).
 
+openraft appends on the group's core, the task that sends its heartbeats, so
+the marker is synced before the entry reaches openraft: the leader's proposer
+writes it before the write call, and a follower writes it before it hands over
+an append. A slow disk then delays that write or that append, and the core
+keeps running. The log still writes a missing marker itself before it stores
+the entry. The `record-headers` marker is written the same way.
+
 A trim entry has its own tag, 6, in the Raft wire's entry payloads, and
 openraft does send it: leaders replicate entries read back from their log,
 which hold the trim mark. A member built before it refuses the whole append
@@ -5418,6 +5425,11 @@ condition is `FelixRaftCond.tla`'s, decided at the entry's final index.
 > `a_trim_holds_after_a_restart`,
 > `a_trim_is_refused_until_raft_head_trim_is_finalized` and
 > `a_follower_holding_the_trim_is_not_read_below_it_after_the_answer`;
+> `crates/server/felix-replication/src/raft/tests/marker_stall.rs`,
+> `a_slow_head_trim_marker_keeps_the_leader` and
+> `a_slow_record_headers_marker_keeps_the_leader`;
+> `crates/server/felix-storage/src/raft_log/tests/marker_crashes.rs`,
+> `a_cut_never_leaves_a_marked_entry_without_its_marker`;
 > `services/felix-broker-service/src/serving/commit_ops/tests.rs`,
 > `a_raft_trim_that_does_not_commit_in_time_is_the_hybrids_trim_timeout`;
 > `services/felix-broker-service/src/serving/quic/streams/tests/raft_publish_if.rs`,
@@ -8458,7 +8470,7 @@ before `save_vote` returns in every mode.
 
 | Change | Where | Test |
 |---|---|---|
-| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:400` `rotates_on_crash`, `run_state.rs:183` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
+| Accept `Periodic` and `None` on a Raft log opened on a relaxed root, with a proof from the gate that the root rotates on a crash; keep refusing otherwise | `felix-storage/src/raft_log.rs:429` `rotates_on_crash`, `run_state.rs:183` `rotates_on_crash` | opens on a relaxed root; refused on a strict one |
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:158` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:186` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:532` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
