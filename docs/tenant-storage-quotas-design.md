@@ -708,7 +708,7 @@ took an offset of its own, so the tenant trims once more to reach the tail.
 
 *Let the purge reach the end of the log.* Sealing is not enough with today's
 purge bound. A member purges up to the entry before the first one at or past
-the floor (`raft/group.rs:1547` `purge_below_floor`, `:3895` `below_floor`,
+the floor (`raft/group.rs:1547` `purge_below_floor`, `:3897` `below_floor`,
 `segment/frame/reader.rs:199` `index_at_offset`). An entry that holds no record
 counts as "at" the floor when it follows the last record. After a trim to the
 tail, the trim entry is such an entry, and so is any group entry behind it. The

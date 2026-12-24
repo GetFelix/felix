@@ -187,7 +187,8 @@ static RECORD_DELAYS: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
 
 /// Make each later durable write of a node record (a marker such as
 /// `head-trimmed`) under `root` wait `delay`, as a slow disk holds its sync.
-/// Other roots and other writes are untouched. `Duration::ZERO` turns it off.
+/// The wait is before the records' process-wide lock, so other roots and
+/// other writes are untouched. `Duration::ZERO` turns it off.
 pub fn delay_records_under(root: &std::path::Path, delay: Duration) {
     let mut delays = RECORD_DELAYS.lock().unwrap_or_else(PoisonError::into_inner);
     delays.retain(|(delayed, _)| delayed != root);
