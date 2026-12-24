@@ -708,6 +708,11 @@ A broker refuses to start when:
   control plane recorded its group id on an empty catalog. That control plane
   was created fresh, so nothing says which catalog the data belongs to.
 
+The second also happens after a restore that left `controlplane_group` out. The
+error names the path where the file belongs. If the directory holds shard data,
+copy the file there from the broker's backup or its old data directory, and
+start the broker again.
+
 If the control plane lost its volumes, leave the broker's data directory as it
 is and read
 [Restoring beyond quorum loss](/architecture/metadata-raft/#restoring-beyond-quorum-loss).

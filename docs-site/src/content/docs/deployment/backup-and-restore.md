@@ -325,10 +325,10 @@ restore. Do not roll one back while it is under way. Run these in order.
    file, at the top of the data directory. If the backup lacks the file, take
    it from the broker's old data directory. Without it the broker refuses to
    start in step 4. Its error says the data directory "holds data but records
-   no control-plane metadata group" and goes on to suggest wiping the
-   directory. Do not wipe it here: copy the file in and start the broker
-   again. A broker that led nothing in the point stays empty. These empty
-   copies come back as learners of the re-formed group. A cache shard's learner catches up from the leader's
+   no control-plane metadata group" and names the path where the file belongs.
+   Copy the file there and start the broker again. A broker that led nothing in
+   the point stays empty. These empty copies come back as learners of the
+   re-formed group. A cache shard's learner catches up from the leader's
    snapshot and becomes a voter again. A stream shard's learner first pulls
    the records below the re-form's gap from the leader's copy, then takes the
    snapshot and becomes a voter. Until then the shard serves and takes
