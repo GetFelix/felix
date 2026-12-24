@@ -35,7 +35,8 @@ This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install
 0.8.0 or later.
 
 The package carries the native library for each row above, built for glibc, and finds it
-automatically. Alpine and other musl systems get a clear error; build `felix-capi` yourself
+automatically. On Linux it needs glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
+Releases up to 0.8.0 need glibc 2.38. Alpine and other musl systems get a clear error; build `felix-capi` yourself
 and set `FELIX_NATIVE_LIB`, as below.
 
 ## Building the native library yourself

@@ -17,7 +17,10 @@ It is a base for bindings: any language with a C FFI can bind to it, C# included
 Every GitHub release attaches an archive per platform, with a `.sha256` beside
 it: `libfelix-v0.8.0-<rid>.tar.gz` for `linux-x64`, `linux-arm64`, `osx-x64` and
 `osx-arm64`, and `libfelix-v0.8.0-<rid>.zip` for `win-x64` and `win-arm64`.
-Later releases follow the same naming with their own tag. With the GitHub CLI:
+Later releases follow the same naming with their own tag.
+
+On Linux the libraries need glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
+Releases up to v0.8.0 need glibc 2.38. With the GitHub CLI:
 
 ```bash
 gh release download -R GetFelix/felix -p 'libfelix-*-linux-x64.*'
