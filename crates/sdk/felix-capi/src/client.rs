@@ -312,6 +312,8 @@ pub struct FelixConnectOptions {
     pub token_release: FelixTokenRelease,
     /// How many times a retried call tries to reach a broker before it gives
     /// up. Zero is the default, 5. Each attempt tries every known endpoint.
+    /// With every reconnect field zero, a call whose shard has no leader
+    /// ready is retried for 30 s, however many attempts that takes.
     pub reconnect_attempts: u32,
     /// A ceiling in milliseconds on one retried call, across every attempt and
     /// every wait between them. Zero is no ceiling, the default. A ceiling

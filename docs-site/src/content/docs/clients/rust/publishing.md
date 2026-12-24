@@ -482,15 +482,16 @@ success. The codes and their classes are listed under
   cached shard owner drop that owner and go straight to the entry broker, even
   from `publish`, since nothing was applied. From the entry broker every
   publish backs off and goes again, within the policy's attempts and deadline.
+  Under the default policy that lasts for 30 s, long enough for a failover.
   `stale_width` backs off too on the retrying paths, since it does not say the
   owner is wrong; `publish` returns it. `stale_claim` is never retried; the client marks it `fatal`.
-- `RetryAfter` backs off for at least `retry_after_ms`, if that is no more
-  than the policy's `max_backoff`. A longer wait (a tenant far over its
-  publish quota) is not slept on: the refusal is returned at once, with
-  `retry_after_ms` in its detail, so a publish never blocks for longer than
-  the policy's attempts times `max_backoff` in backoff. `not_found` is retried
-  for 5 s from the first one, which is long enough for a newly promoted broker
-  to hear about the stream from the control plane.
+- `RetryAfter` backs off for at least `retry_after_ms`, if that is no more than
+  the policy's `max_backoff`. A longer wait (a tenant far over its publish
+  quota) is not slept on: the refusal is returned at once, with
+  `retry_after_ms` in its detail, so no single wait is longer than
+  `max_backoff`. `not_found` is retried for 5 s from the first one, which is
+  long enough for a newly promoted broker to hear about the stream from the
+  control plane.
 - `publish` replaces its connection only for `draining` or when no broker
   answered; any other coded answer came from a live broker.
 - A publish that runs out of attempts returns the broker's last refusal (still

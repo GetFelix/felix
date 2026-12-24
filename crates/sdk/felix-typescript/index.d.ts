@@ -1112,6 +1112,8 @@ export interface ConnectOptions {
   /**
    * How many times a call tries to reach a broker before it gives up; each
    * attempt tries every known endpoint. A whole number of at least 1. Default 5.
+   * With every reconnect option left out, a call whose shard has no leader ready
+   * is retried for 30 s, however many attempts that takes.
    */
   reconnectAttempts?: number;
   /**

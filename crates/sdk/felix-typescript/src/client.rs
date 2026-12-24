@@ -70,7 +70,9 @@ impl Client {
     /// non-PEM file, or a key that does not match is an `InvalidArg` error.
     ///
     /// `reconnectAttempts` (default 5, a whole number of at least 1) is how
-    /// many times a call tries to reach a broker before it gives up.
+    /// many times a call tries to reach a broker before it gives up. With every
+    /// reconnect option left out, a call whose shard has no leader ready is
+    /// retried for 30 s, however many attempts that takes.
     /// `reconnectDeadline` (milliseconds, default none) bounds one call across
     /// every attempt and wait. A deadline shorter than one attempt's own
     /// timeout leaves the call a single attempt. `reconnectBackoff` (default
