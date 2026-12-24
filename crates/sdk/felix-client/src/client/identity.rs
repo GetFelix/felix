@@ -13,6 +13,7 @@ use super::connect::{
     WorkerSettings, note_connection, open_cache_worker, pool_streams, shard_streams,
     spawn_publish_worker, stream_widths,
 };
+use super::groups::GroupStreams;
 use crate::auth::{StaticToken, TokenProvider};
 use crate::connection::Carries;
 use crate::publish::{PoolLanes, PublishAdmission, PublishSharding};
@@ -28,7 +29,8 @@ impl Connection {
     ///
     /// It opens one publish stream and one cache stream before returning, so
     /// a refused token fails here. Subscriptions, watches and group requests
-    /// open their own streams as they would on any client. Dropping it closes
+    /// open their own streams as they would on any client, and group requests
+    /// use only streams this identity opened. Dropping it closes
     /// its streams and leaves the connections, and every other identity on
     /// them, alone.
     ///
@@ -119,6 +121,7 @@ impl Connection {
             publish_node: Arc::clone(&self.publish_node),
             cache_node: Arc::clone(&self.cache_node),
             event_node: Arc::clone(&self.event_node),
+            group_streams: GroupStreams::new(&self.event_node, &credentials),
             worker_connections,
             publish_workers: Arc::new(vec![publish_worker]),
             publish_pool_streams,

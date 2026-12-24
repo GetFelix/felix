@@ -2639,9 +2639,12 @@ naming the broker that does. So is every consumer-group request (`group_poll`,
 `group_ack`, `group_nack`, `group_dead_letters`, `group_discard`,
 `group_redrive`, `group_seek`, `group_describe`, `group_delete`,
 `group_configure`, `group_extend` and `group_dead_letter`), since only
-the shard's leader holds its groups. Each group
-request has a stream of its own, so the answer needs no `request_id`: it answers
-the one request on that stream.
+the shard's leader holds its groups. The answer carries no `request_id`, and
+neither does an `error`. A client that may have several group requests
+unanswered sends each on its own stream, so an answer can only be for the one
+request there. The stream can carry the next request once the last is answered.
+The Rust client keeps its group streams open for that, and closes one after an
+`error`.
 
 ```json
 {"type":"not_leader","node_id":"broker-b","addr":"10.0.0.5:5000","generation":7}

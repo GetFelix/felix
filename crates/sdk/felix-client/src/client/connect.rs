@@ -17,6 +17,7 @@ use tracing::debug;
 use super::Connection;
 use super::cache::CacheWorkers;
 use super::discovery::ask_stream_routing;
+use super::groups::GroupStreams;
 use crate::auth::{FETCH_TIMEOUT, TokenProvider};
 use crate::cache::{CacheWorker, Ended, refuse_queued, run_cache_worker_with_limit};
 use crate::config::{
@@ -509,6 +510,7 @@ impl Connection {
             dialled: addr,
             publish_node,
             cache_node,
+            group_streams: GroupStreams::new(&event_node, &credentials),
             event_node,
             worker_connections,
             server_features,

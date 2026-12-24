@@ -15,8 +15,8 @@ use quinn::{RecvStream, SendStream};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
-use super::Credentials;
 use super::node::{Probe, try_open_bi};
+use super::{Credentials, IdleStreams};
 
 /// How often a stream asks the provider whether its token changed. The
 /// provider is called at most this often per stream, so a token that does not
@@ -39,6 +39,8 @@ const FAILED_CHECK_BACKOFF: Duration = Duration::from_secs(25);
 pub(crate) struct Renewal {
     credentials: Arc<Credentials>,
     connection: QuicConnection,
+    /// The connection's idle streams, closed when a new stream needs their credit.
+    idle: Arc<IdleStreams>,
     /// The token the stream authenticated with.
     token: String,
     checked: Instant,
@@ -50,12 +52,14 @@ impl Renewal {
     pub(crate) fn new(
         credentials: Arc<Credentials>,
         connection: QuicConnection,
+        idle: Arc<IdleStreams>,
         token: String,
         max_frame_bytes: usize,
     ) -> Self {
         Self {
             credentials,
             connection,
+            idle,
             token,
             checked: Instant::now(),
             every: CHECK_EVERY,
@@ -124,6 +128,8 @@ impl Renewal {
         // Without waiting for credit: a connection with none to spare would
         // hold this stream's work behind a stream that cannot open.
         let Probe::Opened(pair) = try_open_bi(&self.connection) else {
+            // They hold some, which the next check then finds.
+            self.idle.close_all();
             warn!("no stream credit to move a stream onto the renewed token; retrying");
             return false;
         };

@@ -306,7 +306,7 @@ impl Connection {
             shard,
         };
         match self
-            .group_round_trip(message, request_id, "state_get refused")
+            .round_trip(message, request_id, "state_get refused")
             .await?
         {
             Message::StateValue {

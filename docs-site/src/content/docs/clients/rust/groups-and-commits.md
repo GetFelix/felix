@@ -45,6 +45,11 @@ loop {
 
 An empty batch means nothing was available, and is not an error.
 
+You can poll and settle from as many tasks as you like. Each request has a
+stream to itself until it is answered, so an ack never waits behind a poll that
+is waiting for work. The client keeps answered streams open for later group
+requests: up to 64 idle ones per connection, each for up to a minute.
+
 ### Dead letters
 
 Past `FELIX_GROUP_MAX_ATTEMPTS` a record is dead-lettered, so one poison record

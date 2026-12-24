@@ -757,6 +757,9 @@ How an identity behaves:
 - It opens one publish stream and one cache stream before `with_identity`
   returns, so a refused token fails there. Subscriptions, cache watches and
   group requests open their own streams under the same token, as on any client.
+  Group streams stay open for the identity's next group request and are never
+  used for another's. A connection keeps at most 64 idle ones over all its
+  identities.
 - Its token provider is asked for a token on each stream open. One user's token
   expiring stops only that user's new streams, and revoking the user ends only
   that user's streams. A refused `Auth` closes one stream, never the connection.

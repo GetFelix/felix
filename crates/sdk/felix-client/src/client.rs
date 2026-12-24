@@ -56,6 +56,8 @@ pub struct Connection {
     publish_node: Arc<NodeConnections>,
     cache_node: Arc<NodeConnections>,
     event_node: Arc<NodeConnections>,
+    // Streams on `event_node`, kept open between group requests.
+    group_streams: groups::GroupStreams,
     // The connections the publish and cache workers' streams are on. Those
     // streams are opened once, so a client that has lost one of these has
     // lost workers it will not get back.

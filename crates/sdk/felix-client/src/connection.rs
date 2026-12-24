@@ -4,15 +4,18 @@
 //! connections to one broker that streams are placed on: several streams
 //! share a connection, and a connection is added only when the ones there are
 //! saturated. Each connection runs a router that hands the broker's event
-//! streams to the subscriptions waiting for them (`event_router`).
+//! streams to the subscriptions waiting for them (`event_router`), and keeps
+//! the streams that group requests use again (`idle_streams`).
 
 mod event_router;
 mod handshake;
+mod idle_streams;
 mod node;
 mod renewal;
 
 pub(crate) use event_router::{EventRouterCommand, spawn_event_router_with_config};
 pub(crate) use handshake::{Credentials, Negotiated, is_auth_refusal};
+pub(crate) use idle_streams::IdleStreams;
 pub(crate) use node::{Carries, NodeConnections, NodeLimits, OpenedStream, StreamLease};
 pub(crate) use renewal::Renewal;
 

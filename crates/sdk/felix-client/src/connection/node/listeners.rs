@@ -24,6 +24,7 @@ use tokio::time::Instant;
 use tracing::debug;
 
 use super::{Link, NodeConnections, OpenedStream, Probe, State, StreamLease, try_open_bi};
+use crate::auth::read_exp;
 use crate::connection::{Credentials, is_auth_refusal};
 use crate::error::is_token_failure;
 
@@ -163,7 +164,7 @@ impl NodeConnections {
             // Token first, as in `open_as`.
             let token = credentials.current_token().await?;
             if let Some(lease) = self.place_publish(what).await
-                && let Probe::Opened(first) = try_open_bi(lease.connection())
+                && let Probe::Opened(first) = lease.try_open_bi()
             {
                 let opened = credentials
                     .open(lease.connection(), first, token, self.max_frame_bytes)
@@ -175,6 +176,7 @@ impl NodeConnections {
                             recv,
                             negotiated,
                             lease,
+                            expires_at: read_exp(&token),
                             token,
                             credentials: Arc::clone(credentials),
                         });

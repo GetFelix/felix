@@ -297,7 +297,7 @@ impl Connection {
             request_id,
         };
         match self
-            .group_round_trip(message, request_id, "offset_for_time refused")
+            .round_trip(message, request_id, "offset_for_time refused")
             .await?
         {
             Message::OffsetValue { offset, .. } => Ok(offset),
@@ -355,10 +355,7 @@ impl Connection {
             max_bytes: 0,
             request_id,
         };
-        match self
-            .group_round_trip(message, request_id, "read refused")
-            .await?
-        {
+        match self.round_trip(message, request_id, "read refused").await? {
             Message::StreamRecords {
                 records,
                 next_offset,

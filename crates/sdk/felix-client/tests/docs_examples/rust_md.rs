@@ -616,7 +616,7 @@ mod consumer_groups_1 {
     }
 }
 
-/// rust/groups-and-commits.md line 54: "Dead letters", block 1.
+/// rust/groups-and-commits.md line 59: "Dead letters", block 1.
 mod dead_letters_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -638,7 +638,7 @@ mod dead_letters_1 {
     }
 }
 
-/// rust/groups-and-commits.md line 75: "Creating, moving and deleting a group", block 1.
+/// rust/groups-and-commits.md line 80: "Creating, moving and deleting a group", block 1.
 mod creating_moving_and_deleting_a_group_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -669,7 +669,7 @@ mod creating_moving_and_deleting_a_group_1 {
     }
 }
 
-/// rust/groups-and-commits.md line 115: "Creating, moving and deleting a group", block 2.
+/// rust/groups-and-commits.md line 120: "Creating, moving and deleting a group", block 2.
 mod creating_moving_and_deleting_a_group_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -722,7 +722,7 @@ mod creating_moving_and_deleting_a_group_2 {
     }
 }
 
-/// rust/groups-and-commits.md line 180: "How a group holds its claims", block 1.
+/// rust/groups-and-commits.md line 185: "How a group holds its claims", block 1.
 mod how_a_group_holds_its_claims_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -743,7 +743,7 @@ mod how_a_group_holds_its_claims_1 {
     }
 }
 
-/// rust/groups-and-commits.md line 220: "Atomic commits", block 1.
+/// rust/groups-and-commits.md line 225: "Atomic commits", block 1.
 mod atomic_commits_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -783,7 +783,7 @@ mod atomic_commits_1 {
     }
 }
 
-/// rust/groups-and-commits.md line 258: "Atomic commits", block 2.
+/// rust/groups-and-commits.md line 263: "Atomic commits", block 2.
 mod atomic_commits_2 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -809,7 +809,7 @@ mod atomic_commits_2 {
     }
 }
 
-/// rust/groups-and-commits.md line 286: "Atomic commits", block 3.
+/// rust/groups-and-commits.md line 291: "Atomic commits", block 3.
 mod atomic_commits_3 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -829,7 +829,7 @@ mod atomic_commits_3 {
     }
 }
 
-/// rust/groups-and-commits.md line 315: "Trimming a shard's head", block 1.
+/// rust/groups-and-commits.md line 320: "Trimming a shard's head", block 1.
 mod trimming_a_shard_s_head_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;

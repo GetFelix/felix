@@ -1,13 +1,14 @@
 //! Consumer groups and their dead letters, through a [`Connection`].
 //!
-//! Every request here is a single exchange on a stream of its own; see
-//! [`Connection::group_round_trip`].
+//! Every request here has a stream to itself until it is answered, taken from
+//! the ones earlier requests left open; see [`Connection::group_round_trip`].
 //!
 //! Only the shard's leader serves its groups. Any other broker, including the
 //! old leader once a shard move cuts over, answers with [`NotLeaderError`],
 //! which these calls return rather than follow: a `Connection` is one broker's
 //! connections. The same calls on [`crate::Client`] follow it.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
@@ -16,7 +17,7 @@ use felix_wire::{GroupClaims, Message, StartPosition};
 
 use super::Connection;
 use crate::NotLeaderError;
-use crate::connection::OpenedStream;
+use crate::connection::{Credentials, NodeConnections, OpenedStream};
 use crate::frame_io::{read_message_with_limit, refusal_after_failed_write, write_frame_parts};
 
 /// A member of a consumer group that names itself when it polls. See
@@ -666,25 +667,54 @@ impl Connection {
         }
     }
 
-    /// One group request on a stream of its own.
+    /// One group request, on a stream it has to itself until it is answered.
     ///
-    /// Not the cache workers' streams: those are pipelined against a response
-    /// shape that is always `CacheValue` or `CacheOk`, and a `GroupRecords`
-    /// arriving there would be matched against the wrong request. Same reason
-    /// `topology` opens its own.
+    /// The broker finishes one request on a stream before it reads the next.
+    /// Requests that shared one would wait for each other: a settle behind a
+    /// poll that waits for work, or 64 acks behind each other's commits where
+    /// on 64 streams they share a few.
+    ///
+    /// The stream is one an earlier group request left, if there is one, and
+    /// is left for the next unless the answer was an `error`: the broker may
+    /// close a stream after one. A request dropped before its answer takes its
+    /// stream with it, so the answer cannot reach another request.
     ///
     /// `operation` leads the text of a refusal, so the caller names what it
     /// asked for.
-    pub(super) async fn group_round_trip(
+    async fn group_round_trip(
         &self,
         message: Message,
         request_id: u64,
         operation: &'static str,
     ) -> Result<Message> {
-        self.exchange(message, request_id, operation, false).await
+        let mut stream = self.group_streams.take().await?;
+        let answered = self
+            .exchange(&mut stream, message, request_id, operation, false)
+            .await;
+        let reusable = match &answered {
+            Ok(answer) => group_response_id(answer) == Some(request_id),
+            Err(err) => err.is::<NotLeaderError>(),
+        };
+        if reusable {
+            self.group_streams.keep(stream);
+        }
+        answered
     }
 
-    /// [`Self::group_round_trip`] for a write: once the request is on its
+    /// One request on a new stream, closed after the answer. `operation` is
+    /// as for a group request.
+    pub(super) async fn round_trip(
+        &self,
+        message: Message,
+        request_id: u64,
+        operation: &'static str,
+    ) -> Result<Message> {
+        let mut stream = self.open_event_stream().await?;
+        self.exchange(&mut stream, message, request_id, operation, false)
+            .await
+    }
+
+    /// [`Self::round_trip`] for a write: once the request is on its
     /// way, a transport failure is an [`crate::AckLost`], because the broker
     /// may have applied it.
     pub(super) async fn write_round_trip(
@@ -693,11 +723,14 @@ impl Connection {
         request_id: u64,
         operation: &'static str,
     ) -> Result<Message> {
-        self.exchange(message, request_id, operation, true).await
+        let mut stream = self.open_event_stream().await?;
+        self.exchange(&mut stream, message, request_id, operation, true)
+            .await
     }
 
     async fn exchange(
         &self,
+        stream: &mut OpenedStream,
         message: Message,
         request_id: u64,
         operation: &'static str,
@@ -710,34 +743,27 @@ impl Connection {
                 err
             }
         };
-        let OpenedStream {
-            mut send,
-            mut recv,
-            lease: _lease,
-            ..
-        } = self.open_event_stream().await?;
+        let OpenedStream { send, recv, .. } = stream;
         let what = operation.trim_end_matches(" refused");
         // Neither an encode failure nor a failed write gave the broker a whole
         // request, so only one that was written can be lost.
         let frame = message
             .encode()
             .with_context(|| format!("encode {what} request"))?;
-        let sent = write_frame_parts(&mut send, &frame)
+        let sent = write_frame_parts(send, &frame)
             .await
             .with_context(|| format!("send {what} request"));
         let mut scratch = BytesMut::with_capacity(64 * 1024);
         let answer = match sent {
-            Ok(()) => read_message_with_limit(
-                &mut recv,
-                &mut scratch,
-                self.runtime_config.max_frame_bytes,
-            )
-            .await
-            .map_err(lost)?,
+            Ok(()) => {
+                read_message_with_limit(recv, &mut scratch, self.runtime_config.max_frame_bytes)
+                    .await
+                    .map_err(lost)?
+            }
             // A broker that refuses a frame for its size stops reading it,
             // which fails the write; its refusal is what to report.
             Err(err) => match refusal_after_failed_write(
-                &mut recv,
+                recv,
                 &mut scratch,
                 self.runtime_config.max_frame_bytes,
             )
@@ -747,7 +773,6 @@ impl Connection {
                 None => return Err(err),
             },
         };
-        let _ = send.finish();
         match answer {
             Some(Message::Error {
                 message,
@@ -774,7 +799,7 @@ impl Connection {
             }
             .into()),
             Some(other) => {
-                // The exchange is one request on one stream, so an answer
+                // One request is on the stream at a time, so an answer
                 // carrying a different id belongs to nothing this sent.
                 if let Some(id) = group_response_id(&other)
                     && id != request_id
@@ -913,6 +938,39 @@ impl Connection {
     }
 }
 
+/// Where group requests get their streams: the ones earlier requests left open
+/// on a client's event connections, then new ones.
+///
+/// Dropping it, as its [`Connection`] is dropped, closes the ones it left.
+/// Those of other identities on the same connections stay.
+pub(super) struct GroupStreams {
+    node: Arc<NodeConnections>,
+    credentials: Arc<Credentials>,
+}
+
+impl GroupStreams {
+    pub(super) fn new(node: &Arc<NodeConnections>, credentials: &Arc<Credentials>) -> Self {
+        Self {
+            node: Arc::clone(node),
+            credentials: Arc::clone(credentials),
+        }
+    }
+
+    async fn take(&self) -> Result<OpenedStream> {
+        self.node.take_or_open(&self.credentials).await
+    }
+
+    fn keep(&self, stream: OpenedStream) {
+        self.node.keep(stream);
+    }
+}
+
+impl Drop for GroupStreams {
+    fn drop(&mut self) {
+        self.node.close_idle(&self.credentials);
+    }
+}
+
 /// What a consumer does with a record it was handed.
 #[derive(Debug, Clone, Copy)]
 enum Settle {
@@ -933,6 +991,7 @@ fn group_response_id(message: &Message) -> Option<u64> {
         | Message::GroupPosition { request_id, .. }
         | Message::GroupInfo { request_id, .. }
         | Message::GroupDeleted { request_id, .. }
+        | Message::GroupConfigured { request_id, .. }
         | Message::GroupExtended { request_id, .. }
         | Message::ProducerInitOk { request_id, .. }
         | Message::CommitOk { request_id, .. }

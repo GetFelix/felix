@@ -59,7 +59,7 @@ impl Connection {
             request_id,
         };
         match self
-            .group_round_trip(message, request_id, "trim_before refused")
+            .round_trip(message, request_id, "trim_before refused")
             .await?
         {
             Message::TrimOk { offset, oldest, .. } => {

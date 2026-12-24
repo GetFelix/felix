@@ -31,7 +31,8 @@ pub type TokenFuture<'a> = Pin<Box<dyn Future<Output = Result<String>> + Send + 
 
 /// Supplies the token a stream authenticates with.
 ///
-/// Called on every stream open, so implementations should cache.
+/// Called on every stream open and every consumer group request, so
+/// implementations should cache.
 /// [`RefreshingToken`] is the usual one.
 ///
 /// A connect asks for the token before its handshake and gives up on a
@@ -396,7 +397,7 @@ fn refresh_at(now: i64, exp: i64) -> i64 {
 
 /// A JWT's `exp` claim, unverified. It only decides when to refresh; the
 /// broker does the real check.
-fn read_exp(token: &str) -> Option<i64> {
+pub(crate) fn read_exp(token: &str) -> Option<i64> {
     use base64::Engine;
 
     #[derive(serde::Deserialize)]
@@ -417,7 +418,7 @@ fn read_exp(token: &str) -> Option<i64> {
         .map(|claims| claims.exp)
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_secs() as i64)

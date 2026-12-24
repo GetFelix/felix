@@ -1,5 +1,7 @@
 use super::*;
 
+mod kept_streams;
+
 /// A group with no cursor starts at offset 0, so everything up to the tail is
 /// still ahead of it.
 #[test]

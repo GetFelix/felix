@@ -37,10 +37,12 @@ use tracing::debug;
 
 use listeners::Listener;
 
+use super::idle_streams::{GivingWay, IdleStream, IdleStreams};
 use super::{
     Credentials, EventRouterCommand, Negotiated, listener_targets, spawn_conn_stats_logger,
     spawn_event_router_with_config,
 };
+use crate::auth::read_exp;
 
 mod listeners;
 
@@ -111,6 +113,13 @@ impl NodeConnections {
         state.links.len()
     }
 
+    /// Streams kept for later requests, over every connection.
+    #[cfg(test)]
+    pub(crate) fn idle_streams(&self) -> usize {
+        let state = self.state.lock().expect("node state");
+        state.links.iter().map(|link| link.idle.len()).sum()
+    }
+
     /// Every address a connection in this set has dialled, in first-use order.
     pub(crate) fn listeners(&self) -> Vec<SocketAddr> {
         self.state.lock().expect("node state").listeners.clone()
@@ -152,6 +161,92 @@ impl NodeConnections {
         // Token first: placing may dial a connection, which a refused or
         // slow token would leave idle until the broker's auth timeout.
         let token = credentials.current_token().await?;
+        self.open_with(credentials, token).await
+    }
+
+    /// A stream [`NodeConnections::keep`] put by that was opened with these
+    /// credentials and their current token, or a new one if there is none.
+    pub(crate) async fn take_or_open(
+        &self,
+        credentials: &Arc<Credentials>,
+    ) -> Result<OpenedStream> {
+        let token = credentials.current_token().await?;
+        match self.take_idle(credentials, &token) {
+            Some(opened) => Ok(opened),
+            None => self.open_with(credentials, token).await,
+        }
+    }
+
+    /// Put `opened` by for the next request made with its credentials. The
+    /// caller has read the answer to everything it sent on it.
+    ///
+    /// It stops counting toward its connection's load, so it never makes the
+    /// set add a connection.
+    pub(crate) fn keep(&self, opened: OpenedStream) {
+        let OpenedStream {
+            send,
+            recv,
+            negotiated,
+            lease,
+            token,
+            expires_at,
+            credentials,
+        } = opened;
+        let idle = Arc::clone(&lease.link.idle);
+        drop(lease);
+        idle.keep(IdleStream {
+            send,
+            recv,
+            negotiated,
+            token,
+            expires_at,
+            credentials,
+            since: Instant::now(),
+        });
+    }
+
+    /// Close the idle streams opened with `credentials`.
+    pub(crate) fn close_idle(&self, credentials: &Arc<Credentials>) {
+        let links = self.state.lock().expect("node state").links.clone();
+        for link in links {
+            link.idle.close_for(credentials);
+        }
+    }
+
+    fn take_idle(&self, credentials: &Arc<Credentials>, token: &str) -> Option<OpenedStream> {
+        let mut links = {
+            let mut state = self.state.lock().expect("node state");
+            state.prune();
+            state.links.clone()
+        };
+        links.sort_by_key(|link| (link.for_publishes, link.load()));
+        links.into_iter().find_map(|link| {
+            let IdleStream {
+                send,
+                recv,
+                negotiated,
+                token,
+                expires_at,
+                credentials,
+                ..
+            } = link.idle.take(&link.connection, credentials, token)?;
+            Some(OpenedStream {
+                send,
+                recv,
+                negotiated,
+                lease: StreamLease::new(link),
+                token,
+                expires_at,
+                credentials,
+            })
+        })
+    }
+
+    async fn open_with(
+        &self,
+        credentials: &Arc<Credentials>,
+        token: String,
+    ) -> Result<OpenedStream> {
         let (lease, first) = self.place().await?;
         let opened = credentials
             .open(lease.connection(), first, token, self.max_frame_bytes)
@@ -173,6 +268,7 @@ impl NodeConnections {
             recv,
             negotiated,
             lease,
+            expires_at: read_exp(&token),
             token,
             credentials: Arc::clone(credentials),
         })
@@ -217,7 +313,7 @@ impl NodeConnections {
                 let Some(lease) = StreamLease::claim(link, idle_only) else {
                     continue;
                 };
-                match try_open_bi(&link.connection) {
+                match lease.try_open_bi() {
                     Probe::Opened(pair) => return Ok((lease, pair)),
                     // Out of the broker's stream credit, or already closed:
                     // either way this one has no room right now.
@@ -235,7 +331,10 @@ impl NodeConnections {
                 }
             }
             // At the ceiling, and every connection is saturated: wait for
-            // whichever gets credit back first, as QUIC itself would.
+            // whichever gets credit back first, as QUIC itself would. A stream
+            // put by meanwhile would hold on to the credit being waited for.
+            let _giving_way: Vec<GivingWay> =
+                candidates.iter().map(|link| link.idle.give_way()).collect();
             match first_to_open(&candidates).await {
                 Some((index, pair)) => {
                     return Ok((StreamLease::new(Arc::clone(&candidates[index])), pair));
@@ -308,6 +407,7 @@ impl NodeConnections {
             connection,
             router,
             streams: AtomicUsize::new(0),
+            idle: IdleStreams::new(),
         });
         state.first.get_or_insert_with(|| Arc::downgrade(&link));
         if !state.listeners.contains(&target) {
@@ -344,6 +444,8 @@ pub(crate) struct OpenedStream {
     pub(crate) lease: StreamLease,
     /// The token the broker accepted on this stream.
     pub(crate) token: String,
+    /// The token's `exp`, if it has one.
+    pub(crate) expires_at: Option<i64>,
     /// What the stream authenticated with, kept so it can authenticate
     /// again; see [`Renewal`](super::Renewal).
     pub(crate) credentials: Arc<Credentials>,
@@ -355,6 +457,7 @@ impl OpenedStream {
         super::Renewal::new(
             Arc::clone(&self.credentials),
             self.lease.connection().clone(),
+            Arc::clone(&self.lease.link.idle),
             self.token.clone(),
             max_frame_bytes,
         )
@@ -394,6 +497,17 @@ impl StreamLease {
 
     pub(crate) fn connection(&self) -> &QuicConnection {
         &self.link.connection
+    }
+
+    /// [`try_open_bi`] for a stream to use, not just a question. Without credit
+    /// it closes the connection's idle streams, which are holding some; it is
+    /// not back yet when this returns.
+    fn try_open_bi(&self) -> Probe {
+        let probe = try_open_bi(&self.link.connection);
+        if matches!(probe, Probe::Saturated) {
+            self.link.idle.close_all();
+        }
+        probe
     }
 
     /// The router that hands this connection's server-opened event streams
@@ -499,6 +613,8 @@ struct Link {
     connection: QuicConnection,
     router: mpsc::Sender<EventRouterCommand>,
     streams: AtomicUsize,
+    /// Kept for the next group request. They do not count in `streams`.
+    idle: Arc<IdleStreams>,
 }
 
 impl Link {
