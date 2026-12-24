@@ -33,3 +33,10 @@ func noLeaks(t *testing.T) {
 }
 
 func second[T any](_ T, err error) error { return err }
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}

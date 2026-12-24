@@ -133,7 +133,7 @@ The 0.8 numbers come from the release gate
   not work. See [Kafka compatibility](https://docs.getfelix.dev/features/kafka/)
 - An MQTT 3.1.1 and 5.0 listener (`FELIX_MQTT_LISTEN`) for QoS 0 and 1 in clean sessions. See
   [MQTT](https://docs.getfelix.dev/features/mqtt/)
-- Rust, Python, TypeScript, C and C# clients. The others wrap the Rust client and are checked
+- Rust, Python, TypeScript, C and C# clients, and a Go client from 0.9. The others wrap the Rust client and are checked
   against the same conformance catalogue
 - A Helm chart and `felixctl` for operating a cluster
 
@@ -198,7 +198,7 @@ client's results against the same catalogue.
 ## License
 
 Felix uses a split license. The wire protocol (`felix-wire`), transport (`felix-transport`),
-client SDK (`felix-client` and its Python, TypeScript, C ABI and C# bindings) and the shared
+client SDK (`felix-client` and its Python, TypeScript, C ABI, C# and Go bindings) and the shared
 types (`felix-common`) are Apache-2.0. The broker, the control-plane server and the test tooling
 (including the conformance kit, which links the broker) are AGPL-3.0: running a modified Felix
 as a network service means publishing your changes. See [LICENSING.md](LICENSING.md).

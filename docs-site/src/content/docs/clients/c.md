@@ -10,7 +10,7 @@ a header, `felix.h`. Like the Python and TypeScript bindings it wraps
 Rust client's. See [Choosing a Client](/clients/overview/) for why bindings wrap
 one client instead of reimplementing it.
 
-It is a base for bindings: any language with a C FFI can bind to it, C# included. You can also call it from C directly.
+It is a base for bindings: any language with a C FFI can bind to it, as C# and Go do. You can also call it from C directly.
 
 ## Install
 

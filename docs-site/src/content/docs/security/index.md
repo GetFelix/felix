@@ -128,7 +128,7 @@ let quinn = quinn::ClientConfig::with_root_certificates(Arc::new(roots))?;
 let client = Client::connect(&seeds, "broker.example.com", ClientConfig::optimized_defaults(quinn)).await?;
 ```
 
-The Python, TypeScript, C and C# clients take the same two choices: the platform
+The Python, TypeScript, C, C# and Go clients take the same two choices: the platform
 trust store, or a CA file, plus the server name to verify. Each also presents
 a client certificate from a PEM certificate and key file, which a broker with
 `FELIX_TLS_CLIENT_CA` set requires. See [Auth and TLS](/clients/auth-and-tls/)

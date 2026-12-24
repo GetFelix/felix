@@ -108,7 +108,7 @@ flowchart TB
   over pooled connections, with reconnection and redirect-following in the
   cluster client. Python (`crates/sdk/felix-python`) and TypeScript
   (`crates/sdk/felix-typescript`) ship too, both as bindings over this client.
-  A C# SDK (`sdks/dotnet`, `Felix.Client` on NuGet) binds the C ABI over the same client; Go is not started.
+  A C# SDK (`sdks/dotnet`, `Felix.Client` on NuGet) and a Go SDK (`sdks/go`, new in 0.9) bind the C ABI over the same client.
 - **The control plane** (`services/felix-controlplane-service`) holds metadata (tenants,
   namespaces, streams, caches, nodes) behind a REST API, and assigns every
   shard to a broker. Brokers watch its assignment feed. It is not on the data

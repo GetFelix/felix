@@ -291,14 +291,14 @@ The browser protocol above is the whole surface and has no message for anything 
 | Cache get, put, delete and watch | Yes | Yes |
 | Counter add | Yes | Yes |
 | Counter read | Yes | No |
-| Idempotent producers | Rust, Python, TypeScript, C#, C | No. The gateway never resends a publish, and the app decides whether a retry is safe. |
+| Idempotent producers | Rust, Python, TypeScript, C#, Go, C | No. The gateway never resends a publish, and the app decides whether a retry is safe. |
 | Record headers | Rust | No |
-| Replay from a time | Rust, Python, TypeScript, C#, C | No. Subscribe from an offset. |
+| Replay from a time | Rust, Python, TypeScript, C#, Go, C | No. Subscribe from an offset. |
 | Consumer groups | Yes | No |
 | Atomic commits and conditional writes | Yes | No |
 | Head trims | Yes | No |
 | Choosing a shard | Yes | No |
-| Client certificates (mutual TLS) | Rust, Python, TypeScript, C#, C | No. The browser's identity is its sign-in token. |
+| Client certificates (mutual TLS) | Rust, Python, TypeScript, C#, Go, C | No. The browser's identity is its sign-in token. |
 
 Use a native client on a server you control when you need these, and the gateway for the part of the app that runs in the browser.
 

@@ -10,8 +10,9 @@ Felix's clients absorb most of that. This page covers what they leave
 to you. Each section says what the client already does, then shows the code an
 application adds, in every language that has the API. The per-language pages
 ([Rust](/clients/rust/), [Python](/clients/python/),
-[TypeScript](/clients/typescript/), [C#](/clients/csharp/), [C](/clients/c/))
-are the reference for everything else.
+[TypeScript](/clients/typescript/), [C#](/clients/csharp/), [Go](/clients/go/), [C](/clients/c/))
+are the reference for everything else. The Go client has no tabs here yet; its page
+has its own examples.
 
 The examples read credentials from the environment or a file. They rely on
 the client's own timeouts (10 s to connect to a broker, 30 s for a publish
@@ -210,6 +211,7 @@ plus the backoff you can afford, or leave it off to wait out a failover.
 | Python | `reconnect_attempts` | `reconnect_deadline` (seconds) | `reconnect_backoff`, `reconnect_max_backoff` (seconds) |
 | TypeScript | `reconnectAttempts` | `reconnectDeadline` (milliseconds) | `reconnectBackoff`, `reconnectMaxBackoff` (milliseconds) |
 | C# | `ReconnectAttempts` | `ReconnectDeadline` (`TimeSpan`) | `ReconnectBackoff`, `ReconnectMaxBackoff` (`TimeSpan`) |
+| Go | `Reconnect.Attempts` | `Reconnect.Deadline` (`time.Duration`) | `Reconnect.Backoff`, `Reconnect.MaxBackoff` (`time.Duration`) |
 | C | `reconnect_attempts` | `reconnect_deadline_ms` | `reconnect_backoff_ms`, `reconnect_max_backoff_ms` |
 
 :::note[New in 0.7]
@@ -340,7 +342,8 @@ Each language page has the full exchange and refresh example for the control
 plane: [Rust](/clients/rust/#getting-and-refreshing-a-token),
 [Python](/clients/python/#getting-and-refreshing-a-token),
 [TypeScript](/clients/typescript/#getting-and-refreshing-a-token),
-[C#](/clients/csharp/#getting-and-refreshing-a-token) and
+[C#](/clients/csharp/#getting-and-refreshing-a-token),
+[Go](/clients/go/#getting-and-refreshing-a-token) and
 [C](/clients/c/#getting-and-refreshing-a-token). A refresh token works once, so
 the provider must store the replacement before it returns.
 
@@ -606,6 +609,7 @@ How each client shows the class:
 | Python | `err.retry`, `err.code`, `err.detail`, plus an exception class per kind. |
 | TypeScript | `err.retry`, `err.code`, `err.detail`, `err.retryable`, plus a class per kind. `retryable` is also true for a connection error. |
 | C# | `FelixException.Status`, `IsRetryable` and `OutcomeUnknown`. The class is folded into the status, and `IsRetryable` is also true for a connection error. |
+| Go | `Error.Retry`, `Error.Code` (with `errors.Is`) and `Error.Broker`. |
 | C | The `FelixStatus` of the callback. The class is folded into the status. |
 
 A lost acknowledgement is an unknown outcome. A publish that was written

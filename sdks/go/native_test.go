@@ -476,13 +476,6 @@ func within(t *testing.T) context.Context {
 	return ctx
 }
 
-func must(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 // makeGroup creates a group at the tail and deletes it with the test.
 func (f *fixture) makeGroup(t *testing.T, name string) (member, operator *Group) {
 	t.Helper()

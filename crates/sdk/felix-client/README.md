@@ -1,6 +1,6 @@
 # felix-client
 
-[Felix](https://github.com/GetFelix/felix) is a broker that serves streams, work queues and a cache from one replicated log, over QUIC. This is the Rust client. It publishes to and reads streams, runs consumer groups, uses the cache and counters, and follows a cluster as brokers fail and shards move. The Python, TypeScript, C and C# clients are bindings over this crate.
+[Felix](https://github.com/GetFelix/felix) is a broker that serves streams, work queues and a cache from one replicated log, over QUIC. This is the Rust client. It publishes to and reads streams, runs consumer groups, uses the cache and counters, and follows a cluster as brokers fail and shards move. The Python, TypeScript, C, C# and Go clients are bindings over this crate.
 
 ## Install
 
