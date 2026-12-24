@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798101090754,
+  "lastUpdate": 1798104747485,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -114180,6 +114180,72 @@ window.BENCHMARK_DATA = {
             "range": "835.51",
             "unit": "us",
             "extra": "trials: 5\nmedian: 597.00\nmean: 970.00\nstdev: 835.51\ncv: 86.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7b39c14f2f5f1f4ff59385d64b1db02185c3fadc",
+          "message": "release: build the Linux libfelix against glibc 2.28 (#4137)\n\nFixes #4134\n\nThe Linux `libfelix` linked against the build runner's glibc and needed 2.38.\n\n- The release archives and the `Felix.Client` natives (`release.yml`) are now built through zig against glibc 2.28, as the Node addon is.\n- Packaging and `release.yml` fail if `libfelix.so` needs anything newer than 2.28. Each Linux archive is also linked both ways and run on AlmaLinux 8, which covers the static library.\n- New CI job: links the C archive on Debian 12 and AlmaLinux 8, and loads the NuGet package on Debian 12.\n- The C and C# docs name the oldest supported glibc. There is no Go page on main yet.\n\nThe new glibc check rejects the released v0.8.0 `libfelix.so` (2.38).\n\n\nSpec-Unaffected: build and packaging of the C library only, no runtime behaviour changes",
+          "timestamp": "2026-12-24T09:04:01Z",
+          "tree_id": "b6b903037269382b26a2db4e8f3eedbc3baba073",
+          "url": "https://github.com/GetFelix/felix/commit/7b39c14f2f5f1f4ff59385d64b1db02185c3fadc"
+        },
+        "date": 1798104722893,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 98,
+            "range": "5.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 98.00\nmean: 97.40\nstdev: 5.22\ncv: 5.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 153,
+            "range": "83.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 153.00\nmean: 186.00\nstdev: 83.51\ncv: 44.90%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 184,
+            "range": "1306.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 1022.20\nstdev: 1306.55\ncv: 127.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 118,
+            "range": "6.38",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 118.00\nmean: 121.20\nstdev: 6.38\ncv: 5.26%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 330,
+            "range": "316.29",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 330.00\nmean: 434.80\nstdev: 316.29\ncv: 72.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 770,
+            "range": "1142.86",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 770.00\nmean: 1340.60\nstdev: 1142.86\ncv: 85.25%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
