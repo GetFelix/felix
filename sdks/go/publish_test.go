@@ -505,6 +505,33 @@ func TestAHandedAnswerIsLostWithItsWait(t *testing.T) {
 	}
 }
 
+// An answer that is already here does not depend on the context.
+func TestAStoredAnswerOutlivesTheContext(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	p := openProducer(t, c)
+	defer p.Close()
+	over, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, stream := range []string{"echo", "dropped"} {
+		handed, err := p.HandOffBatch(t.Context(), c.Stream("t", "n", stream), [][]byte{nil})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, wantErr := handed.Wait(t.Context())
+		if (wantErr == nil) != (stream == "echo") {
+			t.Fatal(stream, wantErr)
+		}
+		// Many times, since a wrong choice between the two would be random.
+		for range 100 {
+			if got, err := handed.Wait(over); got != want || err != wantErr {
+				t.Fatalf("%s: got %v, %v after %v, %v", stream, got, err, want, wantErr)
+			}
+		}
+	}
+}
+
 func TestShutdownStopsAProducer(t *testing.T) {
 	noLeaks(t)
 	c := connect(t)

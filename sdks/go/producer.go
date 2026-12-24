@@ -241,8 +241,8 @@ func (p *Producer) Close() error {
 type Handed struct {
 	op     string
 	native *native.Handed
-	turn   chan struct{} // Holds one wait at a time, and guards the rest.
-	done   bool
+	turn   chan struct{} // Holds one wait at a time.
+	done   chan struct{} // Closed once result and err are set.
 	result PublishResult
 	err    error
 }
@@ -251,7 +251,7 @@ func newHanded(op string, handed *native.Handed, failure *native.Failure) (*Hand
 	if failure != nil {
 		return nil, producerError(op, failure)
 	}
-	return &Handed{op: op, native: handed, turn: make(chan struct{}, 1)}, nil
+	return &Handed{op: op, native: handed, turn: make(chan struct{}, 1), done: make(chan struct{})}, nil
 }
 
 // Wait waits for the broker's answer. For [Producer.HandOffBatch] the result is
@@ -265,14 +265,24 @@ func newHanded(op string, handed *native.Handed, failure *native.Failure) (*Hand
 // return the same as the first. If ctx had ended before the call, or while
 // another Wait was in progress, the answer is still there: call Wait again.
 func (h *Handed) Wait(ctx context.Context) (PublishResult, error) {
+	// First, and on its own: a select with ctx would pick either when both are ready.
 	select {
+	case <-h.done:
+		return h.result, h.err
+	default:
+	}
+	select {
+	case <-h.done:
+		return h.result, h.err
 	case h.turn <- struct{}{}:
 		defer func() { <-h.turn }()
 	case <-ctx.Done():
 		return PublishResult{}, h.unread(ctx.Err())
 	}
-	if h.done {
+	select {
+	case <-h.done: // While this waited for its turn.
 		return h.result, h.err
+	default:
 	}
 	offset, failure := h.native.Wait(ctx)
 	if failure != nil {
@@ -282,7 +292,8 @@ func (h *Handed) Wait(ctx context.Context) (PublishResult, error) {
 		}
 		h.err = err
 	}
-	h.done, h.result = true, PublishResult{offset}
+	h.result = PublishResult{offset}
+	close(h.done)
 	h.native.Close()
 	return h.result, h.err
 }
