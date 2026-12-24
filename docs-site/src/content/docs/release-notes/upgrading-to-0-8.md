@@ -283,6 +283,14 @@ expects record number *n* at offset *n* needs a change:
 - To detect a lost record, subtract `skipped_before` first, as in
   [Resilient clients](/clients/resilient-clients/).
 
+## Retention on streams with atomic commits
+
+0.7 deleted old records of a stream written with `commit` once they passed its
+retention bounds. 0.8 keeps them all, so that no committed state is lost, and the
+stream's disk use keeps growing
+([#4157](https://github.com/GetFelix/felix/issues/4157)). If you rely on retention to
+bound such a stream, plan the disk for it before you move.
+
 ## Failover
 
 Failover never needs the control plane, and there is nothing to turn on: when a
