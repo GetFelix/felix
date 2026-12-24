@@ -540,7 +540,9 @@ around the quota: a seek to the start and a new round of acks writes entries
 without publishing anything.
 
 **Decided:** while the tenant or namespace is full, a leader refuses `seek`,
-`redrive`, `configure` and an explicit group create. Everything a poll, an ack,
+`redrive`, `configure` and an explicit group create. A create of a group that
+exists and a configure to the setting in force write nothing and pass, since
+consumers make them on every start. Everything a poll, an ack,
 a nack, a claim extension, a dead letter, a discard, a group delete or a
 planned transfer writes is accepted.
 

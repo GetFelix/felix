@@ -87,7 +87,7 @@ async fn hold_claims(member: &Member, claims: ClaimsSetting) {
         let set = member
             .shards
             .groups()
-            .configure(&group_key(), claims, soon())
+            .configure(&group_key(), claims, soon(), || Ok(()))
             .await
             .expect("configure");
         assert_eq!(set, claims);

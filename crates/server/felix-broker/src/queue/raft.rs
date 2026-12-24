@@ -1067,6 +1067,9 @@ impl<C: GroupConsensus> RaftGroups<C> {
     ///
     /// A seek that creates the group gives it `new_claims` when the table
     /// holds no setting for it, as a poll does.
+    ///
+    /// `admit` is asked once it is known that the seek writes, and its refusal
+    /// is returned with nothing proposed.
     pub async fn seek(
         &self,
         key: &GroupKey,
@@ -1074,6 +1077,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
         if_new: bool,
         new_claims: ClaimsSetting,
         deadline: Instant,
+        admit: impl FnOnce() -> Result<()>,
     ) -> Result<Seek> {
         let (fresh, mut guard) = self.locked(key, deadline).await?;
         if if_new {
@@ -1096,6 +1100,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 });
             }
         }
+        admit()?;
         let creates = fresh.groups.read().table().group(&key.group).is_none()
             && guard
                 .as_ref()
@@ -1181,11 +1186,15 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// on, a new leader finds all of them in the table, and none is handed
     /// out twice. The slot stays locked until the `Configure` applies, so no
     /// poll runs under a setting that is not yet the table's.
+    ///
+    /// The setting already in force writes nothing. `admit` is asked for any
+    /// other, as in [`Self::seek`].
     pub async fn configure(
         &self,
         key: &GroupKey,
         claims: ClaimsSetting,
         deadline: Instant,
+        admit: impl FnOnce() -> Result<()>,
     ) -> Result<ClaimsSetting> {
         let (fresh, mut guard) = self.locked(key, deadline).await?;
         let written = async {
@@ -1193,6 +1202,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
             if current == Some(claims) {
                 return Ok(());
             }
+            admit()?;
             let configure = GroupOp::Configure { claims };
             let flush = match guard.as_mut() {
                 Some(held)

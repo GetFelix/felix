@@ -142,7 +142,14 @@ async fn an_in_memory_shards_groups_live_in_its_memory_group() {
     served.feed(&[ticks_on(LOCAL, 5)]).await;
     let groups = served.shards.groups();
     let sought = groups
-        .seek(&workers(), 0, false, ClaimsSetting::Leader, deadline())
+        .seek(
+            &workers(),
+            0,
+            false,
+            ClaimsSetting::Leader,
+            deadline(),
+            || Ok(()),
+        )
         .await
         .expect("seek");
     assert_eq!(sought.offset, 0);
@@ -173,7 +180,14 @@ async fn a_lapsed_lease_refuses_an_in_memory_shards_groups() {
     for refused in [
         groups.describe(&workers(), deadline()).await.map(drop),
         groups
-            .seek(&workers(), 0, false, ClaimsSetting::Leader, deadline())
+            .seek(
+                &workers(),
+                0,
+                false,
+                ClaimsSetting::Leader,
+                deadline(),
+                || Ok(()),
+            )
             .await
             .map(drop),
     ] {
@@ -198,7 +212,14 @@ async fn a_moved_in_memory_shard_drops_its_group_trackers() {
     served.feed(&[ticks_on(LOCAL, 5)]).await;
     let groups = served.shards.groups();
     groups
-        .seek(&workers(), 0, false, ClaimsSetting::Leader, deadline())
+        .seek(
+            &workers(),
+            0,
+            false,
+            ClaimsSetting::Leader,
+            deadline(),
+            || Ok(()),
+        )
         .await
         .expect("seek");
     // Refused, but it hydrates the group's tracker.

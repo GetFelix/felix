@@ -77,7 +77,7 @@ impl OnRaft {
         .map(drop)
     }
 
-    async fn configure(&self) -> Result<(), ClientError> {
+    async fn configure(&self, claims: ClaimsSetting) -> Result<(), ClientError> {
         configure(
             &self.broker,
             &self.publish_ctx,
@@ -86,7 +86,7 @@ impl OnRaft {
             "orders",
             0,
             GROUP,
-            ClaimsSetting::Durable,
+            claims,
         )
         .await
         .map(drop)
@@ -113,7 +113,7 @@ impl OnRaft {
             ("seek", self.seek(GROUP, false).await),
             ("create", self.seek("created", true).await),
             ("redrive", self.dead_letter(dead, true).await),
-            ("configure", self.configure().await),
+            ("configure", self.configure(ClaimsSetting::Durable).await),
         ] {
             assert_reason(what, answered, reason);
         }
@@ -208,6 +208,38 @@ async fn half_the_reserve_gone_refuses_a_poll_before_it_claims_anything() {
     let polled = raft.poll(MAX).await;
     assert_eq!(offsets(&polled), [owed], "the refused poll claimed it");
     assert_eq!(polled[0].attempts, 1);
+    raft.shutdown().await;
+}
+
+/// **A create or a configure that changes nothing is not refused.** A consumer
+/// makes both on every start, so a refusal would keep a restarted one from the
+/// records it may still poll.
+#[tokio::test]
+async fn a_create_that_changes_nothing_passes_at_either_level() {
+    let raft = OnRaft::start(SETTINGS).await;
+    raft.write(1, b"record").await;
+    raft.seek("made", true).await.expect("create");
+    raft.configure(ClaimsSetting::Leader).await.expect("set");
+    // Only this leader's tracker knows a group that polled and wrote nothing.
+    assert_eq!(raft.poll_group("polled").await.expect("poll").len(), 1);
+
+    let guard = raft.broker.storage_guard();
+    for room in [DiskRoom::Low, DiskRoom::HalfGone] {
+        guard.set_disk_room(room);
+        let before = raft.proposals();
+        for group in ["made", "polled"] {
+            raft.seek(group, true).await.expect(group);
+        }
+        raft.configure(ClaimsSetting::Leader).await.expect("same");
+        for (what, answered) in [
+            ("create", raft.seek("new", true).await),
+            ("seek", raft.seek("made", false).await),
+            ("configure", raft.configure(ClaimsSetting::Durable).await),
+        ] {
+            assert_reason(what, answered, "disk_low");
+        }
+        assert_eq!(raft.proposals(), before, "{room:?}: something was proposed");
+    }
     raft.shutdown().await;
 }
 

@@ -61,8 +61,8 @@ pub enum DiskRoom {
 /// they always pass, so that work already handed out can finish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupRequest {
-    /// A seek, a redrive, a configure or an explicit create. It frees
-    /// nothing, and could be repeated to write without publishing.
+    /// A seek, a redrive, a configure or an explicit create that writes. It
+    /// frees nothing, and could be repeated to write without publishing.
     Reposition,
     /// A poll, a discard or a group delete.
     Consume,
@@ -142,8 +142,8 @@ impl StorageGuard {
         Err(self.refuse(tenant, StorageLimit::Disk))
     }
 
-    /// Whether a group request on a durable shard may start. Ask as it
-    /// arrives, before it claims or writes anything: one poll can write
+    /// Whether a group request on a durable shard may start. Ask before it
+    /// claims or writes anything: one poll can write
     /// several entries, and refusing one of those would fail it halfway.
     pub fn admit_group(&self, tenant: &str, namespace: &str, request: GroupRequest) -> Result<()> {
         if let Some(limit) = self.full(tenant, namespace, request) {
