@@ -57,11 +57,17 @@ bool fake_refused(const char *token, FelixStatus *status, const char **message) 
 bool fake_token(fake_tokens *t, const FelixTokenReply **reply, FelixStatus *status,
                 const char **message) {
     if (!*reply) {
+        /* As in the library, no fetch starts once the client is freed. */
+        fake_lock();
+        bool freed = !t->holders;
+        if (!freed) t->open++;
+        fake_unlock();
+        if (freed) {
+            *status = FELIX_STATUS_CANCELLED;
+            return true;
+        }
         FelixTokenReply *r = fake_alloc(sizeof *r);
         r->tokens = t;
-        fake_lock();
-        t->open++;
-        fake_unlock();
         *reply = r;
         t->fetch(t->user_data, r);
         return false;
