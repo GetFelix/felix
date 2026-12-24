@@ -123,11 +123,17 @@ jobs:
         with:
           workspaces: src
 
+      # On Linux, libfelix_cargo.sh links through zig against glibc 2.28.
+      - name: Install zig
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m pip install --require-hashes --only-binary :all: -r tools/scripts/ci/requirements/zigbuild.txt
+
       # Same release profile as the NuGet build, so felix-capi's strip = "none"
       # applies to the static library too.
       - name: Build the native libraries
         working-directory: src
-        run: cargo build --locked --release -p felix-capi
+        run: ../tools/scripts/libfelix_cargo.sh "${{ matrix.rid }}" build --locked --release -p felix-capi
 
       # cl links the Windows smoke check.
       - name: MSVC environment
@@ -138,6 +144,11 @@ jobs:
 
       - name: Package libfelix and link it both ways
         run: tools/scripts/package_libfelix.sh "${RELEASE_TAG}" "${{ matrix.rid }}" libfelix-dist src
+
+      # AlmaLinux 8 has glibc 2.28, the oldest the archives support.
+      - name: The archive links and runs on glibc 2.28
+        if: runner.os == 'Linux'
+        run: tools/scripts/check_libfelix_linux.sh libfelix-dist/*.tar.gz almalinux:8
 
       - name: Upload the archive
         uses: actions/upload-artifact@v7

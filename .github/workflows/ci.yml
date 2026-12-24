@@ -94,7 +94,7 @@ jobs:
         uses: ./.github/actions/code-changed
         with:
           ignore: '.*'
-          keep: '^sdks/dotnet/|^docs-site/src/content/docs/(clients/(csharp\.md|resilient-clients\.mdx)|tutorials/)|^scripts/check_csharp_bindings\.py$|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|server|testing/felix-cluster|testing/felix-conformance)/|^services/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
+          keep: '^sdks/dotnet/|^docs-site/src/content/docs/(clients/(csharp\.md|resilient-clients\.mdx)|tutorials/)|^scripts/check_csharp_bindings\.py$|^scripts/(libfelix_cargo|package_libfelix|check_glibc|check_libfelix_linux)\.sh$|^scripts/ci/requirements/zigbuild\.txt$|^\.github/workflows/release-capi-archives\.yml$|^crates/(sdk/felix-capi|sdk/felix-client|protocol/felix-transport|protocol/felix-wire|server|testing/felix-cluster|testing/felix-conformance)/|^services/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.github/workflows/ci\.yml$'
 
       # The docs checks need only Python, so a docs-only change runs them too.
       - id: docs
@@ -1054,6 +1054,67 @@ jobs:
   # native library loaded and called, then the fixture scenarios on Linux where
   # the broker harness builds. Path-filtered: it binds the C ABI, which wraps
   # the Rust client, so those crates count too.
+  # The Linux libfelix as a release builds it, used on a distribution older than
+  # the runner.
+  libfelix-glibc:
+    needs: changes
+    if: needs.changes.outputs.dotnet == 'true' && github.event_name != 'workflow_dispatch'
+    name: libfelix on Debian 12
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Install zig
+        run: |
+          python3 -m pip install --require-hashes --only-binary :all: -r scripts/ci/requirements/zigbuild.txt
+
+      - name: Build against glibc 2.28
+        run: scripts/libfelix_cargo.sh linux-x64 build --locked --release -p felix-capi
+
+      - name: Package the C archive
+        run: scripts/package_libfelix.sh v0.0.0-ci linux-x64 libfelix-dist
+
+      - name: The C archive links and runs on Debian 12
+        run: scripts/check_libfelix_linux.sh libfelix-dist/*.tar.gz debian:12
+
+      - name: The C archive links and runs on glibc 2.28
+        run: scripts/check_libfelix_linux.sh libfelix-dist/*.tar.gz almalinux:8
+
+      - name: The NuGet package loads on Debian 12
+        run: |
+          set -euo pipefail
+          mkdir -p sdks/dotnet/runtimes/linux-x64
+          cp target/release/libfelix.so sdks/dotnet/runtimes/linux-x64/
+          dotnet pack sdks/dotnet/src/Felix.Client -c Release -p:Version=0.0.0-ci -o nupkg-smoke
+          # RestoreSources leaves the packed package as the only feed, and the
+          # empty package folder keeps any cached copy out. Published, then run:
+          # with SDK 8, `dotnet run --artifacts-path` looks in the wrong folder.
+          docker run --rm -v "$PWD:/src" -w /src -e NUGET_PACKAGES=/tmp/packages \
+            mcr.microsoft.com/dotnet/sdk:8.0-bookworm-slim sh -euc '
+              grep PRETTY_NAME /etc/os-release
+              dotnet publish sdks/dotnet/smoke -c Release -o /tmp/smoke \
+                -p:FelixVersion=0.0.0-ci -p:RestoreSources=/src/nupkg-smoke
+              dotnet /tmp/smoke/Smoke.dll
+            '
+
   dotnet:
     needs: changes
     if: needs.changes.outputs.dotnet == 'true' && github.event_name != 'workflow_dispatch'
@@ -1483,7 +1544,7 @@ jobs:
   ci-ok:
     name: CI ok
     if: always()
-    needs: [changes, images, compose, test, sim, cluster, cluster-raft, checks, docs-evidence, docs-site, chart, python, typescript, dotnet, spec-pairing, formal-plan, formal, formal-heavy, fuzz]
+    needs: [changes, images, compose, test, sim, cluster, cluster-raft, checks, docs-evidence, docs-site, chart, python, typescript, dotnet, libfelix-glibc, spec-pairing, formal-plan, formal, formal-heavy, fuzz]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
