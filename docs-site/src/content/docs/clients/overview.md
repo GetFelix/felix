@@ -380,8 +380,8 @@ exports the single-connection `Connection`.
 Python, TypeScript, the C ABI (driven from C), C# and Go all pass every required
 scenario in the catalogue, and CI is gated on each. That includes the `commit.*`
 scenarios: every client offers [atomic commits](/features/atomic-commits/) with the same typed
-refusals. Each leaves a few optional scenarios unclaimed, and its page
-says which.
+refusals. Optional scenarios can be left out, and the
+[Go page](/clients/go/#what-is-not-covered) lists the five that Go leaves out.
 
 ## What every client shares
 

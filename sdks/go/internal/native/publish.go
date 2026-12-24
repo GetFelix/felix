@@ -130,23 +130,12 @@ type RecordResult struct {
 	Failure *Failure // Nil when it was accepted.
 }
 
-type recordResults []RecordResult
-
-func (results recordResults) failures() (out []*Failure) {
-	for _, r := range results {
-		if r.Failure != nil {
-			out = append(out, r.Failure)
-		}
-	}
-	return out
-}
-
 // PublishRecords sends each payload to the shard of the key beside it. The
 // results come with a failure too, unless no record has an outcome of its own.
 func (c *Client) PublishRecords(ctx context.Context, name *StreamName, payloads, keys [][]byte, ack, delivery int32) ([]RecordResult, *Failure) {
 	data, lens := flatten(payloads)
 	keyData, keyLens := flatten(keys)
-	return invoke[recordResults](ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
+	return invoke[[]RecordResult](ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
 		tenant, ns, stream := name.pointers()
 		return C.felixgo_publish_records((*C.FelixClient)(ptr), tenant, ns, stream,
 			bytePtr(data), unsafe.SliceData(lens), bytePtr(keyData), unsafe.SliceData(keyLens),
@@ -156,9 +145,9 @@ func (c *Client) PublishRecords(ctx context.Context, name *StreamName, payloads,
 
 //export felixgoOnRecords
 func felixgoOnRecords(call C.uintptr_t, err *C.felixgo_error, results *C.FelixRecordResult, count C.size_t) {
-	var out recordResults
+	var out []RecordResult
 	if count > 0 {
-		out = make(recordResults, int(count))
+		out = make([]RecordResult, int(count))
 		for i, r := range unsafe.Slice(results, int(count)) {
 			out[i].Offset = Offset{uint64(r.offset), bool(r.has_offset)}
 			if r.status == C.FELIX_STATUS_OK {

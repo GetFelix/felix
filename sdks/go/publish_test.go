@@ -118,21 +118,15 @@ func TestPublishKeyedReportsEachRecord(t *testing.T) {
 		}
 	}
 
-	// A cancel that comes with the answers.
+	// A cancel that comes with the answers changes none of them.
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
 	defer cancel()
 	results, err = c.Stream("t", "n", "wide-cancelled").PublishKeyed(ctx, []KeyedRecord{{[]byte{1}, nil}, {[]byte{0}, nil}})
 	if len(results) != 2 || !errors.Is(err, ErrShardUnavailable) || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(results, err)
 	}
-	if err := results[1].Err; !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, context.DeadlineExceeded) {
+	if err := results[1].Err; !errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, context.DeadlineExceeded) {
 		t.Error(err)
-	}
-	closing := connect(t)
-	time.AfterFunc(time.Millisecond, func() { closing.Close() })
-	results, _ = closing.Stream("t", "n", "wide-cancelled").PublishKeyed(t.Context(), []KeyedRecord{{[]byte{1}, nil}, {[]byte{0}, nil}})
-	if len(results) != 2 || !errors.Is(results[1].Err, ErrClosed) {
-		t.Error(results)
 	}
 
 	// No record has an outcome of its own.
@@ -334,6 +328,32 @@ func TestAProducerGoesOnWithACancelledBatch(t *testing.T) {
 				t.Errorf("the stream has %q", got)
 			}
 		})
+	}
+}
+
+// The producer waits for a batch in doubt to be published again, so an error that
+// says "canceled" of one would leave both sides waiting.
+func TestADoubtIsNotReportedAsACancel(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	p := openProducer(t, c)
+	defer p.Close()
+	s := c.Stream("t", "n", "late-doubt")
+	handed, err := p.HandOffBatch(t.Context(), s, [][]byte{nil})
+	must(t, err)
+	defer handed.Close()
+	for name, call := range map[string]func(context.Context) error{
+		"publish": func(ctx context.Context) error { return second(p.Publish(ctx, s, nil)) },
+		"wait":    func(ctx context.Context) error { return second(handed.Wait(ctx)) },
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(5*time.Millisecond, cancel)
+		err := call(ctx)
+		if !errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, context.Canceled) || errors.Is(err, ErrClosed) ||
+			!strings.Contains(err.Error(), "no majority") {
+			t.Errorf("%s: got %v", name, err)
+		}
 	}
 }
 
@@ -568,7 +588,11 @@ func TestShutdownAlwaysStopsTheProducer(t *testing.T) {
 		p := openProducer(t, c)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
+		// It had nothing to send, but may not have been able to say so in time.
 		err := p.Shutdown(ctx)
+		if err != nil && (!errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, context.Canceled)) {
+			t.Fatalf("round %d: got %v", i, err)
+		}
 		if _, open := p.ID(); !errors.Is(open, ErrClosed) {
 			t.Fatalf("round %d: Shutdown returned %v and the producer still takes calls: %v", i, err, open)
 		}

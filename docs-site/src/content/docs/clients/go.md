@@ -292,6 +292,7 @@ for _, batch := range batches {
 	if err != nil {
 		return err
 	}
+	defer handed.Close()
 	pending = append(pending, handed)
 }
 for _, handed := range pending {
@@ -305,7 +306,9 @@ if err := producer.Shutdown(ctx); err != nil {
 ```
 
 `Shutdown` waits for everything the producer was given. When `ctx` ends first it returns
-an error, and the batches without an answer stay in doubt.
+an error, and the batches without an answer stay in doubt. `Close` on a `Handed` frees its
+answer and does not stop its batch. After `Wait` it does nothing, so the loop above defers it
+for the ones an early return leaves behind.
 
 ## Subscribing
 
@@ -757,6 +760,15 @@ need the `node.view` permission.
 ## What is not covered
 
 The Go client passes every required scenario of the
-[conformance suite](/clients/overview/#the-conformance-suite). It has no call to set how a
-group stores its claims, because the C library has none: use `felixctl` for that.
+[conformance suite](/clients/overview/#the-conformance-suite). It leaves these optional ones
+out:
+
+| Scenario | Why |
+| --- | --- |
+| `queue.group_configure_sets_claims` | The C library has no call to set how a group stores its claims. Use `felixctl` for that. |
+| `client.stream_deleted_is_reported` | `Error.EndReason` reports it, but it is tested against a stand-in for the library, not a broker. |
+| `sharded.a_lost_shard_is_surfaced` | `Next` reports it, tested in the same way. |
+| `ack.duplicate_reports_the_original_offset` | A `Producer` numbers its own batches, so a program cannot send one twice on purpose. |
+| `ack.offset_negotiated` | The library always asks the broker for offsets. |
+
 `CGO_ENABLED=0` builds and Alpine Linux are not supported.

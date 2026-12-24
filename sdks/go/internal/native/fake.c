@@ -81,6 +81,7 @@ void fake_unlock(void) { pthread_mutex_unlock(&state_mu); }
 /* Errors, kept per thread as the library does. */
 static _Thread_local char last_message[256];
 static _Thread_local bool has_message, has_cursor, has_broker, has_lag, has_loss;
+static _Thread_local bool write_cancelled;
 static _Thread_local FelixCursorError last_cursor;
 static _Thread_local FelixBrokerError last_broker;
 static _Thread_local uint64_t last_lag;
@@ -101,7 +102,7 @@ static _Thread_local const FelixBrokerError *last_records;
 static _Thread_local size_t last_records_count;
 
 void fake_clear(void) {
-    has_cursor = has_broker = has_lag = has_loss = false;
+    has_cursor = has_broker = has_lag = has_loss = write_cancelled = false;
     last_records = NULL, last_records_count = 0;
 }
 void fake_set_records(const FelixBrokerError *records, size_t count) {
@@ -111,6 +112,11 @@ void fake_set_lag(uint64_t resume_from) { last_lag = resume_from, has_lag = true
 void fake_set_loss(const FelixShardLoss *loss) { last_loss = *loss, has_loss = true; }
 void fake_set_broker(const FelixBrokerError *broker) { last_broker = *broker, has_broker = true; }
 void fake_set_cursor(const FelixCursorError *cursor) { last_cursor = *cursor, has_cursor = true; }
+void fake_set_write_cancelled(void) { write_cancelled = true; }
+
+static char version[32];
+void felixfake_set_version(const char *given) { snprintf(version, sizeof version, "%s", given); }
+const char *felix_version(void) { return version; }
 
 const char *felix_last_error_message(void) { return has_message ? last_message : NULL; }
 bool felix_last_cursor_error(FelixCursorError *out) {
@@ -130,6 +136,7 @@ bool felix_last_lag_error(uint64_t *out) {
     if (has_lag) *out = last_lag;
     return has_lag;
 }
+bool felix_last_write_was_cancelled(void) { return write_cancelled; }
 
 bool felix_last_shard_loss(FelixShardLoss *out) {
     if (has_loss) *out = last_loss;
@@ -248,7 +255,10 @@ bool fake_outcome(const fake_job *j, bool write, FelixStatus *status, const char
     if (!strcmp(j->name, "hang")) {
         if (!fake_cancelled(j)) return false;
         *status = write ? FELIX_STATUS_OUTCOME_UNKNOWN : FELIX_STATUS_CANCELLED;
-        if (write) *message = "it may have been sent";
+        if (write) {
+            *message = "it may have been sent";
+            fake_set_write_cancelled();
+        }
         return true;
     }
     if (fake_cancelled(j)) {

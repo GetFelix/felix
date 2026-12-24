@@ -31,6 +31,8 @@ type Failure struct {
 	Context error
 	// HandleClosed says the client or subscription was closed on this side.
 	HandleClosed bool
+	// A cancel is why the outcome of a write is unknown.
+	writeCancelled bool
 }
 
 // Cursor is where a refused start offset could have started instead.
@@ -139,24 +141,16 @@ func invoke[T any](ctx context.Context, h *Handle, start starter) (value T, fail
 	// Collected any earlier, h would be freed and the call cancelled.
 	runtime.KeepAlive(h)
 
-	explain := func(f *Failure) {
-		switch {
-		case f.Status != StatusCancelled && f.Status != StatusOutcomeUnknown:
-		case cancelled:
-			f.Context = ctx.Err()
-		case h != nil:
-			// Only closing the handle cancels a call whose context is live. An
-			// unknown outcome can also be a lost acknowledgement.
-			f.HandleClosed = f.Status == StatusCancelled || h.Closed()
-		}
-	}
-	if c.failure != nil {
-		explain(c.failure)
-	}
-	if parts, ok := any(c.value).(interface{ failures() []*Failure }); ok {
-		for _, f := range parts.failures() {
-			explain(f)
-		}
+	switch f := c.failure; {
+	case f == nil:
+	// An unknown outcome is not the cancel's work because one came too: a batch
+	// in doubt has to be published again, and a cancelled one must not.
+	case f.Status != StatusCancelled && !f.writeCancelled:
+	case cancelled:
+		f.Context = ctx.Err()
+	case h != nil:
+		// Only closing the handle cancels a call whose context is live.
+		f.HandleClosed = true
 	}
 	return c.value, c.failure
 }
@@ -175,7 +169,7 @@ func complete[T any](id C.uintptr_t, cerr *C.felixgo_error, value T) {
 }
 
 func borrowedFailure(cerr *C.felixgo_error) *Failure {
-	f := &Failure{Status: int32(cerr.status)}
+	f := &Failure{Status: int32(cerr.status), writeCancelled: bool(cerr.write_cancelled)}
 	if cerr.message != nil {
 		f.Message = C.GoString(cerr.message)
 	}

@@ -364,12 +364,20 @@ func TestFixtureAShardThatRefusesWrites(t *testing.T) {
 	patient, _ := f.connectWith(t, func(cfg *Config) {
 		cfg.Addrs, cfg.Reconnect = []string{owner}, ReconnectConfig{Attempts: 40, Deadline: deadline}
 	})
+	slow := patient.Stream(f.Tenant, f.Namespace, f.MovableStream)
 	began := time.Now()
-	refused(bounded(t, func(ctx context.Context) error {
-		return second(patient.Stream(f.Tenant, f.Namespace, f.MovableStream).Publish(ctx, nil, WithAtLeastOnce()))
-	}))
+	refused(bounded(t, func(ctx context.Context) error { return second(slow.Publish(ctx, nil, WithAtLeastOnce())) }))
 	if took := time.Since(began); took > 14*time.Second {
-		t.Errorf("a call bounded by %v took %v", deadline, took)
+		t.Errorf("a publish bounded by %v took %v", deadline, took)
+	}
+
+	// The shard refuses an ack before it looks for the group, so there is none.
+	// The longest pause between two tries is 2 s: a client that gives up earlier
+	// than that before its deadline did not keep trying.
+	began = time.Now()
+	refused(bounded(t, func(ctx context.Context) error { return slow.Group("none").Ack(ctx, GroupRecord{}) }))
+	if took := time.Since(began); took < deadline-2250*time.Millisecond || took >= deadline+2*time.Second {
+		t.Errorf("an ack bounded by %v took %v", deadline, took)
 	}
 
 	// Safe to send again means that it is taken once the move is over.

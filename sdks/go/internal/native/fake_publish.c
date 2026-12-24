@@ -16,6 +16,8 @@
                     does not end before a cancel. The producer goes on.
      held-lost...   the same, and the producer gets no answer either. It settles
                     that batch itself, at the second try.
+     late-doubt     a producer's batch is in doubt, which its caller hears just as
+                    it cancels
      dropped        the wait for a hand-off's answer ends as if never started
    A record with a key or headers is stored as "payload|key|name=value|...", so
    that a test can see what arrived. */
@@ -327,6 +329,8 @@ static bool close_step(FelixProducer *p, producer_job *j, answer *a) {
     }
     return true;
 }
+static const char late_doubt[] = "no majority confirmed the write";
+
 static bool producer_step(fake_job *job) {
     producer_job *j = (producer_job *)job;
     if (j->call == OPEN) {
@@ -344,10 +348,12 @@ static bool producer_step(fake_job *job) {
         if (!close_step(p, j, &a)) return false;
     } else if (fake_cancelled(job)) {
         ended = true;
-        bool sent = j->taken || (!j->handed && !strcmp(job->name, "hang"));
+        bool doubt = !strcmp(job->name, "late-doubt");
+        bool sent = j->taken || doubt || (!j->handed && !strcmp(job->name, "hang"));
         a.status = sent ? FELIX_STATUS_OUTCOME_UNKNOWN : FELIX_STATUS_CANCELLED;
-        if (sent) a.message = "the write was cancelled after it may have been sent";
-    } else if (hold(p, j)) {
+        if (sent && !doubt) fake_set_write_cancelled();
+        if (sent) a.message = doubt ? late_doubt : "the write was cancelled after it may have been sent";
+    } else if (hold(p, j) || (!j->handed && !strcmp(job->name, "late-doubt"))) {
         return false;
     } else if (j->handed && !strcmp(job->name, "hang")) {
         atomic_store(&p->busy, true); /* The producer has it, and no answer comes. */
@@ -515,9 +521,12 @@ static bool answer_step(fake_job *job) {
     answer_job *j = (answer_job *)job;
     FelixHanded *h = (FelixHanded *)job->handle;
     answer a = h->answer;
-    if (fake_cancelled(job))
-        a = (answer){FELIX_STATUS_OUTCOME_UNKNOWN, "the wait for the answer ended", false, 0};
-    else if (!strcmp(h->stream, "hang"))
+    bool doubt = !strcmp(h->stream, "late-doubt");
+    if (fake_cancelled(job)) {
+        a = (answer){FELIX_STATUS_OUTCOME_UNKNOWN, doubt ? late_doubt : "the wait for the answer ended",
+                     false, 0};
+        if (!doubt) fake_set_write_cancelled();
+    } else if (doubt || !strcmp(h->stream, "hang"))
         return false;
     else if (!strcmp(h->stream, "dropped"))
         a = (answer){.status = FELIX_STATUS_CANCELLED};

@@ -28,7 +28,7 @@ var pending = map[string]string{
 	"ack.offset_negotiated":                     "libfelix always offers the flag",
 	"client.stream_deleted_is_reported":         "the fixture cannot delete a stream; the tests against the fake library cover it",
 	"queue.group_configure_sets_claims":         "the C ABI has no call for it",
-	"sharded.a_lost_shard_is_surfaced":          "the fixture cannot lose one shard alone; the tests against the fake library cover it",
+	"sharded.a_lost_shard_is_surfaced":          "it needs a broker killed, and the faults here all heal; the tests against the fake library cover it",
 }
 
 var conformance conformanceResults

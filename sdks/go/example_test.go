@@ -102,6 +102,7 @@ func ExampleProducer() {
 			log.Print(err)
 			return
 		}
+		defer handed.Close()
 		pending = append(pending, handed)
 	}
 	for _, handed := range pending {

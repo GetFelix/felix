@@ -204,8 +204,10 @@ func (p *Producer) HandOffAbandon(ctx context.Context, s *Stream) (*Handed, erro
 // everything the producer was given has been answered, and stops it. Call Close
 // afterwards in every case.
 //
-// ctx bounds the wait. When it ends first, the error matches [ErrOutcomeUnknown]
-// and the context's error, and any batch without an answer is in doubt for good:
+// Only nil says that everything was answered. ctx bounds the wait. When it ends
+// first, or has ended already, the error matches [ErrOutcomeUnknown] and the
+// context's error, even if the producer had nothing left to send. Any batch
+// without an answer is then in doubt for good:
 //   - At ctx's deadline the producer is stopped. A batch already sent can still
 //     be written, and the others are not sent. If a call on the producer was
 //     still in progress, its batches can be sent too.
