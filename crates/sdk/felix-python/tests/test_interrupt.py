@@ -319,10 +319,12 @@ def test_ctrl_c_ends_a_publish_that_cannot_finish(linked):
     _interrupt(
         """
         with connect([fixture["link_addr"]]) as client:
-            client.publish(*scope("link_stream"), b"before", ack="per_message")
+            # Nothing is published first: a client that knows the shard's owner
+            # publishes straight to it, past the link. Here the question is held too.
             stall()
             try:
                 blocked(client.publish, *scope("link_stream"), b"stalled", ack="per_message")
+                raise AssertionError("the publish was not held")
             except KeyboardInterrupt:
                 say("interrupted")
             heal()
@@ -342,6 +344,7 @@ def test_ctrl_c_leaves_a_handed_answer_and_a_producer_to_close(linked):
             handed = producer.hand_off_batch(*scope("link_stream"), [b"stalled"])
             try:
                 blocked(handed.offset)
+                raise AssertionError("the answer was not held")
             except KeyboardInterrupt:
                 say("interrupted")
             heal()
