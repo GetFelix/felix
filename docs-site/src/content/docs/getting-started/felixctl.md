@@ -67,7 +67,7 @@ written mode `0600`, so run as your own user to read a mounted one:
 ```bash
 docker run --rm --user "$(id -u):$(id -g)" \
   -v "$HOME/.config/felixctl:/home/felix/.config/felixctl" \
-  ghcr.io/getfelix/felixctl:0.7.3 stream ls
+  ghcr.io/getfelix/felixctl:0.8.0 stream ls
 ```
 
 With rootless Podman, use `--userns=keep-id` in place of `--user`, so the

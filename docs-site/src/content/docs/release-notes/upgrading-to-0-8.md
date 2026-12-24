@@ -303,10 +303,11 @@ To switch one:
 felixctl stream set orders --tenant acme -n payments --consistency quorum
 ```
 
-The stream is not recreated and keeps its records. Once the brokers have picked up
-the change, a publish waits for a majority of the copies, so it takes longer and
-can fail with `quorum_timeout` when there is no majority. Records acknowledged
-before that keep the `Leader` promise. `Quorum` survives a lost broker only with at
+The stream is not recreated and keeps its records. Each broker applies the change
+once it has read it from the control plane. From then on a publish waits for a
+majority of the copies, so it takes longer and can fail with `quorum_timeout`
+when there is no majority. Acks already in flight keep the `Leader` level, and so
+do records acknowledged before. `Quorum` survives a lost broker only with at
 least 3 copies. With 2, writes stop while either broker is down, at either level.
 
 A cache's level does not change when its writes are acknowledged, so there is

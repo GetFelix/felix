@@ -11,6 +11,259 @@ for what the current release guarantees.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
+Every durable shard is now a Raft group, on one storage engine. There is no
+upgrade from 0.7: start a new cluster on empty data directories. Read the
+[release notes](https://github.com/GetFelix/felix/blob/v0.8.0/docs/releases/v0.8.0.md)
+and [Upgrading to 0.8](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/)
+first.
+
+### Added
+- `felixctl data restore-point --check DIR` reads a copy just made and names
+  every shard in it that could not be restored to the backup point, or that is
+  damaged or missing entries (#4014). `restore-point` makes the same checks
+  before it cuts anything.
+- A critical alert, `FelixShardsWithoutMajority`, for durable shards that lost
+  the majority of their voters and take no writes. It reads the new
+  control-plane gauge `felix_shards_without_majority`. `FelixShardsUnplaceable`
+  does not cover these shards, because placement keeps them where they are.
+- Warnings for a voter change that does not go through
+  (`FelixRaftMembershipStuck`) and for a shard whose voters are not the brokers
+  placement names (`FelixRaftShardsOffPlacement`).
+- `FelixRaftShardOpenFailed` fires when a broker has not been able to open a
+  Raft shard's copy for five minutes (#4017).
+
+### Changed
+- A broker refuses to start when `FELIX_DURABLE_OFFLOAD_DIR` is set. Shards on
+  Raft cannot offload segments yet, and earlier 0.8 previews ignored the
+  setting while retention deleted segments that had never been copied. Unset it
+  to start. Copies that 0.7 made stay where they are.
+- **Behaviour change:** a create that names no consistency now gets `Quorum` for
+  a durable stream and for a cache, and `Leader` for an in-memory stream
+  (`durable` false), in the control-plane API and in `felixctl stream create`
+  and `felixctl cache create`. A create that names a level gets that level, and
+  a stream create may now leave `consistency` out. A repeated create that names
+  none finds the existing stream or cache at whichever level it has. Existing
+  streams and caches, and patches that leave consistency out, do not change.
+  `--consistency leader` (or `"consistency": "Leader"`) gives the old behaviour.
+  `Quorum` protects a stream against losing a broker only with at least 3
+  copies, and the replication factor still defaults to 1. A cache write is
+  acknowledged once committed at either level.
+
+### Fixed
+- After a Raft shard's leadership moved to a broker outside its set, the
+  brokers left outside the new set, the old leader among them, kept sending
+  clients to a voter of the old set (#3992). If that broker was down or cut
+  off, a client that entered through one of them could not reach the shard.
+  They now read the group's voters again until the new leader is among them,
+  and while a move runs they prefer a voter that is up. Those reads back off
+  per shard, so one stuck shard no longer slows them for the others, and a
+  read that fails is tried again on the same backoff.
+- A write, read or lease claim that one broker forwards to another no longer
+  reaches a stream or cache that was deleted and created again under the same
+  name (#3998). On Raft shards the forwarding broker did not say which one it
+  meant and the owner did not check, so a broker with stale routes could write
+  into the new one. The owner now refuses such a request with nothing written,
+  and the client gets `shard_unavailable`, which it retries. This restores the
+  v0.6.1 fix (#1324), which the Raft engine had bypassed. During a rolling
+  upgrade from a 0.8 preview, a forward to or from a broker still on the preview
+  is not checked.
+- An atomic commit that writes nothing no longer stops head trims and Raft
+  retention on its shard (#3999). One commit with a wrong `expected_offset`, or
+  one the shard's group refused, used to mark the shard as holding a commit, so
+  every later trim was refused and the shard kept growing until its state was
+  reset or reopened. A commit now blocks trims while its outcome is unknown and
+  for good once it lands. If the outcome is never learned, the next trim looks
+  for the commit in the log.
+- On a standalone broker that follows a control plane, a write to a durable cache
+  that was deleted and created again no longer goes to the deleted cache once the
+  broker has applied the delete (#4001). That write was acknowledged and then
+  lost, and a read could return the deleted cache's value. The old cache's Raft
+  group now closes with the delete, and an operation that arrives before the new
+  group opens is refused as retryable.
+- An idempotent publish to a Raft shard now counts against `pub_inflight_bytes`,
+  `pub_conn_inflight_bytes` and `pub_conn_total_inflight_bytes` until it is
+  answered, as a plain publish does (#4002). Before, it stopped counting once it
+  was proposed, so with slow followers one producer could have far more in memory
+  than the budgets allow.
+- Deleting a stream no longer closes the Raft group of an older cache with the
+  same name (#4003). Before, every broker closed its copy of the cache's group:
+  the cache's watches ended, and cache and counter calls failed until the group
+  reopened and elected a leader. No data was lost.
+- A Raft shard's log no longer keeps the index of every sealed segment in
+  memory (#4015). That took about 6 MiB for each retained GiB of small records,
+  and a restart loaded all of it again. The indexes now share one cache for the
+  whole broker, and `FELIX_DURABLE_MAX_OPEN_SEALED_SEGMENTS` (1,024 by default)
+  bounds it again. All loaded indexes together take at most 1 MiB for each slot.
+- A read near the start of a long Raft log no longer opens every segment after
+  the one it reads.
+- An MQTT publish through a broker that holds no copy of the stream is forwarded
+  to the shard's leader again (#4030). The broker looked for its own copy before
+  it looked up where the shard is served, and refused the message as an
+  unavailable stream when it had none. v0.7.3 forwarded it. In a cluster with
+  more brokers than copies, a device could publish only through some of the
+  brokers. A broker without a copy now also waits for the next leader during an
+  election, and sends a batch of queued messages in one forward, as a follower
+  does. When the shard's leader is in a region the broker cannot forward to, the
+  message is refused `not_owner` at once, on a follower too, instead of after the
+  forward budget.
+- **Brokers report append metrics again.** `felix_storage_append_records_total`,
+  `felix_storage_append_bytes_total` and `felix_storage_append_batch_records`
+  stayed at zero on a broker whose streams are on Raft. They count again, on
+  every replica.
+- A Kafka produce whose shard closes just before it is written gets
+  `NOT_LEADER_OR_FOLLOWER`, so the producer sends it again to the new leader
+  (#4076). The broker answered `INVALID_REQUEST`, which producers do not retry,
+  so an ordinary shard move could fail a batch. Nothing of it is written. An
+  `acks=all` produce to a `Quorum` stream that committed just before the close is
+  now answered as written. It could get `NOT_LEADER_OR_FOLLOWER`, and a producer
+  without idempotence then wrote its records twice.
+- A Kafka batch that a Raft shard can never take in one write, because it holds
+  too many records or too many bytes, gets `MESSAGE_TOO_LARGE` instead of
+  `NOT_LEADER_OR_FOLLOWER`, which made the producer retry it until its delivery
+  timeout (#4076).
+- A `Client`, and every language client built on it, now publishes through all
+  of a broker's listeners (#4078). It used only the port it was given, so on a
+  broker that binds several (`FELIX_QUIC_LISTENERS`, 4 by default from 8 cores)
+  one core read all of its traffic. A stream's shards are now shared out evenly:
+  a client publishing to 48 shards puts 12 on each of four listeners. It opens
+  one connection per listener as it needs them, within `cluster_conn_pool`. A
+  client that does not publish still holds one connection per broker, and so
+  does any client of a broker with one listener. Publishes wait at most 250 ms for a listener port the client cannot
+  reach, and then use a connection that is up.
+  **Check your connection cap:** a client that publishes to many shards or
+  streams now holds up to four connections to a broker with four listeners,
+  where it held one. They count against the broker's
+  `FELIX_MAX_CONNECTIONS_PER_IP` (512 by default), so 128 such clients behind
+  one address reach it. Set `cluster_conn_pool` to `1` to keep one connection.
+- A plain `Connection` shares out a wide stream's shards the same way. It had a
+  connection to every listener, but all of a stream's shards after the first
+  four went over one of them.
+- Against a broker with several listeners, small records published one at a time
+  over many shards may be sent in smaller groups, because they now go over one
+  publish stream per listener where they shared one. Batching them in the
+  application (`publish_records`) avoids that.
+- A client that asked for a stream's shard count before the broker knew the
+  stream kept all of its keyed publishes on one publish stream until it
+  reconnected. It now asks again. Until it has the answer, the broker refuses
+  its keyed publishes to a stream of several shards with `stale_width`, or
+  drops them if they ask for no acknowledgement. `Client` retries a refused
+  one; with a plain `Connection` the application does. In that window
+  `publish_records` could put records with different keys on one shard. It no
+  longer does with the default settings. It still can with round-robin
+  publishing, or with `publish_shard_streams` at 0 and one listener (or
+  `cluster_conn_pool` at 1).
+- A publish stream that breaks while its connection stays up no longer keeps
+  failing the publishes sent to it. Its queue stayed open after the failure, so
+  the client went on using it.
+- The default log level no longer logs every Raft heartbeat of every shard
+  (#4082). A broker with 48 shards wrote about 240 lines a second while idle.
+  Leader changes are still logged, and `RUST_LOG` still overrides the default.
+- `restore-point` and `rotate-storage-id` refuse a backup taken on 0.7, or any
+  other directory with a log that is not a Raft copy, and change nothing (#4085).
+  Before, they gave the directory a new storage id and reported success, and the
+  broker then refused to start on it. The error names each shard directory at
+  fault. 0.8 cannot serve 0.7's data, so restore such a backup on 0.7.
+- A read of a durable stream while its shard closes no longer returns records
+  that may not be committed (#4088). Once the shard's Raft group had closed, a
+  Kafka fetch or list offsets on a `Leader` stream could read to the end of the
+  log, and a new leader may cut records there. A consumer could see a record that
+  then disappeared, or keep a position past the new end. The broker now answers
+  `NOT_LEADER_OR_FOLLOWER`, and the consumer goes on at the new leader. A
+  consumer-group poll had the same gap, and on a standalone broker so did
+  subscriptions, history reads and offset lookups. They get the retryable error a
+  closed shard already gave.
+- `felixctl raft reform` works when the control plane keeps its metadata in Raft
+  (#4100). In earlier 0.8 previews every shard was reported as blocked. A blocked
+  plan names the brokers that did not answer and those that lack
+  `raft_reform_offsets`.
+- `felixctl raft reform plan --restore-point` starts each shard from the copy that
+  ends at the backup point (#4109). In earlier 0.8 previews a stream shard could be
+  blocked with `the base ends at offset N, not at the backup point's M`.
+- After a re-form or a restore from a backup point, brokers whose copies were
+  emptied join each shard again (#4113). This needs every control-plane member on
+  0.8.0 (metadata level 64).
+- `felixctl raft reform apply` checks what it needs before it stops any copy (#4113,
+  #4107). A shard it cannot start ends as `failed`, with the reason. Fix the cause
+  and apply the same plan again. If a registered broker is gone for good, delete it
+  with `DELETE /v1/nodes/{id}`, which works only while no shard names it.
+- Changing a stream's consistency now reaches every shard a broker holds, and
+  shards it opens while the change arrives (#4118). Before, only shard 0
+  changed: after a raise to `Quorum` the other shards were still acknowledged
+  on the leader's lease until the broker restarted or reopened them.
+- A live backup of a busy cache can be restored (#4014). Taking a backup point
+  holds cache snapshots back for ten minutes, so the copy still reaches below
+  the point. The caches' logs grow by what is written in that time, at most
+  1 GiB for a shard and 5 GiB for a broker before snapshots resume.
+  `felix_broker_raft_backup_holds_ended_total` counts a shard that reached one.
+- `felixctl backup-point` works on a cluster that has an in-memory stream.
+  Before, the stream's shards had no broker to vouch for them, so every point
+  failed. The command now asks the control plane which streams are in memory,
+  leaves their shards out, prints them, and lists them in the manifest under
+  `in_memory`. A durable shard that no broker vouches for still fails the
+  point.
+- `felixctl data inspect segments` checks Raft shards (#4018). It read only the
+  record logs of older releases, so it reported every Raft shard as clean and
+  empty. It now verifies every frame, finds entries missing between a shard's
+  snapshot and its log, and says what an open would do. A directory it cannot
+  read is an error with exit status 1, and `inspect records`, which does not
+  read Raft logs, says so.
+- The shipped alerts work on Raft shards. `FelixRetentionFailing` reads
+  `felix_broker_raft_retention_trims_refused_total`; before, it read a counter
+  that no 0.8 broker records. `FelixOffloadFailing` is gone, and so are the
+  dashboard panels for append throughput and offload, which stayed empty.
+- A Raft shard that cannot open is reported, not only logged (#4017). The open
+  counts in `felix_broker_shard_open_failures_total`, the new gauge
+  `felix_broker_raft_shards_open_failed` says how many still fail, and
+  `felixctl inspect shard` shows the copy as `failed` with the error.
+  `inspect shard` also shows the error of a copy a storage error stopped.
+- A Raft shard that cannot open is tried again less and less often, up to once a
+  minute or ten times what the open took, at most ten minutes (#4017). Reading a large damaged log
+  on every pass held up the broker's other shards.
+- `FELIX_DURABLE_VERIFY_ALL_ON_OPEN` and `FELIX_DURABLE_MAX_RECORDS_PER_READ`
+  act on Raft shards (#4016). With the first, a shard whose log holds a damaged
+  record anywhere does not open.
+- A broker logs a warning at start for each storage setting that no shard acts
+  on: `FELIX_DURABLE_ROLLOVER_THRESHOLD_PERCENT`,
+  `FELIX_DURABLE_MAX_OVERSHOOT_PERCENT`, `FELIX_STORAGE_IO_URING` and
+  `FELIX_STORAGE_COMPACTION_BYTES_PER_SEC` (#4016).
+- A shard read (`Client::read`, `subscribe_range`, `offset_for_time`, group
+  describe and dead-letter listing) now replaces a connection whose broker no
+  longer answers and asks again from one that does. Before, every retry dialled
+  the dead broker in use until the call gave up, so losing the first seed
+  stalled reads until the client was rebuilt.
+
+### Performance
+- When publishes back up on an in-memory stream's shard, they are written and
+  answered together, as a durable stream's already were (#4066). Sending small
+  messages one at a time from many clients that share an identity takes less
+  broker CPU per message.
+
+### Documentation
+- "Restoring" on the backup page no longer gives steps for an engine 0.8 does
+  not have. It says what a cluster and a standalone broker each need after a
+  restore, and that a 0.7 backup cannot be restored on 0.8 (#4085).
+- The scaling and Kubernetes pages now say to wait, before stopping a drained
+  broker, until `felix_broker_raft_shards_off_placement` is 0 on every broker.
+  The old check looked only at assignments, which name the replacement before
+  its copy can vote, so stopping the broker then could leave a shard without a
+  majority.
+- The shutdown, scaling and shard-move pages describe what 0.8 does: a stopping
+  broker does not wait for the followers of a `Leader` stream, `max_shards` does
+  not limit replacement copies, and `felixctl shard moves` does not list drains.
+- The backup runbook copies the files a Raft shard has. It named `.log` and
+  `.index` files, which 0.8 does not write, so a backup made by following it
+  held no records. It now gives a shell function that copies the whole shard
+  directory in a safe order, in `sh`, `bash` or `zsh`, and fails when the copy
+  lacks a file a restore needs. The backup test runs that function from the
+  page.
+- The metadata Raft docs say that 0.8 has no tested recovery once a majority of
+  control-plane members have lost their volumes, and what to keep if it happens
+  ([#4034](https://github.com/GetFelix/felix/issues/4034)). They
+  sent operators to `import-state`, but no command writes the state it takes,
+  and to `raft/waive-lost`, which cannot finish without a majority.
+
 ## [0.8.0-preview.4] - 2026-12-18
 
 0.8.0-preview.4 freezes storage format 9: a Raft entry is a record batch with its own

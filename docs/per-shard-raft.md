@@ -2340,7 +2340,9 @@ After `propose` returns, a `Leader` write is acknowledged at once if
 An answer given on the lease is given before the commit outcome is known.
 If this broker then stops leading before the batch commits, the publisher
 has been told and the batch may be gone: a later leader that never held it
-replaces it. That is the `Leader` level's contract on Raft. Such a publisher never hears of an unknown outcome, because it was
+replaces it. With two voters it is lost only if the old leader itself loses
+the entry, since the other cannot be elected without its vote. That is the
+`Leader` level's contract on Raft. Such a publisher never hears of an unknown outcome, because it was
 already answered. A publisher that needs the outcome uses a `Quorum`
 stream.
 
