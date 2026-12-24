@@ -486,6 +486,15 @@ func TestFixtureGroup(t *testing.T) {
 	if position, err := operator.SeekShard(ctx, 0, StartAt(first)); err != nil || position.Offset != first {
 		t.Fatal(position, err)
 	}
+	info, err := operator.DescribeShard(ctx, 0)
+	if at, ok := info.Committed(); err != nil || !ok || at != first {
+		t.Fatal(info, err)
+	}
+	for _, want := range []bool{true, false} {
+		if existed, err := operator.DeleteShard(ctx, 1); err != nil || existed != want {
+			t.Fatal(existed, err)
+		}
+	}
 	if replayed := poll(1)[0]; string(replayed.Payload) != "a" {
 		t.Fatalf("%+v", replayed)
 	}

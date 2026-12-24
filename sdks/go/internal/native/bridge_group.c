@@ -40,6 +40,10 @@ static void on_described(void *call, FelixStatus status, const char *message,
     felixgo_error error = felixgo_finished(status, message);
     felixgoOnDescribed((uintptr_t)call, &error, (FelixGroupInfo *)infos, count);
 }
+static void on_described_shard(void *call, FelixStatus status, const char *message,
+                               const FelixGroupInfo *info) {
+    on_described(call, status, message, info, info != NULL);
+}
 static void on_deleted(void *call, FelixStatus status, const char *message, bool existed) {
     felixgo_error error = felixgo_finished(status, message);
     felixgoOnDeleted((uintptr_t)call, &error, existed);
@@ -135,18 +139,27 @@ FelixStatus felixgo_group_place_all(bool seek, const FelixClient *client, const 
 }
 
 FelixStatus felixgo_group_describe(const FelixClient *client, const char *tenant_id,
-                                   const char *ns, const char *stream, const char *group,
-                                   const FelixCancelToken *cancel, uintptr_t call,
-                                   felixgo_error *error) {
+                                   const char *ns, const char *stream, const uint32_t *shard,
+                                   const char *group, const FelixCancelToken *cancel,
+                                   uintptr_t call, felixgo_error *error) {
+    if (shard)
+        return felixgo_started(felix_client_group_describe(client, tenant_id, ns, stream, *shard,
+                                                           group, cancel, on_described_shard,
+                                                           (void *)call),
+                               error);
     return felixgo_started(felix_client_group_describe_stream(client, tenant_id, ns, stream, group,
                                                               cancel, on_described, (void *)call),
                            error);
 }
 
 FelixStatus felixgo_group_delete(const FelixClient *client, const char *tenant_id, const char *ns,
-                                 const char *stream, const char *group,
+                                 const char *stream, const uint32_t *shard, const char *group,
                                  const FelixCancelToken *cancel, uintptr_t call,
                                  felixgo_error *error) {
+    if (shard)
+        return felixgo_started(felix_client_group_delete(client, tenant_id, ns, stream, *shard,
+                                                         group, cancel, on_deleted, (void *)call),
+                               error);
     return felixgo_started(felix_client_group_delete_stream(client, tenant_id, ns, stream, group,
                                                             cancel, on_deleted, (void *)call),
                            error);

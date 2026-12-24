@@ -214,13 +214,15 @@ FelixStatus felixgo_group_place_all(bool seek, const FelixClient *client, const 
                                     FelixStartKind start, const FelixCancelToken *cancel,
                                     uintptr_t call, felixgo_error *error);
 
+/* These two are for every shard when `shard` is null. */
 FelixStatus felixgo_group_describe(const FelixClient *client, const char *tenant_id,
-                                   const char *ns, const char *stream, const char *group,
+                                   const char *ns, const char *stream, const uint32_t *shard,
+                                   const char *group,
                                    const FelixCancelToken *cancel, uintptr_t call,
                                    felixgo_error *error);
 
 FelixStatus felixgo_group_delete(const FelixClient *client, const char *tenant_id, const char *ns,
-                                 const char *stream, const char *group,
+                                 const char *stream, const uint32_t *shard, const char *group,
                                  const FelixCancelToken *cancel, uintptr_t call,
                                  felixgo_error *error);
 

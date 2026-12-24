@@ -214,7 +214,11 @@ static bool group_step(fake_job *job) {
             }
         }
         fake_unlock();
-        CALL(FelixGroupInfosCallback, worked ? infos : NULL, count);
+        if (j->every_shard)
+            CALL(FelixGroupInfosCallback, worked ? infos : NULL, count);
+        else
+            CALL(FelixGroupInfoCallback, worked ? infos : NULL);
+        memset(infos, 0xAA, sizeof infos);
         return true;
     }
     case DELETE:
@@ -317,6 +321,14 @@ FelixStatus felix_client_group_create_stream(ON, const char *group, FelixStartKi
 FelixStatus felix_client_group_seek_stream(ON, const char *group, FelixStartKind start,
                                            uint64_t start_offset, THEN(FelixGroupPositionsCallback)) {
     GROUP_CALL(SEEK, j->every_shard = true, j->start = start, j->offset = start_offset);
+}
+FelixStatus felix_client_group_describe(ON, uint32_t shard, const char *group,
+                                        THEN(FelixGroupInfoCallback)) {
+    GROUP_CALL(DESCRIBE, j->shard = shard);
+}
+FelixStatus felix_client_group_delete(ON, uint32_t shard, const char *group,
+                                      THEN(FelixDeletedCallback)) {
+    GROUP_CALL(DELETE, j->shard = shard);
 }
 FelixStatus felix_client_group_describe_stream(ON, const char *group, THEN(FelixGroupInfosCallback)) {
     GROUP_CALL(DESCRIBE, j->every_shard = true);

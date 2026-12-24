@@ -111,6 +111,44 @@ func TestGroupSettlesRecords(t *testing.T) {
 	}
 }
 
+func TestGroupOnOneShard(t *testing.T) {
+	noLeaks(t)
+	ctx := t.Context()
+	c := connect(t)
+	defer c.Close()
+	stream := c.Stream("t", "n", fresh("wide-queue"))
+	group := stream.Group("workers")
+	if _, err := group.Create(ctx, StartEarliest()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Publish(ctx, []byte("a"), WithShard(2)); err != nil {
+		t.Fatal(err)
+	}
+	for shard, tail := range []uint64{0, 0, 1} {
+		info, err := group.DescribeShard(ctx, uint32(shard))
+		if _, ok := info.Committed(); err != nil || !ok || info.Tail != tail {
+			t.Errorf("shard %d: %+v, %v", shard, info, err)
+		}
+	}
+	for _, want := range []bool{true, false} {
+		if existed, err := group.DeleteShard(ctx, 1); err != nil || existed != want {
+			t.Error(existed, err)
+		}
+	}
+	infos, err := group.Describe(ctx)
+	if err != nil || len(infos) != 3 {
+		t.Fatal(infos, err)
+	}
+	for shard, info := range infos {
+		if _, has := info.Committed(); has != (shard != 1) {
+			t.Errorf("shard %d has the group: %v", shard, has)
+		}
+	}
+	if _, err := group.DescribeShard(ctx, 3); !errors.Is(err, ErrNotFound) {
+		t.Error(err)
+	}
+}
+
 func TestGroupReaderPollsEveryShard(t *testing.T) {
 	noLeaks(t)
 	c := connect(t)
@@ -471,6 +509,10 @@ func TestStateCallsReportFailures(t *testing.T) {
 			_, err := c.Stream("t", "n", n).Group("g").Describe(ctx)
 			return err
 		},
+		"describe shard": func(ctx context.Context, n string) error {
+			_, err := c.Stream("t", "n", n).Group("g").DescribeShard(ctx, 0)
+			return err
+		},
 		"dead letters": func(ctx context.Context, n string) error {
 			_, err := c.Stream("t", "n", n).Group("g").DeadLetters(ctx, 0)
 			return err
@@ -529,6 +571,10 @@ func TestStateCallsReportFailures(t *testing.T) {
 		},
 		"seek shard": func(ctx context.Context, n string) error {
 			_, err := c.Stream("t", "n", n).Group("g").SeekShard(ctx, 0, StartLatest())
+			return err
+		},
+		"delete shard": func(ctx context.Context, n string) error {
+			_, err := c.Stream("t", "n", n).Group("g").DeleteShard(ctx, 0)
 			return err
 		},
 		"delete group": func(ctx context.Context, n string) error {

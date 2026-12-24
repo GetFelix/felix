@@ -183,11 +183,12 @@ type GroupInfo struct {
 	Tail, InFlight, Owed, DeadLetters uint64
 }
 
-// DescribeGroup reports on every shard, by shard number.
-func (c *Client) DescribeGroup(ctx context.Context, name *GroupName) ([]GroupInfo, *Failure) {
+// DescribeGroup reports on *shard alone or, when that is nil, on every shard by
+// shard number.
+func (c *Client) DescribeGroup(ctx context.Context, name *GroupName, shard *uint32) ([]GroupInfo, *Failure) {
 	return invoke[[]GroupInfo](ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
 		tenant, ns, stream, group := name.pointers()
-		return C.felixgo_group_describe((*C.FelixClient)(ptr), tenant, ns, stream, group, cancel, call, err)
+		return C.felixgo_group_describe((*C.FelixClient)(ptr), tenant, ns, stream, (*C.uint32_t)(shard), group, cancel, call, err)
 	})
 }
 
@@ -202,11 +203,12 @@ func felixgoOnDescribed(call C.uintptr_t, err *C.felixgo_error, infos *C.FelixGr
 	}))
 }
 
-// DeleteGroup deletes a group on every shard and reports whether any had it.
-func (c *Client) DeleteGroup(ctx context.Context, name *GroupName) (bool, *Failure) {
+// DeleteGroup deletes a group on *shard or, when that is nil, on every shard, and
+// reports whether it was there.
+func (c *Client) DeleteGroup(ctx context.Context, name *GroupName, shard *uint32) (bool, *Failure) {
 	return invoke[bool](ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
 		tenant, ns, stream, group := name.pointers()
-		return C.felixgo_group_delete((*C.FelixClient)(ptr), tenant, ns, stream, group, cancel, call, err)
+		return C.felixgo_group_delete((*C.FelixClient)(ptr), tenant, ns, stream, (*C.uint32_t)(shard), group, cancel, call, err)
 	})
 }
 

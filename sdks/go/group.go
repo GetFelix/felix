@@ -151,13 +151,26 @@ type GroupInfo struct {
 // a group with no position on the shard, which would begin at its start.
 func (i GroupInfo) Committed() (offset uint64, ok bool) { return i.committed.N, i.committed.Valid }
 
-// Describe reports where the group stands, by shard number.
+// Describe reports where the group stands, by shard number. It fails when one
+// shard cannot answer. [Group.DescribeShard] asks a single one.
 func (g *Group) Describe(ctx context.Context) ([]GroupInfo, error) {
-	op := "describe " + g.label
+	return g.describe(ctx, "describe "+g.label, nil)
+}
+
+// DescribeShard reports where the group stands on one shard.
+func (g *Group) DescribeShard(ctx context.Context, shard uint32) (GroupInfo, error) {
+	infos, err := g.describe(ctx, g.onShard("describe ", shard), &shard)
+	if err != nil {
+		return GroupInfo{}, err
+	}
+	return infos[0], nil
+}
+
+func (g *Group) describe(ctx context.Context, op string, shard *uint32) ([]GroupInfo, error) {
 	if g.err != nil {
 		return nil, invalid(op, g.err.Error())
 	}
-	infos, failure := g.client.DescribeGroup(ctx, &g.name)
+	infos, failure := g.client.DescribeGroup(ctx, &g.name, shard)
 	if failure != nil {
 		return nil, newError(op, failure)
 	}
@@ -171,13 +184,22 @@ func (g *Group) Describe(ctx context.Context) ([]GroupInfo, error) {
 	return out, nil
 }
 
-// Delete deletes the group on every shard and reports whether any had it.
+// Delete deletes the group on every shard and reports whether any had it. After
+// an error some shards may still have it: call Delete again.
 func (g *Group) Delete(ctx context.Context) (existed bool, err error) {
-	op := "delete " + g.label
+	return g.remove(ctx, "delete "+g.label, nil)
+}
+
+// DeleteShard deletes the group on one shard and reports whether it was there.
+func (g *Group) DeleteShard(ctx context.Context, shard uint32) (existed bool, err error) {
+	return g.remove(ctx, g.onShard("delete ", shard), &shard)
+}
+
+func (g *Group) remove(ctx context.Context, op string, shard *uint32) (existed bool, err error) {
 	if g.err != nil {
 		return false, invalid(op, g.err.Error())
 	}
-	existed, failure := g.client.DeleteGroup(ctx, &g.name)
+	existed, failure := g.client.DeleteGroup(ctx, &g.name, shard)
 	if failure != nil {
 		return false, newError(op, failure)
 	}

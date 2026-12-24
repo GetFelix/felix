@@ -6,3 +6,4 @@
   tokens (#618).
 - Go client: reading a page without a subscription, finding an offset by time,
   trimming, and questions about shards, brokers and subscriptions (#618).
+- Go client: `Group.DescribeShard` and `Group.DeleteShard` (#618).
