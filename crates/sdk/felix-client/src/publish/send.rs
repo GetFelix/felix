@@ -58,6 +58,7 @@ impl Publisher {
             .route_by(tenant_id, namespace, stream, key, shard, width)
             .await?;
         let payloads = self.stamped(payloads);
+        self.inner.admission.note(AckMode::None);
         #[cfg(feature = "telemetry")]
         let sample = crate::telemetry::t_should_sample();
         #[cfg(not(feature = "telemetry"))]
@@ -216,6 +217,7 @@ impl Publisher {
             .route_to_shard(tenant_id, namespace, stream, shard)
             .await?;
         let payloads = self.stamped(payloads);
+        self.inner.admission.note(ack);
         let request_id =
             (ack != AckMode::None).then(|| worker.request_counter.fetch_add(1, Ordering::Relaxed));
         let bytes = felix_wire::binary::encode_publish_batch_bytes_with_headers(

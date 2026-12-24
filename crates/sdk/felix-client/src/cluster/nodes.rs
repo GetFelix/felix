@@ -24,6 +24,9 @@ use crate::config::ClientConfig;
 use crate::error::is_token_failure;
 
 use super::seeds::{LOOKUP_TIMEOUT, Lookup};
+use retired::Retired;
+
+mod retired;
 
 /// The client for each broker a cluster client has reached.
 pub(super) struct Nodes {
@@ -32,6 +35,8 @@ pub(super) struct Nodes {
     /// The name each broker that advertised one was resolved from, which is
     /// what its certificate is checked against.
     names: Mutex<HashMap<SocketAddr, String>>,
+    /// Clients no longer held that `finish` may still have to flush.
+    retired: Arc<Retired>,
 }
 
 /// Where a broker's client comes from.
@@ -85,6 +90,7 @@ impl Nodes {
             source,
             slots: Mutex::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
+            retired: Arc::default(),
         }
     }
 
@@ -385,7 +391,9 @@ impl Nodes {
         match dialled {
             Ok(client) => {
                 let client = Arc::new(client);
-                *held = Some(Arc::clone(&client));
+                if let Some(replaced) = held.replace(Arc::clone(&client)) {
+                    self.retired.add(replaced);
+                }
                 slot.hint_timed_out.store(false, Ordering::Relaxed);
                 Ok(client)
             }
@@ -449,8 +457,10 @@ impl Nodes {
         if held
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, client))
+            && let Some(replaced) = held.take()
         {
-            *held = None;
+            // Under the slot's lock, so `finish` sees it held or retired.
+            self.retired.add(replaced);
         }
     }
 

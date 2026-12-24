@@ -373,6 +373,11 @@ impl Client {
         self.nodes.connect_to_hint(addr).await
     }
 
+    /// See `Nodes::ensure_publishing`.
+    pub(crate) fn ensure_publishing(&self) -> Result<()> {
+        self.nodes.ensure_publishing()
+    }
+
     /// See `Nodes::prefetch`.
     pub(crate) async fn nodes_prefetch(&self) -> Result<()> {
         self.nodes.prefetch().await

@@ -120,6 +120,7 @@ impl Publisher {
         blocks: Blocks,
         ack: AckMode,
     ) -> AckOutcome {
+        self.inner.admission.note(ack);
         let worker = self.route(tenant_id, namespace, stream, None, None).await?;
         if !worker.takes_record_headers {
             return Err(RecordHeadersError::Unsupported.into());
