@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798077102702,
+  "lastUpdate": 1798092015136,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -114048,6 +114048,72 @@ window.BENCHMARK_DATA = {
             "range": "621.27",
             "unit": "us",
             "extra": "trials: 5\nmedian: 721.00\nmean: 754.60\nstdev: 621.27\ncv: 82.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fc0006b1531202ed8d7615058b992de878105928",
+          "message": "Quorum default for new streams and caches, and two consistency fixes (#4127)\n\nThree changes from release/0.8:\n\n- #4117: a create that names no consistency gets Quorum for a durable stream or a cache, and Leader for an in-memory stream.\n- #4119 (#4118): a consistency change reaches every shard of a stream.\n- #4121 (#4120): stream_shards_view reports a majority only for Quorum streams.\n\nSpec-Unaffected: the model does not cover the default level of a create or what stream_shards_view reports",
+          "timestamp": "2026-12-24T05:48:57Z",
+          "tree_id": "f124927be0e40b2ec053b758d37d4af93ea53a49",
+          "url": "https://github.com/GetFelix/felix/commit/fc0006b1531202ed8d7615058b992de878105928"
+        },
+        "date": 1798091978980,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 64.80\nstdev: 1.30\ncv: 2.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 117,
+            "range": "2.39",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 117.00\nmean: 115.80\nstdev: 2.39\ncv: 2.06%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 139,
+            "range": "3.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 139.00\nmean: 140.60\nstdev: 3.85\ncv: 2.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 79,
+            "range": "1.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 79.20\nstdev: 1.10\ncv: 1.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 168,
+            "range": "5.86",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 168.00\nmean: 171.60\nstdev: 5.86\ncv: 3.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 390,
+            "range": "433.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 390.00\nmean: 593.00\nstdev: 433.48\ncv: 73.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
