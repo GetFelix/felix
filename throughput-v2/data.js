@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798105940665,
+  "lastUpdate": 1798110785200,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90012,6 +90012,58 @@ window.BENCHMARK_DATA = {
             "range": "33590.90",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 950800.01\nmean: 937642.46\nstdev: 33590.90\ncv: 3.58%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a09372ec94a225b6f21054c87fc084f2652f1a59",
+          "message": "replication: keep the first trim's marker sync off the Raft core (#4147)\n\nFixes #4103\n\nA shard's first head trim, or first record with headers, synced a marker file\ninside openraft's append, on the group's core task and under the process-wide\nlock for durable records. On a slow disk the heartbeats stopped and the leader\nlost the lead. `encrypted-storage` is written at the same point, so it is\ncovered by the same change.\n\n**Fix.** The marker is now written before the entries reach openraft, off the\ncore: by the leader's proposer before its write call, and by a follower's append\nhandler (inside its turn, so order is unchanged) before `append_entries`. A\nsealing log also writes its marker when the group opens, which covers a new\nleader's own first entry. The log's append still writes a missing marker before\nit stores anything, so the ordering guarantee does not depend on the new calls.\n\n**Why not the other options.**\n- Writing it when the trim is proposed only is what this does for the leader,\n  but followers propose nothing, hence the second call site.\n- Writing it in the flush task would weaken durability: the entry is already\n  written by then, and writeback or another flush can make it durable before\n  the marker.\n- The process-wide lock is unchanged. It keeps two records in one directory from\n  sharing a writeback error. With the marker already written, the core does not\n  take it for these three markers.\n\nThe marker files and their order against the entry are the same, so an older\nbuild reads the log as before. The one difference: a marker can now be written\nfor an append openraft then refuses, which only over-marks a directory.\n\n**Tests.** `raft/tests/marker_stall.rs` delays node record syncs by 3 s on all\nthree members. Without the fix the trim case moves the leadership and both cases\nfind a core silent for 3 s or more; with it both pass.\n`raft_log/tests/marker_crashes.rs` cuts power before the marker, between marker\nand entry, before and after the flush, and fails each flush in turn. It fails if\nthe append stops writing the marker or writes it unsynced.\n\nDoc line citations overlap #4144, so whichever merges second has to redo them.\n\nSpec-Unaffected: marker files are not modelled; each is still durable before its entry, and no message, vote or commit rule changes",
+          "timestamp": "2026-12-24T02:44:54-08:00",
+          "tree_id": "af5e9658b9811aa0f654fd5eb7a5474584d42f09",
+          "url": "https://github.com/GetFelix/felix/commit/a09372ec94a225b6f21054c87fc084f2652f1a59"
+        },
+        "date": 1798110784487,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 537926.61,
+            "range": "44656.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 537926.61\nmean: 524422.63\nstdev: 44656.47\ncv: 8.52%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 537926.61,
+            "range": "44656.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 537926.61\nmean: 524422.63\nstdev: 44656.47\ncv: 8.52%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 121339.2,
+            "range": "1613.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 121339.20\nmean: 121455.82\nstdev: 1613.42\ncv: 1.33%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1213392.03,
+            "range": "16134.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1213392.03\nmean: 1214558.20\nstdev: 16134.21\ncv: 1.33%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
