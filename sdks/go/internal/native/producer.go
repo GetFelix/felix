@@ -115,7 +115,7 @@ func (p *Producer) Finish(ctx context.Context) *Failure {
 	deadline, bounded := ctx.Deadline()
 	limit := C.int64_t(-1)
 	if bounded {
-		limit = C.int64_t(max(0, (time.Until(deadline)+time.Millisecond-1)/time.Millisecond))
+		limit = C.int64_t(roundedUp(time.Until(deadline)))
 	}
 	wait, cancelWait := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelWait()
@@ -141,6 +141,15 @@ func (p *Producer) Finish(ctx context.Context) *Failure {
 		failure.Status, failure.Context = StatusOutcomeUnknown, context.DeadlineExceeded
 	}
 	return failure
+}
+
+// roundedUp is d in milliseconds, and 0 for a time that has passed.
+func roundedUp(d time.Duration) int64 {
+	ms := int64(d / time.Millisecond)
+	if d%time.Millisecond > 0 { // Adding first would overflow for a far deadline.
+		ms++
+	}
+	return max(0, ms)
 }
 
 // Handed owns the answer to a call the producer has been given.

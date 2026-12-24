@@ -361,13 +361,13 @@ func (g *Group) Open(ctx context.Context) (*GroupReader, error) {
 // Shards is how many shards the reader polls.
 func (r *GroupReader) Shards() uint32 { return r.shards }
 
-// Poll claims up to maxRecords, all from the next shard that has any. Settle
+// Poll claims up to maxRecords (0 is 1), all from the next shard that has any. Settle
 // them with the [Group]. It fails if a shard cannot be polled.
 //
 // Poll does not wait: it returns no records when no shard has any, so pause
 // before polling again. [Group.PollShard] can wait, on one shard.
 func (r *GroupReader) Poll(ctx context.Context, maxRecords uint32) ([]GroupRecord, error) {
-	records, failure := r.native.Poll(ctx, maxRecords)
+	records, failure := r.native.Poll(ctx, max(maxRecords, 1))
 	if failure != nil {
 		return nil, newError(r.op, failure)
 	}

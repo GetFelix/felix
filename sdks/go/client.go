@@ -30,7 +30,7 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 // sent. Subscriptions made from the client keep working until they are closed.
 //
 // Records published with [AckNone] that are still queued are dropped. Call
-// [Client.Flush] first to keep them.
+// [Client.FinishPublishing] first to keep them.
 //
 // Close can take a few seconds while the library stops. It always returns nil.
 func (c *Client) Close() error {
@@ -38,15 +38,16 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// Flush waits until every publish already made has been sent and, if it asked
-// for one, acknowledged. Call it before Close after publishing with [AckNone],
-// which still gets no answer: Flush says the records were sent, not accepted.
+// FinishPublishing ends publishing on c: it waits until every publish already
+// made has been sent and, if it asked for one, acknowledged. Later publishes on c
+// fail, and everything else keeps working.
 //
-// Flush ends publishing. Later publishes on c fail, and everything else keeps
-// working. If ctx ends first, queued records may be lost.
-func (c *Client) Flush(ctx context.Context) error {
+// Call it before Close after publishing with [AckNone], which still gets no
+// answer: a nil error says the records were sent, not accepted. If ctx ends
+// first, queued records may be lost.
+func (c *Client) FinishPublishing(ctx context.Context) error {
 	if failure := c.native.Flush(ctx); failure != nil {
-		return newError("flush", failure)
+		return newError("finish publishing", failure)
 	}
 	return nil
 }

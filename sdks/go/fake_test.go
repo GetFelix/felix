@@ -627,6 +627,9 @@ func TestALostShardSaysWhatItMissed(t *testing.T) {
 		if !errors.As(err, &e) || e.Code != tc.code || classOf(err) != tc.class {
 			t.Fatalf("%s: got %v, %v", name, err, classOf(err))
 		}
+		if shard, ok := e.Shard(); !ok || shard != 0 {
+			t.Errorf("%s: does not say which shard: %d, %v", name, shard, ok)
+		}
 		if tc.missed != nil {
 			tc.missed.First, tc.missed.End = before[0], before[0]+2
 		}
@@ -764,6 +767,71 @@ func TestResumeFromDeliversExactlyTheNextEvent(t *testing.T) {
 	}
 }
 
+// One refused offset among several says which entry of the positions to change.
+func TestARefusedResumeNamesItsShard(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	stream := c.Stream("t", "n", fresh("wide-refused"))
+	for range 3 {
+		for shard := range uint32(3) {
+			if _, err := stream.Publish(t.Context(), []byte{byte(shard)}, WithShard(shard)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	positions := Positions{0: 3, 1: 1, 2: 3}
+	_, err := stream.Subscribe(t.Context(), ResumeFrom(positions))
+	var e *Error
+	if !errors.As(err, &e) || e.Code != ErrCursor || e.Cursor == nil {
+		t.Fatal(err)
+	}
+	shard, ok := e.Shard()
+	if !ok || shard != 1 || e.Cursor.Requested != 1 {
+		t.Fatalf("shard %d, %v: %+v", shard, ok, e.Cursor)
+	}
+	positions[shard] = e.Cursor.Available
+	sub := subscribe(t, stream, ResumeFrom(positions))
+	defer sub.Close()
+	ev, err := sub.Next(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if offset, _ := ev.Offset(); ev.Shard != 1 || offset != 2 {
+		t.Fatalf("resumed at offset %d of shard %d", offset, ev.Shard)
+	}
+
+	// An error of a whole call names no shard, and one of a single shard does.
+	_, err = c.Stream("t", "n", "missing").Subscribe(t.Context())
+	if !errors.As(err, &e) {
+		t.Fatal(err)
+	}
+	if shard, ok := e.Shard(); ok {
+		t.Errorf("%v names shard %d", err, shard)
+	}
+	_, err = stream.SubscribeShard(t.Context(), 2, StartAt(99))
+	if !errors.As(err, &e) {
+		t.Fatal(err)
+	}
+	if shard, ok := e.Shard(); !ok || shard != 2 {
+		t.Errorf("%v names shard %d, %v", err, shard, ok)
+	}
+}
+
+func TestAPauseBeforeARetryEndsWithItsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	busy := &Error{Op: "read", Code: ErrOverloaded, Broker: &BrokerError{retry: RetryAfterPause, pause: time.Hour}}
+	var errs []error
+	for _, err := range all(ctx, func(context.Context) (int, error) { return 0, busy }) {
+		errs = append(errs, err)
+		cancel()
+	}
+	if len(errs) != 2 || errs[0] != error(busy) || !errors.Is(errs[1], context.Canceled) || !errors.Is(errs[1], ErrCanceled) {
+		t.Fatal(errs)
+	}
+}
+
 func TestADeletedStreamEndsAfterItsEvents(t *testing.T) {
 	noLeaks(t)
 	c := connect(t)
@@ -785,7 +853,7 @@ func TestADeletedStreamEndsAfterItsEvents(t *testing.T) {
 	}
 }
 
-func TestFlushKeepsUnacknowledgedRecords(t *testing.T) {
+func TestFinishPublishingKeepsUnacknowledgedRecords(t *testing.T) {
 	noLeaks(t)
 	for _, flush := range []bool{true, false} {
 		c := connect(t)
@@ -798,7 +866,7 @@ func TestFlushKeepsUnacknowledgedRecords(t *testing.T) {
 			}
 		}
 		if flush {
-			if err := c.Flush(t.Context()); err != nil {
+			if err := c.FinishPublishing(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := stream.Publish(t.Context(), nil); !errors.Is(err, ErrFailed) {
@@ -820,7 +888,7 @@ func TestFlushKeepsUnacknowledgedRecords(t *testing.T) {
 			t.Errorf("flush %v: got %q", flush, got)
 		}
 		sub.Close()
-		if err := c.Flush(t.Context()); !errors.Is(err, ErrClosed) {
+		if err := c.FinishPublishing(t.Context()); !errors.Is(err, ErrClosed) {
 			t.Error(err)
 		}
 	}

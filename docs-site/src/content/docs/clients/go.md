@@ -9,8 +9,8 @@ cgo, so reconnecting, following a shard that moves, retrying and counting offset
 work as they do in every other client.
 
 :::note[Not released yet]
-The Go client arrives with 0.9 and has no released version yet. Until then, build it
-[from the repository](#link-your-own-libfelix).
+The Go client arrives with 0.9 and has no released version yet. `go get` does not work until
+then: build it [from the repository](#link-your-own-libfelix).
 :::
 
 ## Install
@@ -28,7 +28,7 @@ install on these platforms:
 | Platform | What it needs |
 | --- | --- |
 | Linux x64 and arm64 | glibc 2.28 or later, as in Ubuntu 20.04, Debian 10 or RHEL 8 |
-| macOS x64 and arm64 | Nothing more |
+| macOS x64 and arm64 | macOS 12 or later with Go 1.26, and macOS 13 with Go 1.27 |
 | Windows x64 and arm64 | A MinGW compiler, and `felix.dll` beside your program |
 
 On Linux and macOS the library is linked into your program. On Windows, copy the DLL next to
@@ -38,7 +38,9 @@ the `.exe`, here for x64:
 go list -f '{{.Dir}}' github.com/GetFelix/felix-go-native/windows_amd64
 ```
 
-It prints the directory that holds `felix.dll`. The module for Arm is `windows_arm64`.
+It prints the directory that holds `felix.dll`. The module for Arm is `windows_arm64`. The DLL
+needs the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
+on the machine that runs your program.
 
 `go get`, `go mod tidy` and `go mod vendor` read the modules of all six platforms, a download
 of about 40 MB. A vendor directory keeps them all too, and grows by about 140 MB. `go build`
@@ -80,6 +82,9 @@ cd /path/to/your/module
 go mod edit -require github.com/GetFelix/felix/sdks/go@v0.0.0
 go mod edit -replace github.com/GetFelix/felix/sdks/go=/path/to/felix/sdks/go
 ```
+
+`go build` works then. `go mod tidy` does not: it asks for the modules of every platform,
+which come with the release.
 
 ## Quick start
 
@@ -280,7 +285,7 @@ if !written {
 ### Without waiting for the broker
 
 `WithAck(felix.AckNone)` returns as soon as the record is queued in the client. Nothing
-reports a later failure. `Close` drops what is still queued, so call `Flush` first:
+reports a later failure. `Close` drops what is still queued, so call `FinishPublishing` first:
 
 ```go
 for _, reading := range readings {
@@ -288,12 +293,12 @@ for _, reading := range readings {
 		return err
 	}
 }
-if err := client.Flush(ctx); err != nil {
+if err := client.FinishPublishing(ctx); err != nil {
 	return err
 }
 ```
 
-`Flush` ends publishing on that client. Subscriptions, caches and groups keep working.
+`FinishPublishing` ends publishing on that client. Subscriptions, caches and groups keep working.
 
 ### Idempotent producers
 
@@ -352,7 +357,8 @@ if err := producer.Shutdown(ctx); err != nil {
 
 `Shutdown` waits for everything the producer was given. When `ctx` ends first it returns
 an error, and the batches without an answer stay in doubt. `Close` on a `Handed` frees its
-answer and does not stop its batch. After `Wait` it does nothing, so the loop above defers it
+answer and does not stop its batch. A `Wait` that ends with its context does not stop it either.
+The error matches `ErrOutcomeUnknown`: do not send the batch again. After `Wait` it does nothing, so the loop above defers it
 for the ones an early return leaves behind.
 
 ## Subscribing
@@ -367,13 +373,15 @@ if err != nil {
 }
 defer sub.Close()
 
+var last error
 for event, err := range sub.Events(ctx) {
-	if err != nil {
+	if last = err; err != nil {
 		log.Printf("subscription: %v", err)
-		continue // The loop goes on by itself if it can.
+		continue // The loop goes on by itself if it can, and ends if it cannot.
 	}
 	handle(event)
 }
+return last // Why it ended, such as a token that was refused.
 ```
 
 A subscription starts at the stream's end unless you pass `StartEarliest` or `ResumeFrom`.
@@ -383,7 +391,7 @@ from several goroutines, and each event goes to one of them.
 
 On a durable stream the client resumes each shard after its last event when a broker or
 connection is lost. If records were removed before you read them, the error matches
-`ErrDropped` and says which offsets are gone. An in-memory stream has nothing to resume
+`ErrDropped`: `Error.Shard` and `Error.Missed` say which offsets are gone. An in-memory stream has nothing to resume
 from. What you were too slow to read, or what was published while the shard moved, is lost,
 and the same error tells you.
 
@@ -393,22 +401,43 @@ and the same error tells you.
 it back with `ResumeFrom`:
 
 ```go
-sub, err := events.Subscribe(ctx, felix.ResumeFrom(loadPositions()), felix.StartEarliest())
-if err != nil {
-	return err
+sub, err := events.Subscribe(ctx, felix.ResumeFrom(positions), felix.StartEarliest())
+for err != nil {
+	// The records at a saved position can be gone when you come back.
+	var e *felix.Error
+	if !errors.As(err, &e) || e.Cursor == nil {
+		return err
+	}
+	shard, ok := e.Shard()
+	if !ok {
+		return err
+	}
+	log.Printf("shard %d: skipping from %d to %d", shard, e.Cursor.Requested, e.Cursor.Available)
+	positions[shard] = e.Cursor.Available
+	sub, err = events.Subscribe(ctx, felix.ResumeFrom(positions), felix.StartEarliest())
 }
 defer sub.Close()
 
 for {
-	event, err := sub.Next(ctx)
-	if err != nil {
-		return err
+	var last error
+	for event, err := range sub.Events(ctx) {
+		if last = err; err != nil {
+			log.Printf("subscription: %v", err)
+			continue
+		}
+		handle(event)
+		savePositions(sub.Positions())
 	}
-	handle(event)
+	if !errors.Is(last, felix.ErrDropped) {
+		return last
+	}
+	// Records were removed before they were read. The positions are past them now,
+	// and the subscription is still open.
 	savePositions(sub.Positions())
 }
 ```
 
+`positions` is what you saved, or an empty `felix.Positions{}` the first time.
 `StartEarliest` is for a shard that has no saved position. If you store positions only now
 and then, the events after the last saved one are delivered again.
 
@@ -451,7 +480,7 @@ for ok {
 	for _, record := range page.Records {
 		fmt.Printf("%d %s\n", record.Offset, record.Payload)
 	}
-	ok = len(page.Records) > 0
+	ok = page.Next > from // A page can be empty and still not be the last.
 	from = page.Next
 }
 ```
@@ -476,10 +505,24 @@ if err != nil {
 }
 defer reader.Close()
 
+pause := func(d time.Duration) {
+	select {
+	case <-time.After(d):
+	case <-ctx.Done():
+	}
+}
 for ctx.Err() == nil {
 	records, err := reader.Poll(ctx, 10)
-	if err != nil {
-		return err
+	var e *felix.Error
+	if errors.As(err, &e) {
+		// Polling again is safe: a claim nobody settles runs out.
+		class, wait := e.Retry()
+		if class == felix.RetryFatal {
+			return err
+		}
+		log.Printf("poll: %v", err)
+		pause(max(wait, 200*time.Millisecond))
+		continue
 	}
 	for _, record := range records {
 		if err := process(record.Payload); err != nil {
@@ -494,7 +537,7 @@ for ctx.Err() == nil {
 		}
 	}
 	if len(records) == 0 {
-		time.Sleep(200 * time.Millisecond) // Poll does not wait.
+		pause(200 * time.Millisecond) // Poll does not wait.
 	}
 }
 ```
@@ -588,8 +631,8 @@ for change, err := range watch.Changes(ctx) {
 ```
 
 `WithState` delivers what the cache holds now before later changes. A watch that falls too far
-behind ends with `ErrLagged`. Open a new one with `WithState` to begin again, or read
-`watch.Positions` before you close the old one and pass them to `ResumeWatch`. `WatchKey`
+behind ends with `ErrLagged`. Open a new one with `WithState` to begin again, or pass the old
+one's `Positions` to `ResumeWatch`. `WatchKey`
 watches a single key.
 
 ## Atomic commits
@@ -773,8 +816,8 @@ if errors.As(err, &e) {
 | `ErrOutcomeUnknown` | A write may or may not have been applied |
 | `ErrAuth` | The token was refused, or lacks a permission |
 | `ErrNotFound` | No such tenant, namespace, stream or cache |
-| `ErrCursor` | The start offset is gone or in the future. `Error.Cursor` says where you can start |
-| `ErrDropped` | Records were missed. `Error.Missed` says which, when that is known |
+| `ErrCursor` | The start offset is gone or in the future. `Error.Cursor` says where you can start, and `Error.Shard` on which shard |
+| `ErrDropped` | Records were missed. `Error.Shard` and `Error.Missed` say which, when that is known |
 | `ErrLagged` | The reader fell behind and has to be opened again |
 | `ErrSubscriptionEnded` | The subscription is over. `Error.EndReason` says why |
 | `ErrInvalidArgument` | A value was wrong. Nothing was sent |
@@ -791,7 +834,7 @@ text, which can change. [Errors across clients](/clients/errors/) lists every br
 `Close` on a client ends calls in progress with an error that matches `ErrClosed`, and always
 returns nil. Subscriptions, watches and producers have their own `Close` and keep working until
 you call it. To stop without losing records, stop publishing, call `Producer.Shutdown` for each
-producer and `Client.Flush` if you publish with `AckNone`, and then close.
+producer and `Client.FinishPublishing` if you publish with `AckNone`, and then close.
 
 ## Asking the cluster
 

@@ -27,6 +27,10 @@ type Failure struct {
 	Broker  *BrokerError
 	// ResumeFrom is the first dropped offset, for StatusLagged.
 	ResumeFrom Offset
+	// Shard is the one that kept a call over every shard from opening, if
+	// HasShard.
+	Shard    uint32
+	HasShard bool
 	// Context is the context's error when the caller's context ended the call.
 	Context error
 	// HandleClosed says the client or subscription was closed on this side.
@@ -199,6 +203,7 @@ func borrowedFailure(cerr *C.felixgo_error) *Failure {
 			f.Broker.LimitBytes = uint64(cerr.broker.limit_bytes)
 		}
 	}
+	f.Shard, f.HasShard = uint32(cerr.shard), bool(cerr.has_shard)
 	f.ResumeFrom = Offset{uint64(cerr.resume_from), bool(cerr.has_resume_from)}
 	return f
 }

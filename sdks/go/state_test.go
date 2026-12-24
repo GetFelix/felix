@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -188,6 +189,15 @@ func TestGroupReaderPollsEveryShard(t *testing.T) {
 	}
 	if len(seen) != 3 {
 		t.Error(seen)
+	}
+	// Like PollOptions.MaxRecords, 0 is 1.
+	for range 2 {
+		if _, err := stream.Publish(t.Context(), nil, WithShard(0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if records, err := reader.Poll(t.Context(), 0); err != nil || len(records) != 1 {
+		t.Error(records, err)
 	}
 	reader.Close()
 	reader.Close()
@@ -409,8 +419,9 @@ func TestWatchPrefixResumesEveryShard(t *testing.T) {
 		t.Fatal(positions, err)
 	}
 	watch.Close()
-	if _, err := watch.Positions(); !errors.Is(err, ErrClosed) {
-		t.Fatal(err)
+	watch.Close()
+	if after, err := watch.Positions(); err != nil || !maps.Equal(after, positions) {
+		t.Fatal(after, err)
 	}
 
 	put("a7", "b2", "a8", "a9")
@@ -473,6 +484,9 @@ func TestAFailedWatchStaysFailed(t *testing.T) {
 		if !errors.As(first, &e) || e.Code != tc.code || classOf(first) != RetrySubscribe {
 			t.Errorf("%s: got %v", name, first)
 			continue
+		}
+		if _, ok := e.Shard(); ok != tc.all {
+			t.Errorf("%s: names a shard: %v", name, ok)
 		}
 		if tc.code == ErrLagged {
 			if _, ok := e.ResumeFrom(); !ok {
@@ -638,7 +652,14 @@ func TestStateCallsDuringClose(t *testing.T) {
 			for _, call := range []func(context.Context) error{
 				func(ctx context.Context) error { return cache.Put(ctx, fmt.Sprint(worker), []byte("x"), 0) },
 				func(ctx context.Context) error { _, err := watch.Next(ctx); return err },
-				func(context.Context) error { _, err := watch.Positions(); return err },
+				func(ctx context.Context) error {
+					// Positions goes on working after Close, so Next ends this.
+					if _, err := watch.Positions(); err != nil {
+						return err
+					}
+					_, err := watch.Next(ctx)
+					return err
+				},
 				func(ctx context.Context) error { _, err := reader.Poll(ctx, 2); return err },
 				func(ctx context.Context) error {
 					_, err := group.PollShard(ctx, 0, PollOptions{Wait: time.Second})

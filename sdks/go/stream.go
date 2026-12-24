@@ -14,20 +14,21 @@ type Stream struct {
 	err    error // Why the name cannot be used, reported by the first call.
 }
 
-// Ack is what a publish waits for.
+// Ack is what a publish waits for. The zero Ack is the default of the call, as
+// if [WithAck] was not given.
 type Ack int32
 
 const (
 	// AckNone returns once the record is queued in the client. A failure after
 	// that is not reported, and [Client.Close] drops what is still queued:
-	// call [Client.Flush] first.
-	AckNone Ack = 0
+	// call [Client.FinishPublishing] first.
+	AckNone Ack = 1
 	// AckPerMessage waits for the broker to accept this record. It is the
 	// default for [Stream.Publish].
-	AckPerMessage Ack = 1
+	AckPerMessage Ack = 2
 	// AckPerBatch waits for the batch the record went out in. It is the
 	// default for [Stream.PublishBatch].
-	AckPerBatch Ack = 2
+	AckPerBatch Ack = 3
 )
 
 // PublishResult is what the broker said about a published record.
@@ -91,7 +92,7 @@ type (
 type publishOptions struct {
 	key         []byte
 	shard       *uint32
-	ack         *Ack
+	ack         Ack
 	atLeastOnce bool
 }
 
@@ -122,7 +123,7 @@ func WithShard(shard uint32) ShardOption {
 
 // WithAck sets what the publish waits for.
 func WithAck(ack Ack) AckOption {
-	return publishFunc(func(o *publishOptions) { o.ack = &ack })
+	return publishFunc(func(o *publishOptions) { o.ack = ack })
 }
 
 // WithAtLeastOnce makes the client send the record again when it cannot tell
@@ -147,11 +148,12 @@ func readPublish[O any](apply func(O, *publishOptions), opts []O) (o publishOpti
 	return o, problem
 }
 
+// ackOr is the ABI's FELIX_ACK_* value. They count from 0, which means none.
 func (o *publishOptions) ackOr(otherwise Ack) int32 {
-	if o.ack != nil {
-		return int32(*o.ack)
+	if o.ack != 0 {
+		return int32(o.ack) - 1
 	}
-	return int32(otherwise)
+	return int32(otherwise) - 1
 }
 
 func (o *publishOptions) delivery() int32 {

@@ -249,7 +249,8 @@ JetStream when you want acknowledged messages gone.
 
 **A group is bound to one shard.** The broker serves one shard's group at a time
 and nothing assigns shards to workers. Give a queue one shard, or have each worker
-poll every shard, which `ShardedGroup` does for you in Rust, Python and TypeScript.
+poll every shard, which `ShardedGroup` does for you in Rust, Python and TypeScript,
+`FelixShardedGroup` in C# and `GroupReader` in Go.
 
 **Timeouts and retry limits are broker settings.** The default visibility timeout
 and the attempt bound are not per stream or per group. Size your handlers to the
@@ -265,7 +266,7 @@ in-memory state rebuilt from disk, which redelivers what it still had in flight.
 
 **Groups need durable storage and the right role.** A role needs `group.consume`
 to poll and settle and `group.manage` to redrive or discard, and it can hold
-either on a single group. The Rust, Python and TypeScript clients have the calls.
+either on a single group. Every client has the calls.
 
 ## Related
 

@@ -12,6 +12,8 @@ typedef struct {
     bool has_broker;
     bool has_resume_from;
     bool write_cancelled;
+    bool has_shard;
+    uint32_t shard;
     FelixCursorError cursor;
     FelixBrokerError broker;
     uint64_t resume_from;

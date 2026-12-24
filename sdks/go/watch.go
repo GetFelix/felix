@@ -3,6 +3,8 @@ package felix
 import (
 	"context"
 	"iter"
+	"maps"
+	"sync"
 	"time"
 
 	"github.com/GetFelix/felix/sdks/go/internal/native"
@@ -20,6 +22,12 @@ type watchOptions struct {
 	positions WatchPositions
 }
 
+// StateOption is what [WithState] returns.
+type StateOption interface {
+	WatchOption
+	KeyWatchOption
+}
+
 type withState struct{}
 
 func (withState) applyWatch(o *watchOptions)    { o.state = true }
@@ -27,12 +35,7 @@ func (withState) applyKeyWatch(o *watchOptions) { o.state = true }
 
 // WithState delivers what the cache holds now before later changes. It cannot
 // be combined with resuming.
-func WithState() interface {
-	WatchOption
-	KeyWatchOption
-} {
-	return withState{}
-}
+func WithState() StateOption { return withState{} }
 
 type watchFrom uint64
 
@@ -88,6 +91,13 @@ type Watch struct {
 	reader
 	native   *native.Watch
 	retained native.Offset
+	// WatchKey reads one shard and does not say which.
+	everyShard bool
+
+	closing sync.Once
+	closed  chan struct{} // Closed once last and lastErr are set.
+	last    WatchPositions
+	lastErr error
 }
 
 // WatchKey watches one key. Close the watch when done. ctx covers opening it,
@@ -102,7 +112,7 @@ func (c *Cache) WatchKey(ctx context.Context, key string, opts ...KeyWatchOption
 		opt.applyKeyWatch(&o)
 	}
 	watch, failure := c.client.WatchKey(ctx, &c.name, key, o.state, o.from)
-	return c.newWatch(op, watch, failure)
+	return c.newWatch(op, false, watch, failure)
 }
 
 // WatchPrefix watches every key that starts with prefix, on every shard. An
@@ -123,10 +133,10 @@ func (c *Cache) WatchPrefix(ctx context.Context, prefix string, opts ...WatchOpt
 		shards, offsets = append(shards, shard), append(offsets, offset)
 	}
 	watch, failure := c.client.WatchPrefix(ctx, &c.name, prefix, o.state, shards, offsets)
-	return c.newWatch(op, watch, failure)
+	return c.newWatch(op, true, watch, failure)
 }
 
-func (c *Cache) newWatch(op string, watch *native.Watch, failure *native.Failure) (*Watch, error) {
+func (c *Cache) newWatch(op string, everyShard bool, watch *native.Watch, failure *native.Failure) (*Watch, error) {
 	if failure != nil {
 		return nil, newError(op, failure)
 	}
@@ -135,7 +145,13 @@ func (c *Cache) newWatch(op string, watch *native.Watch, failure *native.Failure
 		watch.Close()
 		return nil, newError(op, failure)
 	}
-	return &Watch{reader: newReader("read from a watch on "+c.label, watch.Handle), native: watch, retained: retained}, nil
+	return &Watch{
+		reader:     newReader("read from a watch on "+c.label, watch.Handle),
+		native:     watch,
+		retained:   retained,
+		everyShard: everyShard,
+		closed:     make(chan struct{}),
+	}, nil
 }
 
 // Next waits for the next change. A read that ends with its context loses
@@ -171,14 +187,24 @@ func (w *Watch) Next(ctx context.Context) (*Change, error) {
 			// The other shards of a prefix watch go on after either of these. The
 			// watch ends all the same: carrying on would hide the missing shard.
 			case native.WatchLagged:
-				return nil, &Error{Op: w.op, Code: ErrLagged, resumeFrom: item.ResumeFrom, over: true}
+				err := &Error{Op: w.op, Code: ErrLagged, resumeFrom: item.ResumeFrom, over: true}
+				return nil, w.on(err, item.Shard)
 			case native.WatchShardClosed:
-				return nil, &Error{
+				err := &Error{
 					Op: w.op, Code: ErrSubscriptionEnded, EndReason: EndedByBroker, Message: item.Message, over: true,
 				}
+				return nil, w.on(err, item.Shard)
 			}
 		}
 	})
+}
+
+// on names the shard of an error, for a watch that reads more than one.
+func (w *Watch) on(err *Error, shard uint32) *Error {
+	if w.everyShard {
+		err.on(shard)
+	}
+	return err
 }
 
 // Changes iterates over changes until the watch or ctx ends or the loop breaks.
@@ -188,16 +214,34 @@ func (w *Watch) Changes(ctx context.Context) iter.Seq2[*Change, error] {
 	return all(ctx, w.Next)
 }
 
+// Close ends the watch. A read in progress returns an error that matches
+// [ErrClosed]. It always returns nil.
+//
+// Once the [Client] is closed too, Close can take a few seconds: the library
+// stops with the last thing that uses it.
+func (w *Watch) Close() error {
+	w.closing.Do(func() {
+		w.last, w.lastErr = w.Positions()
+		close(w.closed)
+	})
+	return w.reader.Close()
+}
+
 // StateSize is how many entries [WithState] delivers before later changes. ok
 // is false without that option.
 func (w *Watch) StateSize() (entries uint64, ok bool) { return w.retained.N, w.retained.Valid }
 
 // Positions says where to resume a [Cache.WatchPrefix] with [ResumeWatch]. It
-// covers every change [Watch.Next] has returned, handled or not. It fails for a
-// [Cache.WatchKey], which resumes with [WatchFrom], and once the watch is
-// closed.
+// covers every change [Watch.Next] has returned, handled or not, and still works
+// after Close. A Next that was in progress during Close can have returned one
+// more change, which the resumed watch then delivers again. It fails for a
+// [Cache.WatchKey], which resumes with [WatchFrom].
 func (w *Watch) Positions() (WatchPositions, error) {
 	positions, failure := w.native.Positions()
+	if failure != nil && failure.HandleClosed {
+		<-w.closed
+		return maps.Clone(w.last), w.lastErr
+	}
 	if failure != nil {
 		return nil, newError("read the positions of a watch", failure)
 	}

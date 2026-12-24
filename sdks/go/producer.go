@@ -31,8 +31,8 @@ import (
 //
 // A Producer is safe for concurrent use, but concurrent publishes have no order
 // between them. Its calls take a [Stream] of the client it was opened from, and
-// keep working after that client is closed. They fail once [Client.Flush] has
-// ended the client's publishing.
+// keep working after that client is closed. They fail once
+// [Client.FinishPublishing] has ended the client's publishing.
 type Producer struct {
 	client *native.Client // Whose streams it takes.
 	native *native.Producer
@@ -257,15 +257,19 @@ func newHanded(op string, handed *native.Handed, failure *native.Failure) (*Hand
 // Wait waits for the broker's answer. For [Producer.HandOffBatch] the result is
 // the place of the batch's first record, and for the others it has no offset.
 //
-// The answer is lost when ctx ends while Wait is waiting. The error then matches
-// [ErrOutcomeUnknown], and the producer goes on with the batch: do not send it
-// again. Later calls return the same as the first.
+// ctx bounds the wait, not the batch. When ctx or [Handed.Close] ends the wait,
+// the error matches [ErrOutcomeUnknown] and the context's error or [ErrClosed].
+// The producer has the batch and goes on with it: do not send it again.
+//
+// An answer is lost when ctx ends while Wait is waiting for it, and later calls
+// return the same as the first. If ctx had ended before the call, or while
+// another Wait was in progress, the answer is still there: call Wait again.
 func (h *Handed) Wait(ctx context.Context) (PublishResult, error) {
 	select {
 	case h.turn <- struct{}{}:
 		defer func() { <-h.turn }()
 	case <-ctx.Done():
-		return PublishResult{}, &Error{Op: h.op, Code: ErrCanceled, Err: ctx.Err()}
+		return PublishResult{}, h.unread(ctx.Err())
 	}
 	if h.done {
 		return h.result, h.err
@@ -274,13 +278,19 @@ func (h *Handed) Wait(ctx context.Context) (PublishResult, error) {
 	if failure != nil {
 		err := producerError(h.op, failure)
 		if errors.Is(err, ErrCanceled) {
-			return PublishResult{}, err // Only when the library was not asked. The answer is still there.
+			return PublishResult{}, h.unread(err.Err) // The library was not asked. The answer is still there.
 		}
 		h.err = err
 	}
 	h.done, h.result = true, PublishResult{offset}
 	h.native.Close()
 	return h.result, h.err
+}
+
+// unread is the error of a wait that ended before it began. Not [ErrCanceled]:
+// that says nothing was sent, and the producer has the batch.
+func (h *Handed) unread(why error) *Error {
+	return &Error{Op: h.op, Code: ErrOutcomeUnknown, Message: "the wait ended, and the producer goes on", Err: why}
 }
 
 // Close lets go of an answer that will not be read. The call goes on. It is not

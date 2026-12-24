@@ -187,6 +187,23 @@ func TestAPublishTakesOnlyTheOptionsItUses(t *testing.T) {
 	}
 }
 
+// A setting left out must not turn a publish into one nobody answers.
+func TestAnUnsetAckIsTheDefault(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+	var unset Ack
+	result, err := c.Stream("t", "n", "echo").Publish(t.Context(), nil, WithAck(unset))
+	if _, ok := result.Offset(); err != nil || !ok {
+		t.Fatal(result, err)
+	}
+	for ack, abi := range map[Ack]int32{unset: 1, AckNone: 0, AckPerMessage: 1, AckPerBatch: 2} {
+		if got := (&publishOptions{ack: ack}).ackOr(AckPerMessage); got != abi {
+			t.Errorf("Ack %d is %d in the library, want %d", ack, got, abi)
+		}
+	}
+}
+
 func TestPublishesThatMakeNoSenseAreRefused(t *testing.T) {
 	noLeaks(t)
 	c := connect(t)
@@ -449,10 +466,11 @@ func TestAHandedAnswerIsLostWithItsWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A context that is already over does not reach the library.
+	// A context that is already over does not reach the library. The producer has
+	// the batch all the same, so the error must not say that nothing was sent.
 	over, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := handed.Wait(over); !errors.Is(err, ErrCanceled) || !errors.Is(err, context.Canceled) {
+	if _, err := handed.Wait(over); !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, context.Canceled) || errors.Is(err, ErrCanceled) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)

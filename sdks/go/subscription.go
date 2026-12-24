@@ -92,7 +92,7 @@ func (p resumeOption) applySubscribe(o *subscribeOptions) { o.from = Positions(p
 // StartEarliest it can deliver events a second time.
 //
 // Subscribing fails with [ErrCursor] when a shard's offset has been removed
-// since. [Error.Cursor] says where that shard can start.
+// since. [Error.Shard] says which shard, and [Error.Cursor] where it can start.
 func ResumeFrom(positions Positions) SubscribeOption { return resumeOption(positions) }
 
 // Event is one delivered record. It belongs to the caller.
@@ -217,7 +217,7 @@ func (s *Stream) Subscribe(ctx context.Context, opts ...SubscribeOption) (*Subsc
 // turns, and each event goes to one of them.
 //
 // When a shard is lost, or one of an in-memory stream moves, one call returns an
-// error that says which and why. The client reopens that shard for as long as it
+// error that says which, with [Error.Shard], and why. The client reopens that shard for as long as it
 // takes while the others go on, so calling Next again is right after any of them:
 //
 //   - Class [RetryNow]: the shard resumes where it stopped.
@@ -277,16 +277,17 @@ func (s *Subscription) moved(shard uint32) *Error {
 	if _, resumes := s.positions[shard]; resumes {
 		return nil
 	}
-	return &Error{
+	err := &Error{
 		Op:      fmt.Sprintf("%s, shard %d", s.op, shard),
 		Code:    ErrDropped,
 		Message: "the shard moved to another broker",
 	}
+	return err.on(shard)
 }
 
 // lost is the error for a shard that is being reopened.
 func (s *Subscription) lost(shard uint32, loss *native.ShardLoss) *Error {
-	err := newError(fmt.Sprintf("%s, shard %d", s.op, shard), &loss.Failure)
+	err := newError(fmt.Sprintf("%s, shard %d", s.op, shard), &loss.Failure).on(shard)
 	switch {
 	case loss.Missed:
 		err.Code = ErrDropped
@@ -356,12 +357,12 @@ func (s *Stream) SubscribeShard(ctx context.Context, shard uint32, opts ...Shard
 	}
 	sub, failure := s.client.Subscribe(ctx, &s.name, shard, where)
 	if failure != nil {
-		return nil, newError(op, failure)
+		return nil, newError(op, failure).on(shard)
 	}
 	info, failure := sub.Info()
 	if failure != nil {
 		sub.Close()
-		return nil, newError(op, failure)
+		return nil, newError(op, failure).on(shard)
 	}
 	return &ShardSubscription{
 		reader: newReader(fmt.Sprintf("read from %s, shard %d", s.label, shard), sub.Handle),
@@ -387,7 +388,7 @@ func (s *ShardSubscription) Next(ctx context.Context) (*Event, error) {
 		if failure == nil {
 			return newEvent(event, s.shard), nil
 		}
-		err := newError(s.op, failure)
+		err := newError(s.op, failure).on(s.shard)
 		if info, failure := s.native.Info(); failure == nil {
 			err.over = info.CloseReason != native.CloseOpen
 			if err.Code == ErrSubscriptionEnded {

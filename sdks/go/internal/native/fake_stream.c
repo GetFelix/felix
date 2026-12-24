@@ -21,6 +21,8 @@
      no-access the broker refuses the token
      lag       carries on after the last event
      moved     another broker takes the shard over, as for mem-moved
+   A subscription to every shard of a "wide-refused..." stream is refused when it
+   starts shard 1 before offset 2.
    Names that start with "mem" are in memory: their events have no offsets, and
    "mem-cut" and "mem-drop" end for good after the first event.
    Every other stream stores what is published and delivers it. A publish with
@@ -511,6 +513,13 @@ static bool subscribe_all_step(fake_job *job) {
     FelixStatus status;
     const char *message;
     if (!fake_outcome(job, false, &status, &message)) return false;
+    if (status == FELIX_STATUS_OK && !strncmp(j->sub->stream, "wide-refused", 12) && j->sub->next[1] < 2) {
+        status = FELIX_STATUS_CURSOR;
+        message = "records were removed";
+        fake_set_cursor(&(FelixCursorError){.reason = FELIX_CURSOR_TOO_OLD,
+                                            .requested = j->sub->next[1], .available = 2});
+        fake_set_shard(1);
+    }
     if (status != FELIX_STATUS_OK) {
         fake_release(j->sub);
         j->sub = NULL;

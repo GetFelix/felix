@@ -203,7 +203,7 @@ func TestFixtureAcks(t *testing.T) {
 	if took := time.Since(began); took > 2*time.Second {
 		t.Errorf("20 publishes without an acknowledgement took %v", took)
 	}
-	must(t, c.Flush(ctx))
+	must(t, c.FinishPublishing(ctx))
 }
 
 func TestFixtureNamedShard(t *testing.T) {

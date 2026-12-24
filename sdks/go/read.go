@@ -59,7 +59,7 @@ func (s *Stream) ReadShard(ctx context.Context, shard uint32, from uint64, opts 
 	}
 	in, failure := s.client.Read(ctx, &s.name, shard, from, o.end, o.maxRecords)
 	if failure != nil {
-		return Page{}, newError(op, failure)
+		return Page{}, newError(op, failure).on(shard)
 	}
 	page := Page{Next: in.Next, Records: make([]StoredRecord, len(in.Records))}
 	for i, r := range in.Records {

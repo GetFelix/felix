@@ -74,6 +74,7 @@ void fake_set_broker(const FelixBrokerError *broker);
    One without a code is none. */
 void fake_set_records(const FelixBrokerError *records, size_t count);
 void fake_set_cursor(const FelixCursorError *cursor);
+void fake_set_shard(uint32_t shard);
 void fake_set_write_cancelled(void);
 void felixfake_set_version(const char *version);
 

@@ -27,6 +27,7 @@ felixgo_error felixgo_finished(FelixStatus status, const char *message) {
         error.has_broker = felix_last_broker_error(&error.broker);
         error.has_resume_from = felix_last_lag_error(&error.resume_from);
         error.write_cancelled = felix_last_write_was_cancelled();
+        error.has_shard = felix_last_error_shard(&error.shard);
     }
     return error;
 }

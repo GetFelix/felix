@@ -434,7 +434,7 @@ func TestFixtureFlush(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := c.Flush(t.Context()); err != nil {
+	if err := c.FinishPublishing(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := writer.Publish(t.Context(), nil); err == nil {

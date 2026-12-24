@@ -147,6 +147,7 @@ type Error struct {
 	// call, else nil.
 	Err error
 
+	shard      *uint32
 	resumeFrom native.Offset
 	over       bool // The subscription or watch that returned this is finished.
 }
@@ -218,6 +219,25 @@ func (e *Error) Retry() (class Retry, pause time.Duration) {
 	return RetryFatal, 0
 }
 
+// Shard is the shard the failure is about. ok is true for an error of a read
+// from a stream or a cache, when it concerns one shard, and for a
+// [Stream.Subscribe] or [Cache.WatchPrefix] that one shard kept from opening.
+//
+// With it, [Error.Missed] can be read again from elsewhere, and an offset that
+// [ResumeFrom] was refused can be replaced by the one in [Error.Cursor].
+func (e *Error) Shard() (shard uint32, ok bool) {
+	if e.shard == nil {
+		return 0, false
+	}
+	return *e.shard, true
+}
+
+// on says which shard the error is about.
+func (e *Error) on(shard uint32) *Error {
+	e.shard = &shard
+	return e
+}
+
 // ResumeFrom is the first offset that was dropped. ok is true only for
 // [ErrLagged].
 func (e *Error) ResumeFrom() (offset uint64, ok bool) { return e.resumeFrom.N, e.resumeFrom.Valid }
@@ -264,6 +284,9 @@ func (r EndReason) String() string {
 
 func newError(op string, f *native.Failure) *Error {
 	e := &Error{Op: op, Code: Code(f.Status), Message: f.Message, resumeFrom: f.ResumeFrom}
+	if f.HasShard {
+		e.on(f.Shard)
+	}
 	switch {
 	case f.Context != nil:
 		e.Err = f.Context

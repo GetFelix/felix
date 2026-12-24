@@ -31,13 +31,13 @@ var (
 	producer          *felix.Producer
 	token             string
 	expected          uint64
+	positions         felix.Positions
 	readings          [][]byte
 	batches           [][][]byte
 	err               error
 )
 
 func handle(*felix.Event)            {}
-func loadPositions() felix.Positions { return nil }
 func savePositions(felix.Positions)  {}
 func process([]byte) error           { return nil }
 func raise(value []byte) []byte      { return value }
