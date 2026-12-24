@@ -269,6 +269,36 @@ async fn a_full_tenant_polls_until_its_allowance_is_spent() {
     raft.shutdown().await;
 }
 
+/// **Only a tenant with a shard here is counted as refused.** Each one counted
+/// can take a metric label from a small shared set, so made-up names must not.
+#[tokio::test]
+async fn a_tenant_with_no_shard_here_is_not_counted_as_refused() {
+    let raft = OnRaft::start(SETTINGS).await;
+    let guard = raft.broker.storage_guard();
+    let refused = Arc::new(std::sync::Mutex::new(Vec::new()));
+    guard.observe_refusals({
+        let refused = Arc::clone(&refused);
+        move |tenant, _| refused.lock().unwrap().push(tenant.to_owned())
+    });
+    guard.set_disk_room(DiskRoom::HalfGone);
+
+    for tenant in ["made-up", "t1"] {
+        delete(
+            &raft.broker,
+            &raft.publish_ctx,
+            tenant,
+            "ns",
+            "orders",
+            0,
+            GROUP,
+        )
+        .await
+        .expect_err(tenant);
+    }
+    assert_eq!(*refused.lock().unwrap(), ["t1"]);
+    raft.shutdown().await;
+}
+
 /// **A poll that was waiting when the disk ran low still answers.** Only its
 /// arrival is checked: refusing a later step would fail it halfway.
 #[tokio::test]

@@ -11,7 +11,7 @@ use felix_broker::StorageLimit;
 use metrics::Counter;
 use parking_lot::Mutex;
 
-use super::tenants;
+use super::tenants::{self, TenantLabels};
 
 /// Requests refused for lack of storage, by `tenant_id` and `scope`:
 /// `tenant`, `namespace` or `disk`.
@@ -59,34 +59,48 @@ impl Default for Refusals {
 impl Refusals {
     /// Count a refusal of `tenant`'s request, and log it when it is due.
     pub(crate) fn record(&self, tenant: &str, limit: StorageLimit) {
-        if self.record_at(tenant, limit, Instant::now()) {
+        let labels = (tenants::labels(), tenants::max_tenants());
+        if self.record_with(labels, tenant, limit, Instant::now()) {
             tracing::warn!(tenant_id = %tenant, scope = limit.as_str(), "refusing new data: {limit}");
         }
     }
 
-    /// Count one refusal. Returns whether to log it.
-    fn record_at(&self, tenant: &str, limit: StorageLimit, now: Instant) -> bool {
+    /// Count one refusal under `labels` and their cap. Returns whether to log
+    /// it.
+    fn record_with(
+        &self,
+        labels: (&TenantLabels, usize),
+        tenant: &str,
+        limit: StorageLimit,
+        now: Instant,
+    ) -> bool {
         let now = millis(now.saturating_duration_since(self.started));
         if let Some(refused) = self.tenants.load().get(tenant) {
-            refused.count(tenant, limit);
+            refused.count(labels, tenant, limit);
             return refused.log_is_due(now);
         }
-        self.add(tenant, limit, now)
+        self.add(labels, tenant, limit, now)
     }
 
-    fn add(&self, tenant: &str, limit: StorageLimit, now: u64) -> bool {
+    fn add(
+        &self,
+        labels: (&TenantLabels, usize),
+        tenant: &str,
+        limit: StorageLimit,
+        now: u64,
+    ) -> bool {
         let _adding = self.adding.lock();
         let tenants = self.tenants.load();
         // Another thread may have added it meanwhile.
         if let Some(refused) = tenants.get(tenant) {
-            refused.count(tenant, limit);
+            refused.count(labels, tenant, limit);
             return refused.log_is_due(now);
         }
         let refused = Refused {
             counters: Default::default(),
             logged: AtomicU64::new(now),
         };
-        refused.count(tenant, limit);
+        refused.count(labels, tenant, limit);
         // One that is still refused is logged once a period, so an older one
         // has stopped.
         let mut kept: HashMap<_, _> = tenants
@@ -101,7 +115,7 @@ impl Refusals {
 }
 
 impl Refused {
-    fn count(&self, tenant: &str, limit: StorageLimit) {
+    fn count(&self, (labels, max): (&TenantLabels, usize), tenant: &str, limit: StorageLimit) {
         let counters = &self.counters[limit as usize];
         if let Some(counters) = counters.get() {
             counters.refused.increment(1);
@@ -111,7 +125,7 @@ impl Refused {
             return;
         }
         // Counts in the overflow total itself, when it answers that label.
-        let label = tenants::label(tenant);
+        let label = labels.label(tenant, max);
         let overflow = (&*label == tenants::OVERFLOW_LABEL)
             .then(|| metrics::counter!(tenants::OVERFLOW_TOTAL));
         let refused = metrics::counter!(
