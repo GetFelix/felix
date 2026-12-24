@@ -4,6 +4,8 @@ description: "An order pipeline on Felix: orders published to a stream, a worker
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Lesson from '../../../components/Lesson.astro';
+import still from '../../../assets/lesson-app.webp';
 
 You will build a small order pipeline from the three pieces the earlier
 tutorials introduced. A submit command stands in for your API: it records an
@@ -23,6 +25,19 @@ flowchart LR
 One program has three modes (`submit`, `work` and `dashboard`) so the whole
 thing stays in one file. In a real system they would be separate services, and
 submit would sit behind an HTTP handler.
+
+The video shows the same idea in a shorter Python example: orders in a stream,
+two baristas who share them, and an order board that watches the cache. The
+steps below build a different program.
+
+<Lesson
+  wide="O1ERqrNCCHU"
+  tall="GNIiEQJlWy0"
+  title="Stream, queue and cache together"
+  text="A small coffee shop on Felix, from the order to the order board."
+  length="1 min video"
+  still={still}
+/>
 
 ## Prerequisites
 
