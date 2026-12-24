@@ -64,7 +64,11 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$root/lib" "$stage/$root/include"
 cp "$release/$shared" "$release/$static" "$stage/$root/lib/"
 case "$rid" in
-  linux-*) "$repo/scripts/check_glibc.sh" "$stage/$root/lib/libfelix.so" ;;
+  linux-*)
+    "$repo/scripts/check_glibc.sh" "$stage/$root/lib/libfelix.so"
+    # A build with --target leaves the bitcode of every crate in the static library,
+    # and with the debug sections that is two thirds of it. Its symbols stay.
+    objcopy --strip-debug -R .llvmbc -R .llvmcmd "$stage/$root/lib/libfelix.a" ;;
   osx-*)
     # The linker records a dylib's install name in every program linked
     # against it; rustc leaves the build machine's absolute path there, so a

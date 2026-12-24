@@ -1405,8 +1405,8 @@ at its first broker registration (see `docs/control-plane.md`, "Fleet
 features"); a cluster upgraded from an older release waits for the
 operator. A control plane that no broker registers with (brokers without
 `FELIX_NODE_ID`) never finalizes it, so there the create is refused with `409`
-("Deleted names" in `docs/control-plane.md`). It starts at offset 0 with
-no records, no idempotent producer state, no consumer-group positions and no
+("Deleted names" in `docs/control-plane.md`). It starts with a new log: no
+records, no idempotent producer state, no consumer-group positions and no
 dead letters, on every broker, including one that was down for the delete.
 
 **A delete answers once the old groups cannot commit.** Each broker closes
