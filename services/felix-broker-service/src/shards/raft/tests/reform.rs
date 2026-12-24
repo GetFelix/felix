@@ -126,7 +126,12 @@ async fn stop_and_plan(
 
 /// `placed` with the record the epoch write leaves: epoch 1, its base and
 /// first index, and the plan's voters as its seed.
+///
+/// It names no leader. Any voter can win the new epoch, and one that
+/// placement does not name hands the leadership over as soon as its
+/// membership settles, so a test holding the winner would watch a follower.
 pub(super) fn next_epoch(mut placed: ShardAssignment, view: &PlanView) -> ShardAssignment {
+    placed.leader.clear();
     placed.placed = Some(PlacedEpoch {
         epoch: 1,
         ..Default::default()
@@ -293,12 +298,18 @@ struct ReFormed {
 }
 
 async fn re_formed(orders: &ShardKey) -> ReFormed {
-    re_formed_trimmed(orders, false).await
+    re_formed_with(orders, false, None).await
 }
 
-/// [`re_formed`], with the stream trimmed to `a3` before the stop when
-/// `trimmed`, so the base the voters serve starts at that floor.
-async fn re_formed_trimmed(orders: &ShardKey, trimmed: bool) -> ReFormed {
+/// [`re_formed`], with the stream trimmed to `a3` before the stop, so the
+/// base the voters serve starts at that floor.
+async fn re_formed_trimmed(orders: &ShardKey) -> ReFormed {
+    re_formed_with(orders, true, None).await
+}
+
+/// [`re_formed`], trimmed if `trimmed`. With `winner`, the other voter
+/// cannot ask for votes until that one leads the new epoch.
+async fn re_formed_with(orders: &ShardKey, trimmed: bool, winner: Option<&str>) -> ReFormed {
     let (net, members, leader) = trio().await;
     assert_eq!(members[leader].name, "broker-a");
     let term = members[leader].shards.leading(orders).expect("term");
@@ -336,8 +347,16 @@ async fn re_formed_trimmed(orders: &ShardKey, trimmed: bool) -> ReFormed {
     net.muted.lock().clear();
 
     let next = next_epoch(replicated(), &view);
+    if let Some(winner) = winner {
+        let others = voters.iter().filter(|voter| **voter != winner);
+        net.muted
+            .lock()
+            .extend(others.map(|voter| voter.to_string()));
+    }
     let leader = start(&members, orders, &next, &starts).await;
+    net.muted.lock().clear();
     assert_ne!(members[leader].name, "broker-c", "a learner leads");
+    assert!(winner.is_none_or(|winner| members[leader].name == winner));
     let term = members[leader].shards.leading(orders).expect("term");
     let after = members[leader].publish(term, b"b1").await;
     assert!(after > last, "offset {after} reused an acknowledged one");
@@ -516,7 +535,7 @@ async fn a_re_formed_stream_learner_pulls_its_base_and_joins() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_learner_of_a_stream_trimmed_before_its_re_form_joins() {
     let orders = key("orders", 0);
-    let re = re_formed_trimmed(&orders, true).await;
+    let re = re_formed_trimmed(&orders).await;
     let (leader, learner) = (&re.members[re.leader], &re.members[re.learner]);
     let floor = re.acked[2];
     assert!(
@@ -587,10 +606,14 @@ async fn a_learner_abandons_a_voter_serving_another_history() {
 /// snapshot and is promoted. The pull, released after that, stages
 /// nothing, the member is never closed to adopt a base, and its log is the
 /// one the snapshot and the appends gave it.
+///
+/// `broker-b` leads the new epoch, not the broker that led the old one. By
+/// the time the learner is promoted it has led long enough to hand over at
+/// once, so the promotion is seen only if nothing asks it to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_learner_caught_up_by_a_snapshot_mid_pull_drops_the_pull() {
     let orders = key("orders", 0);
-    let re = re_formed(&orders).await;
+    let re = re_formed_with(&orders, false, Some("broker-b")).await;
     let (leader, learner) = (&re.members[re.leader], &re.members[re.learner]);
     let other = re
         .members
@@ -636,7 +659,14 @@ async fn a_learner_caught_up_by_a_snapshot_mid_pull_drops_the_pull() {
     let fed = with_target(&re.next, re.target.clone());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while !promoted(&re, &orders) {
-        assert!(tokio::time::Instant::now() < deadline, "never promoted");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never promoted: {:?}",
+            re.members
+                .iter()
+                .map(|member| member.shards.runtime.status(&orders))
+                .collect::<Vec<_>>()
+        );
         unstaged_pass(learner, &orders, &fed).await;
     }
     let log = learner.shards.log_of(&orders).await.expect("log");
