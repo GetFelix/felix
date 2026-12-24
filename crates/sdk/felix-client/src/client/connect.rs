@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::task::Poll;
@@ -267,7 +267,14 @@ impl Connection {
         let limit = client_config.connect_timeout;
         tokio::time::timeout(
             limit,
-            Self::build_unbounded(addr, server_name, client_config, transport, layout),
+            // Boxed, or everything that can connect is as large as this.
+            Box::pin(Self::build_unbounded(
+                addr,
+                server_name,
+                client_config,
+                transport,
+                layout,
+            )),
         )
         .await
         .map_err(|_| anyhow::anyhow!("connect to {addr} timed out after {limit:?}"))?
@@ -615,7 +622,7 @@ impl Connection {
     /// auth failure, and each retry would wait out the timer again.
     pub(crate) async fn open_event_stream_bounded(&self) -> Result<OpenedStream> {
         self.credentials.fetch().await?;
-        self.bounded("open a stream", self.open_event_stream())
+        self.bounded("open a stream", pin!(self.open_event_stream()))
             .await
     }
 }

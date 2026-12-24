@@ -210,7 +210,8 @@ impl Discovery {
         if state.attempted() {
             return;
         }
-        let snapshot = self.ask(key).await;
+        // Boxed: once per stream, on a path every publish takes.
+        let snapshot = Box::pin(self.ask(key)).await;
         self.install(key, state, snapshot).await;
     }
 

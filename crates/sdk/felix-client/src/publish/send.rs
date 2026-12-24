@@ -3,6 +3,7 @@
 //! Every publish is a binary batch frame.
 
 use std::borrow::Cow;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -85,7 +86,7 @@ impl Publisher {
                 .fetch_add(stats.reallocs, Ordering::Relaxed);
         }
         let permit = self
-            .before_sending(ROOM, self.inner.admission.acquire(bytes.len()))
+            .before_sending(ROOM, pin!(self.inner.admission.acquire(bytes.len())))
             .await?;
         let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
         #[cfg(feature = "telemetry")]
@@ -100,13 +101,16 @@ impl Publisher {
             _permit: permit,
             response: response_tx,
         };
-        self.before_sending(QUEUE, async {
-            worker
-                .tx
-                .send(request)
-                .await
-                .context("enqueue binary batch")
-        })
+        self.before_sending(
+            QUEUE,
+            pin!(async {
+                worker
+                    .tx
+                    .send(request)
+                    .await
+                    .context("enqueue binary batch")
+            }),
+        )
         .await?;
         #[cfg(feature = "telemetry")]
         if let Some(start) = enqueue_start {
@@ -160,7 +164,7 @@ impl Publisher {
             t_histogram!("felix_client_encode_ns").record(encode_ns as f64);
         }
         let permit = self
-            .before_sending(ROOM, self.inner.admission.acquire(bytes.len()))
+            .before_sending(ROOM, pin!(self.inner.admission.acquire(bytes.len())))
             .await?;
         let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
         #[cfg(feature = "telemetry")]
@@ -175,13 +179,16 @@ impl Publisher {
             _permit: permit,
             response: response_tx,
         };
-        self.before_sending(QUEUE, async {
-            worker
-                .tx
-                .send(request)
-                .await
-                .context("enqueue acked binary batch")
-        })
+        self.before_sending(
+            QUEUE,
+            pin!(async {
+                worker
+                    .tx
+                    .send(request)
+                    .await
+                    .context("enqueue acked binary batch")
+            }),
+        )
         .await?;
         #[cfg(feature = "telemetry")]
         if let Some(start) = enqueue_start {
@@ -223,7 +230,7 @@ impl Publisher {
             &vec![None; payloads.len()],
         )?;
         let permit = self
-            .before_sending(ROOM, self.inner.admission.acquire(bytes.len()))
+            .before_sending(ROOM, pin!(self.inner.admission.acquire(bytes.len())))
             .await?;
         let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
         let request = PublishRequest::BinaryBytes {
@@ -236,13 +243,16 @@ impl Publisher {
             _permit: permit,
             response: response_tx,
         };
-        self.before_sending(QUEUE, async {
-            worker
-                .tx
-                .send(request)
-                .await
-                .context("enqueue publish to a named shard")
-        })
+        self.before_sending(
+            QUEUE,
+            pin!(async {
+                worker
+                    .tx
+                    .send(request)
+                    .await
+                    .context("enqueue publish to a named shard")
+            }),
+        )
         .await?;
         self.answered(response_rx).await
     }

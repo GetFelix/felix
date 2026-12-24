@@ -5,6 +5,7 @@
 //! frame, so a publish with headers is refused, not downgraded, against any
 //! other: dropping the headers would lose data the caller asked to keep.
 
+use std::pin::pin;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
@@ -137,7 +138,7 @@ impl Publisher {
             &blocks,
         )?;
         let permit = self
-            .before_sending(ROOM, self.inner.admission.acquire(bytes.len()))
+            .before_sending(ROOM, pin!(self.inner.admission.acquire(bytes.len())))
             .await?;
         let (response_tx, response_rx) = answer::for_write(WRITER_STOPPED);
         let request = PublishRequest::BinaryBytes {
@@ -150,13 +151,16 @@ impl Publisher {
             _permit: permit,
             response: response_tx,
         };
-        self.before_sending(QUEUE, async {
-            worker
-                .tx
-                .send(request)
-                .await
-                .context("enqueue batch with headers")
-        })
+        self.before_sending(
+            QUEUE,
+            pin!(async {
+                worker
+                    .tx
+                    .send(request)
+                    .await
+                    .context("enqueue batch with headers")
+            }),
+        )
         .await?;
         self.answered(response_rx).await
     }

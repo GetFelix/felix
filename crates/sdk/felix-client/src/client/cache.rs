@@ -277,10 +277,11 @@ impl Connection {
         build: impl Fn(Message, Reply<T>) -> CacheRequest,
     ) -> Result<T> {
         const STOPPED: &str = "the cache stream was stopped before the broker answered";
+        // Boxed: once per client, on a path every request takes.
         let workers = self
             .cache_workers
             .opened
-            .get_or_try_init(|| self.open_cache_workers())
+            .get_or_try_init(|| Box::pin(self.open_cache_workers()))
             .await?;
         // Spent only while waiting for a stream, not in a worker's queue.
         let mut patience = STREAM_WAIT;

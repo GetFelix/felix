@@ -247,13 +247,14 @@ impl Client {
         config: ClientConfig,
         policy: ReconnectPolicy,
     ) -> Result<Self> {
-        Self::connect_resolving(
+        let lookup = Arc::new(seeds::Dns::new());
+        Box::pin(Self::connect_resolving(
             seeds,
             server_name,
             config,
             policy,
-            Arc::new(seeds::Dns::new()),
-        )
+            lookup,
+        ))
         .await
     }
 

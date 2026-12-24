@@ -2,6 +2,7 @@
 //! its place for as long as the connection lives.
 
 use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -105,7 +106,7 @@ async fn open_stream(
     runtime_config: ClientRuntimeConfig,
 ) -> Result<OpenedStream> {
     credentials.fetch().await?;
-    let open = node.open_as(credentials);
+    let open = pin!(node.open_as(credentials));
     bounded_by(runtime_config.connect_timeout, "open a cache stream", open).await
 }
 

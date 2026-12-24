@@ -2,6 +2,7 @@
 //! each kind of failure.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -336,7 +337,14 @@ pub(crate) fn no_leader_ready(error: &anyhow::Error) -> bool {
 }
 
 /// The output of `work`, or `None` if `deadline` comes first.
-pub(crate) async fn until<F: Future>(deadline: Option<Instant>, work: F) -> Option<F::Output> {
+///
+/// `work` is `Unpin` so that callers pass it by `pin!`. An `async fn` that
+/// takes a future by value holds it twice, as its argument and as what it
+/// awaits, and a publish has several of these inside each other.
+pub(crate) async fn until<F: Future + Unpin>(
+    deadline: Option<Instant>,
+    work: F,
+) -> Option<F::Output> {
     match deadline {
         None => Some(work.await),
         Some(deadline) => tokio::time::timeout_at(deadline, work).await.ok(),
@@ -346,12 +354,24 @@ pub(crate) async fn until<F: Future>(deadline: Option<Instant>, work: F) -> Opti
 /// [`until`] for work that later calls need too: past the deadline it carries
 /// on by itself. Dropped instead, a step slower than the deadline would never
 /// finish, however many calls were made.
-pub(crate) async fn finishing<F>(deadline: Instant, work: F) -> Option<F::Output>
+///
+/// Boxes `work` before its own future starts, which then stays small.
+pub(crate) fn finishing<F>(
+    deadline: Instant,
+    work: F,
+) -> impl Future<Output = Option<F::Output>> + Send
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let mut work = Box::pin(work);
+    finish_boxed(deadline, Box::pin(work))
+}
+
+async fn finish_boxed<F>(deadline: Instant, mut work: Pin<Box<F>>) -> Option<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
     // Most of the time there is nothing to wait for, and no task is needed.
     let first = std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await;
     if let Poll::Ready(done) = first {

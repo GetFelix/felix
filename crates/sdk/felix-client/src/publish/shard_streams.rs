@@ -25,7 +25,7 @@
 //! task. The cap bounds what they cost.
 
 use std::future::Future;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use ahash::RandomState;
@@ -128,7 +128,8 @@ impl ShardStreams {
             },
         };
         let deadline = deadline(cutoff);
-        let Some(turn) = until(deadline, Arc::clone(&slot.turn).lock_owned()).await else {
+        let turn = pin!(Arc::clone(&slot.turn).lock_owned());
+        let Some(turn) = until(deadline, turn).await else {
             return Err(too_late(OPENING));
         };
         if let Some(worker) = slot.worker.get() {

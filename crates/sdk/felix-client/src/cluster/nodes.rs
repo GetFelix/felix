@@ -366,7 +366,9 @@ impl Nodes {
                     .get(&addr)
                     .cloned()
                     .unwrap_or_else(|| server_name.clone());
-                Connection::connect_shared(addr, &server_name, ClientConfig::clone(config)).await
+                let config = ClientConfig::clone(config);
+                // Boxed: any call can be the one that dials, and few do.
+                Box::pin(Connection::connect_shared(addr, &server_name, config)).await
             }
             Source::Identity {
                 base,
@@ -374,9 +376,8 @@ impl Nodes {
                 tokens,
             } => match Box::pin(base.connect_with(addr, how)).await {
                 Ok(shared) => {
-                    shared
-                        .with_identity(tenant_id.clone(), Arc::clone(tokens))
-                        .await
+                    let identity = shared.with_identity(tenant_id.clone(), Arc::clone(tokens));
+                    Box::pin(identity).await
                 }
                 Err(err) => Err(err),
             },

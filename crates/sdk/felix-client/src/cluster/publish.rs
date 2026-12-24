@@ -1,6 +1,7 @@
 //! Publishing through a [`Client`]: once, at least once, or
 //! idempotently. See the parent module for why the first two differ.
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -465,7 +466,7 @@ impl Client {
             let err = match sent.await {
                 Ok(acked) => {
                     if let Some(owner) = acked.forwarded_to {
-                        let remember = self.remember_owner(shard.clone(), owner, learned);
+                        let remember = pin!(self.remember_owner(shard.clone(), owner, learned));
                         until(deadline, remember).await;
                     }
                     return Ok(acked.offset);
@@ -500,7 +501,7 @@ impl Client {
         match sent.await {
             Ok(acked) => {
                 if let Some(owner) = acked.forwarded_to {
-                    let remember = self.remember_owner(shard.clone(), owner, learned);
+                    let remember = pin!(self.remember_owner(shard.clone(), owner, learned));
                     until(deadline, remember).await;
                 }
                 Ok(acked.offset)

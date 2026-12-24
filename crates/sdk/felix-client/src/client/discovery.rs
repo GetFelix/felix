@@ -2,6 +2,8 @@
 //! many shards a stream or cache has, and who owns each. Each question
 //! refuses to be asked of a broker that did not advertise it.
 
+use std::pin::pin;
+
 use anyhow::{Context, Result};
 use bytes::BytesMut;
 use felix_wire::Message;
@@ -11,11 +13,12 @@ use crate::config::ClientRuntimeConfig;
 use crate::connection::{Credentials, NodeConnections, OpenedStream};
 use crate::frame_io::{read_message_with_limit, write_message};
 
-/// [`Connection::bounded`] with the limit given.
+/// [`Connection::bounded`] with the limit given. `step` is `Unpin` for the
+/// reason [`until`](crate::cluster::until) gives.
 pub(crate) async fn bounded_by<T>(
     limit: std::time::Duration,
     what: &str,
-    step: impl Future<Output = Result<T>>,
+    step: impl Future<Output = Result<T>> + Unpin,
 ) -> Result<T> {
     tokio::time::timeout(limit, step)
         .await
@@ -28,7 +31,7 @@ impl Connection {
     pub(crate) async fn bounded<T>(
         &self,
         what: &str,
-        step: impl Future<Output = Result<T>>,
+        step: impl Future<Output = Result<T>> + Unpin,
     ) -> Result<T> {
         bounded_by(self.runtime_config.connect_timeout, what, step).await
     }
@@ -70,11 +73,11 @@ impl Connection {
         let answer = self
             .bounded(
                 "read the broker's answer",
-                read_message_with_limit(
+                pin!(read_message_with_limit(
                     &mut recv,
                     &mut scratch,
                     self.runtime_config.max_frame_bytes,
-                ),
+                )),
             )
             .await?;
         let _ = send.finish();
@@ -212,11 +215,11 @@ impl Connection {
         let answer = self
             .bounded(
                 "read the broker's answer",
-                read_message_with_limit(
+                pin!(read_message_with_limit(
                     &mut recv,
                     &mut scratch,
                     self.runtime_config.max_frame_bytes,
-                ),
+                )),
             )
             .await?;
         let _ = send.finish();
@@ -288,11 +291,11 @@ impl Connection {
         let answer = self
             .bounded(
                 "read the broker's answer",
-                read_message_with_limit(
+                pin!(read_message_with_limit(
                     &mut recv,
                     &mut scratch,
                     self.runtime_config.max_frame_bytes,
-                ),
+                )),
             )
             .await?;
         let _ = send.finish();

@@ -1,6 +1,7 @@
 //! Replacing the broker a [`Client`] is using when it fails.
 
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -19,7 +20,8 @@ impl Client {
     /// Replace `failed`, the client an operation just saw fail. See
     /// [`Reconnects::reconnect`].
     pub(crate) async fn reconnect(&self, failed: &Arc<Connection>) -> Result<()> {
-        self.reconnects.reconnect(failed).await
+        // Boxed, since every call can end in one and few do.
+        Box::pin(self.reconnects.reconnect(failed)).await
     }
 
     /// [`Self::reconnect`], waited for until `deadline`. `None` means the
@@ -34,7 +36,8 @@ impl Client {
         };
         // The turn is taken here, so calls that keep hitting their deadline
         // leave one dial running and not one each.
-        let turn = until(deadline, Arc::clone(&self.reconnects.turn).lock_owned()).await?;
+        let turn = pin!(Arc::clone(&self.reconnects.turn).lock_owned());
+        let turn = until(deadline, turn).await?;
         let (reconnects, failed) = (Arc::clone(&self.reconnects), Arc::clone(failed));
         finishing(at, async move {
             let _turn = turn;

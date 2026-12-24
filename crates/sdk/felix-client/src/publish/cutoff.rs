@@ -59,7 +59,7 @@ impl Publisher {
     pub(super) async fn before_sending<T>(
         &self,
         step: &str,
-        work: impl Future<Output = Result<T>>,
+        work: impl Future<Output = Result<T>> + Unpin,
     ) -> Result<T> {
         until(deadline(self.cutoff.as_ref()), work)
             .await
