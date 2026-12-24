@@ -1,9 +1,10 @@
 //! How a [`super::Client`] paces its retries, and what it does after
 //! each kind of failure.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use felix_wire::{ErrorCode, RetryClass};
+use felix_wire::{ErrorCode, RetryClass, shard_unavailable_reason};
+use tokio::time::Instant;
 
 use crate::client::Connection;
 use crate::{AckLost, BrokerError, PublishRefused};
@@ -18,9 +19,23 @@ use crate::{AckLost, BrokerError, PublishRefused};
 /// whatever attempt budget the caller configured.
 pub(crate) const NOT_FOUND_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a client with the default policy waits out a shard that has no
+/// leader ready.
+///
+/// A Raft shard elects a leader in 3 to 4 s. An in-memory shard waits for the
+/// old owner's lease to run out, about 19 s with the default timeouts. The new
+/// owner then has to open the shard.
+pub(crate) const FAILOVER_BUDGET: Duration = Duration::from_secs(30);
+
 /// How long to wait between reconnection attempts, how many to make, and how
 /// long the whole thing may take.
-#[derive(Debug, Clone)]
+///
+/// The default also outlasts an ordinary failover: a call refused because its
+/// shard has no leader ready (`shard_unavailable`, `not_leader`, `draining`)
+/// is retried for 30 s, however many attempts that takes. The broker applied
+/// nothing, so this never repeats a write. A policy with any field changed
+/// gets exactly the attempts it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconnectPolicy {
     /// Attempts to reach *some* broker before giving up. Each attempt tries
     /// every endpoint.
@@ -59,10 +74,8 @@ pub struct ReconnectPolicy {
 impl Default for ReconnectPolicy {
     fn default() -> Self {
         Self {
-            // Enough to outlast a failover on a healthy cluster — the control
-            // plane has to notice the leader is gone, which is bounded by its
-            // expiry timeout — without waiting out a cluster that is simply
-            // down.
+            // For a cluster that does not answer. One that answers but has no
+            // leader for the shard yet gets `FAILOVER_BUDGET`.
             attempts: 5,
             backoff: Duration::from_millis(200),
             max_backoff: Duration::from_secs(2),
@@ -72,6 +85,12 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
+    /// How long to keep retrying a shard with no leader ready, whatever the
+    /// attempts. `None` for a caller's own policy, which says how long itself.
+    fn failover_budget(&self) -> Option<Duration> {
+        (*self == Self::default()).then_some(FAILOVER_BUDGET)
+    }
+
     /// How long a loop may run: the policy's deadline, or `otherwise` when it
     /// sets none.
     ///
@@ -112,7 +131,11 @@ impl ReconnectPolicy {
 pub(crate) struct Pace<'a> {
     policy: &'a ReconnectPolicy,
     started: Instant,
-    attempts: usize,
+    /// Attempts made, the first included.
+    made: usize,
+    /// Those that count against the policy's attempts: all but the ones a
+    /// shard with no leader ready refused inside the failover budget.
+    spent: usize,
 }
 
 impl<'a> Pace<'a> {
@@ -126,8 +149,18 @@ impl<'a> Pace<'a> {
         Self {
             policy,
             started,
-            attempts: 1,
+            made: 1,
+            spent: 1,
         }
+    }
+
+    /// Attempts made so far, the first included.
+    pub(crate) fn made(&self) -> usize {
+        self.made
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.started.elapsed()
     }
 
     /// When the operation must be over, if the policy sets a deadline. Passed
@@ -138,27 +171,54 @@ impl<'a> Pace<'a> {
             .map(|deadline| self.started + self.policy.budget(deadline))
     }
 
-    /// Wait out the backoff, no shorter than `at_least`, before the next
-    /// attempt. `false` means attempts or the deadline are spent and the
-    /// caller should return its error.
+    /// Wait out the backoff after `error`, no shorter than `at_least`, before
+    /// the next attempt. `false` means attempts or the deadline are spent and
+    /// the caller should return its error.
+    pub(crate) async fn wait(&mut self, error: &anyhow::Error, at_least: Duration) -> bool {
+        self.wait_if(no_leader_ready(error), at_least).await
+    }
+
+    /// [`Self::wait`] for an attempt that failed in more than one way:
+    /// `no_leader` says every failure was a shard with no leader ready.
     ///
     /// The deadline is checked before sleeping: sleeping past it and then
     /// failing wastes the time it exists to save.
-    pub(crate) async fn wait(&mut self, at_least: Duration) -> bool {
-        if self.attempts >= self.policy.attempts.max(1) {
-            return false;
-        }
-        let Some(delay) = self.policy.delay_for(self.attempts - 1, at_least) else {
+    pub(crate) async fn wait_if(&mut self, no_leader: bool, at_least: Duration) -> bool {
+        let Some(delay) = self.policy.delay_for(self.made - 1, at_least) else {
             return false;
         };
-        if self
-            .deadline()
-            .is_some_and(|deadline| Instant::now() + delay >= deadline)
-        {
+        if !self.spend(no_leader, delay) {
             return false;
         }
-        self.attempts += 1;
         tokio::time::sleep(delay).await;
+        true
+    }
+
+    /// Take the next attempt without a wait, for a call that only drops a
+    /// stale route.
+    pub(crate) fn at_once(&mut self, error: &anyhow::Error) -> bool {
+        self.spend(no_leader_ready(error), Duration::ZERO)
+    }
+
+    fn spend(&mut self, no_leader: bool, delay: Duration) -> bool {
+        let next = Instant::now() + delay;
+        if self.deadline().is_some_and(|deadline| next >= deadline) {
+            return false;
+        }
+        let waits_out = no_leader
+            && self
+                .policy
+                .failover_budget()
+                .is_some_and(|budget| next < self.started + budget);
+        if !waits_out {
+            // Once the budget is gone, the attempts it covered count too.
+            let used = if no_leader { self.made } else { self.spent };
+            if used >= self.policy.attempts.max(1) {
+                return false;
+            }
+            self.spent += 1;
+        }
+        self.made += 1;
         true
     }
 
@@ -166,7 +226,7 @@ impl<'a> Pace<'a> {
     /// [`Self::wait`] just stopped. The refusal alone reads like one attempt
     /// failed, when the call may have spent seconds on several.
     pub(crate) fn gave_up(&self, error: anyhow::Error, at_least: Duration) -> anyhow::Error {
-        let attempts = self.attempts;
+        let attempts = self.made;
         let spent = self.started.elapsed();
         let why = if at_least > self.policy.max_backoff {
             format!(
@@ -225,11 +285,26 @@ impl super::Client {
                 Next::Reroute => Duration::ZERO,
                 Next::Backoff { at_least } => at_least,
             };
-            if !pace.wait(at_least).await {
+            if !pace.wait(&error, at_least).await {
                 return Err(pace.gave_up(error, at_least));
             }
         }
     }
+}
+
+/// Whether a broker refused because the shard has no leader ready to serve it,
+/// which a failover settles by itself. It applied nothing.
+pub(crate) fn no_leader_ready(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<BrokerError>().is_some_and(|broker| {
+        matches!(broker.retry, RetryClass::Retry | RetryClass::Redirect)
+            && match broker.code {
+                ErrorCode::ShardUnavailable => {
+                    broker.reason() != Some(shard_unavailable_reason::REGION_NOT_ROUTABLE)
+                }
+                ErrorCode::NotLeader | ErrorCode::Draining => true,
+                _ => false,
+            }
+    })
 }
 
 /// Whether `deadline` has passed.

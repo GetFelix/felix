@@ -30,14 +30,14 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use bytes::Bytes;
 use felix_wire::AckMode;
 
 use super::publish::Routing;
-use super::retry::Pace;
+use super::retry::{Pace, no_leader_ready};
 use super::{Attempt, Client, Doubt, Next, Retrying, ShardKey};
 use crate::publish::is_stale_width;
 
@@ -223,7 +223,7 @@ impl Client {
             self.forget_width_if_stale(tenant_id, namespace, stream, &outcome);
             match (outcome, guessed) {
                 (Err(err), Some(again)) if is_stale_width(&err) => {
-                    if !pace.wait(Duration::ZERO).await {
+                    if !pace.wait(&err, Duration::ZERO).await {
                         return Err(pace.gave_up(err, Duration::ZERO));
                     }
                     payloads = again;
@@ -290,8 +290,7 @@ impl Client {
         records: Vec<(Bytes, Vec<u8>)>,
         ack: AckMode,
     ) -> BatchReport {
-        let started = Instant::now();
-        let attempts = self.policy.attempts.max(1);
+        let mut pace = Pace::new(&self.policy);
         let mut report = BatchReport::default();
         let mut pending: Vec<usize> = (0..records.len()).collect();
         // Failed pieces waiting for the next attempt, kept so the last
@@ -299,26 +298,14 @@ impl Client {
         let mut held: Vec<FailedPiece> = Vec::new();
         let mut retrying = Retrying::default();
         let mut doubts = RecordDoubts(vec![None; records.len()]);
-        // What the broker asked to wait at least, from the last attempt.
-        let mut at_least = Duration::ZERO;
-        for attempt in 0..attempts {
-            if attempt > 0 {
-                let Some(delay) = self.policy.delay_for(attempt - 1, at_least) else {
-                    break;
-                };
-                if let Some(budget) = self.policy.deadline
-                    && started.elapsed() + delay >= budget
-                {
-                    break;
-                }
-                tokio::time::sleep(delay).await;
-            }
+        loop {
             held.clear();
             let sent = self
                 .send_pieces(tenant_id, namespace, stream, &records, pending, ack)
                 .await;
             pending = Vec::new();
-            at_least = Duration::ZERO;
+            // What the broker asked to wait at least.
+            let mut at_least = Duration::ZERO;
             for piece in sent {
                 let piece = match piece.outcome {
                     Ok(_) => {
@@ -347,6 +334,10 @@ impl Client {
             }
             // Re-split in the caller's order.
             pending.sort_unstable();
+            let no_leader = held.iter().all(|piece| no_leader_ready(&piece.error));
+            if !pace.wait_if(no_leader, at_least).await {
+                break;
+            }
         }
         // Out of attempts or time: what was still pending failed.
         report
@@ -408,7 +399,7 @@ impl Client {
                 let refusal = piece.outcome.as_ref().err();
                 refusal.is_some_and(is_stale_width)
             };
-            if !(guessed && sent.iter().all(refused) && pace.wait(Duration::ZERO).await) {
+            if !(guessed && sent.iter().all(refused) && pace.wait_if(false, Duration::ZERO).await) {
                 return sent;
             }
         }

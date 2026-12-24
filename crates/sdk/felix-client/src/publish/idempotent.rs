@@ -45,7 +45,7 @@ use super::{StreamWidths, Width};
 use crate::answer::{self, Answer, Reply};
 use crate::client::Connection;
 use crate::cluster::{
-    Attempt, Client, Doubt, Doubts, Next, Retrying, Unsettled, last_attempt, lost_only_a_listener,
+    Attempt, Client, Doubt, Doubts, Next, Pace, Retrying, last_attempt, lost_only_a_listener,
 };
 use crate::{PublishRefusalReason, PublishRefused};
 
@@ -724,47 +724,15 @@ impl Driver {
                 (acked, result.map_err(|err| refused_unapplied(err, true)))
             }
             Source::Cluster(cluster) => {
-                let started = std::time::Instant::now();
-                let policy = cluster.policy();
-                let mut last: Option<Unsettled> = None;
+                let mut pace = Pace::new(cluster.policy());
                 let mut retrying = Retrying::default();
                 let mut acked = Vec::new();
-                // What the last failure asked for: `None` goes again at once
-                // through the entry broker, `Some` backs off at least that long.
-                let mut wait: Option<std::time::Duration> = None;
                 // Whether an earlier attempt may have landed. A refusal that
                 // applied nothing says so only of its own attempt.
                 let mut ambiguous = false;
                 let mut doubts = Doubts::default();
                 let mut client = cluster.client().await;
-                for attempt in 0..policy.attempts.max(1) {
-                    if attempt > 0
-                        && let Some(at_least) = wait
-                    {
-                        let Some(delay) = policy.delay_for(attempt - 1, at_least) else {
-                            break;
-                        };
-                        if let Some(budget) = policy.deadline
-                            && started.elapsed() + delay >= budget
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(delay).await;
-                        // The leader this producer remembered may be the
-                        // broker that just failed; forget it and let the
-                        // next refusal name the new one.
-                        let leader = self.leaders.lock().await.remove(key);
-                        let used = leader.as_ref().unwrap_or(&client);
-                        let keep = match &last {
-                            Some(err) => lost_only_a_listener(used, err).await,
-                            None => false,
-                        };
-                        if !keep && let Err(err) = cluster.reconnect(&client).await {
-                            last = Some(doubts.failed(err.context("no broker answered")));
-                            continue;
-                        }
-                        client = cluster.client().await;
-                    }
+                let last = 'attempts: loop {
                     let (settled, result) = self
                         .send_via(
                             &client,
@@ -775,7 +743,7 @@ impl Driver {
                         )
                         .await;
                     acked.extend(settled);
-                    let err = match result {
+                    let mut err = match result {
                         Ok(()) => return (acked, Ok(())),
                         Err(err) => doubts.failed(err),
                     };
@@ -798,27 +766,47 @@ impl Driver {
                         resend_ambiguous: true,
                         not_found_for: None,
                     };
-                    match retrying.next(&err, attempt) {
+                    let at_least = match retrying.next(&err, attempt) {
                         // A typed refusal or a fatal code is the broker's
                         // answer, and no other broker answers it differently.
                         Next::Fail => return (acked, Err(doubts.settle(err))),
+                        // Again at once, through the entry broker.
                         Next::Reroute => {
                             self.leaders.lock().await.remove(key);
-                            wait = None;
+                            if !pace.at_once(&err) {
+                                break err;
+                            }
+                            continue;
                         }
-                        Next::Backoff { at_least } => wait = Some(at_least),
+                        Next::Backoff { at_least } => at_least,
+                    };
+                    loop {
+                        if !pace.wait(&err, at_least).await {
+                            break 'attempts err;
+                        }
+                        // The leader this producer remembered may be the
+                        // broker that just failed; forget it and let the
+                        // next refusal name the new one.
+                        let leader = self.leaders.lock().await.remove(key);
+                        let used = leader.as_ref().unwrap_or(&client);
+                        if lost_only_a_listener(used, &err).await {
+                            break;
+                        }
+                        match cluster.reconnect(&client).await {
+                            Ok(()) => break,
+                            Err(lost) => err = doubts.failed(lost.context("no broker answered")),
+                        }
                     }
-                    last = Some(err);
-                }
+                    client = cluster.client().await;
+                };
                 let sequence = first + acked.len() as u64;
-                let last = last.unwrap_or_else(|| doubts.failed(anyhow::anyhow!("publish failed")));
                 (
                     acked,
                     Err(doubts.settle(last).context(format!(
-                        "gave up after {:?} and at most {} attempts; sequence {sequence} \
+                        "gave up after {} attempt(s) over {:?}; sequence {sequence} \
                              was not advanced; re-send the same batch under it",
-                        started.elapsed(),
-                        policy.attempts.max(1),
+                        pace.made(),
+                        pace.elapsed(),
                     ))),
                 )
             }

@@ -79,17 +79,17 @@ pub use sharded::{
 
 pub(crate) use follow::resume_position;
 pub(crate) use retry::{
-    Attempt, Doubt, Doubts, Next, Retrying, Unsettled, expired, last_attempt, lost_only_a_listener,
+    Attempt, Doubt, Doubts, Next, Pace, Retrying, expired, last_attempt, lost_only_a_listener,
     next_step, route_went_stale, wants_reconnect,
 };
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
 
 use anyhow::Result;
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 
 use crate::client::Connection;
 use crate::config::ClientConfig;

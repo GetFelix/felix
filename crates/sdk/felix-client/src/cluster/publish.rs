@@ -9,7 +9,7 @@ use felix_wire::{AckMode, RecordHeaders};
 
 use super::retry::Pace;
 use super::{
-    Attempt, Client, Doubts, Next, Retrying, ShardKey, Unsettled, lost_only_a_listener, next_step,
+    Attempt, Client, Doubts, Next, Retrying, ShardKey, lost_only_a_listener, next_step,
     wants_reconnect,
 };
 use crate::client::Connection;
@@ -208,61 +208,46 @@ impl Client {
         payload: Vec<u8>,
         ack: AckMode,
     ) -> Result<Option<u64>> {
-        let started = std::time::Instant::now();
-        let mut last: Option<Unsettled> = None;
+        let mut pace = Pace::new(&self.policy);
         let mut doubts = Doubts::default();
         let mut retrying = Retrying::default();
-        let mut at_least = Duration::ZERO;
         let mut client = self.client().await;
 
-        for attempt in 0..self.policy.attempts.max(1) {
-            if attempt > 0 {
-                let Some(delay) = self.policy.delay_for(attempt - 1, at_least) else {
-                    break;
-                };
-                // Checked before sleeping, not after: sleeping past a deadline
-                // and then reporting it wastes exactly the time the deadline
-                // exists to save.
-                if let Some(budget) = self.policy.deadline
-                    && started.elapsed() + delay >= budget
-                {
-                    break;
-                }
-                tokio::time::sleep(delay).await;
-                let keep = match &last {
-                    Some(err) => lost_only_a_listener(&client, err).await,
-                    None => false,
-                };
-                if !keep && let Err(err) = self.reconnect(&client).await {
-                    last = Some(doubts.failed(err.context("no broker answered")));
-                    continue;
-                }
-                client = self.client().await;
-            }
-            match publish_once(&client, tenant_id, namespace, stream, payload.clone(), ack).await {
+        let last = 'attempts: loop {
+            let sent = publish_once(&client, tenant_id, namespace, stream, payload.clone(), ack);
+            let mut last = match sent.await {
                 Ok(acked) => return Ok(acked.offset),
-                Err(err) => {
-                    let err = doubts.failed(err);
-                    let attempt = Attempt {
-                        resend_ambiguous: true,
-                        ..Attempt::default()
-                    };
-                    match retrying.next(&err, attempt) {
-                        Next::Fail => return Err(doubts.settle(err).context("not retried")),
-                        // Never produced: this path does not use the owner cache.
-                        Next::Reroute => at_least = Duration::ZERO,
-                        Next::Backoff { at_least: asked } => at_least = asked,
-                    }
-                    last = Some(err);
+                Err(err) => doubts.failed(err),
+            };
+            let attempt = Attempt {
+                resend_ambiguous: true,
+                ..Attempt::default()
+            };
+            let at_least = match retrying.next(&last, attempt) {
+                Next::Fail => return Err(doubts.settle(last).context("not retried")),
+                // Never produced: this path does not use the owner cache.
+                Next::Reroute => Duration::ZERO,
+                Next::Backoff { at_least } => at_least,
+            };
+            loop {
+                if !pace.wait(&last, at_least).await {
+                    break 'attempts last;
+                }
+                if lost_only_a_listener(&client, &last).await {
+                    break;
+                }
+                match self.reconnect(&client).await {
+                    Ok(()) => break,
+                    Err(err) => last = doubts.failed(err.context("no broker answered")),
                 }
             }
-        }
+            client = self.client().await;
+        };
 
-        let last = last.unwrap_or_else(|| doubts.failed(anyhow::anyhow!("publish failed")));
         Err(doubts.settle(last).context(format!(
-            "gave up after {:?} and at most {} attempts across {} endpoints",
-            started.elapsed(),
-            self.policy.attempts.max(1),
+            "gave up after {} attempt(s) over {:?} across {} endpoints",
+            pace.made(),
+            pace.elapsed(),
             self.endpoints.read().await.len()
         )))
     }
@@ -355,7 +340,7 @@ impl Client {
             let Some(at_least) = refused_unapplied(&err, &mut retrying) else {
                 return Err(err);
             };
-            if !pace.wait(at_least).await {
+            if !pace.wait(&err, at_least).await {
                 return Err(pace.gave_up(err, at_least));
             }
             self.publish_resends

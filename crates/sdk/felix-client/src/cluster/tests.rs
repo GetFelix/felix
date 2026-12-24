@@ -13,6 +13,7 @@ mod decisions;
 mod deposed_resume;
 mod error_codes;
 mod explicit_shard;
+mod failover_budget;
 mod hand_over;
 mod head_trim;
 mod identity;
