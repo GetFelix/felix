@@ -289,6 +289,11 @@ async fn the_owners_refusals_reach_the_client() {
             1,
         ),
         (
+            refused(ErrorCode::TooLarge),
+            WriteError::Refused(Refusal::TooLarge),
+            1,
+        ),
+        (
             Err(PeerError::Unsupported {
                 node_id: OWNER.to_string(),
                 kind: Kind::SequencedForwardPublish,

@@ -333,6 +333,113 @@ async fn a_batch_for_a_raft_shard_takes_a_sequence_per_record() {
     EngineShards::shutdown(&*shards).await;
 }
 
+/// **A batch the Raft group refuses once it has it is answered record by
+/// record**: the group finds a record over its limit only at the producer's
+/// turn. The records before it are written, it is refused as too large, and
+/// nothing after it is. The listener's own limit keeps such a record out.
+#[tokio::test]
+async fn a_batch_refused_after_it_was_handed_over_writes_what_fits() {
+    use crate::shards::raft::tests as fixture;
+    use crate::shards::routing::EngineShards;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = fixture::broker(root.path()).await;
+    broker.record_headers_when(|| true);
+    broker.read_record_headers_when(|| true);
+    broker.allow_raft_record_headers_when(|| true);
+    let shards = fixture::shards(&broker);
+    let orders = fixture::key("orders", 0);
+    let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
+    fixture::take_formed(&shards, assigned).await;
+    fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
+    let writes = BrokerWrites::new(
+        Arc::clone(&broker),
+        Arc::new(fixture::engine(&shards)),
+        Duration::from_secs(1),
+    );
+    let producer = writes.new_producer_id();
+    let sized = |sequence, topics: &[&str], large: Option<usize>| {
+        let mut message = batch(sequence, producer, topics);
+        message.tenant_id = "t1".into();
+        message.target.stream = "orders".into();
+        if let Some(at) = large {
+            let over = writes.max_record_bytes() + 1024;
+            message.records[at].payload = Bytes::from(vec![7; over]);
+        }
+        message
+    };
+    let topics = ["plant/a", "plant/b", "plant/c"];
+    assert_eq!(
+        writes.write(sized(0, &topics, Some(1))).await,
+        Err(WriteError::Partly {
+            written: 1,
+            rest: Unwritten::Refused(Refusal::TooLarge),
+        })
+    );
+    // One alone, and again under the same sequence, as a client that
+    // reconnects sends it.
+    for _ in 0..2 {
+        assert_eq!(
+            writes.write(sized(1, &["plant/b"], Some(0))).await,
+            Err(WriteError::Refused(Refusal::TooLarge))
+        );
+    }
+    writes
+        .write(sized(1, &["plant/d"], None))
+        .await
+        .expect("the refusals took no sequence");
+
+    let stored: Vec<_> = broker
+        .read_durable("t1", "ns", "orders", 0, 0, 1 << 20)
+        .await
+        .expect("read")
+        .into_iter()
+        .map(|record| record.payload)
+        .collect();
+    assert_eq!(stored, ["payload of plant/a", "payload of plant/d"]);
+    EngineShards::shutdown(&*shards).await;
+}
+
+/// **The listener's limit refuses nothing a shard takes**: a record of exactly
+/// that size is written, and one byte more is refused by the group too.
+#[tokio::test]
+async fn the_record_limit_is_what_the_group_takes() {
+    use crate::shards::raft::tests as fixture;
+    use crate::shards::routing::EngineShards;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = fixture::broker(root.path()).await;
+    broker.record_headers_when(|| true);
+    broker.read_record_headers_when(|| true);
+    broker.allow_raft_record_headers_when(|| true);
+    let shards = fixture::shards(&broker);
+    let orders = fixture::key("orders", 0);
+    let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
+    fixture::take_formed(&shards, assigned).await;
+    fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
+    let writes = BrokerWrites::new(
+        Arc::clone(&broker),
+        Arc::new(fixture::engine(&shards)),
+        Duration::from_secs(10),
+    );
+    let producer = writes.new_producer_id();
+    let sized = |over: usize| {
+        let mut message = batch(0, producer, &["plant/a"]);
+        message.tenant_id = "t1".into();
+        message.target.stream = "orders".into();
+        let headers = message.records[0].headers.len();
+        let payload = writes.max_record_bytes() - headers + over;
+        message.records[0].payload = Bytes::from(vec![7; payload]);
+        message
+    };
+    assert_eq!(
+        writes.write(sized(1)).await,
+        Err(WriteError::Refused(Refusal::TooLarge))
+    );
+    writes.write(sized(0)).await.expect("a record at the limit");
+    EngineShards::shutdown(&*shards).await;
+}
+
 /// Forwards nothing: a test whose writes all stay on this broker.
 struct NoPeers;
 
