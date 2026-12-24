@@ -159,6 +159,13 @@ impl<P: PeerRequester + Send + Sync + 'static> Writes for BrokerWrites<P> {
         self.engine.runs_raft()
     }
 
+    fn max_record_bytes(&self) -> usize {
+        match self.engine.runs_raft() {
+            true => felix_replication::raft::MAX_HEADERED_BYTES,
+            false => usize::MAX,
+        }
+    }
+
     /// Read at every `CONNECT`, so a cluster that grows past one broker
     /// refuses credential-less connections from the next refresh on. One
     /// already connected meets the refusal at its first forwarded publish.
@@ -226,7 +233,6 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         stream: Pinned,
     ) -> Result<(), WriteError> {
         let deadline = self.forwarding.as_ref().map(|f| Instant::now() + f.budget);
-        let mut handed = false;
         let mut lost = None;
         if self.engine.on_raft(key)
             && let Some(term) = self.engine.raft_term(key)
@@ -236,19 +242,19 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 .propose(batch, key, &handle, term, false, deadline)
                 .await
         {
-            handed = true;
             match committed(proposed).await {
                 Sent::Written => return Ok(()),
                 Sent::Unknown(reason) => return Err(WriteError::OutcomeUnknown(reason)),
                 Sent::Unanswered(reason) => lost = Some(reason),
-                Sent::Refused(_) | Sent::Leaderless => {
-                    unreachable!("a proposed batch is written or unanswered")
-                }
+                // The group checks the batch only at the producer's turn, so
+                // it can still refuse one it was handed, with nothing
+                // written. Sent one by one, each record gets its own answer.
+                Sent::Refused(_) | Sent::Leaderless => {}
             }
         }
         // Led elsewhere: the batch goes to the leader in one forward, which
         // costs one forward and one commit, as on the hybrid.
-        if !handed && batch.records.len() > 1 {
+        if lost.is_none() && batch.records.len() > 1 {
             match self.forward_whole(batch, key, stream, deadline).await {
                 Some(Sent::Written) => return Ok(()),
                 Some(Sent::Unknown(reason)) => return Err(WriteError::OutcomeUnknown(reason)),
@@ -661,6 +667,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     // failed: it may be in the log.
                     Some(ErrorCode::StorageFailed) => Sent::Unknown("write_failed"),
                     Some(ErrorCode::Unauthorized) => Sent::Refused(Refusal::NotAuthorized),
+                    Some(ErrorCode::TooLarge) => Sent::Refused(Refusal::TooLarge),
                     // The leader the forward went to died or has not opened
                     // its term: nothing was written, and the group elects or
                     // opens a successor within about a lease, so it is waited

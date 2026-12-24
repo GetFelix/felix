@@ -927,10 +927,11 @@ fn settle_group(members: Vec<GroupMember>, shard: Option<&ShardKey>, result: sup
 ///   per record; an empty publish claims no offset.
 /// - its publisher is the first's, when `one_publisher`: a batch carries one
 ///   publisher for every record.
-/// - the proposal stays within the limits, at most [`CLAIM_MAX_BYTES`], far
-///   below the Raft record limit, and [`CLAIM_MAX_RECORDS`], so joining
-///   cannot make the batch too large. A first publish past either is proposed alone, and
-///   refused alone if the group cannot take it.
+/// - the proposal stays within the limits, at most [`CLAIM_MAX_BYTES`] and
+///   [`CLAIM_MAX_RECORDS`], and still fits one Raft entry with each record's
+///   own header, so joining cannot make the batch too large. A first publish
+///   past any of them is proposed alone, and refused alone if the group cannot
+///   take it.
 /// - its connection has no idempotent batch waiting for a turn on the
 ///   shard: its later publishes queue behind that batch ([`Waiting`]).
 ///   Lines on the shard open only on its lane, which the caller holds, so
@@ -967,6 +968,11 @@ fn joins_raft_proposal(
         && (!one_publisher || next.publisher.as_ref() == publisher)
         && bytes + payload_bytes(&next.payloads) <= max_bytes
         && records + next.payloads.len() <= max_records
+        && felix_replication::raft::fits_one_entry(
+            records + next.payloads.len(),
+            bytes + payload_bytes(&next.payloads),
+            publisher.map(|publisher| &**publisher),
+        )
         && place_of(next).is_none_or(|place| !waiting.holds(place))
 }
 

@@ -2494,7 +2494,7 @@ absent. They are listed in that script rather than here.
 | `FELIX_MQTT_MAX_CONNECTIONS_PER_IP` | `1024` | MQTT connections one source IP may hold, checked before the total. Higher than Kafka's because device fleets often share one NAT address. `0` is unlimited. Refusals are counted under `reason="per_ip_limit"`. |
 | `FELIX_MQTT_CONNECT_RATE` | `2000` | New MQTT connections accepted per second. A reconnect storm waits in the kernel's accept queue instead of in memory. `0` is unlimited. |
 | `FELIX_MQTT_AUTH_TIMEOUT_MS` | `10000` | How long an MQTT connection has to send a valid `CONNECT`. Until it does, a packet over 64 KiB closes it. Counted under `reason="auth_timeout"` and `reason="unauthenticated_frame_size"`. |
-| `FELIX_MQTT_MAX_PACKET_BYTES` | `1048576` | Largest MQTT packet. A larger one closes the connection. Sent to 5.0 clients as `Maximum Packet Size`. |
+| `FELIX_MQTT_MAX_PACKET_BYTES` | `1048576` | Largest MQTT packet. A larger one closes the connection. Sent to 5.0 clients as `Maximum Packet Size`. A message of about 32 MiB or more is refused even if this is set higher, because a Raft shard cannot store it. |
 | `FELIX_MQTT_MAX_TOPIC_BYTES` | `1024` | Longest MQTT topic name or filter, in bytes. |
 | `FELIX_MQTT_MAX_TOPIC_LEVELS` | `16` | Most `/`-separated levels in an MQTT topic name or filter. |
 | `FELIX_MQTT_MAX_INFLIGHT` | `64` | Most QoS 1 publishes one MQTT connection may have waiting for the stream's acknowledgement, from 1 to 65535. Sent to 5.0 clients as `Receive Maximum`; a client past it is disconnected with reason 0x93 (`receive_maximum_exceeded`). A 3.1.1 client is held to it by the broker not reading the connection until the publishes are written. |

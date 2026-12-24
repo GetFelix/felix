@@ -348,6 +348,15 @@ pub async fn forward_publish(
                     detail: err.to_string(),
                 });
             }
+            // No broker can be sent it, so asking again is no use.
+            Err(err @ PeerError::TooLarge { .. }) => {
+                metrics::record_forward(metrics::OUTCOME_REFUSED);
+                return Err(ForwardError::Refused {
+                    stream: key.stream.clone(),
+                    code: Some(ErrorCode::TooLarge),
+                    detail: err.to_string(),
+                });
+            }
             // The pool did not send it: this owner never offered the capability
             // the frame needs. Possible for a headered batch after a redirect.
             Err(err @ PeerError::Unsupported { .. }) => {
@@ -762,6 +771,14 @@ async fn forward_cache(
                 last = err.to_string();
                 last_code = None;
                 tokio::time::sleep(retry_delay(attempt)).await;
+            }
+            Err(err @ PeerError::TooLarge { .. }) => {
+                metrics::record_forward(metrics::OUTCOME_REFUSED);
+                return Err(ForwardError::Refused {
+                    stream: key.stream.clone(),
+                    code: Some(ErrorCode::TooLarge),
+                    detail: err.to_string(),
+                });
             }
             Err(err) if err.may_have_been_sent() && !request.is_idempotent() => {
                 metrics::record_forward(metrics::OUTCOME_INDETERMINATE);

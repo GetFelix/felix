@@ -869,6 +869,10 @@ pub enum PeerError {
         node_id: String,
         kind: felix_wire::internal::Kind,
     },
+    /// The request does not fit one internal frame, so it was not sent, and
+    /// no broker could be sent it.
+    #[error("the request to peer {node_id} is larger than one frame carries")]
+    TooLarge { node_id: String },
 }
 
 impl PeerError {
@@ -901,6 +905,7 @@ impl PeerError {
             Self::Disconnected { .. } | Self::Abandoned { .. } => metrics::OUTCOME_DISCONNECTED,
             Self::Timeout { .. } => metrics::OUTCOME_TIMEOUT,
             Self::Unsupported { .. } => metrics::OUTCOME_UNSUPPORTED,
+            Self::TooLarge { .. } => metrics::OUTCOME_REFUSED,
         }
     }
 }

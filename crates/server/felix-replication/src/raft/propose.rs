@@ -604,10 +604,7 @@ fn pack(records: Vec<Record>, publisher: Option<&[u8]>) -> Result<Packed, Commit
         .iter()
         .map(|record| record.payload.len() + record.headers.as_ref().map_or(0, Bytes::len))
         .sum();
-    // Each packed record is its frame record header, then its headers,
-    // payload and publisher, the publisher's length byte last.
-    let per_record = FRAME_RECORD_HEADER_LEN as usize + publisher.map_or(0, |p| p.len() + 1);
-    let encoded = bytes + records.len() * per_record;
+    let encoded = packed_bytes(records.len(), bytes, publisher);
     if encoded > wire::MAX_RECORD_BYTES {
         return Err(CommitError::TooLarge {
             bytes: encoded,
@@ -632,6 +629,20 @@ fn pack(records: Vec<Record>, publisher: Option<&[u8]>) -> Result<Packed, Commit
         timestamp_micros,
         bytes,
     })
+}
+
+/// Whether `records` records holding `bytes` of payload and headers fit one
+/// entry, each stored with `publisher`. A small record's own header can take
+/// more room than its payload, so `bytes` alone does not say.
+pub fn fits_one_entry(records: usize, bytes: usize, publisher: Option<&[u8]>) -> bool {
+    packed_bytes(records, bytes, publisher) <= wire::MAX_RECORD_BYTES
+}
+
+/// Each packed record is its frame record header, then its headers, payload
+/// and publisher, the publisher's length byte last.
+fn packed_bytes(records: usize, bytes: usize, publisher: Option<&[u8]>) -> usize {
+    let per_record = FRAME_RECORD_HEADER_LEN as usize + publisher.map_or(0, |p| p.len() + 1);
+    bytes + records * per_record
 }
 
 /// The same for consumer-group writes: one entry each, its payload the

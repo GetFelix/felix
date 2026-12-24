@@ -1057,10 +1057,12 @@ the most one append carries, and it keeps every entry well inside a frame
 and its deadline near a second. Cache writes take the same bound on key and
 value. A client
 publishing to the shard's leader is told the request is invalid and not to
-retry; an MQTT publish there is refused with `PUBACK` 0x83, reason string
-`record_too_large`. A publish forwarded from another broker is answered as a
-storage failure instead (#2773). The defaults (16 MiB client frames, 1 MiB MQTT
-packets) stay under the bound.
+retry, and so is one whose publish was forwarded there (`TooLarge` below). The
+MQTT listener refuses such a record when it comes in, with `PUBACK` 0x83 and
+reason string `record_too_large`, so the messages batched with it are still
+written. It allows for the longest publisher a leader can store with the
+record, so its limit is 265 bytes lower and the same on every broker. The
+defaults (16 MiB client frames, 1 MiB MQTT packets) stay under the bound.
 
 Two smaller limits apply first, when the leader builds the append: at most
 1,024 entries (`RuntimeConfig::append_entries`) and at most 4 MiB of records
@@ -1116,7 +1118,7 @@ Typed, because they need different responses:
 | `StaleSet` | the responder counts a newer replica set than the sender named. Only the retired election kinds carried it, so no current broker sends it | do not retry |
 | `UnsupportedKind` | the responder predates the kind that was sent | do not retry with that kind; a forwarder falls back to the legacy forward kind once |
 | `LeadershipLost` (13) | the owner wrote a `SequencedForwardPublish`, or a cache write on a Raft shard, and stopped leading the shard before a majority held it. Sent only in answer to a sequenced forward (kind 52 or 64) or a forwarded cache op | the batch may be in the log: report it indeterminate; the MQTT listener sends it again under the same sequence to whoever leads now |
-| `TooLarge` (15) | the owner refused a forwarded cache write whose record is larger than its Raft group's appends carry; nothing was written. Sent only in answer to a forwarded cache op on a Raft shard | answer the client `invalid_request` with `fatal`, as a direct write of the same record is answered; do not resend. A requester that predates the code cannot decode the frame and reports the write indeterminate, as for `CacheFull` |
+| `TooLarge` (15) | the owner refused a forwarded publish or cache write whose record is larger than its Raft group's appends carry; nothing was written. A forwarder also uses it for a request too large for one internal frame, which it never sends | answer the client `invalid_request` with `fatal`, as a direct write of the same record is answered; do not resend. A requester that predates the code cannot decode the frame and reports the write indeterminate, as for `CacheFull` |
 | `CacheFull` (14) | the owner refused a forwarded cache put or counter add because the shard's Raft group is at its state bound; nothing was written. Sent only in answer to a forwarded cache op on a Raft shard | answer the client `limit_exceeded` with `detail.reason` = `cache_full`; do not resend until deletes or expiries of values free room (counters are never freed, [#3243](https://github.com/GetFelix/felix/issues/3243)). A requester that predates the code cannot decode the frame: its reader ends that one lane (`peer/pool/connection.rs`, `open_stream`), the waiter gets no answer and times out after the forward timeout, and a put or add, which is not idempotent, is reported to its client as indeterminate without a retry (`serving/forward.rs`, `forward_cache`). Other requests in flight on that lane time out the same way, and the next one sent to it finds it ended, fails as disconnected and replaces it. Nothing was written |
 
 ### Refusal reasons

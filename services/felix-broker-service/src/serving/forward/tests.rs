@@ -368,6 +368,28 @@ async fn a_refused_handshake_ends_the_forward() {
     assert_eq!(owner.attempts(), 1);
 }
 
+/// **A batch no frame can carry is refused for good.** It was not sent, but
+/// no owner could be sent it, so the client is not told to try again.
+#[tokio::test]
+async fn a_batch_too_large_for_a_frame_is_a_final_refusal() {
+    let too_large = || PeerError::TooLarge {
+        node_id: "broker-b".to_string(),
+    };
+    let owner = ScriptedOwner::new([Err(too_large())]);
+    let err = forward(&owner).await.expect_err("refused");
+    assert_eq!(owner.attempts(), 1);
+    assert_eq!(told(err), felix_wire::RetryClass::Fatal);
+
+    for request in cache_writes() {
+        let owner = ScriptedOwner::new([Err(too_large())]);
+        let err = forward_cache_request(&owner, &target(), &key(), "k", "token", &request)
+            .await
+            .expect_err("refused");
+        assert_eq!(owner.attempts(), 1, "{request:?}");
+        assert_eq!(told(err), felix_wire::RetryClass::Fatal, "{request:?}");
+    }
+}
+
 /// **Retries are bounded.** A shard being reassigned faster than a publish can
 /// complete fails explicitly rather than chasing ownership around the cluster.
 #[tokio::test]

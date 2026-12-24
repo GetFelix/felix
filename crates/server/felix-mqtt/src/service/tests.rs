@@ -47,6 +47,7 @@ struct FakeWrites {
     producers: std::sync::atomic::AtomicU64,
     sequence_per_record: AtomicBool,
     may_forward: AtomicBool,
+    max_record: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeWrites {
@@ -59,6 +60,7 @@ impl FakeWrites {
             producers: std::sync::atomic::AtomicU64::new(1),
             sequence_per_record: AtomicBool::new(false),
             may_forward: AtomicBool::new(false),
+            max_record: std::sync::atomic::AtomicUsize::new(usize::MAX),
         })
     }
 
@@ -97,6 +99,10 @@ impl Writes for FakeWrites {
 
     fn may_forward(&self) -> bool {
         self.may_forward.load(Ordering::SeqCst)
+    }
+
+    fn max_record_bytes(&self) -> usize {
+        self.max_record.load(Ordering::SeqCst)
     }
 
     async fn write(&self, batch: WriteBatch) -> Result<(), WriteError> {

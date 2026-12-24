@@ -43,6 +43,27 @@ mod correlation {
         }
     }
 
+    /// **A batch past the frame limit is told apart from a refused
+    /// handshake**: no owner can be sent it, so the caller must not retry.
+    #[test]
+    fn a_batch_past_the_frame_limit_is_too_large() {
+        let mebibyte = Bytes::from(vec![7; 1 << 20]);
+        let batch = InternalMessage::ForwardPublish(ForwardPublish {
+            correlation_id: 0,
+            shard: shard(),
+            ack: AckMode::OnCommit,
+            payloads: vec![mebibyte; 65],
+            credential: "token".to_string(),
+            headers: None,
+            producer: None,
+        });
+        let err = batch.encode_frame().expect_err("over 64 MiB");
+        assert!(matches!(
+            not_encoded("broker-b", err),
+            PeerError::TooLarge { .. }
+        ));
+    }
+
     /// Every variant, each carrying the caller's id.
     fn every_variant() -> Vec<InternalMessage> {
         vec![

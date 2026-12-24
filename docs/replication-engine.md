@@ -121,7 +121,7 @@ memory or on a standalone broker without durable storage, has no follower to
 wait on, and `StreamEngine::check_acknowledgeable` only checks that it may answer:
 
 - QUIC publish: `serving/quic/handlers/publish/worker.rs:835` `check_acknowledgeable`
-- MQTT: `serving/mqtt/writes.rs:518` `check_acknowledgeable`
+- MQTT: `serving/mqtt/writes.rs:524` `check_acknowledgeable`
 - Kafka: `serving/kafka.rs:334` `check_acknowledgeable`
 - Forwarded writes: `serving/forward/owner.rs:303` `check_acknowledgeable`
 
