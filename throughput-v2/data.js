@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798104751996,
+  "lastUpdate": 1798105940665,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -89960,6 +89960,58 @@ window.BENCHMARK_DATA = {
             "range": "8388.75",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1016510.99\nmean: 1014107.67\nstdev: 8388.75\ncv: 0.83%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "79fa11fc073f828a2bc5f0980f3106e681228909",
+          "message": "broker: name the missing controlplane_group file and say what a wipe loses (#4096) (#4146)\n\nA Raft restore that leaves out `controlplane_group` is refused at start, but the error did not name the file and advised wiping the data directory, which deletes the copies just restored.\n\n- The refusal now names the file and where it belongs. With shard data present it says first to copy the file from the broker's backup or old data directory, and offers a wipe only for data nobody needs.\n- The other refusals that offer a wipe (another group, the retired hybrid engine, a 0.7 control-plane store) say what it loses.\n- Troubleshooting and upgrades docs follow.\n\nThe new unit tests fail without the change (2 of 31). The end-to-end restore test from #4094 and the restore page that quotes the old advice are only on `release/0.8`; both are updated on the backport branch.\n\nFixes #4096\n\nSpec-Unaffected: message text only; the same starts are refused",
+          "timestamp": "2026-12-24T09:15:34Z",
+          "tree_id": "2afc336accb84da9fbaf798990b093c176ad51d5",
+          "url": "https://github.com/GetFelix/felix/commit/79fa11fc073f828a2bc5f0980f3106e681228909"
+        },
+        "date": 1798105939845,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 416289.47,
+            "range": "14244.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 416289.47\nmean: 410097.17\nstdev: 14244.08\ncv: 3.47%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 416289.47,
+            "range": "14244.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 416289.47\nmean: 410097.17\nstdev: 14244.08\ncv: 3.47%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 95080,
+            "range": "3359.09",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 95080.00\nmean: 93764.25\nstdev: 3359.09\ncv: 3.58%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 950800.01,
+            "range": "33590.90",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 950800.01\nmean: 937642.46\nstdev: 33590.90\ncv: 3.58%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
