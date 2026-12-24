@@ -21,10 +21,11 @@ and how a new language has to pass a conformance suite.
 ## Installation
 
 ```bash
-cargo add felix-client@0.7.3
+cargo add felix-client@0.8.0
 ```
 
-This page describes the 0.7 API. Earlier releases lack some of it, so install 0.7.0 or later.
+This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install
+0.8.0 or later.
 
 With the optional telemetry feature:
 

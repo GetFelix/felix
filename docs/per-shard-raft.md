@@ -1030,15 +1030,16 @@ Across real brokers: two of three `periodic` brokers lose power while the
 leader's process is killed, and an RF 2 shard loses its only other copy to
 a wipe. Each group stays closed and acknowledges nothing until `plan` and
 `apply` re-form it, and the new epoch's voters then serve every
-acknowledged record at its offset and give out no offset twice. Only the
-voters are checked, since a stream learner cannot catch up across the
-re-form yet (#3005).
+acknowledged record at its offset and give out no offset twice. These two
+tests check only the voters, not that the new epoch's learners catch up.
 
 > `crates/testing/felix-cluster/tests/raft_shards/reform.rs`,
 > `a_group_whose_relaxed_followers_lose_power_re_forms_with_every_ack`,
 > `a_group_whose_only_other_copy_was_lost_re_forms_from_the_copy_left`.
 
-**A restore from a backup point is a re-form.** A whole-cluster restore
+**A restore from a backup point is a re-form.** Every control-plane member
+runs 0.8.0 for the whole restore, since a re-form writes its epoch's target
+only at metadata level 64. A whole-cluster restore
 rotates every broker's storage id, so every Raft copy comes back with a new
 copy id and no vote, and the shard does not form again (#2620). The restore
 runs as a re-form from the backup point rather than as a separate
@@ -1079,7 +1080,9 @@ mechanism:
 - `felix-broker restore-point` rotates the storage id and cuts each
   restored leader copy back to the point. The point is an offset, so the
   cut ends at the last entry that starts at it, keeping blanks that take no
-  offset there, and a point inside an entry is refused. The checks made
+  offset there, and a point inside an entry is refused. A trim written after
+  the point and before the next record takes no offset either, so it is kept
+  and applies (#4112). The checks made
   before the copy is opened compare offsets: a snapshot or purged id that
   ends past the point refuses it. The ones that need an index run on the
   opened log. The copy's saved commit is set to the cut index (one past the
@@ -1093,8 +1096,8 @@ mechanism:
   leader copy as the only copy holding the base and every other broker as
   empty, so the plan re-forms from the restored copy. It is marked: the
   votes of the rotated copies are unknown, so applying it needs
-  `--accept-loss`, and what it loses is exactly what was acknowledged after
-  the point. A shard the point does not name, names at another incarnation,
+  `--accept-loss`, and what it loses is what was acknowledged after the
+  point, plus whatever such a trim removed. A shard the point does not name, names at another incarnation,
   or whose base does not end at the point's offset is blocked with the
   reason: below the point the base would drop acknowledged records, above
   it keep ones the point left out. The base is chosen by index and the
@@ -2340,7 +2343,9 @@ After `propose` returns, a `Leader` write is acknowledged at once if
 An answer given on the lease is given before the commit outcome is known.
 If this broker then stops leading before the batch commits, the publisher
 has been told and the batch may be gone: a later leader that never held it
-replaces it. That is the `Leader` level's contract on Raft. Such a publisher never hears of an unknown outcome, because it was
+replaces it. With two voters it is lost only if the old leader itself loses
+the entry, since the other cannot be elected without its vote. That is the
+`Leader` level's contract on Raft. Such a publisher never hears of an unknown outcome, because it was
 already answered. A publisher that needs the outcome uses a `Quorum`
 stream.
 

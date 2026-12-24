@@ -31,7 +31,9 @@ clients assume support that old brokers do not have.
 An unknown flag bit is *rejected*, not masked off, because a flag selects the
 payload layout and ignoring one means confidently misparsing the body.
 
-**So clients and brokers upgrade independently, in either order.** A new client
+**So within 0.8, clients and brokers upgrade independently, in either order.**
+0.7 and 0.8 do not mix: a 0.8 broker refuses a 0.7 client with `below_baseline`,
+and a 0.8 client refuses a 0.7 broker. Between two 0.8 releases, a new client
 against an old broker loses the features the old broker did not advertise, and
 nothing else.
 
@@ -797,7 +799,7 @@ restart does.
 0.8 does not upgrade a 0.7 control plane's metadata. There is no in-place
 upgrade and no conversion tool. To move to 0.8, stop the cluster, start the
 control plane and every broker on 0.8 with empty data directories, and recreate
-tenants, namespaces, streams, caches and tokens (steps below).
+tenants, namespaces, streams, caches, RBAC policies and tokens (steps below).
 
 **Why.** 0.8 keeps the control plane's Raft state (log, vote, snapshot) in
 `store/` under `FELIX_RAFT_DATA_DIR`, on the same storage engine the brokers
@@ -823,11 +825,24 @@ for exactly what it checks.
 
 1. Stop every client, broker and control-plane member.
 2. Keep the old data directories if you may want to go back.
-3. Start every control-plane member on 0.8 with an empty
+3. Remove [retired variables](/release-notes/upgrading-to-0-8/#retired-settings)
+   from your configuration. Some of them stop 0.8 from starting.
+4. Start every control-plane member on 0.8 with an empty
    `FELIX_RAFT_DATA_DIR` and `FELIX_RAFT_INITIAL_CLUSTER_STATE=new`, as for a
-   new cluster.
-4. Start every broker on 0.8 with an empty data directory.
-5. Recreate tenants, namespaces, streams and caches, and issue new tokens.
+   new cluster, with
+   [bootstrap mode](/security/authentication/#bootstrap-mode-day-0) enabled.
+5. Initialize an operator tenant and mint new broker credentials. 0.7 tokens
+   no longer work, and new ones for the control plane have to be exchanged with
+   `"audience": "felix-controlplane"`.
+6. Start every broker on 0.8 with an empty data directory and its new
+   credential.
+7. While bootstrap mode is still on, initialize each of your other tenants with
+   its issuers, admins and RBAC rules. A tenant made with
+   `felixctl tenant create` has none, so no token for it can be had.
+8. With a `felix-controlplane` token exchanged for each tenant, create its
+   namespaces, streams and caches.
+9. Turn bootstrap mode off, upgrade every client to 0.8 and issue new client
+   tokens.
 
 [Upgrading to 0.8](/release-notes/upgrading-to-0-8/) has the same steps with
 commands.

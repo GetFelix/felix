@@ -1644,10 +1644,9 @@ held unformed and why (too few live brokers, a pause, the per-pass budget).
 The replication count (`felix_shards_under_replicated`, `GET
 /v1/placement/replication`) counts a Raft shard's copies its group reports
 voting, so a learner that has not caught up is not a copy. A stream learner
-started by a re-form cannot catch up yet across the re-form's gap
-([#3005](https://github.com/GetFelix/felix/issues/3005)), so until that is
-fixed a re-formed stream group stays short of its factor and is reported
-under-replicated. A shard whose newest member never votes shows as
+started by a re-form first pulls the records below the re-form's gap from
+the leader's copy, then installs the leader's snapshot. The re-formed group
+is reported under-replicated until its learners vote. A shard whose newest member never votes shows as
 waiting "for the group to report voters that keep a majority of the next
 set" on every pass, and leader balance skips that shard only; other shards
 are placed as usual.

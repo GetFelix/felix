@@ -728,22 +728,21 @@ and 61.8ms to 47.0ms max (-24%).
 `periodic` is the default because it is the only one of the three whose cost is
 invisible on the append path while still bounding loss.
 
-## Reading this before M5
+## What replication adds
 
 Replication compounds the flush cost: a quorum write is at minimum one local
 flush plus a network round trip to a follower that is also flushing. Two
-consequences follow from the numbers above and should shape M5's design rather
-than be discovered during it:
+consequences follow from the numbers above:
 
 1. **Per-record replication is not viable at `on_commit`.** At 253 durable
    appends/second per publisher, a design that flushes once per replicated record
-   caps a node in the low hundreds of writes/second. Replication must batch, and
-   the batch must span publishers, the same argument that produced group commit
-   locally.
+   caps a node in the low hundreds of writes/second. Replication has to batch, and
+   the batch has to span publishers, the same argument that produced group commit
+   locally. A Raft leader does this: it proposes the publishes queued on a lane as
+   one batch.
 2. **The follower's flush should overlap the leader's, not follow it.** Serialising
-   them doubles a 4ms constant. Group commit already proves the machinery for
-   fanning one flush out to many waiters; the replication path should reuse it
-   rather than invent a second one.
+   them doubles a 4ms constant. Group commit already fans one flush out to many
+   waiters, and the replication path reuses it.
 
 ## Running the Raft RF 3 comparison in Actions
 

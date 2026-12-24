@@ -145,7 +145,8 @@ through the control plane.
 
 A Raft group built into the control-plane instances, so the control plane can
 store its metadata without an external database. Memory is the
-other storage backend. Records in streams are not replicated through Raft. See
+other storage backend. It is separate from the Raft group each durable shard
+runs for its records (see [Raft group](#raft-group)). See
 [Metadata Raft](/architecture/metadata-raft/).
 
 ### Fleet
@@ -257,10 +258,11 @@ group: it has one owner that the control plane places.
 
 ### Consistency level
 
-What acknowledging a write means for a stream or cache. Under `Leader`, the
-leader acknowledges once it has written the record. Under `Quorum`, the default
-for a durable stream and a cache, it acknowledges once a majority of the replica
-set holds it. See
+What acknowledging a publish to a stream means. Under `Quorum`, the default for a
+durable stream, the leader acknowledges once a majority of the replica set holds
+the record. Under `Leader`, the default for an in-memory stream, it acknowledges
+once it has written it. A cache records a level too, `Quorum` by default, but its
+writes wait for the commit either way. See
 [Semantics](/architecture/semantics/) and the
 [Leader vs Quorum](/demos/cluster-consistency/) demo.
 

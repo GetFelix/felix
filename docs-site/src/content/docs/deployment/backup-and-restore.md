@@ -72,6 +72,10 @@ the leader's log. See
   committed offset is its leader's acknowledged tail, which a failover could
   have lost; the point captures what the leader held, not what would have
   survived.
+- **A trim just after the point can apply too.** If retention trimmed a shard
+  just after its offset was read, the restore can apply that trim. Records that
+  could be read at the point are then missing
+  ([#4112](https://github.com/GetFelix/felix/issues/4112)).
 - **A copy taken too late is refused.** A shard's group snapshots its state
   and drops the log below the snapshot. A copy taken after a snapshot past the
   point cannot be cut back to the point, and the restore refuses it. Caches
@@ -121,7 +125,8 @@ the leader's log. See
    port for every broker, and `--broker broker-1=http://10.0.4.7:9090` names
    one broker's URL outright. `--out` names the manifest file.
 
-2. **Copy each leader's shard directories while it runs.** For every shard in
+2. **Copy each leader's shard directories and `controlplane_group` while it
+   runs.** For every shard in
    the manifest, from the broker the manifest names as `leader`, under that
    broker's `FELIX_DURABLE_STORAGE_DIR`:
 
@@ -175,7 +180,13 @@ the leader's log. See
    root=/var/lib/felix backup=/backups/nightly-2026-09-27/broker-1
    copy_shard "$root/caches/t1_ns_prices_0-<hash>" "$backup/caches/t1_ns_prices_0-<hash>"
    copy_shard "$root/t1_ns_orders_0-<hash>" "$backup/t1_ns_orders_0-<hash>"
+   cp -p "$root/controlplane_group" "$backup/controlplane_group"
    ```
+
+   The last line copies a file at the top of the data directory, which names
+   the control plane's metadata group the broker's data was written under.
+   Run it once for each broker you copy from. A broker restored with shard
+   directories and without this file refuses to start.
 
    If it fails, run it again for that shard: the broker dropped or renamed a
    file while it was being copied. If it fails every time, the message says
@@ -300,20 +311,29 @@ A Raft shard has no leader to copy back into. The restore cuts the leader's
 copy at the point, wipes every other copy, and re-forms each group from the
 cut copy, with `felixctl raft reform` and the point. Anything acknowledged
 after the point is gone, and its offsets are not given out again (see the
-offset gap above). Run these in order.
+offset gap above). Every control-plane member must run 0.8.0 for the whole
+restore. Do not roll one back while it is under way. Run these in order.
 
 1. **Stop every broker, and restore the control plane's metadata** from the
    backup taken at or after the point. Skip the metadata restore if the control
    plane still has its own. Felix 0.8 has no tested procedure for it: read
    [Restoring beyond quorum loss](/architecture/metadata-raft/#restoring-beyond-quorum-loss)
-   first, and keep the current volumes.
+   first, and keep the current volumes. The control plane must come back as
+   the same metadata group. Brokers refuse data written under another one
+   (see [A recreated control plane](/deployment/upgrades/#a-recreated-control-plane)).
 
 2. **Put back only the leaders' copies.** On each broker, start from an empty
-   `FELIX_DURABLE_STORAGE_DIR`, and copy in the shard directories the
+   `FELIX_DURABLE_STORAGE_DIR`. Keep the old directory until the restore is
+   verified. Copy in the shard directories the
    manifest names that broker as `leader` of, from the backup in step 2 of
-   [Taking a backup](#taking-a-backup). A broker that led nothing in the
-   point stays empty. These empty copies come back as learners of the
-   re-formed group. A cache shard's learner catches up from the leader's
+   [Taking a backup](#taking-a-backup), and that broker's `controlplane_group`
+   file, at the top of the data directory. If the backup lacks the file, take
+   it from the broker's old data directory. Without it the broker refuses to
+   start in step 4. Its error says the data directory "holds data but records
+   no control-plane metadata group" and goes on to suggest wiping the
+   directory. Do not wipe it here: copy the file in and start the broker
+   again. A broker that led nothing in the point stays empty. These empty
+   copies come back as learners of the re-formed group. A cache shard's learner catches up from the leader's
    snapshot and becomes a voter again. A stream shard's learner first pulls
    the records below the re-form's gap from the leader's copy, then takes the
    snapshot and becomes a voter. Until then the shard serves and takes
@@ -354,7 +374,8 @@ offset gap above). Run these in order.
    re-form; nothing is lost by waiting.
 
 5. **Plan the re-form from the point.** This reads each broker and changes
-   nothing.
+   nothing. It needs `node.manage:cluster:*`. The `node.view` that the backup
+   used is not enough.
 
    ```bash
    felixctl raft reform plan --restore-point nightly-2026-09-27.backup-point.json
@@ -363,7 +384,7 @@ offset gap above). Run these in order.
    Illustrative output, not captured from a run:
 
    ```text
-   plan 3f2a9c (all): done; 1 to re-form, 0 blocked, 0 left alone
+   plan 3f2a9c (cluster): done; 1 to re-form, 0 blocked, 0 left alone
    restore from backup point nightly-2026-09-27: no offset below the point plus 1099511627776 is given out
    SHARD           EPOCH  STATE   SOURCE    VOTERS    NOTE
    t1/ns/orders/0  0      reform  broker-1  broker-1  MAY LOSE ACKNOWLEDGED RECORDS: ...
@@ -539,8 +560,9 @@ every copy of a shard is rebuilt this way: for that, restore from a backup point
 
 ## What to keep
 
-Keep taking backup points and copying the leaders' shard directories as
-described above, and keep the metadata backups. `felixctl backup-point` and the
+Keep taking backup points and copying the leaders' shard directories and
+`controlplane_group` as described above, and keep the metadata backups.
+`felixctl backup-point` and the
 live copies change no data on the cluster, and the Raft restore above is the
 way back from them.
 

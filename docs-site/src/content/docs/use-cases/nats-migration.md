@@ -162,8 +162,7 @@ mode sets what an acknowledgement means.
 - `Quorum` acknowledges once a majority hold the record. This is the closest to
   an R3 JetStream stream, which commits by quorum.
 
-Felix does not use per-shard Raft for the data path. It uses a leader per shard
-with log shipping and, for `Quorum`, majority acknowledgement. The
+Each durable shard is its own Raft group, with one leader taking its writes. The
 [Leader vs Quorum demo](/demos/cluster-consistency/) shows the difference under
 a partition, and [Semantics](/architecture/semantics/) states the guarantees.
 
@@ -263,8 +262,10 @@ routing of subjects.
 **Object store.** Keep blobs elsewhere and publish a reference.
 
 **MQTT.** A broker can accept MQTT connections on a listener with token
-authentication, and a device can publish at QoS 0 and 1 to a mounted stream. Subscribing over it is not built yet, so keep MQTT
-subscribers on NATS for now ([MQTT](/features/mqtt/)). A Kafka listener serves producers
+authentication. A device can publish at QoS 0 and 1 to a mounted stream, and
+subscribe at QoS 0 and 1 in a clean session to shards the connected broker
+holds. QoS 2, retained messages, persistent sessions and wills are not built
+([MQTT](/features/mqtt/)). A Kafka listener serves producers
 and self-assigning consumers; see [Coming from Kafka](/use-cases/kafka-migration/).
 
 **Leaf nodes, superclusters and mirrors.** Felix brokers form one cluster, and there
@@ -272,7 +273,9 @@ is no leaf topology for edge sites, no gateway between independent clusters and 
 stream mirroring between clusters. Pinning a stream's replicas to a region is
 possible; see [Data residency](/use-cases/data-residency/).
 
-**Follower reads.** Every read goes to the shard's leader.
+**Follower reads.** A follower can serve a stream's subscriptions and history
+reads from what it has committed. Cache gets and consumer groups are served by
+the shard's leader.
 
 **Deployment.** A Felix deployment has brokers and a control plane, with
 its Raft backend, so it takes more to run than a single NATS binary.

@@ -160,9 +160,9 @@ under [When not to use Felix](#when-not-to-use-felix), and the details are in
   streams, scripting or pub/sub channels. If you use Redis for anything beyond
   "remember this value," Felix is not a replacement for it.
 - **You need stream processing or exactly-once.** Felix has no joins or windowing; use Flink or Kafka Streams for those. It has no transactions or exactly-once processing either; deduplicate on the consumer.
-- **You need long-term history.** Sealed segments can be copied to a directory
-  before retention deletes them, but nothing reads the copies back. What clients
-  can read is bounded by the disks you give the brokers.
+- **You need long-term history.** Nothing copies segments off a broker before
+  retention deletes them. What clients can read is bounded by the disks you
+  give the brokers.
 - **You need production mileage.** Nobody has run Felix in production. If your
   answer to "who else runs this?" has to be a name, the answer today is nobody.
 
@@ -185,11 +185,12 @@ What does not exist yet:
 
 - Load-aware placement. Rebalancing evens out shard counts, not load, so a
   broker leading its share of hot shards is left as it is.
-- Reading from tiered storage. Sealed segments can be copied out, but nothing
-  reads them back.
+- Tiered storage. Nothing copies segments off a broker before retention deletes
+  them.
 - A region bridge that replicates data between regions. A stream can be pinned to
   a region and bridged by an allowlist, but no agent moves data across.
-- Encryption at rest, and audit logging.
+- Encryption at rest, and audit logging of data access. The
+  [audit log](/security/audit-log/) records control-plane changes only.
 - Go and mobile clients.
 
 For the detail on each capability (shipped, partial, or only intended), read
