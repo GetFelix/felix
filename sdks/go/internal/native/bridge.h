@@ -325,4 +325,70 @@ FelixStatus felixgo_read_header(const FelixEvent *event, size_t index, FelixHead
 FelixStatus felixgo_read_subscription(const FelixSubscription *subscription,
                                       felixgo_subscription *out, felixgo_error *error);
 
+/* Reading without a subscription, and what brokers say about themselves. */
+
+FelixStatus felixgo_read_page(const FelixClient *client, const char *tenant_id, const char *ns,
+                              const char *stream, uint32_t shard, uint64_t from, bool has_end,
+                              uint64_t end, uint32_t max_records, const FelixCancelToken *cancel,
+                              uintptr_t call, felixgo_error *error);
+
+FelixStatus felixgo_offset_for_time(const FelixClient *client, const char *tenant_id,
+                                    const char *ns, const char *stream, uint32_t shard,
+                                    uint64_t at_micros, const FelixCancelToken *cancel,
+                                    uintptr_t call, felixgo_error *error);
+
+FelixStatus felixgo_trim_before(const FelixClient *client, const char *tenant_id, const char *ns,
+                                const char *stream, uint32_t shard, uint64_t before,
+                                uint64_t expected_offset, const uint8_t *headers,
+                                size_t headers_len, const FelixCancelToken *cancel, uintptr_t call,
+                                felixgo_error *error);
+
+FelixStatus felixgo_inspect_shard(const FelixClient *client, FelixShardKind kind,
+                                  const char *tenant_id, const char *ns, const char *name,
+                                  uint32_t shard, const FelixCancelToken *cancel, uintptr_t call,
+                                  felixgo_error *error);
+
+/* `filter` has no strings yet: the null ones among the last four are for any. */
+FelixStatus felixgo_list_subscriptions(const FelixClient *client, FelixSubscriptionFilter filter,
+                                       const char *tenant_id, const char *ns, const char *stream,
+                                       const char *principal, uint32_t limit, const char *cursor,
+                                       const FelixCancelToken *cancel, uintptr_t call,
+                                       felixgo_error *error);
+
+FelixStatus felixgo_shard_owners(const FelixClient *client, FelixShardKind kind,
+                                 const char *tenant_id, const char *ns, const char *name,
+                                 const FelixCancelToken *cancel, uintptr_t call,
+                                 felixgo_error *error);
+
+FelixStatus felixgo_stream_shards(const FelixClient *client, const char *tenant_id, const char *ns,
+                                  const char *stream, const FelixCancelToken *cancel,
+                                  uintptr_t call, felixgo_error *error);
+
+FelixStatus felixgo_cache_shards(const FelixClient *client, const char *tenant_id, const char *ns,
+                                 const char *cache, const FelixCancelToken *cancel, uintptr_t call,
+                                 felixgo_error *error);
+
+FelixStatus felixgo_stream_routing(const FelixClient *client, const char *tenant_id,
+                                   const char *ns, const char *stream,
+                                   const FelixCancelToken *cancel, uintptr_t call,
+                                   felixgo_error *error);
+
+FelixStatus felixgo_topology(const FelixClient *client, const FelixCancelToken *cancel,
+                             uintptr_t call, felixgo_error *error);
+
+FelixStatus felixgo_refresh_topology(const FelixClient *client, const FelixCancelToken *cancel,
+                                     uintptr_t call, felixgo_error *error);
+
+FelixStatus felixgo_endpoints(const FelixClient *client, const FelixCancelToken *cancel,
+                              uintptr_t call, felixgo_error *error);
+
+FelixStatus felixgo_connections(const FelixClient *client, const FelixCancelToken *cancel,
+                                uintptr_t call, felixgo_error *error);
+
+FelixStatus felixgo_supports(const FelixClient *client, const FelixCancelToken *cancel,
+                             uintptr_t call, felixgo_error *error);
+
+FelixStatus felixgo_read_reconnects(const FelixCacheWatch *watch, uint64_t *out,
+                                    felixgo_error *error);
+
 #endif

@@ -91,6 +91,12 @@ type fixture struct {
 	UnauthorizedToken string   `json:"unauthorized_token"`
 	GroupToken        string   `json:"group_operator_token"`
 	Cache             string   `json:"cache"`
+	InspectorToken    string   `json:"inspector_token"`
+	TrimStream        string   `json:"trim_stream"`
+	TrimmerToken      string   `json:"trimmer_token"`
+	LeaseCache        string   `json:"lease_cache"`
+	LeaseNodeToken    string   `json:"lease_node_token"`
+	LeaseKeys         []string `json:"lease_keys"`
 }
 
 func loadFixture(t *testing.T) *fixture {

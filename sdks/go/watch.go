@@ -203,3 +203,14 @@ func (w *Watch) Positions() (WatchPositions, error) {
 	}
 	return positions, nil
 }
+
+// Reconnects is how often a [Cache.WatchKey] has been opened again after it lost
+// its connection. It fails for a [Cache.WatchPrefix], and once the watch is
+// closed.
+func (w *Watch) Reconnects() (uint64, error) {
+	n, failure := w.native.Reconnects()
+	if failure != nil {
+		return 0, newError("read the reconnects of a watch", failure)
+	}
+	return n, nil
+}

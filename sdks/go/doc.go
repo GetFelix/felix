@@ -30,9 +30,15 @@
 // any offset. A publish goes to shard 0 unless [WithKey] or [WithShard] says
 // otherwise.
 //
-// # Not here yet
+// # Publishing once
 //
-// Publishing with headers, conditional and idempotent publishes, a token that
-// renews itself, lease tokens, acting as another identity, and administration
-// are not bound yet.
+// A publish that fails with [ErrOutcomeUnknown] may have been written, and
+// sending it again can write it twice. A [Producer] can send a batch again
+// safely. [Stream.PublishIf] writes only at the offset the caller expects.
+//
+// # Tokens
+//
+// [Config.Token] is used until it expires. A [TokenProvider] supplies new tokens
+// for as long as the client is open. [Client.WithIdentity] makes a client for
+// another user over the same connections.
 package felix

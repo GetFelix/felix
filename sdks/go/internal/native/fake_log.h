@@ -7,7 +7,12 @@
 #include "fake.h"
 
 typedef struct { uint8_t *data; size_t len; } fake_record;
-typedef struct { fake_record *records; uint64_t len, cap; } fake_log;
+typedef struct {
+    fake_record *records;
+    uint64_t len, cap;
+    uint64_t oldest; /* A trim removed the ones below, and left `note`. */
+    fake_record note;
+} fake_log;
 
 /* Streams whose name starts with "wide" have three shards, the others one. */
 uint32_t fake_shards(const char *stream);

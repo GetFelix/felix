@@ -344,6 +344,13 @@ FelixStatus felix_cache_watch_retained_count(const FelixCacheWatch *w, uint64_t 
     fake_leave(w);
     return fake_ok();
 }
+FelixStatus felix_cache_watch_reconnects(const FelixCacheWatch *w, uint64_t *out) {
+    if (w->sharded) return fake_refuse("a sharded watch does not count reconnects");
+    fake_enter(w);
+    *out = 6;
+    fake_leave(w);
+    return fake_ok();
+}
 FelixStatus felix_cache_watch_resume_offsets(const FelixCacheWatch *w, uint32_t *shards,
                                              uint64_t *offsets, size_t cap, size_t *out_count) {
     if (!w->sharded) return fake_refuse("a single watch has no shard offsets");
