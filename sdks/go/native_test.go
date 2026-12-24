@@ -183,6 +183,13 @@ func next(t *testing.T, sub interface {
 }
 
 func TestFixtureRoundTrip(t *testing.T) {
+	scenario(t,
+		"pubsub.roundtrip",
+		"pubsub.order",
+		"pubsub.offsets_are_contiguous",
+		"ack.per_message_means_the_broker_accepted_it",
+		"ack.carries_the_offset",
+	)
 	noLeaks(t)
 	_, stream := loadFixture(t).connect(t)
 	sub := subscribeShard(t, stream)
@@ -213,6 +220,11 @@ func TestFixtureRoundTrip(t *testing.T) {
 }
 
 func TestFixtureResumeAndRange(t *testing.T) {
+	scenario(t,
+		"pubsub.resume_from_offset",
+		"pubsub.start_earliest",
+		"pubsub.range_ends_at_its_end",
+	)
 	noLeaks(t)
 	_, stream := loadFixture(t).connect(t)
 	first := publish(t, stream, "r0")
@@ -223,7 +235,8 @@ func TestFixtureResumeAndRange(t *testing.T) {
 	if ev := next(t, subscribeShard(t, stream, StartAt(first+2))); offsetOf(t, ev) != first+2 || string(ev.Payload) != "r2" {
 		t.Errorf("resumed at %d with %q", offsetOf(t, ev), ev.Payload)
 	}
-	if start, ok := subscribeShard(t, stream, StartEarliest()).StartOffset(); !ok || start > first {
+	oldest := subscribeShard(t, stream, StartEarliest())
+	if start, ok := oldest.StartOffset(); !ok || start > first || offsetOf(t, next(t, oldest)) != start {
 		t.Errorf("earliest is %d, %v", start, ok)
 	}
 
@@ -239,9 +252,39 @@ func TestFixtureResumeAndRange(t *testing.T) {
 	if got != "r1r2r3" {
 		t.Errorf("the range delivered %q", got)
 	}
+
+	// A range past the tail, which later publishes fill, and an empty one.
+	tail := first + 5
+	ahead := subscribeShard(t, stream, StartAt(tail), EndBefore(tail+2))
+	for i := 5; i < 8; i++ {
+		publish(t, stream, fmt.Sprintf("r%d", i))
+	}
+	for want, sub := range map[string]*ShardSubscription{
+		"r5r6": ahead,
+		"":     subscribeShard(t, stream, StartAt(tail), EndBefore(tail)),
+	} {
+		var got string
+		var e *Error
+		for {
+			ev, err := sub.Next(ctx)
+			if errors.As(err, &e) && e.EndReason == EndedAtEnd {
+				break
+			}
+			must(t, err)
+			got += string(ev.Payload)
+		}
+		if got != want {
+			t.Errorf("the range delivered %q, want %q", got, want)
+		}
+	}
 }
 
 func TestFixtureTypedErrors(t *testing.T) {
+	scenario(t,
+		"error.unknown_stream_is_typed",
+		"error.unauthorized_is_typed",
+		"retry.terminal_failures_are_not_retried",
+	)
 	noLeaks(t)
 	f := loadFixture(t)
 	c, stream := f.connect(t)
@@ -262,7 +305,11 @@ func TestFixtureTypedErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer denied.Close()
+	began := time.Now()
 	_, err = denied.Stream(f.Tenant, f.Namespace, f.Stream).Publish(t.Context(), []byte("x"))
+	if took := time.Since(began); took > 5*time.Second {
+		t.Errorf("the refusal took %v, so it was retried", took)
+	}
 	if !errors.As(err, &e) || e.Code != ErrAuth || e.Broker == nil || e.Broker.Code == "" {
 		t.Fatalf("an unauthorized token: got %v", err)
 	}
@@ -272,6 +319,10 @@ func TestFixtureTypedErrors(t *testing.T) {
 }
 
 func TestFixtureCancelAndClose(t *testing.T) {
+	scenario(t,
+		"client.close_is_idempotent",
+		"client.subscription_ends_cleanly",
+	)
 	noLeaks(t)
 	c, stream := loadFixture(t).connect(t)
 	sub := subscribeShard(t, stream)
@@ -290,8 +341,10 @@ func TestFixtureCancelAndClose(t *testing.T) {
 	}
 
 	// A subscription outlives its client, and closing it ends a pending read.
-	if err := c.Close(); err != nil {
-		t.Fatal(err)
+	for range 2 {
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := stream.Publish(t.Context(), nil); !errors.Is(err, ErrClosed) {
 		t.Errorf("publish on a closed client: got %v", err)
@@ -342,6 +395,10 @@ func TestFixtureFlush(t *testing.T) {
 }
 
 func TestFixtureSubscribeReadsEveryShard(t *testing.T) {
+	scenario(t,
+		"sharded.delivers_every_shard",
+		"sharded.resumes_per_shard",
+	)
 	noLeaks(t)
 	_, stream := loadFixture(t).connect(t)
 	run := rand.Text()
@@ -427,16 +484,35 @@ func (f *fixture) makeGroup(t *testing.T, name string) (member, operator *Group)
 }
 
 func TestFixtureGroup(t *testing.T) {
+	scenario(t,
+		"queue.poll_returns_claimed_records",
+		"queue.acknowledged_records_are_not_redelivered",
+		"queue.unacknowledged_records_are_redelivered",
+		"queue.dead_letters_are_listable_and_redrivable",
+		"queue.group_create_starts_at_the_chosen_position",
+		"queue.group_seek_replays_from_the_new_position",
+		"queue.group_describe_and_delete",
+		"queue.group_extend_keeps_a_claim",
+		"queue.group_dead_letter_gives_up_a_record",
+	)
 	noLeaks(t)
 	ctx, f := within(t), loadFixture(t)
+	_, stream := f.connect(t)
+	publish(t, stream, "before the group", WithShard(0))
 	group, operator := f.makeGroup(t, "go-"+rand.Text())
+	none := func() {
+		t.Helper()
+		if records, err := group.PollShard(ctx, 0, PollOptions{MaxRecords: 1, Wait: 200 * time.Millisecond}); err != nil || len(records) != 0 {
+			t.Fatal(records, err)
+		}
+	}
+	none()
 	if again, err := operator.Create(ctx, StartEarliest()); err != nil || again[0].Moved {
 		t.Fatal(again, err)
 	}
 	if _, err := group.Create(ctx, StartLatest()); !errors.Is(err, ErrAuth) {
 		t.Errorf("creating without the permission: got %v", err)
 	}
-	_, stream := f.connect(t)
 	first := publish(t, stream, "a", WithShard(0))
 	for _, payload := range []string{"b", "c"} {
 		publish(t, stream, payload, WithShard(0))
@@ -472,6 +548,7 @@ func TestFixtureGroup(t *testing.T) {
 	if dead, err := group.DeadLetters(ctx, 0); err != nil || !slices.Equal(dead, []uint64{first + 2}) {
 		t.Fatal(dead, err)
 	}
+	none()
 	if infos, err := group.Describe(ctx); err != nil || infos[0].DeadLetters != 1 || len(infos) < 2 {
 		t.Fatal(infos, err)
 	}
@@ -502,6 +579,10 @@ func TestFixtureGroup(t *testing.T) {
 		if existed, err := operator.Delete(ctx); err != nil || existed != want {
 			t.Fatal(existed, err)
 		}
+	}
+	info, err = operator.DescribeShard(ctx, 0)
+	if at, ok := info.Committed(); err != nil || ok || info.InFlight != 0 {
+		t.Fatal(at, info, err)
 	}
 }
 
@@ -538,6 +619,11 @@ func TestFixtureGroupReader(t *testing.T) {
 }
 
 func TestFixtureCommit(t *testing.T) {
+	scenario(t,
+		"commit.returns_the_offset",
+		"commit.state_get_returns_the_version",
+		"commit.expected_offset_refuses_a_stale_write",
+	)
 	noLeaks(t)
 	ctx := within(t)
 	_, stream := loadFixture(t).connect(t)
@@ -580,6 +666,14 @@ func TestFixtureCommit(t *testing.T) {
 }
 
 func TestFixtureCache(t *testing.T) {
+	scenario(t,
+		"cache.put_get",
+		"cache.miss_is_absent",
+		"cache.delete_returns_previous",
+		"cache.ttl_expires",
+		"counter.add_returns_sum",
+		"counter.get_absent_is_none",
+	)
 	noLeaks(t)
 	ctx, f := within(t), loadFixture(t)
 	c, _ := f.connect(t)
@@ -606,6 +700,19 @@ func TestFixtureCache(t *testing.T) {
 	if value, ok, err := cache.Delete(ctx, key); err != nil || !ok || string(value) != "two" {
 		t.Fatal(value, ok, err)
 	}
+	if _, ok, err := cache.Delete(ctx, key); err != nil || ok {
+		t.Fatal(ok, err)
+	}
+
+	brief := key + "-brief"
+	must(t, cache.Put(ctx, brief, []byte("\x00\xff"), 2*time.Second))
+	if value, ok, err := cache.Get(ctx, brief); err != nil || !ok || string(value) != "\x00\xff" {
+		t.Fatal(value, ok, err)
+	}
+	time.Sleep(3 * time.Second)
+	if value, ok, err := cache.Get(ctx, brief); err != nil || ok {
+		t.Fatal(value, ok, err)
+	}
 
 	hits := key + "-hits"
 	if _, ok, err := cache.Counter(ctx, hits); err != nil || ok {
@@ -622,6 +729,13 @@ func TestFixtureCache(t *testing.T) {
 }
 
 func TestFixtureWatch(t *testing.T) {
+	scenario(t,
+		"watch.delivers_changes_for_the_filter",
+		"watch.deletes_arrive_as_changes_without_values",
+		"watch.resumes_from_an_offset",
+		"watch.retained_delivers_state_before_changes",
+		"watch.sharded_retained_marks_state_complete",
+	)
 	noLeaks(t)
 	ctx, f := within(t), loadFixture(t)
 	c, _ := f.connect(t)
@@ -657,14 +771,21 @@ func TestFixtureWatch(t *testing.T) {
 	if got := read(watch, 5); !slices.Equal(got, []string{"0", "1", "2", "3", "state"}) {
 		t.Fatal(got)
 	}
+	put(4, 5)
+	if got := read(watch, 1); !slices.Equal(got, []string{"4"}) {
+		t.Fatal(got)
+	}
 	positions, err := watch.Positions()
 	must(t, err)
 	watch.Close()
-	put(4, 8)
+	if _, err := cache.WatchPrefix(ctx, prefix, WithState(), ResumeWatch(positions)); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("a watch with state and positions: got %v", err)
+	}
+	put(5, 8)
 	resumed, err := cache.WatchPrefix(ctx, prefix, ResumeWatch(positions))
 	must(t, err)
 	defer resumed.Close()
-	if got := read(resumed, 4); !slices.Equal(got, []string{"4", "5", "6", "7"}) {
+	if got := read(resumed, 3); !slices.Equal(got, []string{"5", "6", "7"}) {
 		t.Fatal(got)
 	}
 
@@ -672,6 +793,9 @@ func TestFixtureWatch(t *testing.T) {
 	one, err := cache.WatchKey(ctx, key)
 	must(t, err)
 	defer one.Close()
+	// Neither a neighbour nor a key that starts with this one arrives.
+	must(t, cache.Put(ctx, prefix+"1", []byte("other"), 0))
+	must(t, cache.Put(ctx, key+"-longer", []byte("other"), 0))
 	must(t, cache.Put(ctx, key, []byte("w"), 0))
 	_, _, err = cache.Delete(ctx, key)
 	must(t, err)
@@ -683,7 +807,7 @@ func TestFixtureWatch(t *testing.T) {
 	must(t, err)
 	defer from.Close()
 	for _, w := range []*Watch{one, from} {
-		if deleted, err := w.Next(ctx); err != nil || deleted.Kind != ChangeDelete || deleted.Offset <= changed.Offset {
+		if deleted, err := w.Next(ctx); err != nil || deleted.Kind != ChangeDelete || deleted.Value != nil || deleted.Offset <= changed.Offset {
 			t.Fatal(deleted, err)
 		}
 	}

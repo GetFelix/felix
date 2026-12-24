@@ -1319,6 +1319,7 @@ jobs:
           cargo build --locked -p felix-cluster --bin felix-cluster
 
       - name: Tests against the fixture
+        id: go_scenarios
         if: matrix.os == 'ubuntu-latest'
         run: |
           source sdks/go/build-native.sh
@@ -1338,8 +1339,17 @@ jobs:
           [ -s "$work/fixture.json" ] || { cat "$work/fixture.log"; exit 1; }
           export FELIX_FIXTURE="$work/fixture.json"
           cd sdks/go
-          go test -race -count=1 -v -run Fixture ./...
+          FELIX_CONFORMANCE_RESULTS="$GITHUB_WORKSPACE/go-conformance.json" \
+            go test -race -count=1 -v -run Fixture ./...
           GOEXPERIMENT=cgocheck2 go test -count=1 -run Fixture ./...
+
+      # Gates like the C# verdict: a required scenario that failed, was skipped
+      # or has no test fails the job.
+      - name: Go conformance verdict
+        if: ${{ !cancelled() && steps.go_scenarios.outcome != 'skipped' && matrix.os == 'ubuntu-latest' }}
+        run: |
+          if [ ! -e go-conformance.json ]; then echo "go-conformance.json was not written" >&2; exit 1; fi
+          cargo run --locked -q -p felix-conformance -- verify go-conformance.json
 
   # The formal model of one shard's lease, replication and promotion, checked
   # with TLC. Bounded, so it finishes in minutes; each configuration says
