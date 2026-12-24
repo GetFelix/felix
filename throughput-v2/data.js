@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798113168710,
+  "lastUpdate": 1798114255371,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90220,6 +90220,58 @@ window.BENCHMARK_DATA = {
             "range": "6845.05",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 834463.53\nmean: 834636.69\nstdev: 6845.05\ncv: 0.82%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0b595ba86c142108bd51ff7d0de382c2b5213953",
+          "message": "controlplane: a one-member Raft group stays ready (#4154) (#4156)\n\nFixes #4154\n\n\nA leader is not ready once no quorum has answered it for 5 seconds. openraft moves that time only on a peer's answer, so a control plane of one member failed the check for good, about 5 seconds after it took the lead. Its container never became healthy, and nothing that waits for it started, including the \"Broker and control plane\" example in the Docker Compose docs.\n\nThe check is skipped when this member is the only voter. Such a leader is its own quorum and cannot be cut off from it.\n\nThe new test waits 6 seconds on an idle group of one. Without the fix it fails with \"leader without a quorum acknowledgement for 6054ms\".\n\n\nSpec-Unaffected: readiness reporting only; no vote, commit or lease rule changes",
+          "timestamp": "2026-12-24T12:02:37Z",
+          "tree_id": "5b3ea1c7af322250e28012477f1d5b4f1d918cce",
+          "url": "https://github.com/GetFelix/felix/commit/0b595ba86c142108bd51ff7d0de382c2b5213953"
+        },
+        "date": 1798114254546,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 526287.28,
+            "range": "11827.40",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 526287.28\nmean: 522550.03\nstdev: 11827.40\ncv: 2.26%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 526287.28,
+            "range": "11827.40",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 526287.28\nmean: 522550.03\nstdev: 11827.40\ncv: 2.26%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 126735.28,
+            "range": "1704.72",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 126735.28\nmean: 127287.67\nstdev: 1704.72\ncv: 1.34%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1267352.83,
+            "range": "17047.18",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1267352.83\nmean: 1272876.75\nstdev: 17047.18\ncv: 1.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
