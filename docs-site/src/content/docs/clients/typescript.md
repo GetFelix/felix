@@ -1470,7 +1470,7 @@ Every other refusal rejects with a `FelixError` carrying the broker's `code`:
 | Code | Meaning | Retry |
 | --- | --- | --- |
 | `feature_not_enabled` | the fleet has not finalized head trims | not until it has |
-| `stream_has_commits` | the stream holds an atomic commit, or one is in flight (`commit_in_flight`) | never, unless the reason is `commit_in_flight`: nothing was written, so wait a moment and call again |
+| `stream_has_commits` | the stream holds an atomic commit, or one is in flight (`commit_in_flight`) | never, unless the reason is `commit_in_flight`: the client sends the trim again by itself, up to its retry policy, and returns this once that runs out |
 | `invalid_request` | `floor` is past `next` (`trim_past_tail`), or the stream is not durable (`not_durable`) | never |
 | `forbidden` | the token lacks `stream.trim` (an `AuthError`) | never |
 | `unacknowledged` | the broker stopped waiting for the trim to commit (`trim_timed_out`), an `OutcomeUnknownError` | outcome unknown |

@@ -529,8 +529,8 @@ trim times out it may still have been written: that is status 6, not 4. The
 same command again is then refused with the tail, so read the shard's earliest
 offset before deciding. A fleet that has not finalized head trims
 refuses with `feature_not_enabled`, and a stream that holds atomic commits
-with `stream_has_commits`. If the message says a commit is still in
-flight, run the command again.
+with `stream_has_commits`. While a commit is only in flight, `felixctl`
+retries for a few seconds before it gives up with that refusal.
 
 ### Confirmation
 

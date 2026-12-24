@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use felix_wire::{CursorErrorReason, ErrorCode, Message, PublishRefusalReason, RetryClass};
@@ -9,7 +10,7 @@ use felix_wire::{CursorErrorReason, ErrorCode, Message, PublishRefusalReason, Re
 use super::connections::{default_config, policy};
 use super::stub_broker::StubBroker;
 use crate::cluster::Client;
-use crate::{BrokerError, ConditionalTrim, SubscribeCursorError};
+use crate::{BrokerError, ConditionalTrim, ReconnectPolicy, SubscribeCursorError};
 
 async fn client_of(
     script: impl Fn(u64) -> Message + Send + Sync + 'static,
@@ -179,32 +180,81 @@ async fn a_trim_is_asked_again_after_not_leader() -> Result<()> {
     Ok(())
 }
 
-/// **A trim behind a commit in flight is returned as one to send again**, with
-/// the reason that tells it from the final refusal under the same code.
+/// A trim refused behind a commit that has not settled.
+fn behind_a_commit() -> Message {
+    Message::PublishError {
+        request_id: 0,
+        message: "a commit is in flight".into(),
+        retry: Some(RetryClass::RetryAfter),
+        code: Some(ErrorCode::StreamHasCommits),
+        detail: Some(felix_wire::ErrorDetail {
+            reason: Some(felix_wire::trim_reason::COMMIT_IN_FLIGHT.into()),
+            ..felix_wire::ErrorDetail::default()
+        }),
+    }
+}
+
+/// **A trim behind a commit in flight is sent again** until the commit
+/// settles: it goes through if the commit was refused, and is refused for good
+/// if the commit landed.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_trim_behind_a_commit_in_flight_can_be_sent_again() -> Result<()> {
-    let (broker, cluster) = client_of(
-        |_| Message::PublishError {
-            request_id: 0,
-            message: "a commit is in flight".into(),
-            retry: Some(RetryClass::RetryAfter),
-            code: Some(ErrorCode::StreamHasCommits),
-            detail: Some(felix_wire::ErrorDetail {
-                reason: Some(felix_wire::trim_reason::COMMIT_IN_FLIGHT.into()),
-                ..felix_wire::ErrorDetail::default()
-            }),
-        },
-        true,
-    )
-    .await?;
-    let error = trim(&cluster).await.expect_err("refused for now");
-    let typed = error.downcast_ref::<BrokerError>().expect("typed");
-    assert_eq!(typed.code, ErrorCode::StreamHasCommits);
-    assert_eq!(typed.retry, RetryClass::RetryAfter);
-    assert_eq!(typed.reason(), Some("commit_in_flight"));
-    assert!(!crate::outcome_unknown(&error), "nothing was written");
-    assert_eq!(trims(&broker), 1);
+async fn a_trim_behind_a_commit_in_flight_is_sent_again() -> Result<()> {
+    for lands in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (broker, cluster) = client_of(
+            move |_| match (calls.fetch_add(1, Ordering::SeqCst), lands) {
+                (0, _) => behind_a_commit(),
+                (_, false) => Message::Ok,
+                (_, true) => refused(ErrorCode::StreamHasCommits, None),
+            },
+            true,
+        )
+        .await?;
+        let answer = trim(&cluster).await;
+        if lands {
+            let error = answer.expect_err("refused for good");
+            let typed = error.downcast_ref::<BrokerError>().expect("typed");
+            assert_eq!((typed.retry, typed.reason()), (RetryClass::Fatal, None));
+        } else {
+            assert!(matches!(answer?, ConditionalTrim::Trimmed { .. }));
+        }
+        assert_eq!(trims(&broker), 2, "lands: {lands}");
+    }
+    Ok(())
+}
+
+/// **A commit that never settles does not hold the caller**: the policy's
+/// attempts end the retries, and so does its deadline, with the refusal as it
+/// came.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_trim_behind_a_commit_that_never_settles_is_given_up() -> Result<()> {
+    let by_attempts = policy();
+    let by_deadline = ReconnectPolicy {
+        attempts: 1_000_000,
+        deadline: Some(Duration::from_millis(300)),
+        ..policy()
+    };
+    for (policy, most) in [(by_attempts, Some(3)), (by_deadline, None)] {
+        let (broker, cert) = StubBroker::start(|_| behind_a_commit())?;
+        broker.honour_head_trim();
+        let config = default_config(cert)?;
+        let cluster =
+            Client::connect_with_policy(&[broker.addr], "localhost", config, policy).await?;
+        let error = tokio::time::timeout(Duration::from_secs(20), trim(&cluster))
+            .await
+            .expect("bounded")
+            .expect_err("still in flight");
+        let typed = error.downcast_ref::<BrokerError>().expect("typed");
+        assert_eq!(typed.retry, RetryClass::RetryAfter);
+        assert_eq!(typed.reason(), Some("commit_in_flight"));
+        assert!(!crate::outcome_unknown(&error), "nothing was written");
+        match most {
+            Some(attempts) => assert_eq!(trims(&broker), attempts),
+            None => assert!(trims(&broker) > 1, "never sent again"),
+        }
+    }
     Ok(())
 }
 

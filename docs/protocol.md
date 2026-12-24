@@ -243,9 +243,10 @@ refused like any other trim. Refusals:
 - A stream with a commit still in flight, and none known to have landed:
   `stream_has_commits` with `retry_after` and `detail.reason` =
   `commit_in_flight`. The commit may land, so the trim is refused, but it
-  can be sent again: it goes through if the commit was refused, and gets the
-  permanent answer if it landed. A client that predates the reason acts on
-  the retry class. Older brokers send `fatal` here too.
+  can be sent again: it goes through if the commit was refused. If it landed,
+  the answer is the permanent one, or `offset_mismatch` when the commit moved
+  the tail past `expected_offset`. A client that predates the reason acts on
+  the retry class. A 0.8 broker sends `fatal` here too.
 - The fleet has not finalized `head_trim`: `feature_not_enabled`,
   `detail.reason` = `head_trim`. A lone broker allows trims from the start.
   On a shard that runs on Raft the fleet must also have finalized
