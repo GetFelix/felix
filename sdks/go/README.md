@@ -14,7 +14,7 @@ cd felix
 source sdks/go/build-native.sh --release
 ```
 
-The script builds `libfelix`, copies it to `sdks/go/.native` and sets `CGO_LDFLAGS` in your shell. Then point your own module at the checkout:
+The script builds `libfelix`, copies it to `sdks/go/.native` and sets `CGO_LDFLAGS` and `GOFLAGS` in your shell. Then point your own module at the checkout:
 
 ```bash
 cd /path/to/your/module

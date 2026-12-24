@@ -3,6 +3,7 @@
 package felix
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,6 +14,20 @@ import (
 )
 
 // Each field alone changes the option of its name, and no other.
+// Each release has its own library, and a program can end up with another one.
+func TestConnectRefusesALibraryOfAnotherRelease(t *testing.T) {
+	noLeaks(t)
+	defer native.FakeVersion(native.Version)
+	native.FakeVersion("0.8.0")
+	_, err := Connect(t.Context(), Config{Addrs: []string{"127.0.0.1:1"}, Tenant: "t", Token: "x"})
+	if !errors.Is(err, ErrFailed) || !strings.Contains(err.Error(), native.Version) || !strings.Contains(err.Error(), " 0.8.0:") {
+		t.Fatal(err)
+	}
+	if class := classOf(err); class != RetryFatal {
+		t.Errorf("got %v", class)
+	}
+}
+
 func TestEveryFieldOfAConfigReachesItsOption(t *testing.T) {
 	noLeaks(t)
 	given := func(cfg Config) map[string]string {

@@ -8,7 +8,17 @@ import "C"
 import (
 	"fmt"
 	"reflect"
+	"unsafe"
 )
+
+func init() { FakeVersion(Version) }
+
+// FakeVersion makes the library report another version.
+func FakeVersion(version string) {
+	text := C.CString(version)
+	defer C.free(unsafe.Pointer(text))
+	C.felixfake_set_version(text)
+}
 
 // FakeLive is how many objects the fake library has handed out or still uses.
 func FakeLive() int { return int(C.felixfake_live()) }

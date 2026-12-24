@@ -4,8 +4,9 @@
 #   source sdks/go/build-native.sh [--release | --library <built library>]
 #   go -C sdks/go test ./...
 #
-# Sourced, it also sets CGO_LDFLAGS (and PATH on Windows) for this shell. The
-# library is copied out of target/ because the static one beside it there
+# Sourced, it also sets CGO_LDFLAGS and GOFLAGS (and PATH on Windows) for this
+# shell, so that Go links this library and not a published one. The library is
+# copied out of target/ because the static one beside it there
 # would win on Windows, and because macOS records a build path in it.
 
 _felix_go="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
@@ -42,7 +43,8 @@ if _felix_build "$@"; then
       export CGO_LDFLAGS="-L$(cygpath -m "$_felix_lib")"
       export PATH="$_felix_lib:$PATH" ;;
   esac
-  echo "CGO_LDFLAGS=$CGO_LDFLAGS"
+  export GOFLAGS="-tags=felixexternal"
+  echo "CGO_LDFLAGS=$CGO_LDFLAGS GOFLAGS=$GOFLAGS"
 else
   echo "libfelix was not built" >&2
   false

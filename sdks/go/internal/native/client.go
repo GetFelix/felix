@@ -43,6 +43,9 @@ type Client struct{ *Handle }
 // Connect opens a client. When tokens is not nil it renews the token, and
 // cfg.Token is only the first one, if any.
 func Connect(ctx context.Context, cfg *Config, tokens *TokenSource) (*Client, *Failure) {
+	if failure := checkVersion(); failure != nil {
+		return nil, failure
+	}
 	var owned []unsafe.Pointer
 	defer func() {
 		for _, p := range owned {
