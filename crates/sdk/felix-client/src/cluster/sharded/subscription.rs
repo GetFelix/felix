@@ -18,7 +18,7 @@ use felix_wire::StartPosition;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::ShardOffsets;
+use super::{OpenFailure, ShardOffsets, open_failed};
 use crate::client::Connection;
 use crate::cluster::{Client, resume_position};
 use crate::subscribe::{Event, ShardMoved, Subscription};
@@ -46,6 +46,8 @@ pub struct ShardedSubscription {
     /// handed out rather than as they arrive — so a position is never ahead of
     /// what the caller has actually seen.
     positions: ShardOffsets,
+    /// See [`Self::resume_offsets`].
+    resume: ShardOffsets,
     stop: Arc<AtomicBool>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -65,19 +67,42 @@ impl ShardedSubscription {
         self.positions.clone()
     }
 
+    /// The first offset of each shard that has not been handed out yet, for
+    /// [`Client::subscribe_sharded_from`].
+    ///
+    /// A shard that delivered nothing is listed where its subscription began,
+    /// so resuming neither skips nor repeats its records. One is absent only
+    /// when the broker gave no offset for it, as on an in-memory stream.
+    /// Records reported as [`Missed`] count as handed out.
+    pub fn resume_offsets(&self) -> ShardOffsets {
+        self.resume.clone()
+    }
+
     /// The next item from any shard.
     ///
     /// `None` means every shard's task has ended, which happens when this is
     /// dropped or the client is shutting down.
     pub async fn next(&mut self) -> Option<ShardEvent> {
         let item = self.events.recv().await?;
-        if let ShardEvent::Record { shard, event } = &item
-            && let Some(offset) = event.offset
-        {
-            // `max` rather than assignment: a shard that reconnects and replays
-            // must not walk its own position backwards.
-            let at = self.positions.entry(*shard).or_insert(offset);
+        // `max` rather than assignment: a shard that reconnects and replays
+        // must not walk its own position backwards.
+        let raise = |offsets: &mut ShardOffsets, shard, offset| {
+            let at = offsets.entry(shard).or_insert(offset);
             *at = (*at).max(offset);
+        };
+        match &item {
+            ShardEvent::Record { shard, event } => {
+                if let Some(offset) = event.offset {
+                    raise(&mut self.positions, *shard, offset);
+                    raise(&mut self.resume, *shard, offset.saturating_add(1));
+                }
+            }
+            ShardEvent::ShardLost { shard, error } => {
+                if let Some(Missed::Range(missed)) = error.missed() {
+                    raise(&mut self.resume, *shard, missed.end);
+                }
+            }
+            _ => {}
         }
         Some(item)
     }
@@ -102,12 +127,14 @@ pub enum ShardEvent {
     /// A record, and the shard it was read from.
     Record { shard: u32, event: Event },
     /// This shard's owner stopped answering. Every other shard is unaffected
-    /// and still delivering; this one is being re-established.
-    ShardLost { shard: u32, error: String },
+    /// and still delivering; this one is being re-established. Records are
+    /// missed only when [`ShardError::missed`] says so.
+    ShardLost { shard: u32, error: ShardError },
     /// This shard is delivering again, resuming after the last offset seen from
-    /// it. Records written to it while it was lost are read now, so nothing is
-    /// skipped — but they arrive later than records written to other shards at
-    /// the same time, which was already true of any two shards.
+    /// it. Records written to it while it was lost are read now, unless the
+    /// [`ShardEvent::ShardLost`] before this said they were missed. They arrive
+    /// later than records written to other shards at the same time, which was
+    /// already true of any two shards.
     ShardRecovered { shard: u32 },
     /// This shard moved to another broker, and is being followed there. The
     /// records that follow resume where the old owner left off; if the new
@@ -116,6 +143,65 @@ pub enum ShardEvent {
     /// The stream was deleted. This shard's feed has ended and is not
     /// re-established; every other shard ends the same way.
     StreamDeleted { shard: u32 },
+}
+
+/// Why a shard was lost.
+///
+/// It dereferences to the [`anyhow::Error`], so a cause such as a
+/// [`crate::BrokerError`] can be downcast. It displays the whole chain.
+#[derive(Debug)]
+pub struct ShardError {
+    cause: anyhow::Error,
+    missed: Option<Missed>,
+    /// What happens next, shown after the cause.
+    then: Option<String>,
+}
+
+/// Records a shard did not deliver and will not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Missed {
+    /// These offsets were removed before they were read. The shard goes on at
+    /// the end of the range.
+    Range(std::ops::Range<u64>),
+    /// The shard has no offset to resume from, as on an in-memory stream, so
+    /// what is published until it recovers is missed. After a
+    /// [`crate::SubscriptionDropped`], records before the loss were too.
+    Unknown,
+}
+
+impl ShardError {
+    /// Wrap `cause`. `missed` says what the loss skips, if anything.
+    pub fn new(cause: anyhow::Error, missed: Option<Missed>) -> Self {
+        Self {
+            cause,
+            missed,
+            then: None,
+        }
+    }
+
+    /// What the loss skips. `None` when the shard resumes where it stopped.
+    pub fn missed(&self) -> Option<&Missed> {
+        self.missed.as_ref()
+    }
+}
+
+impl std::ops::Deref for ShardError {
+    type Target = anyhow::Error;
+
+    fn deref(&self) -> &anyhow::Error {
+        &self.cause
+    }
+}
+
+impl std::fmt::Display for ShardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.cause)?;
+        match &self.then {
+            Some(then) => write!(f, "; {then}"),
+            None => Ok(()),
+        }
+    }
 }
 
 impl std::fmt::Debug for ShardEvent {
@@ -132,7 +218,8 @@ impl std::fmt::Debug for ShardEvent {
             Self::ShardLost { shard, error } => f
                 .debug_struct("ShardLost")
                 .field("shard", shard)
-                .field("error", error)
+                .field("error", &error.to_string())
+                .field("missed", &error.missed())
                 .finish(),
             Self::ShardRecovered { shard } => f
                 .debug_struct("ShardRecovered")
@@ -164,7 +251,7 @@ pub(crate) async fn subscribe_sharded(
     stream: &str,
     shards: u32,
     start: Option<StartPosition>,
-    resume: Option<ShardOffsets>,
+    from: ShardOffsets,
 ) -> Result<ShardedSubscription> {
     anyhow::ensure!(
         shards > 0,
@@ -181,7 +268,10 @@ pub(crate) async fn subscribe_sharded(
             namespace.to_string(),
             stream.to_string(),
         );
-        let at = shard_start(shard, start, resume.as_ref());
+        let at = match from.get(&shard) {
+            Some(&next) => Some(StartPosition::Offset(next)),
+            None => start,
+        };
         opening.push(tokio::spawn(async move {
             let opened = cluster
                 .open_shard(&tenant_id, &namespace, &stream, shard, at)
@@ -191,23 +281,25 @@ pub(crate) async fn subscribe_sharded(
     }
 
     let mut opened: Vec<(u32, Arc<Connection>, Subscription)> = Vec::with_capacity(shards as usize);
-    let mut failures: Vec<String> = Vec::new();
+    let mut failures: Vec<OpenFailure> = Vec::new();
     for task in opening {
         match task.await {
             Ok((shard, Ok((client, subscription)))) => opened.push((shard, client, subscription)),
-            Ok((shard, Err(err))) => failures.push(format!("shard {shard}: {err:#}")),
-            Err(err) => failures.push(format!("a shard's open task failed: {err}")),
+            Ok((shard, Err(err))) => failures.push((Some(shard), err)),
+            Err(err) => failures.push((None, err.into())),
         }
     }
     if !failures.is_empty() {
         // The successfully opened subscriptions drop here, closing their
         // connections. Nothing was delivered from them, so there is nothing to
         // account for.
-        anyhow::bail!(
-            "could not subscribe to every shard of {stream}, so the subscription would be \
-             silently incomplete: {}",
-            failures.join("; ")
-        );
+        return Err(open_failed(
+            format!(
+                "could not subscribe to every shard of {stream}, so the subscription would be \
+                 silently incomplete"
+            ),
+            failures,
+        ));
     }
 
     // Bounded, and sized per shard: an application that stops calling `next`
@@ -216,7 +308,15 @@ pub(crate) async fn subscribe_sharded(
     let (tx, rx) = mpsc::channel(64 * shards as usize);
     let stop = Arc::new(AtomicBool::new(false));
     let mut tasks = Vec::with_capacity(opened.len());
+    let positions = from
+        .iter()
+        .filter_map(|(&shard, next)| Some((shard, next.checked_sub(1)?)))
+        .collect();
+    let mut resume = from;
     for (shard, client, subscription) in opened {
+        if let Some(started) = subscription.start_offset().or(subscription.live_offset()) {
+            resume.entry(shard).or_insert(started);
+        }
         tasks.push(tokio::spawn(forward_shard(
             Arc::clone(cluster),
             tenant_id.to_string(),
@@ -233,23 +333,11 @@ pub(crate) async fn subscribe_sharded(
     Ok(ShardedSubscription {
         events: rx,
         shards,
-        positions: resume.unwrap_or_default(),
+        positions,
+        resume,
         stop,
         tasks,
     })
-}
-
-/// Where one shard should begin: after the last offset seen from it if we are
-/// resuming, otherwise wherever the caller asked every shard to start.
-fn shard_start(
-    shard: u32,
-    start: Option<StartPosition>,
-    resume: Option<&ShardOffsets>,
-) -> Option<StartPosition> {
-    match resume.and_then(|offsets| offsets.get(&shard)) {
-        Some(offset) => Some(StartPosition::Offset(offset.saturating_add(1))),
-        None => start,
-    }
 }
 
 /// Pump one shard into the shared channel, re-establishing it on its own.
@@ -329,7 +417,7 @@ async fn forward_shard(
                         }
                         Err(err) => {
                             moved_resume_from = resume_from;
-                            format!("{err:#}")
+                            err
                         }
                     }
                 }
@@ -340,16 +428,22 @@ async fn forward_shard(
                 }
                 // A clean end of stream is still the loss of this shard's feed:
                 // the broker closed it, and the other shards are still going.
-                None => "the shard's event stream ended".to_string(),
+                None => anyhow::anyhow!("the shard's event stream ended"),
             },
             Err(err) => {
                 if let Some(lagged) = err.downcast_ref::<crate::SubscriptionLagged>() {
                     let started = feed.1.start_offset().or(feed.1.live_offset());
                     lag_resume_from = Some(resume_after_lag(last_offset, started, lagged));
                 }
-                format!("{err:#}")
+                err
             }
         };
+        let started = feed.1.start_offset().or(feed.1.live_offset());
+        let resumes = last_offset
+            .or(lag_resume_from)
+            .or(moved_resume_from)
+            .or(started);
+        let error = ShardError::new(error, resumes.is_none().then_some(Missed::Unknown));
 
         if stop.load(Ordering::Relaxed) {
             return;
@@ -407,10 +501,16 @@ async fn forward_shard(
                 // one are gone for good. Retrying the same offset would never
                 // succeed, so say so and resume at the oldest.
                 Err(err) => {
-                    if let Some(floor) = trimmed_past(&err) {
+                    if let Some(skipped) = trimmed_past(&err) {
+                        let floor = skipped.available;
                         lag_resume_from = Some(floor);
-                        let error =
-                            format!("{err:#}; resuming at {floor}, records before it are skipped");
+                        let missed = Missed::Range(skipped.requested..floor);
+                        let error = ShardError {
+                            then: Some(format!(
+                                "resuming at {floor}, records before it are skipped"
+                            )),
+                            ..ShardError::new(err, Some(missed))
+                        };
                         if tx
                             .send(ShardEvent::ShardLost { shard, error })
                             .await
@@ -425,10 +525,10 @@ async fn forward_shard(
     }
 }
 
-/// The oldest retained offset, when a subscribe was refused for asking below it.
-fn trimmed_past(err: &anyhow::Error) -> Option<u64> {
+/// The refusal of a subscribe that asked below the oldest retained offset.
+fn trimmed_past(err: &anyhow::Error) -> Option<crate::SubscribeCursorError> {
     let cursor = err.downcast_ref::<crate::SubscribeCursorError>()?;
-    (cursor.reason == felix_wire::CursorErrorReason::TooOld).then_some(cursor.available)
+    (cursor.reason == felix_wire::CursorErrorReason::TooOld).then(|| cursor.clone())
 }
 
 /// Where a shard resumes after it fell behind: after the last event it

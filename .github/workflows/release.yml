@@ -1614,6 +1614,236 @@ jobs:
             --source https://api.nuget.org/v3/index.json \
             --skip-duplicate
 
+  # --- Go ------------------------------------------------------------------
+  #
+  # Tests the Go module against the libfelix that this release ships. Runs for
+  # dry runs and nightlies too.
+  # A build of the Go SDK gets libfelix from the module for its platform in
+  # github.com/GetFelix/felix-go-native. These jobs make the modules from the
+  # archives of this release and test them as a user gets them. They run on every
+  # release, dry runs included. No other client's job may need one of them, so that a
+  # Go failure stops the Go release alone. The stable docs wait only while Go is on.
+  go-modules:
+    name: Go modules
+    needs: libfelix-archives
+    # Nothing of a nightly is a Go module, so a failure here must not hold it.
+    # A pull request's dry run comes through nightly.yml too, and has to fail.
+    continue-on-error: ${{ inputs.nightly != '' && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE_REF }}
+
+      # A tag from before the Go client has none: no version, and the rest is skipped.
+      - name: Is there a Go client, and which
+        id: source
+        run: |
+          if [ ! -f scripts/ci/go_release_modules.sh ]; then
+            echo "::notice::this tag has no Go client"
+            exit 0
+          fi
+          echo "version=v$(sed -n 's/^const Version = "\(.*\)"$/\1/p' sdks/go/internal/native/version.go)" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v7
+        if: steps.source.outputs.version
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      # The toolchain that the archives are built with: its notices go along.
+      - name: Setup Rust
+        if: steps.source.outputs.version
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Licences of the code in the libraries
+        if: steps.source.outputs.version
+        run: scripts/ci/go_notices.sh notices
+
+      - uses: actions/download-artifact@v8
+        if: steps.source.outputs.version
+        with:
+          pattern: libfelix-archive-*
+          path: archives
+          merge-multiple: true
+
+      - name: Make the modules
+        if: steps.source.outputs.version
+        run: scripts/ci/go_release_modules.sh archives notices go-modules
+
+      - uses: actions/upload-artifact@v7
+        if: steps.source.outputs.version
+        with:
+          name: go-modules
+          path: go-modules
+          if-no-files-found: error
+
+  go-install:
+    name: Go install (${{ matrix.platform }})
+    needs: go-modules
+    if: needs.go-modules.outputs.version
+    continue-on-error: ${{ inputs.nightly != '' && !inputs.dry_run }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, platform: linux_amd64 }
+          - { runner: ubuntu-24.04-arm, platform: linux_arm64 }
+          - { runner: macos-latest, platform: darwin_arm64 }
+          - { runner: macos-15-intel, platform: darwin_amd64 }
+          - { runner: windows-latest, platform: windows_amd64 }
+          - { runner: windows-11-arm, platform: windows_arm64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE_REF }}
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      # cgo needs a MinGW compiler, and this runner has none for Arm.
+      - name: MinGW for Windows on Arm
+        if: matrix.platform == 'windows_arm64'
+        id: msys2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: CLANGARM64
+          install: mingw-w64-clang-aarch64-clang
+      - name: Use it
+        if: matrix.platform == 'windows_arm64'
+        env:
+          MSYS2: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          echo "$MSYS2\\clangarm64\\bin" >> "$GITHUB_PATH"
+          echo "CC=clang" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: go-modules
+          path: go-modules
+
+      - name: Install the SDK as its guide says
+        env:
+          VERSION: ${{ needs.go-modules.outputs.version }}
+        run: |
+          if [ "$(go env GOOS)_$(go env GOARCH)" != "${{ matrix.platform }}" ]; then
+            echo "::error::this runner is $(go env GOOS)_$(go env GOARCH)"
+            exit 1
+          fi
+          scripts/ci/go_install_check.sh "$VERSION" go-modules/proxy
+
+  # A Go module is released by a tag, and a version cannot be changed or taken back
+  # once the module proxy has it. So this is off until PUBLISH_GO is "true", and
+  # goes in the order that leaves nothing half-installable: the libraries first, all
+  # six or none, and the tag of the SDK, which is what a user asks for, last.
+  # Run again after a failure, it goes on from there.
+  go-publish:
+    name: Publish the Go modules
+    needs: [go-modules, go-install]
+    if: vars.PUBLISH_GO == 'true' && !inputs.dry_run && !inputs.nightly && needs.go-modules.outputs.version
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      TESTED: ${{ needs.go-modules.outputs.commit }}
+      VERSION: ${{ needs.go-modules.outputs.version }}
+    steps:
+      - name: The release tag is what was tested
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # sdks/go would need a path that ends in /v2 for a later major version.
+          if ! [[ "$RELEASE_TAG" =~ ^v[01]\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::${RELEASE_TAG} is not a version that github.com/GetFelix/felix/sdks/go can have"
+            exit 1
+          fi
+          if [ "$VERSION" != "$RELEASE_TAG" ]; then
+            echo "::error::the modules are ${VERSION}, and the release is ${RELEASE_TAG}"
+            exit 1
+          fi
+          commit=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${RELEASE_TAG}" --jq .sha)
+          if [ "$commit" != "$TESTED" ]; then
+            echo "::error::${RELEASE_TAG} is ${commit}, and the modules were made from ${TESTED}"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ needs.go-modules.outputs.commit }}
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: go-modules
+          path: go-modules
+
+      # The release bot has to be installed on felix-go-native.
+      - name: Token for felix-go-native
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.FELIX_RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.FELIX_RELEASE_BOT_PRIVATE_KEY }}
+          owner: GetFelix
+          repositories: felix-go-native
+          permission-contents: write
+
+      - name: Tag the libraries
+        env:
+          TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          set -euo pipefail
+          basic=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          GIT_AUTH_HEADER="AUTHORIZATION: basic $basic" scripts/ci/go_release_publish.sh go-modules "$VERSION"
+
+      - name: Tag the SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/${GITHUB_REPOSITORY}"
+          tag="sdks/go/${VERSION}"
+          # A rerun finds the tag of the first attempt.
+          if there=$(gh api "${api}/commits/refs/tags/${tag}" --jq .sha 2>/dev/null); then
+            if [ "$there" = "$TESTED" ]; then echo "${tag} is there already"; exit 0; fi
+            echo "::error::${tag} names ${there}, and ${VERSION} is ${TESTED}"
+            exit 1
+          fi
+          if ! gh api "${api}/git/refs" -f "ref=refs/tags/${tag}" -f "sha=${TESTED}"; then
+            echo "::error::the libraries are out and the SDK is not tagged. Run this job again, or: git tag ${tag} ${TESTED} && git push origin ${tag}"
+            exit 1
+          fi
+
+      - name: The published version installs
+        run: scripts/ci/go_install_check.sh "$VERSION"
+
   # --- crates.io -----------------------------------------------------------
   #
   # The Rust client is what the Python and Node bindings wrap, so this is the
@@ -1876,7 +2106,26 @@ jobs:
        python-publish, typescript-publish, dotnet-publish, crates-publish]
     # Only once every publish job succeeded (or was skipped), so the stable docs
     # never point at packages that failed to publish.
-    if: ${{ !failure() && !cancelled() && !inputs.nightly && !inputs.dry_run && needs.server-release.result == 'success' && !contains(inputs.tag || github.ref_name, '-') }}
+    if: ${{ vars.PUBLISH_GO != 'true' && !failure() && !cancelled() && !inputs.nightly && !inputs.dry_run && needs.server-release.result == 'success' && !contains(inputs.tag || github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Run the Pages workflow on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --ref main -R "$GITHUB_REPOSITORY"
+
+  # The same once Go is published too. It is a second job because failure() counts
+  # every job behind the needed ones: a red Go check would hold the docs of a release
+  # that publishes no Go module.
+  docs-redeploy-go:
+    name: Redeploy the docs for this release, with Go
+    needs:
+      [server-release, felixctl-release-assets, homebrew-tap, images-merge,
+       python-publish, typescript-publish, dotnet-publish, go-publish, crates-publish]
+    if: ${{ vars.PUBLISH_GO == 'true' && !failure() && !cancelled() && !inputs.nightly && !inputs.dry_run && needs.server-release.result == 'success' && !contains(inputs.tag || github.ref_name, '-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

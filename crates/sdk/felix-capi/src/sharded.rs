@@ -5,16 +5,18 @@ use std::ffi::{c_char, c_void};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use felix_client::{ShardEvent, ShardOffsets, ShardedSubscription};
+use felix_client::{Missed, ShardError, ShardEvent, ShardOffsets, ShardedSubscription};
 use tokio_util::sync::CancellationToken;
 
 use crate::boundary::{Failure, guard, guard_void, required_str, write_optional};
 use crate::cancel::{FelixCancelToken, user_token};
 use crate::client::{FelixClient, Shared};
 use crate::completion::{Completion, Deliver, cancelled, is_cancelled};
+use crate::error::{Details, FelixShardLoss};
 use crate::event::FelixEvent;
 use crate::status::{
-    FELIX_STATUS_CANCELLED, FELIX_STATUS_CLOSED, FELIX_STATUS_OK, FELIX_STATUS_TIMEOUT, FelixStatus,
+    FELIX_STATUS_CANCELLED, FELIX_STATUS_CLOSED, FELIX_STATUS_OK, FELIX_STATUS_TIMEOUT,
+    FelixStatus, classify,
 };
 use crate::subscription::{FelixStartKind, start_position};
 
@@ -28,7 +30,8 @@ pub const FELIX_SHARD_NONE: FelixShardItemKind = 0;
 pub const FELIX_SHARD_RECORD: FelixShardItemKind = 1;
 /// The shard's owner stopped answering and the shard is being re-established;
 /// the other shards are unaffected. The message holds the error text, and the
-/// status is still `FELIX_STATUS_OK`.
+/// status is still `FELIX_STATUS_OK`. `felix_last_shard_loss` says why and
+/// whether records are missed.
 pub const FELIX_SHARD_LOST: FelixShardItemKind = 2;
 /// The shard is delivering again, resuming after the last offset seen from
 /// it.
@@ -79,11 +82,28 @@ pub struct FelixShardedSubscription {
     /// What the caller has been handed, per shard. Updated by the read that
     /// hands a record out, so it is never ahead of what the caller has been handed and can be read
     /// while another read is pending.
-    positions: Arc<Mutex<ShardOffsets>>,
+    positions: Arc<Mutex<Reached>>,
     shards: u32,
     /// Cancelled when this handle is freed, which ends a pending read.
     cancel: CancellationToken,
     shared: Arc<Shared>,
+}
+
+/// How far the caller has got in each shard.
+struct Reached {
+    /// The last offset handed out.
+    last: ShardOffsets,
+    /// The first offset not handed out.
+    next: ShardOffsets,
+}
+
+impl Reached {
+    fn of(subscription: &ShardedSubscription) -> Self {
+        Self {
+            last: subscription.positions(),
+            next: subscription.resume_offsets(),
+        }
+    }
 }
 
 enum Slot {
@@ -126,6 +146,28 @@ pub(crate) struct ShardItem {
     shard: u32,
     message: Option<String>,
     event: Option<Box<FelixEvent>>,
+    /// Why, for `FELIX_SHARD_LOST`.
+    details: Details,
+}
+
+/// What the callback can ask about a lost shard.
+fn loss_details(error: &ShardError) -> Details {
+    let status = classify(error);
+    let range = match error.missed() {
+        Some(Missed::Range(range)) => Some(range.clone()),
+        _ => None,
+    };
+    let loss = FelixShardLoss {
+        status,
+        missed: error.missed().is_some(),
+        has_range: range.is_some(),
+        first: range.as_ref().map_or(0, |range| range.start),
+        end: range.as_ref().map_or(0, |range| range.end),
+    };
+    Details {
+        loss: Some(Box::new(loss)),
+        ..Details::of(error, status)
+    }
 }
 
 impl ShardItem {
@@ -135,6 +177,7 @@ impl ShardItem {
             shard,
             message: None,
             event: None,
+            details: Details::default(),
         }
     }
 
@@ -148,7 +191,8 @@ impl ShardItem {
                 ..Self::new(FELIX_SHARD_RECORD, shard)
             },
             ShardEvent::ShardLost { shard, error } => Self {
-                message: Some(error),
+                message: Some(error.to_string()),
+                details: loss_details(&error),
                 ..Self::new(FELIX_SHARD_LOST, shard)
             },
             ShardEvent::ShardRecovered { shard } => Self::new(FELIX_SHARD_RECOVERED, shard),
@@ -239,7 +283,7 @@ pub unsafe extern "C" fn felix_client_subscribe_sharded(
             open(
                 client,
                 (tenant_id, ns, stream),
-                None,
+                ShardOffsets::new(),
                 (start, start_offset),
                 cancel,
                 callback,
@@ -253,8 +297,9 @@ pub unsafe extern "C" fn felix_client_subscribe_sharded(
 ///
 /// `shards` and `offsets` are `count` parallel entries, as
 /// `felix_sharded_positions` writes them. Each listed shard resumes at its
-/// offset plus one; a shard not listed starts at `start`, which is what a
-/// shard that had delivered nothing should do. A shard listed twice is
+/// offset plus one; a shard not listed starts at `start`. That skips or repeats
+/// records of a shard that had delivered nothing, which
+/// `felix_client_subscribe_sharded_from` does not. A shard listed twice is
 /// `FELIX_STATUS_INVALID_ARGUMENT`. Otherwise this is
 /// `felix_client_subscribe_sharded`.
 ///
@@ -280,13 +325,61 @@ pub unsafe extern "C" fn felix_client_resubscribe_sharded(
 ) -> FelixStatus {
     guard(|| {
         // SAFETY: the caller's contract, passed through.
-        let resume = unsafe { shard_offsets(shards, offsets, count) }?;
+        let last = unsafe { shard_offsets(shards, offsets, count) }?;
+        let from = last
+            .into_iter()
+            .map(|(shard, last)| (shard, last.saturating_add(1)))
+            .collect();
         // SAFETY: as above.
         unsafe {
             open(
                 client,
                 (tenant_id, ns, stream),
-                Some(resume),
+                from,
+                (start, start_offset),
+                cancel,
+                callback,
+                user_data,
+            )
+        }
+    })
+}
+
+/// Resume a sharded subscription where another one stopped.
+///
+/// `shards` and `offsets` are `count` parallel entries, as
+/// `felix_sharded_resume_offsets` writes them. Each listed shard starts at its
+/// offset; a shard not listed starts at `start`. A shard listed twice is
+/// `FELIX_STATUS_INVALID_ARGUMENT`. Otherwise this is
+/// `felix_client_subscribe_sharded`.
+///
+/// # Safety
+///
+/// As `felix_client_resubscribe_sharded`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_client_subscribe_sharded_from(
+    client: *const FelixClient,
+    tenant_id: *const c_char,
+    ns: *const c_char,
+    stream: *const c_char,
+    shards: *const u32,
+    offsets: *const u64,
+    count: usize,
+    start: FelixStartKind,
+    start_offset: u64,
+    cancel: *const FelixCancelToken,
+    callback: FelixShardedSubscribeCallback,
+    user_data: *mut c_void,
+) -> FelixStatus {
+    guard(|| {
+        // SAFETY: the caller's contract, passed through.
+        let from = unsafe { shard_offsets(shards, offsets, count) }?;
+        // SAFETY: as above.
+        unsafe {
+            open(
+                client,
+                (tenant_id, ns, stream),
+                from,
                 (start, start_offset),
                 cancel,
                 callback,
@@ -302,7 +395,7 @@ pub unsafe extern "C" fn felix_client_resubscribe_sharded(
 unsafe fn open(
     client: *const FelixClient,
     target: (*const c_char, *const c_char, *const c_char),
-    resume: Option<ShardOffsets>,
+    from: ShardOffsets,
     start: (FelixStartKind, u64),
     cancel: *const FelixCancelToken,
     callback: FelixShardedSubscribeCallback,
@@ -329,20 +422,7 @@ unsafe fn open(
     let handle = client.cancel.clone();
     let done = Completion::<Box<FelixShardedSubscription>>::new(callback, user_data)?;
     client.shared.spawn(done, move |done| async move {
-        let opened = async {
-            match resume {
-                Some(offsets) => {
-                    cluster
-                        .resubscribe_sharded(&tenant_id, &ns, &stream, offsets, Some(start))
-                        .await
-                }
-                None => {
-                    cluster
-                        .subscribe_sharded(&tenant_id, &ns, &stream, Some(start))
-                        .await
-                }
-            }
-        };
+        let opened = cluster.subscribe_sharded_from(&tenant_id, &ns, &stream, from, Some(start));
         let outcome = tokio::select! {
             biased;
             () = cancelled(&handle, user.as_ref()) => None,
@@ -353,7 +433,7 @@ unsafe fn open(
         match outcome {
             Some(Ok(subscription)) if !is_cancelled(&handle, user.as_ref()) => {
                 done.ok(Box::new(FelixShardedSubscription {
-                    positions: Arc::new(Mutex::new(subscription.positions())),
+                    positions: Arc::new(Mutex::new(Reached::of(&subscription))),
                     shards: subscription.shards(),
                     slot: Arc::new(Mutex::new(Slot::Idle(Box::new(subscription)))),
                     cancel: shared.cancel_token(),
@@ -460,8 +540,9 @@ pub unsafe extern "C" fn felix_sharded_next(
             };
             let outcome = match next {
                 Ok(Some(item)) => {
-                    if item.kind == FELIX_SHARD_RECORD {
-                        *lock(&positions) = inner.positions();
+                    // A loss moves the shard past what it missed.
+                    if matches!(item.kind, FELIX_SHARD_RECORD | FELIX_SHARD_LOST) {
+                        *lock(&positions) = Reached::of(inner);
                     }
                     Ok(item)
                 }
@@ -477,7 +558,8 @@ pub unsafe extern "C" fn felix_sharded_next(
             match outcome {
                 Ok(mut item) => {
                     let message = item.message.take();
-                    done.with_status(FELIX_STATUS_OK, message, item);
+                    let details = std::mem::take(&mut item.details);
+                    done.with_details(message, item, details);
                 }
                 Err(status) => done.status(status),
             }
@@ -531,24 +613,66 @@ pub unsafe extern "C" fn felix_sharded_positions(
     out_count: *mut usize,
 ) -> FelixStatus {
     guard(|| {
-        // SAFETY: null or a live subscription, per the contract above.
-        let subscription = unsafe { subscription.as_ref() }
-            .ok_or_else(|| Failure::invalid("subscription is null"))?;
-        if cap > 0 && (shards.is_null() || offsets.is_null()) {
-            return Err(Failure::invalid("shards and offsets must not be null"));
-        }
-        let positions = lock(&subscription.positions);
-        for (i, (shard, offset)) in positions.iter().take(cap).enumerate() {
-            // SAFETY: `i < cap`, and both are writable for `cap` values.
-            unsafe {
-                shards.add(i).write(*shard);
-                offsets.add(i).write(*offset);
-            }
-        }
-        // SAFETY: null or writable, per the contract above.
-        unsafe { write_optional(out_count, positions.len()) };
-        Ok(FELIX_STATUS_OK)
+        // SAFETY: the caller's contract, passed through.
+        unsafe { write_offsets(subscription, |at| &at.last, shards, offsets, cap, out_count) }
     })
+}
+
+/// Where each shard goes on, for `felix_client_subscribe_sharded_from`.
+///
+/// Each entry is the first offset the caller has not been handed. A shard that
+/// delivered nothing is listed where its subscription began, so resuming
+/// neither skips nor repeats its records. One is absent only when the broker
+/// gave no offset for it, as on an in-memory stream. Records reported as
+/// missed count as handed out. The arguments are those of
+/// `felix_sharded_positions`.
+///
+/// # Safety
+///
+/// As `felix_sharded_positions`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn felix_sharded_resume_offsets(
+    subscription: *const FelixShardedSubscription,
+    shards: *mut u32,
+    offsets: *mut u64,
+    cap: usize,
+    out_count: *mut usize,
+) -> FelixStatus {
+    guard(|| {
+        // SAFETY: the caller's contract, passed through.
+        unsafe { write_offsets(subscription, |at| &at.next, shards, offsets, cap, out_count) }
+    })
+}
+
+/// # Safety
+///
+/// The contract of `felix_sharded_positions`.
+unsafe fn write_offsets(
+    subscription: *const FelixShardedSubscription,
+    which: impl Fn(&Reached) -> &ShardOffsets,
+    shards: *mut u32,
+    offsets: *mut u64,
+    cap: usize,
+    out_count: *mut usize,
+) -> Result<FelixStatus, Failure> {
+    // SAFETY: null or a live subscription, per the contract above.
+    let subscription =
+        unsafe { subscription.as_ref() }.ok_or_else(|| Failure::invalid("subscription is null"))?;
+    if cap > 0 && (shards.is_null() || offsets.is_null()) {
+        return Err(Failure::invalid("shards and offsets must not be null"));
+    }
+    let reached = lock(&subscription.positions);
+    let entries = which(&reached);
+    for (i, (shard, offset)) in entries.iter().take(cap).enumerate() {
+        // SAFETY: `i < cap`, and both are writable for `cap` values.
+        unsafe {
+            shards.add(i).write(*shard);
+            offsets.add(i).write(*offset);
+        }
+    }
+    // SAFETY: null or writable, per the contract above.
+    unsafe { write_optional(out_count, entries.len()) };
+    Ok(FELIX_STATUS_OK)
 }
 
 /// Free a sharded subscription, which stops every shard. Null is ignored.

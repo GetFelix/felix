@@ -6,7 +6,7 @@ title: "Rust Client SDK"
 and the cluster client, over multiplexed QUIC connections. This page covers
 setup and configuration; the topic pages below cover the rest.
 
-The Python and TypeScript clients and the C ABI bind to it, and the C# SDK binds the C ABI. [Choosing a Client](/clients/overview/) covers those bindings
+The Python and TypeScript clients and the C ABI bind to it, and the C# and Go SDKs bind the C ABI. [Choosing a Client](/clients/overview/) covers those bindings
 and how a new language has to pass a conformance suite.
 
 ## Topic pages

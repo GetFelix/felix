@@ -1,6 +1,6 @@
 # libfelix
 
-[Felix](https://github.com/GetFelix/felix) is a broker that serves streams, work queues and a cache from one replicated log, over QUIC. This is the C client: a C ABI over the Rust client, built as a shared library, a static library and the header `felix.h`. Reconnection, redirects, retry classification and offsets behave as they do in the Rust client. The C# client binds this library, and any language with a C FFI can.
+[Felix](https://github.com/GetFelix/felix) is a broker that serves streams, work queues and a cache from one replicated log, over QUIC. This is the C client: a C ABI over the Rust client, built as a shared library, a static library and the header `felix.h`. Reconnection, redirects, retry classification and offsets behave as they do in the Rust client. The C# and Go clients bind this library, and any language with a C FFI can.
 
 It is not published to crates.io. It ships as a native library with its header.
 

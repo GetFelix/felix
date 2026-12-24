@@ -291,8 +291,8 @@ more depth, with rotation and monitoring, in
       default is a self-signed certificate regenerated at every start.
       [Transport security](/security/#transport-security)
 - [ ] `FELIX_TLS_REQUIRE_ALPN=true`. Add `FELIX_TLS_CLIENT_CA` for client
-      certificates only if every client can present one; the Python,
-      TypeScript, C and C# clients cannot yet.
+      certificates once every program that connects has one
+      ([how each client presents it](/clients/auth-and-tls/#presenting-a-client-certificate)).
 - [ ] Peer mTLS between brokers: `FELIX_INTERNAL_TLS_CERT`, `_KEY` and `_CA`.
       Never `FELIX_INTERNAL_ALLOW_UNAUTHENTICATED` without a network policy that
       admits brokers alone.

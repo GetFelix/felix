@@ -462,6 +462,35 @@ short-lived key through nuget.org trusted publishing. To turn it on:
 
 A dry run packs the nupkg and checks its contents without pushing.
 
+### The Go modules
+
+Go has no registry to push to: a tag is a release. The client is `sdks/go`, tagged
+`sdks/go/vX.Y.Z` in this repository. It gets `libfelix` from one module per platform in
+[felix-go-native](https://github.com/GetFelix/felix-go-native), tagged
+`<goos>_<goarch>/vX.Y.Z`. Both are tagged at the version of the release, and
+`scripts/check_release_version.py` checks that the client asks for that version.
+
+Every release run, dry runs and nightlies included, makes the modules from the release's
+`libfelix` archives and installs the client from them on all six platforms
+(`scripts/ci/go_release_modules.sh` and `scripts/ci/go_install_check.sh`). A failure there
+does not hold back the other clients. Once Go is published, it holds back the redeploy of the
+stable docs, as a failure of any client does.
+
+Publishing is off until the repository variable `PUBLISH_GO` is `true`. Before that:
+
+1. Install the release bot App on `GetFelix/felix-go-native`, with Contents read and write.
+2. Do a dry run, and see the six "Go install" jobs pass.
+
+The job tags the libraries first, all six or none, then checks that Go gets from there what
+was tested, and tags the client last. If it fails halfway, no version of the client asks for
+the new libraries yet: run the failed job again. Nothing can be changed once it is tagged, not
+even a version that failed halfway, so a fix to the code needs a new version.
+
+The libraries are only on the commit that the tags name. The main branch of felix-go-native
+never gets them.
+
+### npm's first publish
+
 npm has the same limit with no token fallback, so a new npm package name is
 published once by hand with `scripts/npm_first_publish.sh`.
 

@@ -1,7 +1,10 @@
 use felix_client::Event;
 
 use super::*;
-use crate::status::FELIX_STATUS_INVALID_ARGUMENT;
+use crate::status::{
+    FELIX_STATUS_CURSOR, FELIX_STATUS_DROPPED, FELIX_STATUS_INVALID_ARGUMENT,
+    FELIX_STATUS_SHARD_UNAVAILABLE,
+};
 
 fn event(offset: u64) -> Event {
     Event {
@@ -30,11 +33,11 @@ fn shard_events_map_to_their_kinds() {
 
     let lost = ShardItem::from_event(ShardEvent::ShardLost {
         shard: 1,
-        error: "owner gone".into(),
+        error: ShardError::new(anyhow::anyhow!("dial").context("owner gone"), None),
     })
     .expect("a loss");
     assert_eq!((lost.kind, lost.shard), (FELIX_SHARD_LOST, 1));
-    assert_eq!(lost.message.as_deref(), Some("owner gone"));
+    assert_eq!(lost.message.as_deref(), Some("owner gone: dial"));
     assert!(lost.event.is_none());
 
     let kinds = [
@@ -51,6 +54,55 @@ fn shard_events_map_to_their_kinds() {
         let item = ShardItem::from_event(item).expect("an item");
         assert_eq!((item.kind, item.shard), (kind, 3));
     }
+}
+
+/// The loss a C callback would be told of.
+fn loss(cause: anyhow::Error, missed: Option<Missed>) -> (FelixShardLoss, Details) {
+    let item = ShardItem::from_event(ShardEvent::ShardLost {
+        shard: 1,
+        error: ShardError::new(cause, missed),
+    })
+    .expect("a loss");
+    (**item.details.loss.as_ref().expect("details"), item.details)
+}
+
+#[test]
+fn a_loss_keeps_its_class_and_says_what_it_skips() {
+    let broker = felix_client::BrokerError::new(
+        felix_client::ErrorCode::ShardUnavailable,
+        felix_client::RetryClass::Retry,
+        "moving",
+    );
+    let (seen, details) = loss(broker.into(), None);
+    assert_eq!(seen.status, FELIX_STATUS_SHARD_UNAVAILABLE);
+    assert!(!seen.missed && !seen.has_range);
+    assert!(details.broker.is_some());
+
+    let trimmed = felix_client::SubscribeCursorError {
+        reason: felix_client::CursorErrorReason::TooOld,
+        requested: 7,
+        available: 12,
+        trim_headers: None,
+    };
+    let (seen, details) = loss(trimmed.into(), Some(Missed::Range(7..12)));
+    assert_eq!(
+        seen,
+        FelixShardLoss {
+            status: FELIX_STATUS_CURSOR,
+            missed: true,
+            has_range: true,
+            first: 7,
+            end: 12,
+        }
+    );
+    assert!(details.cursor.is_some());
+
+    let (seen, _) = loss(
+        felix_client::SubscriptionDropped.into(),
+        Some(Missed::Unknown),
+    );
+    assert_eq!(seen.status, FELIX_STATUS_DROPPED);
+    assert!(seen.missed && !seen.has_range);
 }
 
 #[test]

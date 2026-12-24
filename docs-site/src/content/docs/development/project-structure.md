@@ -24,6 +24,7 @@ felix/
 │   ├── felix-broker-service/        builds the felix-broker binary
 │   └── felix-controlplane-service/  builds the felix-controlplane binary
 ├── sdks/dotnet/      the C# client (Felix.Client), built with dotnet
+├── sdks/go/          the Go client, built with go and cgo
 ├── demos/
 │   ├── broker/                      demo binaries of felix-broker-service
 │   └── slow-consumer/*, state-divergence/*, rbac-live/*, cross_tenant_isolation/*
@@ -95,6 +96,7 @@ crates to crates.io: `felix-wire`, `felix-transport`, `felix-client`,
   `felix-client`.
 - `sdks/dotnet`: the C# client. It binds `felix-capi` and is built with
   `dotnet`, not cargo.
+- `sdks/go`: the Go client. It binds `felix-capi` through cgo and is built with `go`.
 
 **Tools**
 

@@ -113,7 +113,7 @@ fn shard_event(item: felix_client::ShardEvent) -> Option<ShardEvent> {
         felix_client::ShardEvent::ShardLost { shard, error } => ShardEvent {
             shard,
             event: Either::B(Null),
-            lost_error: Either::A(error),
+            lost_error: Either::A(error.to_string()),
             recovered: Either::B(Null),
             shard_moved: Either::B(Null),
             stream_deleted: Either::B(Null),

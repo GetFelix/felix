@@ -719,8 +719,8 @@ and clients see less of it than of one:
   group hands leadership to the new owner; a publish that meets the gap is
   refused as retryable, and a `Client` retries it. Cache and counter
   operations behave the same. Consumer-group operations are redirected to the
-  new owner, which `Client`'s group calls (and the Python, TypeScript, C and
-  C# clients') follow.
+  new owner, which `Client`'s group calls (and the Python, TypeScript, C, C#
+  and Go clients') follow.
 - **Subscriptions follow.** The old leader delivers what it committed, then
   ends each subscription with `shard_moved`. A `Client` subscription
   resumes on the new owner with nothing repeated or skipped. A cache watch

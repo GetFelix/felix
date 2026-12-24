@@ -71,6 +71,12 @@ async fn a_dropped_publish_leaves_the_producer_usable() -> Result<()> {
         vec![(None, 0), (None, 1)],
         "each batch went out once, under its own sequence"
     );
+
+    // The dropped batch was answered, so sending it again is a new record.
+    producer
+        .publish("t1", "default", "orders", b"dropped".to_vec())
+        .await?;
+    assert_eq!(broker.sequences().last(), Some(&(None, 2)));
     Ok(())
 }
 

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use bytes::Bytes;
 use felix_transport::{QuicConnection, QuicServer, TransportConfig};
-use felix_wire::{Frame, FrameHeader, Message};
+use felix_wire::{CursorErrorReason, Frame, FrameHeader, Message, StartPosition};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
 /// What to do with an acknowledged publish.
@@ -28,7 +28,15 @@ pub(crate) enum OnSubscribe {
     Send(fn(u64) -> Message),
     /// Drop every connection, still accepting new ones.
     Disconnect,
+    /// The stream has [`TRIMMED_SHARDS`] shards. This one was trimmed below
+    /// `oldest`, so it refuses an earlier start. Nothing is delivered.
+    Trimmed {
+        shard: u32,
+        oldest: u64,
+    },
 }
+
+pub(crate) const TRIMMED_SHARDS: u32 = 3;
 
 pub(crate) struct Script {
     pub(crate) publish: OnPublish,
@@ -182,7 +190,10 @@ async fn serve(
                 }
             }
             Message::StreamShards { request_id, .. } => Message::StreamShardsView {
-                shards: 1,
+                shards: match state.script.subscribe {
+                    OnSubscribe::Trimmed { .. } => TRIMMED_SHARDS,
+                    _ => 1,
+                },
                 request_id,
                 routing: None,
                 ack_durability: None,
@@ -191,9 +202,26 @@ async fn serve(
                 owners: Vec::new(),
                 request_id,
             },
-            Message::Subscribe { .. } => {
+            Message::Subscribe { start, shard, .. } => {
+                let from = match start {
+                    Some(StartPosition::Offset(from)) => from,
+                    _ => 0,
+                };
+                if let OnSubscribe::Trimmed { shard: at, oldest } = state.script.subscribe
+                    && shard.unwrap_or(0) == at
+                    && from < oldest
+                {
+                    let refusal = Message::SubscribeCursorError {
+                        reason: CursorErrorReason::TooOld,
+                        requested: from,
+                        available: oldest,
+                        trim_headers: None,
+                    };
+                    write(&mut send, refusal).await?;
+                    continue;
+                }
                 let id = state.subscriptions.fetch_add(1, Ordering::SeqCst);
-                let offset = state.script.durable.then_some(0);
+                let offset = state.script.durable.then_some(from);
                 let subscribed = Message::Subscribed {
                     subscription_id: id,
                     start_offset: offset,
@@ -215,6 +243,14 @@ async fn serve(
                         // Long enough for the subscribe to complete first.
                         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                         state.disconnect();
+                    }
+                    OnSubscribe::Trimmed { .. } => {
+                        // Dropping the stream would end the subscription.
+                        let connection = connection.clone();
+                        tokio::spawn(async move {
+                            connection.closed().await;
+                            drop(events);
+                        });
                     }
                 }
                 continue;

@@ -378,6 +378,9 @@ have to make yourself:
   number cannot say where a sharded consumer got to.
   `ShardedSubscription::positions` hands back one offset per shard; pass it to
   `resubscribe_sharded` to carry on. Each listed shard resumes at `offset + 1`.
+  A shard that has delivered nothing is not listed. `resume_offsets()` lists it
+  too, with the first offset not handed out yet, and `subscribe_sharded_from`
+  takes that.
 
 - **An unreachable shard refuses the whole subscription.** Opening covers every
   shard or it fails, naming the shards it could not reach. A subscription

@@ -36,6 +36,8 @@ SOURCES: list[tuple[str, str]] = [
     ("crates/sdk/felix-typescript/Cargo.toml", "cargo"),
     ("crates/sdk/felix-typescript/package.json", "npm"),
     ("deploy/helm/felix/Chart.yaml", "chart"),
+    ("sdks/go/internal/native/version.go", "go"),
+    ("sdks/go/go.mod", "gomod"),
 ]
 
 
@@ -47,6 +49,12 @@ def read(path: str, kind: str) -> str | None:
         match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
     elif kind == "npm":
         return json.loads(text).get("version")
+    elif kind == "go":
+        match = re.search(r'^const Version = "([^"]+)"', text, re.M)
+    elif kind == "gomod":
+        # The six modules that hold libfelix, released with the SDK.
+        native = re.findall(r"github\.com/GetFelix/felix-go-native/\w+ v(\S+)$", text, re.M)
+        return " and ".join(sorted(set(native))) if len(native) == 6 else None
     else:
         match = re.search(r'^appVersion:\s*"?([^"\s]+)"?', text, re.M)
     return match.group(1) if match else None
