@@ -16,7 +16,7 @@ development needs, and try the demos.
 ## Build
 
 ```bash
-git clone --branch v0.8.0 https://github.com/GetFelix/felix.git
+git clone --branch v0.8.1 https://github.com/GetFelix/felix.git
 cd felix
 cargo build --workspace --release
 ```
