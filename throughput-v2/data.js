@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798125824680,
+  "lastUpdate": 1798134000921,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90324,6 +90324,58 @@ window.BENCHMARK_DATA = {
             "range": "11915.92",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1279975.72\nmean: 1273929.85\nstdev: 11915.92\ncv: 0.94%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5bbc1ffaa0b31a2987a93cda2762c9e415da9562",
+          "message": "broker, controlplane: keep an encrypting tenant off brokers without a root key, and retry keys that fail (#4026, #4027, #4028, #4106) (#4128)\n\nA broker without an encryption root key wrote the shards of an encrypting tenant in plaintext. This closes that gap and three smaller ones around tenant keys.\n\n- A durable broker without a root key follows which tenants encrypt and opens none of their shards. It says so in the log, in a gauge and on `GET /encryption/tenant-keys`, and changes nothing on disk.\n- Placement gives a durable shard of an encrypting tenant only to brokers that report a root key. With too few of them, the shard waits with a reason that names the root key, and a move onto a broker without one is refused.\n- A tenant key that did not open is tried again after 30 seconds, then less often, up to every 5 minutes. Before, it waited until some key changed.\n- A tenant deleted and made again without a key is no longer refused until a restart because of a stale feed page.\n- An MQTT publish waits for a stream that is waiting for its tenant's key, instead of being refused.\n\nStill open: #4123 and #4124.\n\nSpec-Unaffected: placement only picks which brokers a new set names, a key retry is one more refresh, and a broker without a root key still sends no census",
+          "timestamp": "2026-12-24T09:27:48-08:00",
+          "tree_id": "e970091a5d5e542dccb9d739326b9f7eff7755a5",
+          "url": "https://github.com/GetFelix/felix/commit/5bbc1ffaa0b31a2987a93cda2762c9e415da9562"
+        },
+        "date": 1798134000200,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 557127.42,
+            "range": "26237.71",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 557127.42\nmean: 550479.12\nstdev: 26237.71\ncv: 4.77%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 557127.42,
+            "range": "26237.71",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 557127.42\nmean: 550479.12\nstdev: 26237.71\ncv: 4.77%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129454.95,
+            "range": "939.31",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129454.95\nmean: 129223.13\nstdev: 939.31\ncv: 0.73%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1294549.54,
+            "range": "9393.05",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1294549.54\nmean: 1292231.30\nstdev: 9393.05\ncv: 0.73%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
