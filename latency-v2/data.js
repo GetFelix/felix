@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798125820264,
+  "lastUpdate": 1798133997392,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -114708,6 +114708,72 @@ window.BENCHMARK_DATA = {
             "range": "1031.54",
             "unit": "us",
             "extra": "trials: 5\nmedian: 459.00\nmean: 1058.60\nstdev: 1031.54\ncv: 97.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5bbc1ffaa0b31a2987a93cda2762c9e415da9562",
+          "message": "broker, controlplane: keep an encrypting tenant off brokers without a root key, and retry keys that fail (#4026, #4027, #4028, #4106) (#4128)\n\nA broker without an encryption root key wrote the shards of an encrypting tenant in plaintext. This closes that gap and three smaller ones around tenant keys.\n\n- A durable broker without a root key follows which tenants encrypt and opens none of their shards. It says so in the log, in a gauge and on `GET /encryption/tenant-keys`, and changes nothing on disk.\n- Placement gives a durable shard of an encrypting tenant only to brokers that report a root key. With too few of them, the shard waits with a reason that names the root key, and a move onto a broker without one is refused.\n- A tenant key that did not open is tried again after 30 seconds, then less often, up to every 5 minutes. Before, it waited until some key changed.\n- A tenant deleted and made again without a key is no longer refused until a restart because of a stale feed page.\n- An MQTT publish waits for a stream that is waiting for its tenant's key, instead of being refused.\n\nStill open: #4123 and #4124.\n\nSpec-Unaffected: placement only picks which brokers a new set names, a key retry is one more refresh, and a broker without a root key still sends no census",
+          "timestamp": "2026-12-24T09:27:48-08:00",
+          "tree_id": "e970091a5d5e542dccb9d739326b9f7eff7755a5",
+          "url": "https://github.com/GetFelix/felix/commit/5bbc1ffaa0b31a2987a93cda2762c9e415da9562"
+        },
+        "date": 1798133977037,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 64.60\nstdev: 1.14\ncv: 1.76%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 112,
+            "range": "1.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 112.00\nmean: 111.80\nstdev: 1.48\ncv: 1.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 137,
+            "range": "4.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 137.00\nmean: 137.00\nstdev: 4.30\ncv: 3.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 80,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 80.00\nmean: 80.40\nstdev: 0.55\ncv: 0.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 171,
+            "range": "7.95",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 171.00\nmean: 175.20\nstdev: 7.95\ncv: 4.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 308,
+            "range": "462.97",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 308.00\nmean: 540.20\nstdev: 462.97\ncv: 85.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
