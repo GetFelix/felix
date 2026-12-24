@@ -422,16 +422,16 @@ The comparison is made on the group the operation then uses, found in one
 lookup:
 
 - A replicated cache. The owner of a forward already does this
-  (`forward/owner.rs:951` `other_incarnation`, then
-  `cache_routing/raft.rs:95` `apply_to`). A local operation today checks only
-  the term (`cache_routing/raft.rs:79` `apply`) and has to do the same.
+  (`forward/owner.rs:967` `other_incarnation`, then
+  `cache_routing/raft.rs:101` `apply_to`). A local operation today checks only
+  the term (`cache_routing/raft.rs:84` `apply`) and has to do the same.
 - A cache or stream in memory. Its group admits only a generation
   (`felix-replication/src/raft/memory_group.rs:377` `admit`), and the
   incarnation sits in a separate map
-  (`shards/engine.rs:273` `memory_incarnation`). The group is given its incarnation when it is opened
+  (`shards/engine.rs:282` `memory_incarnation`). The group is given its incarnation when it is opened
   and compares it itself.
 - A consumer group. The token is compared under the lock the operation holds on
-  the group's tracker (`queue/raft.rs:1750` `current_with`), so a seek or delete
+  the group's tracker (`queue/raft.rs:1760` `current_with`), so a seek or delete
   cannot come between the check and the operation.
 
 For a cache, the broker holding the request also compares the expected
@@ -531,7 +531,7 @@ straight to 0.9. It is rejected because it is a second path to build and test.
 
 In-memory caches do not depend on this. A broker refuses a forwarded cache
 operation when it has no Raft member for the shard, which is always so for a
-cache in memory (`forward/owner.rs:584` `runs_raft`).
+cache in memory (`forward/owner.rs:587` `runs_raft`).
 
 ## The client
 

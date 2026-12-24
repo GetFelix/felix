@@ -2170,10 +2170,10 @@ broker that ignored the setting would delete the only copy of each segment.
 `FELIX_DURABLE_STORAGE_DIR`. While less is free, the broker refuses new data on
 the shards it leads: publishes, commits, cache puts, counter adds, and group
 seeks, redrives, configures and creates. A create of a group that is there
-already passes, so a consumer can restart. Below half of it, group polls, discards
-and deletes are refused too, for every tenant. Clients get `overloaded` with
-reason `disk_low`. Reads, trims, deletes of streams and cache entries, and acks
-go on.
+already passes, so a consumer can restart. Below half of it, group polls,
+discards and deletes are refused too, for every tenant. Clients get `overloaded`
+with reason `disk_low`. Reads, trims, deletes of streams and cache entries, and
+acks go on.
 
 **Type**: Non-negative integer (bytes)
 
