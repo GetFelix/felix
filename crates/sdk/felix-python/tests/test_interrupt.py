@@ -241,6 +241,15 @@ ARRIVALS = {
         assert change is not None and change.key == name, change
         assert resume_from <= change.offset < watch.resume_from
 """,
+    "closed_cache_watch": """
+    only = felix.CacheWatchFilter.key(name)
+    with client.watch_cache(*scope("cache"), only) as watch:
+        interrupted(watch.recv, lambda: client.cache_put(*scope("cache"), name, b"v"))
+    assert watch.recv() is None
+    with client.watch_cache(*scope("cache"), only, start=watch.resume_from) as watch:
+        change = watch.recv(timeout=20)
+        assert change is not None and change.key == name, change
+""",
     "sharded_cache_watch": """
     with client.watch_cache_sharded(*scope("cache"), name) as watch:
         interrupted(watch.recv, lambda: client.cache_put(*scope("cache"), name, b"v"))

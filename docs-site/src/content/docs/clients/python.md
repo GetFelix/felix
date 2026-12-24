@@ -317,7 +317,8 @@ during an outage can be a long time. Press Ctrl+C again to stop waiting.
 
 `AsyncClient` waits in asyncio. `asyncio.run` turns Ctrl+C into a cancellation of
 your task and then raises `KeyboardInterrupt`, and a cancelled call leaves things
-as the table says.
+as the table says. A record or change that arrives just as a read is cancelled can
+be discarded, so keep the offset of the last one you handled.
 
 ## Connecting
 
