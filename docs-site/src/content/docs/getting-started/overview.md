@@ -146,8 +146,11 @@ tenant-scoped tokens, RBAC enforced at the broker, and mutually authenticated
 broker-to-broker QUIC once `FELIX_INTERNAL_TLS_CERT`, `_KEY` and `_CA` are set.
 The control plane keeps an [audit log](/security/audit-log/) of its own
 changes and refused requests.
-Not yet: end-to-end payload encryption, encryption at rest, audit logging of
-data access.
+From 0.9, not released yet, brokers can encrypt durable shards at rest. It is
+off by default, and needs a
+[root key](/reference/environment-variables/#felix_encryption_root_key_file) on
+the brokers and the control plane and an encryption key for each tenant.
+Not yet: end-to-end payload encryption, audit logging of data access.
 Details in [Security](/security/).
 
 ## Running it

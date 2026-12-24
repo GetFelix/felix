@@ -311,7 +311,7 @@ A Raft shard has no leader to copy back into. The restore cuts the leader's
 copy at the point, wipes every other copy, and re-forms each group from the
 cut copy, with `felixctl raft reform` and the point. Anything acknowledged
 after the point is gone, and its offsets are not given out again (see the
-offset gap above). Every control-plane member must run 0.8.0 for the whole
+offset gap above). Every control-plane member must run 0.8.0 or later for the whole
 restore. Do not roll one back while it is under way. Run these in order.
 
 1. **Stop every broker, and restore the control plane's metadata** from the

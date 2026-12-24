@@ -189,9 +189,14 @@ What does not exist yet:
   them.
 - A region bridge that replicates data between regions. A stream can be pinned to
   a region and bridged by an allowlist, but no agent moves data across.
-- Encryption at rest, and audit logging of data access. The
+- Audit logging of data access. The
   [audit log](/security/audit-log/) records control-plane changes only.
 - Go and mobile clients.
+
+Encryption at rest for durable shards is built for 0.9 and not released yet. It
+is off by default, and needs a
+[root key](/reference/environment-variables/#felix_encryption_root_key_file) on
+the brokers and the control plane and an encryption key for each tenant.
 
 For the detail on each capability (shipped, partial, or only intended), read
 [What Felix Is For](/getting-started/what-felix-is-for/). It is kept current

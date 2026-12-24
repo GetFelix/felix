@@ -1038,7 +1038,7 @@ tests check only the voters, not that the new epoch's learners catch up.
 > `a_group_whose_only_other_copy_was_lost_re_forms_from_the_copy_left`.
 
 **A restore from a backup point is a re-form.** Every control-plane member
-runs 0.8.0 for the whole restore, since a re-form writes its epoch's target
+runs 0.8.0 or later for the whole restore, since a re-form writes its epoch's target
 only at metadata level 64. A whole-cluster restore
 rotates every broker's storage id, so every Raft copy comes back with a new
 copy id and no vote, and the shard does not form again (#2620). The restore

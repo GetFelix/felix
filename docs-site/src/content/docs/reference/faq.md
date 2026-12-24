@@ -180,8 +180,11 @@ Every QUIC connection uses TLS 1.3; the control-plane API is plain HTTP until
 you give it a certificate. The control plane does OIDC token exchange and
 issues tenant-scoped EdDSA tokens. The broker enforces RBAC, with delegation
 rules that prevent privilege escalation. Broker-to-broker traffic uses mTLS, bound to the
-node id, when certificates are configured. Not built: encryption at rest,
-end-to-end payload encryption, audit logging of data access (the
+node id, when certificates are configured. From 0.9, not released yet, brokers
+can encrypt durable shards at rest: it is off by default, and needs a
+[root key](/reference/environment-variables/#felix_encryption_root_key_file) on
+the brokers and the control plane and an encryption key for each tenant.
+Not built: end-to-end payload encryption, audit logging of data access (the
 [audit log](/security/audit-log/) records control-plane changes). The
 [security page](/security/) states each plainly.
 

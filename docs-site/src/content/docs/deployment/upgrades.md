@@ -597,6 +597,8 @@ cluster finalizes it right after that one. A build with only
 own. Until it is finalized each cache write is an entry. A broker built before
 it is refused at registration once it is finalized.
 
+- A new cluster starts with both finalized.
+
 #### `encrypted_storage`
 
 Once finalized, a broker with `FELIX_ENCRYPTION_ROOT_KEY_FILE` seals the shards
@@ -621,8 +623,6 @@ retired version it still needs. See
 - A new cluster starts with it finalized.
 - A cluster upgraded from 0.8 waits for you. Finalize it once you no longer
   want to roll back; from then on no broker may run a build before 0.9.
-
-- A new cluster starts with both finalized.
 
 A control plane older than fleet features sends none, so brokers keep them
 all off. Under the Raft backend a broker's features are kept, and a feature
