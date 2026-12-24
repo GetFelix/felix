@@ -207,6 +207,7 @@ impl Client {
     ) -> Result<Option<u64>> {
         let started = std::time::Instant::now();
         let mut last: Option<anyhow::Error> = None;
+        self.nodes.ensure_publishing()?;
         let mut retrying = Retrying::default();
         let mut at_least = Duration::ZERO;
         let mut client = self.client().await;
@@ -283,43 +284,21 @@ impl Client {
     ///
     /// Call it before exiting after `AckMode::None` publishes, which return
     /// once queued: without it, records still queued are lost with the
-    /// process. It covers every broker this client holds a connection to, and
-    /// on each both the pooled streams and the per-shard streams, so
+    /// process. It covers every broker this client holds a connection to,
+    /// and the connections it has replaced that took such publishes, and on
+    /// each both the pooled streams and the per-shard streams, so
     /// publishes that went straight to a shard's owner are flushed as well as
     /// those sent through the entry broker.
     ///
     /// This ends publishing through this client, as [`Publisher::finish`]
     /// does for one broker: later publishes fail. Every broker is finished
-    /// even when one fails, and the first failure is returned.
+    /// even when one fails, and the first failure is returned. A replaced
+    /// connection that could not be flushed, such as one to a broker that
+    /// died, fails this call and later ones: its records may be lost.
     ///
     /// [`Publisher::finish`]: crate::Publisher::finish
     pub async fn finish(&self) -> Result<()> {
-        let mut first: Option<anyhow::Error> = None;
-        // All at once, so brokers that stall cost one `finish_timeout` between
-        // them rather than one each.
-        let mut finishing = tokio::task::JoinSet::new();
-        for client in self.nodes.clients().await {
-            finishing.spawn(async move {
-                // The shard publisher finishes the pooled streams and the shard
-                // streams this client's publishes go on.
-                let finished = client.publisher_handle().finish().await;
-                finished.map_err(|err| {
-                    err.context(format!("finish publishing to {}", client.dialled()))
-                })
-            });
-        }
-        while let Some(joined) = finishing.join_next().await {
-            match joined {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    first.get_or_insert(err);
-                }
-                Err(join) => {
-                    first.get_or_insert(anyhow::anyhow!("finish task failed: {join}"));
-                }
-            }
-        }
-        first.map_or(Ok(()), Err)
+        self.nodes.finish().await
     }
 
     /// One publish to one shard, sent again under the client's
@@ -373,6 +352,7 @@ impl Client {
         ack: AckMode,
         width: &Option<Arc<Width>>,
     ) -> Result<Option<u64>> {
+        self.nodes.ensure_publishing()?;
         // The first publish to a stream asks the cluster who owns its shards
         // (and the ones racing it wait), so a batch with no ack to learn from
         // still reaches its owner. See `discovery`.

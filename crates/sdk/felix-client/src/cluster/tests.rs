@@ -25,6 +25,7 @@ mod policy_bounds;
 mod read_dead_entry;
 mod reconnect;
 mod record_headers;
+mod replaced_finish;
 mod reresolve;
 mod sharded_deleted;
 mod sharded_entry_loss;
