@@ -87,9 +87,9 @@ async fn purged_on(shards: &RaftShards) -> u64 {
     }
 }
 
-/// Run purge passes on `shards` until the log is purged through `at`, and
-/// never past it. A first pass can stop short: it goes by the applied entry
-/// openraft last published, which can trail what this member has applied.
+/// Run purge passes on `shards` until one reports `at`, and none past it. A
+/// first pass can stop short: it goes by the applied entry openraft last
+/// published, which can trail the commit.
 async fn purged_through(shards: &RaftShards, at: u64) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
