@@ -48,9 +48,9 @@ Four terms used below:
   are refused (`handlers/publish/ingress.rs:388`); Kafka and MQTT are slowed
   (`serving/kafka.rs:363` `charge`, `mqtt/writes.rs:151` `charge`). It counts
   payload bytes only. The broker that takes the publish charges it, and the
-  owner of a forwarded one does not. An atomic commit is charged by nobody:
-  only the conditional publish calls `admit_unqueued`
-  (`serving/commit_ops.rs:187` `admit_unqueued`).
+  owner of a forwarded one does not. A conditional publish and an atomic
+  commit are charged the same way (`serving/commit_ops.rs:193`
+  `admit_unqueued`, `serving/commit_ops.rs:72` `admit_unqueued`).
 - A Raft cache shard refuses a put past a fixed bound, judged by every member
   as it applies the entry (`raft/cache/state.rs:360` `full`).
 - Retention removes old data if the stream has a bound. It is off unless
@@ -329,8 +329,8 @@ overshoot <= (sum over brokers j other than b of w_j) x F x S  +  I  +  X  +  C
 The rate limit does not bound `w_j` today. It charges payload bytes, so a flood
 of one-byte publishes writes at least 65 bytes for each byte charged.
 **Decided:** the rate limit charges the encoded size instead, as if each
-publish were its own frame, and it covers atomic commits, which also take from
-the publish byte budget
+publish were its own frame. It already covers atomic commits, which also take
+from the publish byte budget
 ([#4000](https://github.com/GetFelix/felix/issues/4000)). That tightens
 existing limits a little for small records, which the upgrade notes have to
 say.
@@ -437,11 +437,11 @@ always served by a Raft group, of one member on a standalone broker.
 
 Two things in `propose` need care:
 
-- It also carries trims (`broker/trim/proposed.rs:176` `propose`). They pass
+- It also carries trims (`broker/trim/proposed.rs:177` `propose`). They pass
   unchecked.
 - An atomic commit stops trims while it is in flight, from just before it is
   proposed. A refused one lifts that again when it is dropped
-  (`stream/state.rs:255` `drop`), so a refusal does not take away the tenant's
+  (`stream/state.rs:254` `drop`), so a refusal does not take away the tenant's
   way to free space.
 
 The check cannot sit higher up, in `shards/write.rs`. Whether an idempotent
@@ -469,7 +469,7 @@ written, but costs the re-sends.
 **Kafka and MQTT** go through the same broker functions, so they are enforced
 by the same rows. They still need their own mapping, or the refusal is answered
 wrongly. MQTT turns any broker error it does not name into an unknown outcome
-(`mqtt/writes.rs:735` `claim_failure`), and a forwarded refusal it does not
+(`mqtt/writes.rs:742` `claim_failure`), and a forwarded refusal it does not
 name into "not the owner".
 
 **Decided:** the refusal is a new `BrokerError`, `StorageRefused`, that says
@@ -1087,7 +1087,7 @@ For each refusal test, the check is removed once to see the test fail.
    before the finalize; a tenant administrator cannot set the tenant's limit;
    an export and import keep limits.
 5. **Enforcement for streams.** The estimate, the full state, the answer file,
-   the rate limit charging encoded bytes, and commits (#4000). Tests: a refused
+   the rate limit charging encoded bytes. Tests: a refused
    publish leaves its sequence usable and the estimate unchanged; a tenant
    refused just under its limit is full; a takeover by a follower that caught
    up after the last answer counts nothing twice, and a broker that loses

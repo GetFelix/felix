@@ -216,7 +216,7 @@ u32 key length, key
 ```
 
 The error code and retry numbers are the ones the binary publish ack uses
-(`client/error_code.rs:148` `to_u16`), and skip reasons are the ones an event
+(`client/error_code.rs:149` `to_u16`), and skip reasons are the ones an event
 batch uses (`message/fields.rs:191` `code`). Zero in `retry_after_ms` or
 `limit_bytes`, and an empty reason, mean the field is absent. `limit_bytes` is
 new to a binary error; the publish ack does not carry it.
@@ -441,7 +441,7 @@ incarnation with the one its own route gives, before each attempt:
 | --- | --- |
 | below the route's | answers `stale_identity` and does not forward |
 | above the route's | is behind: answers `shard_unavailable`, retry class `retry`, and does not forward |
-| the same | applies it here, or forwards it naming that incarnation (`serving/forward.rs:382` `named_incarnation`) |
+| the same | applies it here, or forwards it naming that incarnation (`serving/forward.rs:391` `named_incarnation`) |
 
 If the group or owner then serves another incarnation, the answer is also
 `shard_unavailable` with `retry`: one of the two is behind, and a retry after it
