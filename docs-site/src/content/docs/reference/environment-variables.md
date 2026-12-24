@@ -1466,6 +1466,9 @@ What a publish over its tenant's quota gets, by path:
 - **Fire-and-forget QUIC publish**: shed like any other overload, unless
   `FELIX_PUB_INGRESS_WAIT` is on. Then it waits for the quota, which slows the
   publisher through QUIC flow control instead of dropping.
+- **Conditional publish or atomic commit**: refused with nothing written, in
+  the same way as an acknowledged publish. A commit costs one message, and its
+  bytes are the event's payload plus the keys and values it updates.
 - **Kafka produce**: written and answered with `throttle_time_ms`. The
   connection reads nothing more until that time has passed, as a Kafka broker
   enforces its own quotas.

@@ -619,9 +619,10 @@ Publish rate only. With `FELIX_TENANT_PUBLISH_BYTES_PER_SEC`,
 broker keeps a token bucket per tenant and checks it before a publish is
 queued: an acknowledged publish over quota is refused as `overloaded` with
 reason `tenant_quota` and a `retry_after_ms`, and a Kafka produce is throttled
-with `throttle_time_ms`. The rate is per broker and set in its environment.
-Nothing limits what a tenant can subscribe to, cache or store. The fuller
-shape, not built:
+with `throttle_time_ms`. An atomic commit counts as one message, with the
+keys and values it updates added to its payload bytes. The rate is per broker
+and set in its environment. Nothing limits what a tenant can subscribe to,
+cache or store. The fuller shape, not built:
 
 ```yaml
 quotas:

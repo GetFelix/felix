@@ -1365,8 +1365,10 @@ mod on_raft {
         let mut answers = Vec::new();
         let mut held = 0;
         for (mut job, answer) in jobs(&handle, &orders, term) {
-            held += job.payloads.iter().map(Bytes::len).sum::<usize>();
-            let permit = admit_unqueued(&publish_ctx, "t1", &job.payloads).await;
+            let bytes = job.payloads.iter().map(Bytes::len).sum::<usize>();
+            held += bytes;
+            let messages = job.payloads.len() as u64;
+            let permit = admit_unqueued(&publish_ctx, "t1", messages, bytes).await;
             job.admission_permit = Some(permit.expect("room"));
             publish_ctx.scheduler.send(job).await;
             answers.push(answer);

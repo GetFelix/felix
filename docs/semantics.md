@@ -286,6 +286,13 @@ retryable `overloaded` answer.
 
 > `a_conditional_publish_over_quota_is_refused_like_a_publish`.
 
+`commit` is charged the same way, as one message whose bytes are the event's
+payload plus the keys and values of its state updates. A commit refused for a
+quota or a byte budget wrote nothing.
+
+> `a_commits_state_updates_count_toward_the_byte_quota`.
+> `a_commit_over_an_ingress_budget_is_refused_and_writes_nothing`.
+
 An in-memory stream has no offsets, so it refuses a conditional write.
 
 ## Moves
