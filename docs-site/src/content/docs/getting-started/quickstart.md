@@ -3,7 +3,7 @@ title: "Quickstart"
 ---
 
 The shortest path to a running Felix cluster with something happening on it.
-This page is for Felix 0.8.0, and its commands fetch the `v0.8.0` tag, so the
+This page is for Felix 0.8.1, and its commands fetch the `v0.8.1` tag, so the
 compose file and the Rust example below match the code you build.
 
 A broker on its own is not a working system: it authenticates every connection
@@ -14,10 +14,10 @@ first.
 ## Try it in one command
 
 With Docker or Podman and nothing else, this runs a control plane, a broker and
-development credentials from the 0.8.0 images:
+development credentials from the 0.8.1 images:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/GetFelix/felix/v0.8.0/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/GetFelix/felix/v0.8.1/compose.yaml
 docker compose up -d
 docker compose logs felix-dev-ready
 ```
@@ -65,7 +65,7 @@ build on this stack and take you from a first stream to a small app.
 ## Build
 
 ```bash
-git clone --branch v0.8.0 https://github.com/GetFelix/felix.git
+git clone --branch v0.8.1 https://github.com/GetFelix/felix.git
 cd felix
 cargo build --release
 ```

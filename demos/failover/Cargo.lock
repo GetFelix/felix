@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "felix-client"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "ahash",
  "anyhow",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "felix-transport"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "felix-wire"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64",
  "bytes",

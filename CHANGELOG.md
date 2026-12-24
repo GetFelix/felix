@@ -11,6 +11,74 @@ for what the current release guarantees.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-24
+
+Fixes for 0.8.0, in the brokers and in every client. Upgrade the brokers with a
+rolling restart: 0.8.0 and 0.8.1 brokers work together meanwhile, and no setting
+or stored data changes. Upgrade the clients too, in any order. Two fixes matter
+most:
+
+- An idempotent producer could write a batch twice (#4133).
+- A 0.8.0 follower can still serve records that a trim removed (#4139). Until every
+  broker runs 0.8.1, see
+  [what to do](https://docs.getfelix.dev/deployment/upgrades/#raft_follower_read).
+
+### Fixed
+- `Client::finish` now also flushes connections the client has replaced, so it
+  no longer returns success while `AckMode::None` publishes are still queued on
+  one (#4061). It fails if one that ever sent such a publish cannot be flushed,
+  even long after; the outcome of those records is then unknown. Publishing
+  stays ended after a reconnect.
+- A cache stream that fails no longer stops its worker in the client for good
+  (#4062). The worker opens another, trying again with a backoff for as long as
+  its connection lives, and each try is bounded by the connect timeout.
+  Meanwhile the client's other cache streams take its requests. With none open,
+  a request fails within about a second and the error says nothing was sent. A
+  request already sent when its stream ended still fails and is not sent again.
+- An MQTT message too large for a Raft shard (about 32 MiB) no longer panics the
+  connection's task (#4077). This needs `FELIX_MQTT_MAX_PACKET_BYTES` raised
+  above that size. Nothing is written for it: an MQTT 5 client gets `PUBACK`
+  0x83 with reason string `record_too_large`, and the messages sent around it
+  are still written. A 3.1.1 connection is closed. A shard's leader that refuses
+  a forwarded one as too large is now reported the same way, not as
+  `not_owner`.
+- The refusal for a data directory with no `controlplane_group` file now names
+  the file and where it belongs (#4096). When the directory holds shard data,
+  it says first to copy the file from the broker's backup or old data
+  directory. Every refusal that offers wiping a data directory now says what
+  the wipe loses.
+- A shard's first head trim, or first record with headers, no longer stops its
+  Raft group's heartbeats while a marker file is synced, so a leader on a slow
+  disk keeps the lead (#4103). The marker is still on disk before the entry.
+- Python: Ctrl+C now interrupts a blocking `Client` call, which raises
+  `KeyboardInterrupt` (#4132). An event or cache change that arrives with the
+  signal is returned by the next read. An interrupted `group_poll` can still
+  claim a record, which is held until its visibility timeout and uses one
+  delivery attempt. An interrupted `handed.offset()` can be read again, and an
+  interrupted `producer.close()` carries on.
+- Idempotent producer: a batch could be written twice after another call on the
+  same shard was refused and then cancelled (#4133). The producer now settles a
+  batch in doubt by itself only when the call that sent it never read the answer,
+  including a call cancelled just as the answer arrived. Every client built on
+  the Rust producer is affected.
+- Idempotent producer: cancelling a re-send of only the first batches of a run
+  in doubt no longer makes the producer send the rest, which their caller still
+  has to send (#4133).
+- The C, C#, Python and TypeScript docs said to send a cancelled batch again,
+  which can write it twice (#4133).
+- C and C#: the Linux `libfelix`, in the release archives and in the
+  `Felix.Client` package, now needs glibc 2.28 instead of 2.38, so it loads on
+  Debian 10, Ubuntu 20.04, RHEL 8 and newer (#4134).
+- A follower of a Raft stream shard no longer serves records below a head trim the
+  leader already answered. It waited for the offset the leader's read index ended at,
+  but in a 0.8 cluster a trim takes no offset, so a follower that had not received the
+  trim passed the check. A subscribe or resume there could return the
+  trimmed records instead of refusing the read as `too_old`. A follower now waits for
+  the log entry itself, and so do the leader's own confirmed reads. During a rolling
+  upgrade a follower redirects these reads while its leader still runs 0.8.0.
+  A follower still on 0.8.0 can serve trimmed records until its broker is upgraded;
+  `docs-site/src/content/docs/deployment/upgrades.md` says what to do until then.
+
 ## [0.8.0] - 2026-12-23
 
 Every durable shard is now a Raft group, on one storage engine. 0.8.0 also
