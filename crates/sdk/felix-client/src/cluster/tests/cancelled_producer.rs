@@ -9,9 +9,9 @@ use anyhow::Result;
 use felix_wire::{ErrorCode, Message, RetryClass};
 
 use super::stub_broker::StubBroker;
-use crate::Client;
 use crate::client::Connection;
 use crate::test_support::build_client_config_with_overrides;
+use crate::{Client, Handed, IdempotentProducer};
 
 fn ok(request_id: u64) -> Message {
     Message::PublishOk {
@@ -171,6 +171,81 @@ async fn an_abandoned_batch_in_doubt_is_re_sent_before_the_next() -> Result<()> 
         vec![(None, 0), (None, 0), (None, 1)],
         "the abandoned batch was re-sent under its own sequence, then the next went out"
     );
+    Ok(())
+}
+
+/// A stub that leaves its first batch in doubt and accepts every other, and a
+/// producer on it.
+async fn in_doubt_first() -> Result<(StubBroker, IdempotentProducer)> {
+    let answered = AtomicUsize::new(0);
+    let script = move |request_id| match answered.fetch_add(1, Ordering::SeqCst) {
+        0 => Message::PublishError {
+            request_id,
+            message: "no majority".to_string(),
+            code: Some(ErrorCode::QuorumTimeout),
+            retry: Some(RetryClass::OutcomeUnknown),
+            detail: None,
+        },
+        _ => ok(request_id),
+    };
+    let (broker, cert) = StubBroker::start(script)?;
+    let client = Arc::new(
+        Connection::connect(
+            broker.addr,
+            "localhost",
+            build_client_config_with_overrides(cert, 1)?,
+        )
+        .await?,
+    );
+    let producer = client.idempotent_producer().await?;
+    Ok((broker, producer))
+}
+
+async fn hand_off(producer: &IdempotentProducer, stream: &str, payload: &str) -> Result<Handed> {
+    producer
+        .hand_off_batch("t1", "default", stream, None, vec![payload.into()])
+        .await
+}
+
+/// **An answer that arrives and is dropped unread was not heard either.** That
+/// is what a cancel leaves behind when it falls together with the answer.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_doubt_that_nobody_read_is_settled_before_the_next() -> Result<()> {
+    let (broker, producer) = in_doubt_first().await?;
+    let unread = hand_off(&producer, "orders", "abandoned").await?;
+    // Calls are answered in turn, so the first has its answer by now.
+    producer
+        .publish("t1", "default", "other", b"after".to_vec())
+        .await?;
+    drop(unread);
+
+    producer
+        .publish("t1", "default", "orders", b"next".to_vec())
+        .await?;
+    assert_eq!(
+        broker.sequences(),
+        vec![(None, 0), (None, 0), (None, 0), (None, 1)],
+        "the batch, the other stream's, the batch again, then the next"
+    );
+    Ok(())
+}
+
+/// **Only the caller of the batch in doubt can abandon it.** One whose own
+/// batch was refused behind it says nothing of whether that caller heard, and
+/// settling it here would make the caller's re-send a second copy.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_refused_batch_does_not_abandon_the_one_in_doubt() -> Result<()> {
+    let (broker, producer) = in_doubt_first().await?;
+    let doubted = hand_off(&producer, "orders", "charge").await?;
+    assert!(doubted.offset().await.is_err());
+    drop(hand_off(&producer, "orders", "behind it").await?);
+
+    producer
+        .publish("t1", "default", "orders", b"charge".to_vec())
+        .await?;
+    assert_eq!(broker.sequences(), vec![(None, 0), (None, 0)]);
     Ok(())
 }
 
