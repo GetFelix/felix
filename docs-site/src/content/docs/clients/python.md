@@ -13,10 +13,11 @@ what the conformance suite does about it.
 ## Installing
 
 ```bash
-pip install felix-client==0.7.3
+pip install felix-client==0.8.0
 ```
 
-This page describes the 0.7 API. Earlier releases lack some of it, so install 0.7.0 or later.
+This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install
+0.8.0 or later.
 
 Wheels ship compiled, one per platform, for every Python from 3.9 up, so
 installing needs no Rust toolchain. Linux (x86-64 and arm64), macOS (Intel and

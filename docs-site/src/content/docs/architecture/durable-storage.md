@@ -160,49 +160,15 @@ new storage id. A snapshot taken during the node's current registration
 looks like the live directory and is not caught; see
 [Backup and restore](/deployment/backup-and-restore/).
 
-A **leader** whose machine crashes the same way and restarts before its shard fails
-over may have acknowledged records from the tail it lost. It does not reopen
-its old generation with the shorter log: it gives up each replicated shard it
-led, on disk, so no later start leads that copy either, and does not vote
-with it in its successor's fence. Its reports name its own storage id, so the
-control plane sees the new one and promotes a caught-up follower without
-waiting for the lease. The broker asks every follower where its copy ends: a
-follower that holds at least as much as it kept is promoted, and only when
-every follower holds less does the control plane name it leader again at a
-new generation. When it cannot hear from every follower and none
-is known to be caught up, the shard waits rather than lose what such a
-follower holds. A shard with no followers is led from its only copy as before
-([#1295](https://github.com/GetFelix/felix/issues/1295)). The full
-rules are in
+On Raft, a copy that comes back under a new storage id, or with a wiped data
+directory, gets a new copy id and joins its group as a non-voting learner, so it
+counts in no majority and casts no vote while it catches up. When a leader
+crashes and a majority of the copies is up, they elect a new one without the
+control plane. If most copies are rotated or lost at once, the group cannot elect
+and waits for an operator; see
+[A shard has no leader](/deployment/diagnosing/#a-shard-has-no-leader). The
+storage id rules are in
 [`docs/durable-storage.md`](https://github.com/GetFelix/felix/blob/main/docs/durable-storage.md#storage-identity).
-
-A crash keeps the fence promises a broker gave, since those files are synced
-under every policy. A **wiped** data directory loses them, so a copy with no
-promise on disk answers a promoted leader's fence only once its routing view
-has the shard, and at that generation only for the leader the view names
-([#1267](https://github.com/GetFelix/felix/issues/1267)). The view can lag
-the control plane, so the copy also checks the assignment the control
-plane's leader confirms before it takes any leader
-([#1332](https://github.com/GetFelix/felix/issues/1332)). That read runs in
-the background, so no replication request waits on the control plane, and a
-new shard's copy skips it once streams carry incarnations: a creation set
-naming the copy's current storage id shows it never held the shard before
-([#1791](https://github.com/GetFelix/felix/issues/1791)).
-
-On Raft, a wiped copy has a new copy id and joins its group as a non-voting
-learner, so it counts in no majority and casts no vote while it holds nothing.
-See [While the control plane is down](/deployment/control-plane-ha/#while-the-control-plane-is-down).
-
-A **follower** that crashed under `periodic` or `none`, or lost its disk, may
-have answered for records it no longer holds. A failover's assignment names
-the storage id each replica had in the report it was decided on, and the
-promoted leader counts a fence answer only from that id, so the short copy
-never stands in a majority for records it lost. The fence waits for a copy
-that can vouch for what it holds, the old leader's if need be. With the old
-leader gone for good the shard stays closed until an operator stops the
-promoted broker and runs `felixctl placement abandon`. That keeps every copy
-in the new replica set and takes the furthest, losing only what no copy there
-holds ([#1335](https://github.com/GetFelix/felix/issues/1335)).
 
 ## On-disk layout
 

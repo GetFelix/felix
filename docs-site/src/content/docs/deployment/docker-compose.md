@@ -11,14 +11,14 @@ differ.
 The images are published to GHCR and are pullable without credentials:
 
 ```bash
-docker pull ghcr.io/getfelix/felix-broker:0.7.3
-docker pull ghcr.io/getfelix/felix-controlplane:0.7.3
+docker pull ghcr.io/getfelix/felix-broker:0.8.0
+docker pull ghcr.io/getfelix/felix-controlplane:0.8.0
 ```
 
 Releases before 0.6.0-preview.2 are under `ghcr.io/gabloe`, the project's previous owner.
 
-Each release publishes the full version (`0.7.3`). A release without a
-pre-release suffix also publishes its minor series (`0.7`) and `latest`. Use a
+Each release publishes the full version (`0.8.0`). A release without a
+pre-release suffix also publishes its minor series (`0.8`) and `latest`. Use a
 full version tag in anything you deploy, because the other two move. A client
 negotiates its features with the broker it connects to, so a newer client
 against older images runs without whatever the images predate.
@@ -68,7 +68,7 @@ profile, as the `felixctl` service does, and it starts the broker even when
 `felix-dev-auth` fails, because it treats that dependency as merely stopped.
 
 The images default to the release the file was last bumped for. Set
-`FELIX_VERSION` to run another tag (`FELIX_VERSION=0.7.3 docker
+`FELIX_VERSION` to run another tag (`FELIX_VERSION=0.8.0 docker
 compose up`).
 
 Once the broker is ready, the stack prints its connection settings. In a second
@@ -201,7 +201,7 @@ three (see [Control-plane HA](/deployment/control-plane-ha/)):
 ```yaml
 services:
   felix-controlplane:
-    image: ghcr.io/getfelix/felix-controlplane:0.7.3
+    image: ghcr.io/getfelix/felix-controlplane:0.8.0
     environment:
       - FELIX_RAFT_NODE_ID=1
       - FELIX_RAFT_DATA_DIR=/var/lib/felix/raft
@@ -224,7 +224,7 @@ services:
       - felix-controlplane-data:/var/lib/felix
 
   felix-broker:
-    image: ghcr.io/getfelix/felix-broker:0.7.3
+    image: ghcr.io/getfelix/felix-broker:0.8.0
     environment:
       - FELIX_CONTROLPLANE_URL=http://felix-controlplane:8443
       - FELIX_NODE_TOKEN_FILE=/run/secrets/felix-node-token
@@ -266,9 +266,13 @@ Both images carry a `HEALTHCHECK` against `/ready` on port 8080, so
 answers 503 until it has synced its catalog from the control plane, so a
 broker whose credential is missing or wrong stays unhealthy.
 
-Start it and watch the broker come up:
+The broker reads its credential from `./felix-node-token`, so start the control
+plane alone, make the [broker credential](#broker-credential), and then start
+the rest:
 
 ```bash
+docker compose up -d felix-controlplane
+# write ./felix-node-token as described below, then:
 docker compose up -d
 docker compose logs -f felix-broker
 curl http://localhost:8080/ready
@@ -281,29 +285,48 @@ cannot be granted by a tenant admin, so it comes out of bootstrap: initialize a
 tenant with a broker role, assign the broker's principal to it, then exchange
 an IdP token for that principal.
 
+The tenant has to trust an identity provider (`idp_issuers`), and names each
+principal by its id, the SHA-256 of the `iss` and `sub` claims in its token.
+Compute both ids first, because a tenant can be initialized only once:
+
+```bash
+printf '%s|%s' "$ISSUER" "$SUBJECT" | sha256sum | cut -d' ' -f1
+```
+
 ```bash
 curl -sS -X POST http://127.0.0.1:9095/internal/bootstrap/tenants/ops/initialize \
   -H 'X-Felix-Bootstrap-Token: change-me' \
   -H 'Content-Type: application/json' -d '{
     "display_name": "Operations",
-    "idp_issuers": [ ... ],
-    "initial_admin_principals": ["p:admin"],
+    "idp_issuers": [ { "issuer": "https://login.example.com/", "audiences": ["api://felix-controlplane"],
+                       "claim_mappings": { "subject_claim": "sub", "groups_claim": "groups" } } ],
+    "initial_admin_principals": ["<ADMIN_PRINCIPAL_ID>"],
     "policies": [
       { "subject": "role:broker", "object": "cluster:*", "action": "node.view" }
     ],
     "groupings": [
-      { "user": "p:broker", "role": "role:broker" }
+      { "user": "<BROKER_PRINCIPAL_ID>", "role": "role:broker" }
     ]
   }'
 ```
 
-The token exchange needs an identity provider that the tenant trusts
-(`idp_issuers`). For a development stack with no identity provider, set
-`FELIX_BOOTSTRAP_DEV_TOKENS=true` and ask the bootstrap listener for a
-[development token](/security/authentication/#development-tokens) for
-`p:broker` with `"audience": "felix-controlplane"` instead. Otherwise exchange with
-`"audience": "felix-controlplane"` and write the Felix token to
-`./felix-node-token`. The
+Then exchange the broker's IdP token, in `$BROKER_IDP_TOKEN`. Ask for the
+`felix-controlplane` audience. A token for the default audience is refused by
+the control plane with `401`:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8443/v1/tenants/ops/token/exchange \
+  -H "Authorization: Bearer $BROKER_IDP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"audience": "felix-controlplane"}' | jq -er .felix_token > felix-node-token
+```
+
+If `jq` prints an error or `null`, the exchange was refused. Run `curl` without
+`jq` to see why.
+
+Development tokens do not work with this file: the control plane refuses to
+start with `FELIX_BOOTSTRAP_DEV_TOKENS` unless bootstrap listens on loopback.
+The
 [bootstrap flow](/security/authentication/#bootstrap-mode-day-0) and
 [token exchange](/security/authentication/#token-exchange-oidc--felix) cover
 the request bodies.

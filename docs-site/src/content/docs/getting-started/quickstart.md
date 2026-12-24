@@ -3,9 +3,8 @@ title: "Quickstart"
 ---
 
 The shortest path to a running Felix cluster with something happening on it.
-This page targets `main` (the 0.7 line), so the compose file and the Rust
-example below match the code you build from a clone. For 0.6.2 or earlier, use
-the stable docs at <https://docs.getfelix.dev/>.
+This page is for Felix 0.8.0, and its commands fetch the `v0.8.0` tag, so the
+compose file and the Rust example below match the code you build.
 
 A broker on its own is not a working system: it authenticates every connection
 against a control plane, so it needs one to talk to and a credential to present.
@@ -15,10 +14,10 @@ first.
 ## Try it in one command
 
 With Docker or Podman and nothing else, this runs a control plane, a broker and
-development credentials from the 0.7 images:
+development credentials from the 0.8.0 images:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/GetFelix/felix/main/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/GetFelix/felix/v0.8.0/compose.yaml
 docker compose up -d
 docker compose logs felix-dev-ready
 ```
@@ -43,18 +42,10 @@ durable stream and the `config` and `stats` caches can be watched, counted in
 and read back. The [use cases](/use-cases/overview/) each end with a short "Try
 it" that runs against this stack.
 
-This stack's broker has no node id, so it runs standalone. The 0.7.3 images
-the file pins replicate with the older engine, which 0.8.0 removes. From 0.8.0
-a standalone broker with durable storage runs each durable shard as a Raft
-group of one, with no peers. The nightly images, built from `main`, already do,
-and the same commands work on them:
-
-```bash
-FELIX_VERSION=nightly docker compose up -d
-```
-
-Run `docker compose down -v` before you switch versions. A broker on Raft
-refuses to open a data directory the older engine wrote.
+This stack's broker has no node id, so it runs standalone. A standalone broker
+with durable storage runs each durable shard as a Raft group of one, with no
+peers. If you ran this stack on 0.7, run `docker compose down -v` first: a 0.8
+broker refuses to open a 0.7 data directory that holds a log.
 
 The credentials are for your machine only, and the printed settings show how
 to use an installed `felixctl` instead. See
@@ -74,7 +65,7 @@ build on this stack and take you from a first stream to a small app.
 ## Build
 
 ```bash
-git clone https://github.com/GetFelix/felix.git
+git clone --branch v0.8.0 https://github.com/GetFelix/felix.git
 cd felix
 cargo build --release
 ```
@@ -253,7 +244,7 @@ broker's certificate. Here is where each comes from:
 
 ### Publish and subscribe
 
-Make a crate for the example. The client API below is the 0.7 one, so depend on
+Make a crate for the example. The client API below is the 0.8 one, so depend on
 `felix-client` from your clone of the repository. Run this from the directory
 that contains your `felix` clone, not from inside it, so the new crate sits
 next to the clone:

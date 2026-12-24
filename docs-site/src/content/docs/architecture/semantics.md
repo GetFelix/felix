@@ -107,9 +107,8 @@ record before the publisher is told it is safe.**
 
 ![The same publish under two consistency levels. Under Leader, the shard's leader writes the record durably and acknowledges immediately; the replicas receive their copies afterwards, and the acknowledgement did not wait for them. Under Quorum, the leader writes durably, ships the record to both replicas, and acknowledges only once a majority of the replica set holds it, so the acknowledgement arrives later. A bar beneath each row shows the time until the client is told, and the Quorum bar is more than twice as long.](/diagrams/quorum-ack.svg)
 
-A durable stream defaults to `Quorum` and an in-memory stream to `Leader`.
-
-Under **`Leader`**, the leader writes the record to its own log,
+**`Quorum`** is the default for a durable stream, and **`Leader`** for an
+in-memory one, which has one copy. Under `Leader` the leader writes the record to its own log,
 durably, and answers. Replication still happens; the acknowledgement simply
 does not wait for it. One round trip.
 
@@ -196,7 +195,13 @@ idempotent producer sends them again to the new leader.
 A `Leader` publish is acknowledged from the leader's own log while its lease
 holds, and as a `Quorum` one when it does not. The followers elect a new leader,
 so the shard stays available, and what a lost leader acknowledged alone on its
-lease is lost.
+lease is lost. When a leader's broker crashes, the
+process or the machine, and the others elect a new leader, which takes 1 to 2
+seconds, the records only it held are lost even if the broker restarts. 0.7.3
+could keep them if the broker was back before it was replaced, about 15 seconds
+by default: all of them after a process crash on Linux, and after a machine
+crash those already on disk, if every follower was behind that point
+([#3103](https://github.com/GetFelix/felix/issues/3103)).
 
 `Quorum` never loses an acknowledged record to a failover, and it tells you
 about a problem at publish time, while you still hold the record. `Leader` can
@@ -443,22 +448,15 @@ A cache key hashes to one shard, and each shard has one owner. A broker that
 receives an operation for a key it does not own forwards it to the owner, so a
 value written through any broker is readable through every other, and two
 brokers never hold different values for the same key. A cache declares
-`Quorum` (the default) or `Leader` when it is created, as a stream does, and
-the level decides what an acknowledgement means for puts, deletes and counter
-adds alike.
+`Quorum` (the default) or `Leader` when it is created, but the level does not
+change how it behaves.
 
-**`Leader`.** The owner applies the change and answers. Replicas receive it
-afterwards, so the acknowledgement promises only that the owner holds it. The
-owner serves reads and writes only while it holds its lease, and refuses them
-with `shard_unavailable` (reason `fenced`) once the lease lapses.
-
-**`Quorum`.** A put, delete or counter add is acknowledged once a majority of
-the shard's replica set holds it, and only while the owner still holds its
-lease. A get or counter get confirms the owner still leads and takes its value
-after that, so a value it returns is one a failover cannot take back. A write
-that does not reach a majority in time fails with `quorum_timeout`, and one
-whose owner loses the shard first fails with `leadership_lost`. Both mean the
-outcome is unknown, not that the write failed.
+A put, delete or counter add is acknowledged once the shard's Raft group has
+committed it, which takes a majority of the copies. A write that does not reach a
+majority in time fails with `quorum_timeout`, and one whose leader loses the shard
+first fails with `leadership_lost`. Both mean the outcome is unknown, not that the
+write failed. A get or counter get confirms the leader still leads and takes its
+value after that, so a value it returns is one a failover cannot take back.
 
 The confirmation is a read-index round: the leader asks a majority whether it
 still leads, after the read began. That makes the read linearizable without
@@ -664,8 +662,7 @@ In a clustered deployment:
 - Metadata is strongly consistent, because it lives in an embedded Raft group. A Raft member that comes back with a wiped volume withholds its vote until it has caught up, so it cannot help elect a leader missing an acknowledged write (see [Raft metadata](/architecture/metadata-raft/))
 - Ordering across shards is not guaranteed. Ordering is per key, because a key
   always resolves to the same shard and a shard is one log on one leader
-- A cache key has one owner, with `Leader` or `Quorum`
-  acknowledgement per cache. See [Cache Semantics](#consistency-model)
+- A cache key has one owner, and a write is acknowledged once committed. See [Cache Semantics](#consistency-model)
 
 ## Failure Scenarios and Behavior
 
@@ -807,7 +804,7 @@ assert!(fast_count >= expected_count);
 | **Message ordering** | Per shard | Configurable cross-shard |
 | **Subscriber isolation** | Yes | None |
 | **Single-writer fencing** | `publish_if`, and `commit` with `expected_offset`: written only at the shard's next offset, atomic with the claim | Per-key version preconditions on a commit; writer epochs |
-| **Cache** | Routed to one owner, replicated; `Leader` or `Quorum` per cache, covering puts, deletes and counter adds; linearizable `Quorum` reads; conditional put and delete by version | Multi-key transactions |
+| **Cache** | Routed to one owner, replicated; writes acknowledged once committed, covering puts, deletes and counter adds; linearizable reads; conditional put and delete by version | Multi-key transactions |
 | **TTL precision** | Absent on read the moment it passes, against an absolute expiry; a log-backed cache's leader writes the delete once a second | Exact-time expiry deletes |
 | **Durability** | Per stream: ephemeral, or `Leader` or `Quorum` acknowledgement | None |
 | **Authorization** | Tenant-scoped tokens, RBAC per resource, OIDC exchange | None |

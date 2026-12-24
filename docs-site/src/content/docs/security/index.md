@@ -159,8 +159,11 @@ plane.
 
 ## Not built
 
-- **Encryption at rest.** Durable log segments and the control plane's Raft
-  store are plaintext on disk. Use filesystem or block-level encryption.
+- **Encryption at rest for the control plane's store.** It is plaintext on disk,
+  so use filesystem or block-level encryption. Brokers can encrypt durable
+  shards from 0.9, not released yet: off by default, with a
+  [root key](/reference/environment-variables/#felix_encryption_root_key_file)
+  on the brokers and the control plane and an encryption key for each tenant.
 - **End-to-end payload encryption.** The broker sees plaintext payloads. A
   client can encrypt its own payloads before publishing, since the broker
   treats them as opaque bytes, but Felix ships no key management for it.
