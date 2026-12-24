@@ -584,6 +584,17 @@ latest revocation, so `since=0` is the whole set. When a broker learns of one:
 - A forwarded publish or cache operation carrying the token is refused by the
   owner.
 
+A service that acts for one tenant's principals reads the same feed at
+`GET /v1/tenants/{tenant_id}/principal-revocations/changes?since=<n>`. It needs
+`rbac.view` on the whole tenant (`tenant:{tenant_id}`): a revocation names no
+namespace, so a grant on part of the tenant is refused. Only the tenant's rows
+come back, but `since` and `next_seq` are positions in the whole feed. A page
+can therefore be empty while more follow: read on until `next_seq` stops
+moving. Always continue from the `next_seq` returned, even if it is lower than
+the last one: a member that is behind, or a replaced store, answers a `since`
+past its end from the start. The positions also show a tenant how many revocations the cluster has
+had, though not whose.
+
 Revocation ends sessions; it does not narrow them. A client that still holds
 some rights gets a token minted under the current rules from its next refresh
 and opens its streams again with it. Token times are whole seconds, so the
