@@ -33,7 +33,7 @@ log prints the exact `rustc`, `cc`, `ld`, `gzip` and `tar` versions it used.
 A different linker or C compiler version can change the bytes.
 
 ```bash
-tag=v0.8.0   # the release you are checking
+tag=v0.8.1   # the release you are checking
 git clone --branch "$tag" https://github.com/GetFelix/felix.git
 cd felix
 scripts/build_server_archive.sh "$tag" out
