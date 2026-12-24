@@ -67,6 +67,7 @@ async fn sync_once_handles_tenant_deletion() -> Result<()> {
                 get(|| async {
                     Json(CacheSnapshotResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         group_id: None,
                         items: vec![],
                         next_seq: 1,
@@ -79,6 +80,7 @@ async fn sync_once_handles_tenant_deletion() -> Result<()> {
                 get(|| async {
                     Json(StreamSnapshotResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         group_id: None,
                         items: vec![],
                         next_seq: 1,
@@ -116,6 +118,7 @@ async fn sync_once_handles_tenant_deletion() -> Result<()> {
                 get(|| async {
                     Json(CacheChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![],
                         next_seq: 2,
                         group_id: None,
@@ -127,6 +130,7 @@ async fn sync_once_handles_tenant_deletion() -> Result<()> {
                 get(|| async {
                     Json(StreamChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![],
                         next_seq: 2,
                         group_id: None,
@@ -193,6 +197,7 @@ async fn sync_once_handles_namespace_deletion() -> Result<()> {
                 get(|| async {
                     Json(CacheSnapshotResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         group_id: None,
                         items: vec![],
                         next_seq: 1,
@@ -205,6 +210,7 @@ async fn sync_once_handles_namespace_deletion() -> Result<()> {
                 get(|| async {
                     Json(StreamSnapshotResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         group_id: None,
                         items: vec![],
                         next_seq: 1,
@@ -245,6 +251,7 @@ async fn sync_once_handles_namespace_deletion() -> Result<()> {
                 get(|| async {
                     Json(CacheChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![],
                         next_seq: 2,
                         group_id: None,
@@ -256,6 +263,7 @@ async fn sync_once_handles_namespace_deletion() -> Result<()> {
                 get(|| async {
                     Json(StreamChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![],
                         next_seq: 2,
                         group_id: None,
@@ -316,6 +324,7 @@ async fn sync_once_registers_created_and_updated_changes() -> Result<()> {
                 get(|| async {
                     Json(CacheSnapshotResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         group_id: None,
                         items: vec![],
                         next_seq: 1,
@@ -328,6 +337,7 @@ async fn sync_once_registers_created_and_updated_changes() -> Result<()> {
                 get(|| async {
                     Json(StreamSnapshotResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         group_id: None,
                         items: vec![],
                         next_seq: 1,
@@ -378,6 +388,7 @@ async fn sync_once_registers_created_and_updated_changes() -> Result<()> {
                 get(|| async {
                     Json(CacheChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![CacheChange {
                             op: CacheChangeOp::Updated,
                             key: CacheKey {
@@ -406,6 +417,7 @@ async fn sync_once_registers_created_and_updated_changes() -> Result<()> {
                 get(|| async {
                     Json(StreamChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![StreamChange {
                             deleted_through: None,
                             op: StreamChangeOp::Created,
@@ -504,6 +516,7 @@ async fn sync_once_follows_a_feed_across_pages() -> Result<()> {
                 get(|| async {
                     Json(CacheSnapshotResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         group_id: None,
                         items: vec![],
                         next_seq: 0,
@@ -516,6 +529,7 @@ async fn sync_once_follows_a_feed_across_pages() -> Result<()> {
                 get(|| async {
                     Json(StreamSnapshotResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         group_id: None,
                         items: vec![],
                         next_seq: 0,
@@ -564,6 +578,7 @@ async fn sync_once_follows_a_feed_across_pages() -> Result<()> {
                 get(|| async {
                     Json(CacheChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![],
                         next_seq: 0,
                         group_id: None,
@@ -575,6 +590,7 @@ async fn sync_once_follows_a_feed_across_pages() -> Result<()> {
                 get(|| async {
                     Json(StreamChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![],
                         next_seq: 0,
                         group_id: None,
@@ -649,6 +665,7 @@ async fn sync_once_ignores_a_page_from_behind_the_cursor() -> Result<()> {
                 get(|| async {
                     Json(CacheChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![],
                         next_seq: 3,
                         group_id: None,
@@ -660,6 +677,7 @@ async fn sync_once_ignores_a_page_from_behind_the_cursor() -> Result<()> {
                 get(|| async {
                     Json(StreamChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![],
                         next_seq: 3,
                         group_id: None,
@@ -762,6 +780,7 @@ async fn a_feed_reset_is_followed_by_a_new_snapshot() -> Result<()> {
                 get(|| async {
                     Json(CacheChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![],
                         next_seq: 50,
                         group_id: None,
@@ -773,6 +792,7 @@ async fn a_feed_reset_is_followed_by_a_new_snapshot() -> Result<()> {
                 get(|| async {
                     Json(StreamChangesResponse {
                         encrypting_tenants: Vec::new(),
+                        encrypting_tenants_seq: None,
                         items: vec![],
                         next_seq: 50,
                         group_id: None,

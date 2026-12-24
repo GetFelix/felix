@@ -141,7 +141,9 @@ public sealed partial class FelixClient
     /// Needs the <c>stream.trim</c> permission (<see cref="FelixStatus.Auth"/> without it) and a durable stream without
     /// atomic commits. A broker whose fleet has not finalized head trims fails with <see cref="FelixStatus.Error"/>. A trim cancelled after it may
     /// have been sent, or one the broker stopped waiting for, fails with <see cref="FelixStatus.OutcomeUnknown"/>:
-    /// it may have landed, and sending it again then answers with the current tail.
+    /// it may have landed. Sending the same call again is safe. If the trim did land, the answer is
+    /// <see cref="ConditionalTrim.Trimmed"/> true with no offset, or, from a shard where a trim takes an offset, false
+    /// with the current tail.
     /// </remarks>
     public unsafe Task<ConditionalTrim> TrimBeforeAsync(
         string tenant,

@@ -169,6 +169,7 @@ never have dialled the one that shipped to it.
 | `1 << 29` | `RAFT_LAYOUTS` | answers a `HelloCapable` that offers this bit with the Raft body layouts it reads, when it offers `RAFT` (see "Raft layouts" below). Every current broker offers the bit when it dials |
 | `1 << 31` | `RAFT_CONTROL_PORT` | answers a `HelloCapable` that offers this bit with the port of its Raft control listener, when it has one (see "Raft control listener" below). Offered by a broker that would send heartbeats and votes there |
 | `1 << 32` | `RAFT_FORWARD_INCARNATION` | compares the incarnation a forward names with the Raft group it serves the forward through. A peer with `FORWARD_INCARNATION` alone reads the name and may ignore it on a Raft shard, as the 0.8 previews do. Every 0.8.0 listener offers it. It is not in the baseline and no request needs it, so a cluster can roll from a preview; a later release can require it |
+| `1 << 33` | `RAFT_READ_POINT` | answers a read point (message 12 under "Raft messages"): the entry a follower must have applied before it reads, with the offset that entry ends at. Offered with `RAFT`. A follower of a stream group whose leader lacks it leaves the read to the leader |
 
 The bits the hybrid engine used are retired and never offered again. They
 are listed under "Retired numbers".
@@ -886,7 +887,7 @@ length and UTF-8 bytes, at most 512. An optional value is a `u8` (0 absent,
 | Field | Layout |
 | --- | --- |
 | layout | `u8`, 7 (layout 1 had no report byte, layout 2 no snapshot data, layout 3 no target version in a membership, layout 4 no piece entry, layout 5 no send number, layout 6 no re-form epoch). A reader refuses any other with an error that names the layout, so two builds on different layouts refuse each other's messages instead of misreading them. A sender checks the layouts the peer stated in its handshake first and sends nothing when they share none (see "Raft layouts" under "Capabilities") |
-| message | `u8`: 1 append with no entries (a heartbeat), 2 append with entries, 3 vote, 4 pre-vote, 5 snapshot, 6 leader transfer, 7 written position, 8 read index, 9 heartbeats together (see below; its header differs after the deadline), 10 watched, 11 base pull |
+| message | `u8`: 1 append with no entries (a heartbeat), 2 append with entries, 3 vote, 4 pre-vote, 5 snapshot, 6 leader transfer, 7 written position, 8 read index, 9 heartbeats together (see below; its header differs after the deadline), 10 watched, 11 base pull, 12 read point |
 | deadline | `u32`: how long the sender waits for the answer, in milliseconds |
 | group | tenant, namespace, stream (names), shard `u32`, kind `u8` (0 stream, 1 cache), epoch `u64` |
 | re-form epoch | `u64`: the group epoch the sending copy runs in, its `raft-epoch`, 0 without one. A member refuses as unreachable a message whose re-form epoch is not its own copy's, so a copy a re-form left behind cannot vote in, append to or lead the new group (`docs/per-shard-raft.md`, "A copy the record has left is closed") |
@@ -969,7 +970,13 @@ After the report byte comes the message:
   (`docs/per-shard-raft.md`, "Head trims"). Adding it left the layout at
   5. A build without it refuses the message (`8 is not a Raft request`),
   so a follower sends one only once the fleet has finalized
-  `raft_follower_read`.
+  `raft_follower_read`. Only cache groups' followers still send it; a
+  leader answers it for any group, for the stream followers of a build
+  that predates the read point.
+- **Read point**: nothing after the header. What a stream group's follower
+  sends for the same purpose. An entry that holds no record, a head trim
+  included, can take no offset, so the answer names the entry as well as
+  the offset. Sent only to a peer that offered `RAFT_READ_POINT`.
 - **Base pull**: the asking learner's member, the first index wanted
   `u64`, the most bytes `u32` and the most entries `u32`. Sent only to a
   peer that offered `RAFT_BASE_PULL`. The voter reads it from its log
@@ -991,9 +998,10 @@ The answer has the same first byte, then:
 | 3 snapshot | the member's vote |
 | 4 transferred | `u8` 0 accepted; 1 the vote changed (expected and actual votes); 2 the log is not flushed yet (expected and actual last log ids, optional) |
 | 5 written position taken | nothing |
-| 6 read index | the index (optional `u64`): one past the last entry the follower must apply before it reads. Absent when the member cannot give one: it does not lead, or a majority did not confirm in time that it still does |
+| 6 read index | an offset (optional `u64`): the end of the last entry the follower must apply before it reads. Absent when the member cannot give one: it does not lead, or a majority did not confirm in time that it still does |
 | 9 base | the lowest index the voter serves `u64` (the higher of its log's first entry and the trim floor at the base), then a `u32` count (at most 4,096) and that many entries. The entries run in order from the asked index and stop at the base's last entry, at the asked count, or past the asked bytes (8 MiB at most), but always carry the first. Empty when that index is above the asked one, and the learner starts again there. The first entry starts at its index under the older offset rule |
 | 10 base at | as 9 base, with the first entry's offset `u64` and offset rule `u8` (1 after the offset-rule marker, else 0) between the lowest index and the count. Sent instead of 9 only when the first entry does not start at its index under the older rule, which only a fleet that finalized `raft_snapshot_offsets` writes. The learner stages the base at that offset and refuses a voter whose next chunk starts anywhere but where its staged log ends |
+| 11 read point | the last entry the follower must apply before it reads (optional): its index `u64`, then the offset it ends at `u64`. Absent when 6 would be |
 | 16 unreachable | a reason (name layout, up to 1,024 bytes) |
 | 17 no such member | the group and member. The broker holds no member for that copy and epoch |
 | 18 stopped | the group and member, and a reason |

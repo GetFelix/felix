@@ -146,13 +146,21 @@ instead. A running broker that is handed a snapshot or change-feed page from
 another group refuses it, counts it in
 `felix_broker_controlplane_group_mismatch_total` and stops.
 
+The second message also appears after a restore that left `controlplane_group`
+out. It names the path where the file belongs. If the directory holds shard
+data, copy the file there from the broker's backup or its old data directory
+and start the broker again. Do not wipe the directory.
+
 If the control plane lost its volumes, restore its latest export with `import`
 first: that brings back the old group id. An export taken before group ids
 existed only lets the control plane adopt brokers that have no group record
 yet. A broker that already names a group needs an export carrying that group's
-id, so take an export after the upgrade records the identity. Otherwise stop
-the broker, wipe its whole data directory and start it again. It joins as a new, empty broker and takes its shards from the
-others. See [upgrades](/deployment/upgrades/#a-recreated-control-plane).
+id, so take an export after the upgrade records the identity.
+
+Only if nobody needs this broker's data, stop the broker, wipe its whole data
+directory and start it again. That deletes every stream, cache and counter copy
+it holds, and a shard with no other copy is lost for good. The broker joins as a
+new, empty broker and takes its shards from the others. See [upgrades](/deployment/upgrades/#a-recreated-control-plane).
 
 ### The broker waits for the control plane's identity
 

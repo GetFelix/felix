@@ -8,6 +8,7 @@
 //! modules split `Connection`'s API by area; the struct and its fields live here.
 
 mod cache;
+mod cache_streams;
 mod cache_watch;
 mod commit;
 pub use commit::ConditionalWrite;

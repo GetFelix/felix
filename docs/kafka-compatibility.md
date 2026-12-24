@@ -115,9 +115,10 @@ topics longer than 249 characters are refused by clients.
 **Partitions.** Partition N is shard N, and a topic has as many partitions as
 its stream has shards.
 
-**Offsets.** Kafka offsets are Felix's own log offsets, untranslated. They are
-contiguous per shard and start at 0, which is exactly the shape Kafka assumes, so
-there is no translation table to keep durable. The high watermark is the shard
+**Offsets.** Kafka offsets are Felix's own log offsets, untranslated. Some offsets hold no
+record, because Felix writes entries of its own to the log, so a new topic's first
+record is usually at offset 2 and there can be gaps. Kafka allows gaps, so there
+is no translation table to keep durable. The high watermark is the shard
 log's tail. The log start offset is the oldest retained offset, and retention
 raises it. A fetch below the log start or past the tail gets
 `OFFSET_OUT_OF_RANGE` and the client applies its `auto.offset.reset`.
@@ -133,8 +134,10 @@ record's timestamp is dropped (see [Produce](#produce)).
 **Brokers and replicas.** The Kafka broker id is a stable FNV-1a hash of the
 Felix node id, folded to a non-negative `i32`, so every broker names every other
 the same way. A single broker outside a cluster is node `felix`. The cluster id
-is `felix-<node id>`. A partition's replicas are the shard's replica set, and
-its ISR is the leader alone: Felix does not track follower catch-up in the sense
+is `felix-<node id>`. A partition's replicas are the shard's replica set, except
+that in 0.8.0 a durable stream lists none
+([#4004](https://github.com/GetFelix/felix/issues/4004)).
+Its ISR is the leader alone: Felix does not track follower catch-up in the sense
 Kafka's ISR means, and listing followers as in sync would be a claim nothing
 checks.
 
@@ -229,7 +232,10 @@ in a region it does not forward to or one it has no peer address for: the
 client connects to it itself. A broker with no member of the group, or whose
 member knows no leader yet, names the broker it would forward to (placement's
 leader, or a reported voter); that broker answers `NOT_LEADER_OR_FOLLOWER` if
-it does not lead, and its own Metadata names the elected leader.
+it does not lead, and its own Metadata names the elected leader. In 0.8.0 there
+is one exception. A broker with no member of the group reports the partition as
+unavailable when that leader is in a region it has no bridge to
+([#4004](https://github.com/GetFelix/felix/issues/4004)).
 
 > `services/felix-broker-service/src/shards/routing/tests.rs`,
 > `kafka_metadata_names_the_elected_leader_a_forward_cannot_reach`;

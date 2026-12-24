@@ -84,6 +84,18 @@ impl From<felix_client::ShardedCacheWatchItem> for OwnedShardedWatchItem {
     }
 }
 
+impl OwnedShardedWatchItem {
+    /// The shard and log offset of a change.
+    pub(crate) fn position(&self) -> Option<(u32, u64)> {
+        match &self.0 {
+            felix_client::ShardedCacheWatchItem::Change { shard, change } => {
+                Some((*shard, change.offset))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl<'py> IntoPyObject<'py> for OwnedShardedWatchItem {
     type Target = PyAny;
     type Output = Bound<'py, PyAny>;

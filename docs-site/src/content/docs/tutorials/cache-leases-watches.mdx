@@ -45,9 +45,9 @@ podman compose run --rm felixctl cache create tutorial-cache
 </Tabs>
 
 Use `felixctl cache create tutorial-cache` if you installed it. With these
-defaults the cache is not replicated, and the leader acknowledges a write alone.
+defaults the cache has one copy, so losing that broker's disk loses it.
 A lease you rely on in production belongs on a
-cache created with `--replication 3 --consistency quorum`, so that a claim a
+cache created with `--replication 3`, so that a claim a
 broker acknowledged survives losing that broker. See
 [Leases, locks and idempotency](/use-cases/leases-and-locks/#what-consistency-level-gives-what).
 

@@ -477,6 +477,16 @@ impl From<felix_client::CacheWatchItem> for OwnedWatchItem {
     }
 }
 
+impl OwnedWatchItem {
+    /// The log offset of a change.
+    pub(crate) fn offset(&self) -> Option<u64> {
+        match self {
+            Self::Change { offset, .. } => Some(*offset),
+            _ => None,
+        }
+    }
+}
+
 impl<'py> IntoPyObject<'py> for OwnedWatchItem {
     type Target = PyAny;
     type Output = Bound<'py, PyAny>;
@@ -554,13 +564,24 @@ pub(crate) async fn next_shard_event(
 }
 
 impl OwnedShardEvent {
+    /// The shard and log offset of a record on a durable stream.
+    pub(crate) fn position(&self) -> Option<(u32, u64)> {
+        match self {
+            Self::Record { shard, event } => Some((*shard, event.offset?)),
+            _ => None,
+        }
+    }
+
     fn from_event(event: felix_client::ShardEvent) -> Option<Self> {
         Some(match event {
             felix_client::ShardEvent::Record { shard, event } => Self::Record {
                 shard,
                 event: event.into(),
             },
-            felix_client::ShardEvent::ShardLost { shard, error } => Self::Lost { shard, error },
+            felix_client::ShardEvent::ShardLost { shard, error } => Self::Lost {
+                shard,
+                error: error.to_string(),
+            },
             felix_client::ShardEvent::ShardRecovered { shard } => Self::Recovered { shard },
             felix_client::ShardEvent::ShardMoved { shard, moved } => Self::Moved { shard, moved },
             felix_client::ShardEvent::StreamDeleted { shard } => Self::Deleted { shard },

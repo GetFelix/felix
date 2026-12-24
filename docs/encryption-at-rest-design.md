@@ -304,9 +304,14 @@ no longer lists. Until it is written, no new key is used for a keyring, so a
 restart from the copy opens every shard. A tenant whose first key is waiting
 has its new shards refused, never opened in the clear, and so are its existing
 plaintext shards if they open again meanwhile. A tenant whose keys do not open
-keeps what it had and is logged. A shard opens only when its tenant's status is
-known: a tenant with a held key is sealed, one the control plane says has no key
-is plaintext, and one the broker has not heard of is refused as unavailable
+keeps what it had and is logged. The broker tries those keys again with the
+control plane's next answer after 30 seconds, then after twice as long each
+time up to 5 minutes, so a KMS that was away for a moment heals by itself. Until
+they open, every refresh is reported as failed, and the tenant stays `behind`
+in the census, so none of its versions can be retired. A key the control plane
+no longer lists that was left out at a start is tried the same way. A shard
+opens only when its tenant's status is known: a tenant with a held key is
+sealed, one the control plane says has no key is plaintext, and one the broker has not heard of is refused as unavailable
 until the control plane answers for it. A shard is sealed from the first segment it creates after its tenant has a
 key, so one opened before that stays in the clear until it opens again.
 A cluster member makes no new keyring before its fleet has finalized
@@ -358,25 +363,30 @@ so its shards are refused until the key has arrived and been written to the
 broker's copy. The control plane reads the keys after the items, and both come
 from one log, so an item made after a key is never listed without the name.
 
+A member that lags can still name a tenant that has been deleted and made
+again without a key. So each page also dates its names with the key counter
+(`encrypting_tenants_seq`). A tenant that had a key at that count is in every
+answer read at the same count or later, until it is deleted. An answer that has
+reached the count and does not list the tenant therefore takes the name back,
+and the tenant is asked about again (`drop_stale_names`). A name without a date,
+from an older control plane, stays until the tenant is deleted or the broker
+restarts.
+
 On a broker that seals, this means that once
 `POST /v1/tenants/{t}/encryption-keys` has answered, any stream or cache
 created afterwards, and any shard placed on it afterwards, is sealed from its
 first segment. It holds for a new tenant and for one that was plaintext until
-then. Two kinds of broker do not seal, whatever the feeds say:
+then. A cluster member that has not yet heard from a heartbeat that
+`encrypted_storage` is finalized does not seal, whatever the feeds say. It opens
+a shard without a keyring in the clear, even when the rest of the fleet has
+heard (`TenantKeyStore::seal_when`).
 
-- A broker without a root key has no tenant key store, so it opens every shard
-  in the clear (`keyrings` in `node/encryption.rs`).
-- A cluster member that has not yet heard from a heartbeat that
-  `encrypted_storage` is finalized opens a shard without a keyring in the
-  clear, even when the rest of the fleet has heard
-  (`TenantKeyStore::seal_when`).
-
-A shard assigned before the key was added is a third case. If no page has
+A shard assigned before the key was added is a second case. If no page has
 named its tenant since, it can still open in the clear until the broker's next
 successful refresh. That is one sync interval while refreshes succeed, and as
 long as the outage lasts on a broker cut off from the control plane.
 
-In all three cases the shard stays plaintext until it is opened again by a
+In both cases the shard stays plaintext until it is opened again by a
 broker that seals and knows the tenant has a key. Only segments written after
 that are sealed.
 
@@ -386,6 +396,69 @@ older control plane leaves it out; in both cases the gap lasts until the
 refresh, as before. Creating a tenant together with its first key was
 considered and left out. It would not help a tenant that exists already, and
 a stream created after the key is covered without it.
+
+### A broker without a root key
+
+A durable broker without a root key cannot hold a tenant's key, so it opens no
+shard of a tenant that has one. It never writes such a tenant in the clear
+because of its own configuration, and it serves every other tenant as before.
+The code is in `cluster/tenant_keys/rootless.rs`.
+
+- **What it knows.** It takes the names in the feeds, and asks
+  `GET /v1/encryption-keys` at the sync interval, since a tenant can get its
+  first key with nothing new to list. It keeps the names in
+  `encrypting_tenants` under the durable root, and also reads the `tenant_keys`
+  copy an earlier start with a root key left. So a restart with the control
+  plane down refuses the same tenants.
+- **A tenant it was never told of is plaintext.** A cluster that encrypts
+  nothing must start and serve without an answer about keys, also with a
+  control plane that has no such route. The cost is one gap: a tenant that got
+  its first key while the broker was down is opened in the clear if the broker
+  then starts from its saved view with the control plane away
+  (#4124).
+- **Shards it already has.** A plaintext shard that is open when its tenant
+  gets a key stays open and in the clear until it closes, as on a broker with a
+  root key (#4123). From then on it is refused. A sealed shard is refused, since its
+  key is not held. Nothing on disk is changed, dropped or moved, and a restart
+  with the root key opens both.
+- **New shards go elsewhere.** A broker with a root key reports
+  `encryption_root_key` in the features it registers, and placement gives a
+  durable shard of a tenant that has a key only to brokers that report it. It
+  has to: a Raft group forms only once every member has opened its copy, so one
+  broker that refuses keeps the whole group from starting. With no such broker
+  the shard is not placed. With fewer than the replication factor it waits
+  unformed until one more reports the key. Both give the reason. An operator's
+  move onto a broker without the key is refused with
+  `no_encryption_root_key`. A shard placed before its tenant's first key, whose
+  group has no stored target yet, is placed again without such a broker.
+- **Groups that already have one.** A group formed before its tenant's first
+  key can have such a broker as a member, and keeps it. After the broker's next
+  restart its copy does not open and the group runs without it: a group of three
+  with one such broker keeps its quorum and has no copy to spare, and with two
+  it stops. The other copies are not affected.
+- **During an upgrade.** The report needs no metadata level. A control plane
+  before this ignores it and places as it did, and the broker still refuses.
+  A broker that predates the report counts as one without a root key, so new
+  shards of a tenant with a key wait until enough brokers are upgraded. The
+  report cannot be finalized, because that would lock out every broker without
+  a root key.
+- **How it shows.** One error in the log for each tenant, naming the setting
+  that is missing, the gauge `felix_tenant_keys_tenants_without_root_key`, and
+  `tenants_without_root_key` in `GET /encryption/tenant-keys`. Clients get
+  `shard_unavailable` and retry. The broker stays ready, because its other
+  tenants are served.
+- **Taking a name back.** Only a deletion of the tenant does. An answer that
+  leaves the tenant out does not, as for a held key: the control plane may have
+  been restored from an older export. A name that arrived after a deletion this
+  broker saw may come from a member that lags, so a later answer without it
+  takes that one back. So a tenant that was deleted while this broker was down,
+  and made again without a key, stays refused here, also after a restart: to
+  the broker that looks the same as a control plane that lost the key. The
+  tenant's new groups with this broker in them do not form. Give the broker the
+  root key, or delete the tenant and make it again while the broker runs.
+
+It sends no census, so the control plane counts it as `never_reported` and
+refuses every tenant key retire while it is registered.
 
 Each Raft copy names its tenant, and each open of its log takes the
 keyring in the directory it settles on (`docs/storage-format.md`,

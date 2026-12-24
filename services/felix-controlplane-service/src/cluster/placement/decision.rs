@@ -104,6 +104,9 @@ pub enum Leaving {
     Draining,
     /// Its broker has been down or gone for `restore_after_millis`.
     Lost,
+    /// Its broker has no encryption root key and the tenant encrypts, so the
+    /// broker does not open the copy. Only for a set whose group never formed.
+    NoRootKey,
 }
 
 impl std::fmt::Display for Leaving {
@@ -112,6 +115,7 @@ impl std::fmt::Display for Leaving {
             Self::Internal => "an internal node",
             Self::Draining => "draining",
             Self::Lost => "lost",
+            Self::NoRootKey => "without an encryption root key",
         })
     }
 }
@@ -177,12 +181,13 @@ pub enum Blocked {
     /// is not serving. Either set of one needs its vote, so the shard stays
     /// until it is back or an operator re-forms the group.
     MoveStranded { node: String },
-    /// A Raft shard placed on fewer brokers than its replication factor has
-    /// never formed, and the write that places it in full waits for `held`.
+    /// A Raft shard has never formed, because it is placed on fewer brokers
+    /// than its replication factor or on one that cannot open it, and the
+    /// write that places it in full waits for `held`.
     Unfilled { held: Box<Blocked> },
-    /// Fewer brokers may take a copy (`eligible`: live, not draining, and
-    /// allowed by the stream's region and storage) than the replication
-    /// factor needs.
+    /// Fewer brokers may take a copy (`eligible`: live, not draining, allowed
+    /// by the stream's region and storage, and with an encryption root key if
+    /// the tenant encrypts) than the replication factor needs.
     TooFewBrokers { eligible: u32, needed: u32 },
 }
 
@@ -250,13 +255,14 @@ impl std::fmt::Display for Blocked {
             ),
             Self::Unfilled { held } => write!(
                 f,
-                "the group has not formed: it is placed on fewer brokers than its replication factor, \
+                "the group has not formed: fewer brokers than its replication factor can hold it, \
                  and the write that places it in full waits ({held})"
             ),
             Self::TooFewBrokers { eligible, needed } => write!(
                 f,
-                "{eligible} brokers may take a copy (live, not draining, and allowed by the \
-                 stream's region and storage) and the replication factor needs {needed}"
+                "{eligible} brokers may take a copy (live, not draining, allowed by the \
+                 stream's region and storage, and with an encryption root key if the tenant \
+                 encrypts) and the replication factor needs {needed}"
             ),
         }
     }
@@ -293,6 +299,10 @@ pub enum Unplaceable {
     /// The shard is a durable stream's or a cache's, and every live node it
     /// may use has no durable storage.
     NoDurableStorage,
+    /// The shard is a durable stream's or a cache's of a tenant with an
+    /// encryption key, and no live node it may use has an encryption root
+    /// key: none of them would open it.
+    NoRootKey,
 }
 
 impl std::fmt::Display for Unplaceable {
@@ -319,6 +329,11 @@ impl std::fmt::Display for Unplaceable {
                 f,
                 "every live node this shard may use has no durable storage and holds only \
                  in-memory stream shards"
+            ),
+            Self::NoRootKey => write!(
+                f,
+                "the tenant has an encryption key and no live node this shard may use has an \
+                 encryption root key; set it on enough brokers and restart them"
             ),
         }
     }

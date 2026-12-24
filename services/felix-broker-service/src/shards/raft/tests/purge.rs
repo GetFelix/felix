@@ -5,7 +5,7 @@ use felix_broker::{BrokerError, StartPosition};
 use felix_storage::log::Index;
 use felix_storage::log::LogConfig;
 
-use super::trim::{publish, too_old, trim};
+use super::trim::{ATTEMPTS, publish, too_old, trim, trimmed_in_term};
 use super::*;
 
 /// The trio after `broker-b` was cut off holding `r0` and `r1`, and the
@@ -87,6 +87,25 @@ async fn purged_on(shards: &RaftShards) -> u64 {
     }
 }
 
+/// Run purge passes on `shards` until one reports `at`, and none past it. A
+/// first pass can stop short: it goes by the applied entry openraft last
+/// published, which can trail the commit.
+async fn purged_through(shards: &RaftShards, at: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let purged = purged_on(shards).await;
+        assert!(purged <= at, "purged to {purged}, past {at}");
+        if purged == at {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "purged to {purged} and no further, short of {at}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// `member` answers a resume from `offset` with "too old". A read it serves
 /// fails at once. Any other refusal means it cannot answer yet (a restarted
 /// member still learning who leads), so it is asked again.
@@ -161,11 +180,8 @@ async fn a_member_behind_a_purge_installs_the_snapshot_and_keeps_the_floor() {
         ..
     } = cut_and_trimmed().await;
     let orders = key("orders", 0);
-    assert_eq!(
-        purged_on(&members[2].shards).await,
-        floor - 1,
-        "a follower purges uncapped"
-    );
+    // A follower purges uncapped.
+    purged_through(&members[2].shards, floor - 1).await;
 
     let mut moved = replicated();
     moved.leader = "broker-c".to_string();
@@ -191,6 +207,68 @@ async fn a_member_behind_a_purge_installs_the_snapshot_and_keeps_the_floor() {
     stop(&members).await;
 }
 
+/// **A follower is not read below a purge the leader already made.** A purge
+/// is no log entry: each member drops its own log below a trim it applied.
+/// So what holds back a follower that still has the records is the trim,
+/// here past the offset-rule marker, where it takes no offset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_without_the_trim_is_not_read_below_the_leaders_purge() {
+    for _ in 0..ATTEMPTS {
+        if no_read_below_the_leaders_purge().await {
+            return;
+        }
+    }
+    panic!("no leader kept its term through a trim");
+}
+
+async fn no_read_below_the_leaders_purge() -> bool {
+    let (net, members, leader) = trio_past_the_marker().await;
+    let orders = key("orders", 0);
+    let term = members[leader].shards.leading(&orders).expect("term");
+    let lead = &members[leader];
+    let lagger = &members[(leader + 1) % members.len()];
+    lead.broker.allow_raft_head_trims_when(|| true);
+    let first = lead.publish(term, b"r0").await;
+    lead.publish(term, b"r1").await;
+    let floor = lead.publish(term, b"r2").await;
+    let tail = lead.publish(term, b"r3").await + 1;
+    let log = lagger.shards.log_of(&orders).await.expect("log");
+    until("the lagger has the publishes", || {
+        log.committed_offset() == tail
+    })
+    .await;
+
+    net.starved.lock().insert(lagger.name.to_string());
+    if !trimmed_in_term(lead, term, floor, tail).await {
+        stop(&members).await;
+        return false;
+    }
+    purged_on(&lead.shards).await;
+
+    let resumed = lagger
+        .broker
+        .subscribe_from("t1", "ns", "orders", 0, StartPosition::Offset(first))
+        .await;
+    assert!(
+        matches!(resumed, Err(BrokerError::NotReadable { .. })),
+        "a follower served a resume below the purge: {:?}",
+        resumed.map(|resumed| resumed.history)
+    );
+    let page = lagger
+        .broker
+        .read_committed("t1", "ns", "orders", 0, first, 1 << 16)
+        .await;
+    assert!(
+        matches!(page, Err(BrokerError::NotReadable { .. })),
+        "a follower served purged records: {page:?}"
+    );
+
+    net.starved.lock().clear();
+    refuses_below(lagger, floor - 1, "read below the purge").await;
+    stop(&members).await;
+    true
+}
+
 /// **No member is read below the floor after a purge, or after a restart
 /// that follows it**, leader or follower. `broker-b` was cut off before the
 /// trim, so after it installs `broker-c`'s purge snapshot its floor lives
@@ -206,7 +284,7 @@ async fn no_member_is_read_below_the_floor_after_a_purge() {
         ..
     } = cut_and_trimmed().await;
     let orders = key("orders", 0);
-    assert_eq!(purged_on(&members[2].shards).await, floor - 1);
+    purged_through(&members[2].shards, floor - 1).await;
     let mut moved = replicated();
     moved.leader = "broker-c".to_string();
     for member in &members {

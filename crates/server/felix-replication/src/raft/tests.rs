@@ -18,7 +18,7 @@ use openraft::vote::{RaftLeaderId, RaftVote};
 use tempfile::{TempDir, tempdir};
 
 use super::codec::{ShardCodec, StoredMembership};
-use super::network::Request;
+use super::network::{Addressee, Request};
 use super::reach::CEILING;
 use super::types::{Command, Membership, ShardTypes};
 use super::*;
@@ -40,6 +40,7 @@ mod groups;
 mod idempotent;
 mod identity;
 mod lease;
+mod marker_stall;
 mod membership;
 mod offset_rule;
 mod pipeline;
@@ -182,6 +183,8 @@ struct Net {
     /// Appends to this broker are answered with this vote, as a member
     /// that has voted for a later candidate answers.
     higher_vote: parking_lot::Mutex<Option<(String, VoteOf<ShardTypes>)>>,
+    /// While set, every broker's build predates `Request::ReadPoint`.
+    no_read_points: std::sync::atomic::AtomicBool,
     /// While set, every transfer request is lost.
     lose_transfers: std::sync::atomic::AtomicBool,
     /// How long an append's answer takes to come back.
@@ -333,7 +336,7 @@ fn sender(request: &Request) -> Option<&str> {
         Request::Written { from, .. } | Request::BasePull { from, .. } => {
             return Some(&from.broker);
         }
-        Request::ReadIndex | Request::Watched => return None,
+        Request::ReadIndex | Request::ReadPoint | Request::Watched => return None,
     };
     Some(&vote.leader_id().node_id().broker)
 }
@@ -376,6 +379,12 @@ impl RaftTransport for Net {
             super::wire::fit(&mut request);
             let bytes = super::wire::encode_request(&request).expect("encode").len();
             tokio::time::sleep(Duration::from_secs_f64(bytes as f64 / 125_000_000.0)).await;
+        }
+        if matches!(request.body, Request::ReadPoint) && self.no_read_points.load(Relaxed) {
+            return Err(Refused::Predates(Box::new(Addressee {
+                group: request.group().clone(),
+                to: request.to().clone(),
+            })));
         }
         let broker: &str = &request.to().broker;
         let asker = match &request.body {

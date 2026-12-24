@@ -241,7 +241,7 @@ docker run -p 8787:8787 \
   -e GATEWAY_FELIX_BROKERS=felix-broker:5000 \
   -e GATEWAY_FELIX_CONTROL_PLANE=https://felix-controlplane:8443 \
   -v "$PWD/scope.toml:/etc/felix-gateway/scope.toml:ro" \
-  ghcr.io/getfelix/felix-gateway:0.8.0
+  ghcr.io/getfelix/felix-gateway:<version>
 ```
 
 With Podman the arguments are the same. On an SELinux host, relabel the
@@ -255,11 +255,16 @@ podman run -p 8787:8787 \
   -e GATEWAY_FELIX_BROKERS=felix-broker:5000 \
   -e GATEWAY_FELIX_CONTROL_PLANE=https://felix-controlplane:8443 \
   -v "$PWD/scope.toml:/etc/felix-gateway/scope.toml:ro,Z" \
-  ghcr.io/getfelix/felix-gateway:0.8.0
+  ghcr.io/getfelix/felix-gateway:<version>
 ```
 
-The gateway is versioned on its own, apart from Felix. Release 0.8.0 is
-tested against Felix 0.6.2.
+The gateway is versioned on its own, apart from Felix. Felix 0.8 needs a
+[gateway release](https://github.com/GetFelix/felix-gateway/releases) newer than
+0.11.0: put its number in place of `<version>`, without a `v`. If 0.11.0 is still the
+newest one, the release you need is not out yet
+([felix-gateway#89](https://github.com/GetFelix/felix-gateway/issues/89)). 0.11.0
+connects, but a subscribe from an offset delivers nothing, and brokers refuse 0.10 and
+older at the handshake.
 
 If the brokers use a certificate from a private CA, mount it and set
 `GATEWAY_FELIX_CA_FILE`; set `GATEWAY_FELIX_SERVER_NAME` to the name the
@@ -291,14 +296,14 @@ The browser protocol above is the whole surface and has no message for anything 
 | Cache get, put, delete and watch | Yes | Yes |
 | Counter add | Yes | Yes |
 | Counter read | Yes | No |
-| Idempotent producers | Rust, Python, TypeScript, C#, C | No. The gateway never resends a publish, and the app decides whether a retry is safe. |
+| Idempotent producers | Rust, Python, TypeScript, C#, Go, C | No. The gateway never resends a publish, and the app decides whether a retry is safe. |
 | Record headers | Rust | No |
-| Replay from a time | Rust, Python, TypeScript, C#, C | No. Subscribe from an offset. |
+| Replay from a time | Rust, Python, TypeScript, C#, Go, C | No. Subscribe from an offset. |
 | Consumer groups | Yes | No |
 | Atomic commits and conditional writes | Yes | No |
 | Head trims | Yes | No |
 | Choosing a shard | Yes | No |
-| Client certificates (mutual TLS) | Rust, Python, TypeScript, C#, C | No. The browser's identity is its sign-in token. |
+| Client certificates (mutual TLS) | Rust, Python, TypeScript, C#, Go, C | No. The browser's identity is its sign-in token. |
 
 Use a native client on a server you control when you need these, and the gateway for the part of the app that runs in the browser.
 

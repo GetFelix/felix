@@ -54,6 +54,7 @@ fn fixture_checking(every: Option<std::time::Duration>) -> Fixture {
     let pool = Arc::new(vec![fake_worker(), fake_worker()]);
     Fixture {
         publisher: Publisher {
+            cutoff: None,
             inner: Arc::new(PublisherInner::with_stream_widths(
                 pool,
                 16,
@@ -166,12 +167,14 @@ async fn round_robin_does_not_ask_the_width() {
     let mut inner = PublisherInner::with_widths(Arc::new(vec![fake_worker()]), 16, open, learn);
     inner.sharding = PublishSharding::RoundRobin;
     let publisher = Publisher {
+        cutoff: None,
         inner: Arc::new(inner),
     };
     assert_eq!(
         publisher
             .shard_of("t", "ns", "orders", Some(b"k"), None)
             .await
+            .expect("nothing to ask")
             .0,
         None
     );

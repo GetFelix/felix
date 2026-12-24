@@ -66,7 +66,15 @@ impl RaftHandle {
                 Self::READY_APPLY_LAG_MAX
             ));
         }
+        // A group of one has nobody to hear from: openraft moves the time only
+        // on a peer's answer.
+        let alone = metrics
+            .membership_config
+            .membership()
+            .voter_ids()
+            .eq([self.id]);
         if leader == self.id
+            && !alone
             && let Some(acked) = metrics.last_quorum_acked
             && let millis = openraft::Instant::elapsed(&*acked).as_millis() as u64
             && millis > Self::READY_QUORUM_ACK_MAX.as_millis() as u64

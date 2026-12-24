@@ -517,6 +517,24 @@ impl ControlPlane {
         Ok(read.plan(unsettled(MovePolicy::default())))
     }
 
+    /// What the next placement pass has to say about each shard it does not
+    /// place or that waits, for a failure message.
+    pub async fn placement_waits(&self) -> Result<Vec<String>> {
+        use felix_controlplane_service::cluster::placement::{MovePolicy, PlacementRead};
+
+        let read = PlacementRead::load(self.live_store().as_ref(), &self.liveness)
+            .await
+            .context("read placement")?;
+        let plan = read.plan(unsettled(MovePolicy::default()));
+        let unplaced = plan
+            .unplaceable()
+            .map(|(key, why)| format!("{}/{} not placed: {why}", key.stream, key.shard));
+        let waiting = plan
+            .waiting()
+            .map(|(key, why)| format!("{}/{} waits: {why}", key.stream, key.shard));
+        Ok(unplaced.chain(waiting).collect())
+    }
+
     /// Step placement once under an explicit move policy.
     pub async fn place_shards_with(
         &self,

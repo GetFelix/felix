@@ -14,6 +14,7 @@ use crate::publish::{Acked, PublishSharding, Publisher, PublisherInner};
 fn publisher(takes_record_headers: bool) -> (Publisher, mpsc::Receiver<PublishRequest>) {
     let (tx, rx) = mpsc::channel::<PublishRequest>(2);
     let publisher = Publisher {
+        cutoff: None,
         inner: Arc::new(PublisherInner::new(
             Arc::new(vec![PublishWorker {
                 tx,

@@ -1059,3 +1059,19 @@ async fn a_group_on_a_parked_stream_is_not_ready() {
         "{refused:?}"
     );
 }
+
+/// A group on a stream nobody created is told so. Called "not open yet", a
+/// client would wait for it as for a shard that is failing over.
+#[tokio::test]
+async fn a_group_on_a_missing_stream_is_not_found() {
+    let on_raft = OnRaft::start(SETTINGS).await;
+    let (broker, ctx) = (&on_raft.broker, &on_raft.publish_ctx);
+    let refused = describe(broker, ctx, "t1", "ns", "ordres", 0, GROUP)
+        .await
+        .expect_err("a missing stream served a group");
+    assert_eq!(refused.code(), &felix_wire::ErrorCode::NotFound);
+    let refused = settle(broker, ctx, "t1", "ns", "ordres", 0, GROUP, 0, Settle::Ack)
+        .await
+        .expect_err("a missing stream settled a record");
+    assert_eq!(refused.code(), &felix_wire::ErrorCode::NotFound);
+}

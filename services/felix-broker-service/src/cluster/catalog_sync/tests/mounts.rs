@@ -68,6 +68,7 @@ fn control_plane(
             get(|| async {
                 Json(CacheSnapshotResponse {
                     encrypting_tenants: Vec::new(),
+                    encrypting_tenants_seq: None,
                     group_id: None,
                     items: vec![],
                     next_seq: 1,
@@ -104,6 +105,7 @@ fn control_plane(
             get(|| async {
                 Json(CacheChangesResponse {
                     encrypting_tenants: Vec::new(),
+                    encrypting_tenants_seq: None,
                     items: vec![],
                     next_seq: 1,
                     group_id: None,
@@ -123,6 +125,7 @@ fn control_plane(
 fn change(op: StreamChangeOp, seq: u64, mount: Option<&str>) -> StreamChangesResponse {
     StreamChangesResponse {
         encrypting_tenants: Vec::new(),
+        encrypting_tenants_seq: None,
         items: vec![StreamChange {
             seq: Some(seq),
             op,
@@ -138,6 +141,7 @@ fn change(op: StreamChangeOp, seq: u64, mount: Option<&str>) -> StreamChangesRes
 fn mounted_snapshot() -> StreamSnapshotResponse {
     StreamSnapshotResponse {
         encrypting_tenants: Vec::new(),
+        encrypting_tenants_seq: None,
         group_id: None,
         items: vec![stream(Some("plant/"))],
         next_seq: 1,
@@ -148,6 +152,7 @@ fn mounted_snapshot() -> StreamSnapshotResponse {
 fn nothing_new(since: u64) -> StreamChangesResponse {
     StreamChangesResponse {
         encrypting_tenants: Vec::new(),
+        encrypting_tenants_seq: None,
         items: vec![],
         next_seq: since.max(1),
         group_id: None,

@@ -13,10 +13,11 @@ what the conformance suite does about it.
 ## Installing
 
 ```bash
-pip install felix-client==0.7.3
+pip install felix-client==0.8.0
 ```
 
-This page describes the 0.7 API. Earlier releases lack some of it, so install 0.7.0 or later.
+This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install
+0.8.0 or later.
 
 Wheels ship compiled, one per platform, for every Python from 3.9 up, so
 installing needs no Rust toolchain. Linux (x86-64 and arm64), macOS (Intel and
@@ -281,6 +282,45 @@ handle that renews its own token: `client.with_identity("t1",
 token_provider=fetch_token)`. A handle with no `token` calls the provider for
 its first stream.
 
+## Ctrl+C
+
+Ctrl+C interrupts a blocking `Client` call: on the main thread the call raises
+`KeyboardInterrupt` within about 100 ms, and `with` blocks close as they do for
+any exception. Your own signal handlers run during the wait too: one that
+returns lets the call go on, and one that raises ends it the same way. Keep a
+handler to setting a flag or raising. The interrupted call stays paused until the
+handler returns, so a handler that calls back into Felix can hang: during an
+outage the paused call can hold the client's reconnect lock, and any other call on
+the same `Client` waits for it. The same goes for `next_event()`, `recv()`,
+`positions()` or `resume_offsets()` on the handle being read, `offset()` or
+`done()` on the `Handed` being awaited, and any method of a producer that is
+closing or waiting on a full queue. Closing the subscription being read is safe.
+
+Calls on other threads are not interrupted, because Python runs signal handlers
+on the main thread only; `close()` a subscription or watch to wake its reader.
+
+What an interrupted call leaves behind:
+
+| Call | After `KeyboardInterrupt` |
+| --- | --- |
+| `next_event`, `recv`, iteration | The handle stays usable and the next call returns what this one would have. `positions()`, `resume_from` and `resume_offsets()` do not count it until then. |
+| `group_poll`, a sharded group's `poll` | Nothing is nacked. A record the broker claimed for the request is held until its visibility timeout, which uses one delivery attempt. |
+| Publishes, commits, cache and counter writes, settles | Outcome unknown, as after a timeout: it may have been applied, and sending it again may apply it twice. |
+| `handed.offset()`, `handed.done()` | The answer is still there to read. |
+| `producer.close()`, leaving `with client.producer()` | The close carries on, and a second close waits for it. |
+
+Python raises `KeyboardInterrupt` between two instructions, so a Ctrl+C that
+lands just as a call returns can discard the value it returned. Keep the offset
+of the last record you handled if that matters.
+
+Leaving a `with client.producer()` block waits for the batches handed over, which
+during an outage can be a long time. Press Ctrl+C again to stop waiting.
+
+`AsyncClient` waits in asyncio. `asyncio.run` turns Ctrl+C into a cancellation of
+your task and then raises `KeyboardInterrupt`, and a cancelled call leaves things
+as the table says. A record or change that arrives just as a read is cancelled can
+be discarded, so keep the offset of the last one you handled.
+
 ## Connecting
 
 ```python
@@ -295,7 +335,7 @@ felix.Client(
     client_cert_file=None,    # present a client certificate; needs client_key_file
     client_key_file=None,     # the private key for client_cert_file
     offer_alpn=False,         # offer the felix/1 ALPN
-    reconnect_attempts=None,      # None keeps the default, 5
+    reconnect_attempts=None,      # None is 5, and waits out a failover
     reconnect_deadline=None,      # seconds across all attempts; None is no ceiling
     reconnect_backoff=None,       # seconds before the first retry; None keeps 0.2
     reconnect_max_backoff=None,   # longest wait in seconds; None keeps 2
@@ -469,10 +509,10 @@ one so the first connection survives a seed being down.
 
 ### Reconnecting
 
-Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy, so a client that sets none of them behaves as it always did.
+Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy.
 
-- **Attempts** is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The default is 5, and the minimum is 1.
-- **Deadline** is a ceiling on one call across every attempt and every wait between them. It is off by default, and it is checked between attempts, before each backoff sleep, so a call can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes.
+- **Attempts** is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The minimum is 1. Left unset, it is 5, and a call also waits out a failover: when it is refused because its shard has no leader ready, or because its broker is shutting down, it is retried for 30 s, or until the deadline if that comes first, however many attempts that takes. The broker applied nothing, so no write is repeated. A stream with no broker assigned gets only the 5 attempts, because a stream that does not exist gives the same answer. Set it to any number, 5 included, and a call makes only that many attempts.
+- **Deadline** is a ceiling on one call across every attempt and every wait between them. It is off by default. A publish ends by it: asking how many shards the stream has, every attempt and every wait count. A publish still waiting for the broker's answer then fails with an unknown outcome, because the broker may have the record. Every other call, and an idempotent producer, checks the deadline between attempts, before each backoff sleep, so it can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes. With or without a deadline, the client stops waiting for a broker that stays connected and never answers after 30 s, both for a publish and for the `Auth` that opens each stream.
 - **Backoff** is the ceiling of the first wait between attempts. It doubles each attempt up to the max backoff, and each wait is a random fraction of its ceiling, so every client of a cluster does not retry in step. The default is 200 ms.
 - **Max backoff** is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger. A wait the broker asks for that is longer than this is returned to the caller instead of slept on.
 
@@ -491,7 +531,7 @@ with felix.Client(
     reconnect_max_backoff=4.0,
 ) as client:
     try:
-        # Stops retrying once 30 s have passed, checked between attempts, and raises the last error.
+        # Over within 30 s, retries included. Raises the last error if none worked.
         client.publish("t1", "default", "orders", b"hello", at_least_once=True)
     except felix.FelixError as err:
         print(f"publish gave up: {err}")
@@ -637,10 +677,14 @@ with client.producer() as producer:
   restarts, whether or not a batch was in doubt). **A batch given up that way may land
   twice**, because it may have been appended before.
 - **Cancelling does not cancel the send.** Once a call has handed its batch to
-  the producer it is sent and answered whether or not anyone waits. An asyncio
-  task cancelled mid-`await` (or a `wait_for` that times out) leaves the batch in
-  doubt, so settle it with the same call before sending anything else on that
-  shard. A call cancelled before the hand-off sent nothing.
+  the producer it is sent whether or not anyone waits. After a Ctrl+C, a
+  cancelled asyncio task or a `wait_for` that times out, **do not send the batch
+  again**: it would be a new batch, written as well. If it ends in doubt the
+  producer settles it itself before the shard's next batch. If the next call is
+  instead refused with a `FelixError` saying "failed without a definite answer",
+  send the interrupted batch again then. Use `hand_off_batch` when you need to
+  know how it went: the `Handed` keeps the answer. A call cancelled before the
+  hand-off sent nothing.
 - Calls reach the broker in the order they were handed over. Await each call
   (or call from one thread) when order matters; calls started together, as with
   `asyncio.gather`, have no order between them.
@@ -654,7 +698,8 @@ with client.producer() as producer:
   a full queue during an outage; if that wait runs out the producer is still open
   and the error says so. Leaving a `with` or `async with` block closes without a
   timeout, so during an outage it waits until the batches handed over are
-  answered; call `close(timeout=...)` first to bound it.
+  answered; call `close(timeout=...)` first to bound it. A close interrupted by
+  Ctrl+C or cancelled carries on.
 
 ```python
 import time
@@ -699,7 +744,7 @@ with client.producer() as producer:
     offsets = [pending.offset() for pending in handed]
 ```
 
-`offset()` returns what `publish_batch` returns and raises what it would have raised. `done()` only waits for success. One of them works, once. A batch is sent whether or not you wait, so dropping a `Handed` does not cancel it, and a failure shows only when you read the answer. Concurrent `publish_batch` calls promise no order; calls handed off one after another do. `hand_off_batches` and `hand_off_abandon` are the same for `publish_batches` and `abandon_in_doubt`; read them with `done()`. On `AsyncProducer` each is a coroutine returning an `AsyncHanded`, whose `offset()` and `done()` are awaited.
+`offset()` returns what `publish_batch` returns and raises what it would have raised. `done()` only waits for success. One of them works, once; a read that is interrupted or cancelled does not count. A batch is sent whether or not you wait, so dropping a `Handed` does not cancel it, and a failure shows only when you read the answer. Concurrent `publish_batch` calls promise no order; calls handed off one after another do. `hand_off_batches` and `hand_off_abandon` are the same for `publish_batches` and `abandon_in_doubt`; read them with `done()`. On `AsyncProducer` each is a coroutine returning an `AsyncHanded`, whose `offset()` and `done()` are awaited.
 
 ### Record headers
 

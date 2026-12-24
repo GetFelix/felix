@@ -55,6 +55,7 @@ fn publisher() -> (Publisher, mpsc::UnboundedReceiver<Sent>) {
     };
     let pool = Arc::new(vec![worker(0, sent)]);
     let publisher = Publisher {
+        cutoff: None,
         inner: Arc::new(PublisherInner::with_shard_streams(pool, 4, opener)),
     };
     (publisher, received)

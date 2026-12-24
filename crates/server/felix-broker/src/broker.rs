@@ -66,6 +66,19 @@ const DEFAULT_REPLAY_RING_MAX_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct TenantRemoved(pub(crate) Arc<dyn Fn(&str) + Send + Sync>);
 
+type EncryptsHook = dyn Fn(&str, Option<u64>) + Send + Sync;
+
+/// A hook called with a tenant the control plane names as encrypting, and
+/// its key counter at that moment.
+#[derive(Clone)]
+pub(crate) struct TenantEncrypts(pub(crate) Arc<EncryptsHook>);
+
+impl std::fmt::Debug for TenantEncrypts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TenantEncrypts")
+    }
+}
+
 impl std::fmt::Debug for TenantRemoved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TenantRemoved")
@@ -185,7 +198,7 @@ pub struct Broker {
     /// Told when a tenant is added to the registry.
     tenant_added: std::sync::OnceLock<TenantRemoved>,
     /// Told which tenants the control plane names as encrypting.
-    tenant_encrypts: std::sync::OnceLock<TenantRemoved>,
+    tenant_encrypts: std::sync::OnceLock<TenantEncrypts>,
     /// Whether a follower of a shard on Raft serves reads that could start
     /// below a floor, once the node says. Unset sends them to the leader.
     raft_follower_reads: std::sync::OnceLock<NodeGate>,
@@ -529,17 +542,19 @@ impl Broker {
     }
 
     /// Call `hook` with the tenant's id whenever the control plane names it
-    /// as encrypting. Set once; a later call is ignored.
-    pub fn on_tenant_encrypts(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
-        let _ = self.tenant_encrypts.set(TenantRemoved(Arc::new(hook)));
+    /// as encrypting, and with the control plane's tenant key counter as of
+    /// that, when it sent one. Set once; a later call is ignored.
+    pub fn on_tenant_encrypts(&self, hook: impl Fn(&str, Option<u64>) + Send + Sync + 'static) {
+        let _ = self.tenant_encrypts.set(TenantEncrypts(Arc::new(hook)));
     }
 
     /// Tell the [`Self::on_tenant_encrypts`] hook that `tenant` has an
-    /// encryption key. Call it before acting on what the same control-plane
-    /// answer lists, so no shard of it opens in the clear.
-    pub fn tenant_encrypts(&self, tenant_id: &str) {
+    /// encryption key, as of the tenant key counter at `seq`. Call it before
+    /// acting on what the same control-plane answer lists, so no shard of it
+    /// opens in the clear.
+    pub fn tenant_encrypts(&self, tenant_id: &str, seq: Option<u64>) {
         if let Some(hook) = self.tenant_encrypts.get() {
-            (hook.0)(tenant_id);
+            (hook.0)(tenant_id, seq);
         }
     }
 

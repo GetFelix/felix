@@ -26,7 +26,7 @@ use super::backup_hold::{self, BackupHold};
 use super::executor::GroupThreads;
 use super::group::driver::MembershipProgress;
 use super::group::placed::{self, Placement};
-use super::group::{self, Group, Timers};
+use super::group::{self, Group, ReadRefused, Timers};
 use super::install::Unsendable;
 use super::membership::Target;
 use super::memory_group::MemoryGroup;
@@ -1852,9 +1852,8 @@ impl GroupRuntime {
     /// a head trim's floor: a follower applies the leader's read index, and
     /// a leader confirms by a read-index round that it still leads, so
     /// every trim answered before the read is in the member's log. Ok at
-    /// once when the shard has no member here. An error is retryable and
-    /// says why.
-    pub async fn read_barrier(&self, shard: &ShardKey) -> Result<(), &'static str> {
+    /// once when the shard has no member here.
+    pub async fn read_barrier(&self, shard: &ShardKey) -> Result<(), ReadRefused> {
         match self.group(shard) {
             Some(group) => group.read_barrier().await,
             None => Ok(()),

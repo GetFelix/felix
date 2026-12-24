@@ -8,10 +8,16 @@ over the Rust client with P/Invoke, so reconnection, redirect-following and erro
 classes are the Rust client's. Every call is a `Task`; no thread waits on a pending
 publish or read.
 
-It binds every function in `felix.h`: connect (with a token provider that renews the token), publish (single, batch, keyed records and named-shard), subscribe to one shard or
+It binds these parts of `felix.h`: connect (with a token provider that renews the token), publish (single, batch, keyed records and named-shard), subscribe to one shard or
 to all of them, consumer groups, caches, counters and cache watches, atomic commits and state
 reads, conditional publishes, idempotent producers and their hand-offs, endpoints, offset lookup by time,
 inspection of shards and subscriptions, queue and transport options, and the publisher and timestamp fields. It ships on NuGet, the same name as on PyPI and npm.
+
+A few functions have no C# call yet. `ResubscribeShardedAsync` resumes the shards that delivered something, and starts the others at the
+start you give, which can miss records (`felix_client_subscribe_sharded_from` and `felix_sharded_resume_offsets` keep their place too).
+A lost shard comes with its status and message, without the offsets it skipped (`felix_last_shard_loss`).
+When one shard keeps a sharded subscription from opening, only the message says which (`felix_last_error_shard`).
+A keyed batch gives each record its status and message, and the broker's details only for the first one refused (`felix_last_record_broker_error`).
 
 ## Supported platforms
 
@@ -28,13 +34,15 @@ against a broker run on Linux x64 only.
 ## Install
 
 ```bash
-dotnet add package Felix.Client --version 0.7.3
+dotnet add package Felix.Client --version 0.8.0
 ```
 
-This page describes the 0.7 API. Earlier releases lack some of it, so install 0.7.0 or later.
+This page describes the 0.8 API. A 0.8 broker refuses a 0.7 client, so install
+0.8.0 or later.
 
 The package carries the native library for each row above, built for glibc, and finds it
-automatically. Alpine and other musl systems get a clear error; build `felix-capi` yourself
+automatically. On Linux it needs glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8).
+Releases up to 0.8.0 need glibc 2.38. Alpine and other musl systems get a clear error; build `felix-capi` yourself
 and set `FELIX_NATIVE_LIB`, as below.
 
 ## Building the native library yourself
@@ -242,7 +250,10 @@ record's offset.
 
 A publish with `AckMode.None` completes once the record is queued, and disposing the
 client drops what is still in the queue. Await `FlushAsync()` first. It completes once
-everything queued has been written, and ends publishing through that client.
+everything queued has been written, and ends publishing through that client. It
+fails if a connection the client had replaced, and that ever sent such a publish,
+cannot be flushed, such as one to a broker that died, even long after. The outcome
+of those records is then unknown: they may have been delivered.
 
 `ReadAsync(timeout)` returns the next event, or null if the timeout passes; the
 subscription stays usable and nothing is lost. Enumerating it with `await foreach`
@@ -458,10 +469,10 @@ down. An empty list throws `ArgumentException`.
 
 ### Reconnecting
 
-Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy, so a client that sets none of them behaves as before.
+Publishes, opening and following subscriptions, commits, `publish_if`, state reads, cache calls and consumer-group calls retry under these options. A read, and a group describe or dead-letter listing, retries on any error that is not terminal. A write, including a group poll, which claims records, retries only on a broker's retryable refusal, which says nothing was applied, so a write that may have applied is never sent twice. The deadline covers re-routes and, for a call over every shard of a stream, all its shards together. Four options tune the retrying, and all default to the Rust client's own policy.
 
-- **Attempts** is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The default is 5, and the minimum is 1.
-- **Deadline** is a ceiling on one call across every attempt and every wait between them. It is off by default, and it is checked between attempts, before each backoff sleep, so a call can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes.
+- **Attempts** is how many times a call tries to reach a broker before it gives up. Each attempt tries every broker the client knows. The minimum is 1. Left unset, it is 5, and a call also waits out a failover: when it is refused because its shard has no leader ready, or because its broker is shutting down, it is retried for 30 s, or until the deadline if that comes first, however many attempts that takes. The broker applied nothing, so no write is repeated. A stream with no broker assigned gets only the 5 attempts, because a stream that does not exist gives the same answer. Set it to any number, 5 included, and a call makes only that many attempts.
+- **Deadline** is a ceiling on one call across every attempt and every wait between them. It is off by default. A publish ends by it: asking how many shards the stream has, every attempt and every wait count. A publish still waiting for the broker's answer then fails with an unknown outcome, because the broker may have the record. Every other call, and an idempotent producer, checks the deadline between attempts, before each backoff sleep, so it can last the deadline plus one attempt's own timeout. Attempt counts alone do not bound time: five attempts against a broker that takes its full publish timeout to answer is minutes. With or without a deadline, the client stops waiting for a broker that stays connected and never answers after 30 s, both for a publish and for the `Auth` that opens each stream.
 - **Backoff** is the ceiling of the first wait between attempts. It doubles each attempt up to the max backoff, and each wait is a random fraction of its ceiling, so every client of a cluster does not retry in step. The default is 200 ms.
 - **Max backoff** is the longest any one wait can be. The default is 2 s. Every wait is capped at it, even when the backoff is larger. A wait the broker asks for that is longer than this is returned to the caller instead of slept on.
 
@@ -480,7 +491,7 @@ await using var client = await FelixClient.ConnectAsync(new FelixClientOptions
 });
 try
 {
-    // Stops retrying once 30 s have passed, checked between attempts, and reports the last error.
+    // Over within 30 s, retries included. Reports the last error if none worked.
     await client.PublishAsync("t1", "default", "orders", "hello"u8.ToArray(), delivery: Delivery.AtLeastOnce);
 }
 catch (FelixException e)
@@ -841,8 +852,14 @@ await producer.PublishBatchesAsync("t1", "default", "orders", [[payloadA, payloa
   under consecutive sequences, to shard 0.
 - A failure other than a broker refusal leaves the batch in doubt: the sequence has not advanced and
   the batch may have landed. **Call again with the same payloads and key** to settle it. A different
-  batch is refused without being sent until then. A cancel after the batch was handed over fails with
-  `OutcomeUnknown` and the batch is still sent, so settle it the same way.
+  batch is refused without being sent until then.
+- A cancel after the batch was handed over fails with `OutcomeUnknown` too, but the producer goes on with
+  that batch. **Do not send it again**: it would be a new batch, written as well. If it ends in doubt the
+  producer settles it itself before the shard's next batch. If the next call is instead refused with a
+  `FelixException` of status `Error` saying "failed without a definite answer", send the cancelled batch
+  again then.
+  `WriteCancelled` on the exception is true for such a cancel and false for a batch in doubt. Check it, not
+  your token: the token can fire just as the answer arrives.
 - The producer retries inside a call. If one attempt may have landed and the next is refused, the call
   fails with `OutcomeUnknown`, and the next call fails with the refusal. The batch may still be in the log.
 - A refusal (for example, the shard forgot the producer) ends the producer on that stream and the
@@ -900,7 +917,7 @@ foreach (var handed in pending)
 - The batch is sent whether or not the answer is read, and disposing the `Handed` does not stop it. A wait still
   pending when the `Handed` is disposed fails with `OutcomeUnknown`.
 - A cancel before the producer's task has the batch stops it. After, the batch is still sent, and the call (or the
-  wait for its answer) fails with `OutcomeUnknown`: settle it as above.
+  wait for its answer) fails with `OutcomeUnknown`. Do not hand it off again.
 - A closed producer fails the hand-off with `Closed`.
 
 ## Record headers

@@ -29,17 +29,19 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use bytes::Bytes;
 use felix_wire::AckMode;
+use tokio::time::Instant;
 
 use super::publish::Routing;
-use super::retry::Pace;
+use super::retry::{Pace, no_leader_ready, too_late};
 use super::{Attempt, Client, Doubt, Next, Retrying, ShardKey};
-use crate::publish::is_stale_width;
+use crate::publish::{Width, is_stale_width};
 
 /// How one shard's piece of a batch fared.
 #[derive(Debug)]
@@ -173,7 +175,7 @@ impl Client {
             stream.to_string(),
             0,
         );
-        self.publish_to_shard(shard, payloads, Routing::Unkeyed, ack, None)
+        self.publish_to_shard(shard, payloads, Routing::Unkeyed, ack, None, Instant::now())
             .await
     }
 
@@ -196,16 +198,22 @@ impl Client {
         }
         let mut payloads = payloads;
         let mut pace = Pace::new(&self.policy);
+        // The refusal that sent the batch round again.
+        let mut refused = None;
         loop {
             // The key decides the shard, and the shard decides the owner. Computed
             // with the same function the broker routes with, so the cache is
             // bounded by shard count rather than by distinct keys. The width goes
             // with the batch, so the broker that takes it checks the width that
             // chose it.
-            let (shard, width) = self
-                .widths
-                .shard_of(tenant_id, namespace, stream, key.as_ref())
-                .await;
+            let deadline = pace.deadline();
+            let asked = self.width_by(deadline, tenant_id, namespace, stream, &key);
+            let Some((shard, width)) = asked.await else {
+                return Err(match refused {
+                    Some(err) => pace.gave_up(err, Duration::ZERO),
+                    None => too_late("asking for the stream's width"),
+                });
+            };
             let shard: ShardKey = (
                 tenant_id.to_string(),
                 namespace.to_string(),
@@ -218,15 +226,16 @@ impl Client {
             let guessed = (!width.learned).then(|| payloads.clone());
             let routing = Routing::Keyed(key.clone());
             let outcome = self
-                .publish_to_shard(shard, payloads, routing, ack, Some(width))
+                .publish_to_shard(shard, payloads, routing, ack, Some(width), pace.started())
                 .await;
             self.forget_width_if_stale(tenant_id, namespace, stream, &outcome);
             match (outcome, guessed) {
                 (Err(err), Some(again)) if is_stale_width(&err) => {
-                    if !pace.wait(Duration::ZERO).await {
+                    if !pace.wait(&err, Duration::ZERO).await {
                         return Err(pace.gave_up(err, Duration::ZERO));
                     }
                     payloads = again;
+                    refused = Some(err);
                 }
                 (outcome, _) => return outcome,
             }
@@ -265,7 +274,15 @@ impl Client {
     ) -> BatchReport {
         let pending: Vec<usize> = (0..records.len()).collect();
         let shards = self
-            .send_pieces(tenant_id, namespace, stream, &records, pending, ack)
+            .send_pieces(
+                tenant_id,
+                namespace,
+                stream,
+                &records,
+                pending,
+                ack,
+                Instant::now(),
+            )
             .await;
         BatchReport { shards }
     }
@@ -290,8 +307,7 @@ impl Client {
         records: Vec<(Bytes, Vec<u8>)>,
         ack: AckMode,
     ) -> BatchReport {
-        let started = Instant::now();
-        let attempts = self.policy.attempts.max(1);
+        let mut pace = Pace::new(&self.policy);
         let mut report = BatchReport::default();
         let mut pending: Vec<usize> = (0..records.len()).collect();
         // Failed pieces waiting for the next attempt, kept so the last
@@ -299,26 +315,22 @@ impl Client {
         let mut held: Vec<FailedPiece> = Vec::new();
         let mut retrying = Retrying::default();
         let mut doubts = RecordDoubts(vec![None; records.len()]);
-        // What the broker asked to wait at least, from the last attempt.
-        let mut at_least = Duration::ZERO;
-        for attempt in 0..attempts {
-            if attempt > 0 {
-                let Some(delay) = self.policy.delay_for(attempt - 1, at_least) else {
-                    break;
-                };
-                if let Some(budget) = self.policy.deadline
-                    && started.elapsed() + delay >= budget
-                {
-                    break;
-                }
-                tokio::time::sleep(delay).await;
-            }
+        loop {
             held.clear();
             let sent = self
-                .send_pieces(tenant_id, namespace, stream, &records, pending, ack)
+                .send_pieces(
+                    tenant_id,
+                    namespace,
+                    stream,
+                    &records,
+                    pending,
+                    ack,
+                    pace.started(),
+                )
                 .await;
             pending = Vec::new();
-            at_least = Duration::ZERO;
+            // What the broker asked to wait at least.
+            let mut at_least = Duration::ZERO;
             for piece in sent {
                 let piece = match piece.outcome {
                     Ok(_) => {
@@ -347,6 +359,10 @@ impl Client {
             }
             // Re-split in the caller's order.
             pending.sort_unstable();
+            let no_leader = held.iter().all(|piece| no_leader_ready(&piece.error));
+            if !pace.wait_if(no_leader, at_least).await {
+                break;
+            }
         }
         // Out of attempts or time: what was still pending failed.
         report
@@ -389,7 +405,9 @@ impl Client {
     /// Returns every piece, ascending by shard.
     ///
     /// Without the stream's width they go as one piece. If the broker refuses
-    /// that, they are split again.
+    /// that, they are split again. The policy's deadline counts from `started`
+    /// and covers all of it.
+    #[allow(clippy::too_many_arguments)]
     async fn send_pieces(
         &self,
         tenant_id: &str,
@@ -398,24 +416,48 @@ impl Client {
         records: &[(Bytes, Vec<u8>)],
         pending: Vec<usize>,
         ack: AckMode,
+        started: Instant,
     ) -> Vec<ShardPublish> {
-        let mut pace = Pace::new(&self.policy);
+        let Some(&first) = pending.first() else {
+            return Vec::new();
+        };
+        let mut pace = Pace::since(&self.policy, started);
+        let mut refused: Option<Vec<ShardPublish>> = None;
         loop {
-            let (sent, guessed) = self
-                .split_and_send(tenant_id, namespace, stream, records, &pending, ack)
+            // One width for all the records, so every one is split by the same
+            // mapping.
+            let key = &records[first].0;
+            let asked = self.width_by(pace.deadline(), tenant_id, namespace, stream, key);
+            let Some((_, width)) = asked.await else {
+                return refused.unwrap_or_else(|| {
+                    // Nobody said which shards these are for, so they are one
+                    // piece, as when the width is not known.
+                    vec![ShardPublish {
+                        shard: 0,
+                        records: pending,
+                        outcome: Err(too_late("asking for the stream's width")),
+                    }]
+                });
+            };
+            let guessed = !width.learned;
+            let sent = self
+                .split_and_send(
+                    tenant_id, namespace, stream, records, &pending, ack, width, started,
+                )
                 .await;
-            let refused = |piece: &ShardPublish| {
+            let stale = |piece: &ShardPublish| {
                 let refusal = piece.outcome.as_ref().err();
                 refusal.is_some_and(is_stale_width)
             };
-            if !(guessed && sent.iter().all(refused) && pace.wait(Duration::ZERO).await) {
+            if !(guessed && sent.iter().all(stale) && pace.wait_if(false, Duration::ZERO).await) {
                 return sent;
             }
+            refused = Some(sent);
         }
     }
 
-    /// One attempt of [`Self::send_pieces`], and whether the width it split by
-    /// was a guess.
+    /// One attempt of [`Self::send_pieces`]: split by `width` and sent.
+    #[allow(clippy::too_many_arguments)]
     async fn split_and_send(
         &self,
         tenant_id: &str,
@@ -424,16 +466,9 @@ impl Client {
         records: &[(Bytes, Vec<u8>)],
         pending: &[usize],
         ack: AckMode,
-    ) -> (Vec<ShardPublish>, bool) {
-        let Some(&first) = pending.first() else {
-            return (Vec::new(), false);
-        };
-        // One width for the whole call, so every record is split by the same
-        // mapping.
-        let (_, width) = self
-            .widths
-            .shard_of(tenant_id, namespace, stream, records[first].0.as_ref())
-            .await;
+        width: Arc<Width>,
+        started: Instant,
+    ) -> Vec<ShardPublish> {
         let mut pieces: Vec<(u32, Vec<usize>)> = Vec::new();
         for index in pending.iter().copied() {
             let shard = felix_wire::routing::shard_for_routing(
@@ -447,7 +482,7 @@ impl Client {
             }
         }
         let sends = pieces.into_iter().map(|(shard, indices)| {
-            let width = std::sync::Arc::clone(&width);
+            let width = Arc::clone(&width);
             let key = records[indices[0]].0.clone();
             let payloads: Vec<Vec<u8>> = indices.iter().map(|&i| records[i].1.clone()).collect();
             Box::pin(async move {
@@ -458,7 +493,14 @@ impl Client {
                     shard,
                 );
                 let outcome = self
-                    .publish_to_shard(target, payloads, Routing::Keyed(key), ack, Some(width))
+                    .publish_to_shard(
+                        target,
+                        payloads,
+                        Routing::Keyed(key),
+                        ack,
+                        Some(width),
+                        started,
+                    )
                     .await;
                 self.forget_width_if_stale(tenant_id, namespace, stream, &outcome);
                 ShardPublish {
@@ -470,7 +512,7 @@ impl Client {
         });
         let mut done = join_all(sends.collect()).await;
         done.sort_by_key(|piece| piece.shard);
-        (done, !width.learned)
+        done
     }
 }
 

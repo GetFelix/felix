@@ -115,6 +115,11 @@ impl PeerCapabilities {
     /// Raft shard, as the 0.8 previews do. Offered so that a later release
     /// can require it; nothing asks for it yet.
     pub const RAFT_FORWARD_INCARNATION: Self = Self(1 << 32);
+    /// Answers a follower's read index with the entry it stands for as well
+    /// as the offset, which a head trim or a group write does not move.
+    /// Offered with `RAFT`; a follower whose leader lacks it leaves its
+    /// reads to the leader.
+    pub const RAFT_READ_POINT: Self = Self(1 << 33);
 
     /// What every 0.8 broker offers as a listener, whatever its
     /// configuration. A caller refuses a peer whose `HelloOk` lacks any of

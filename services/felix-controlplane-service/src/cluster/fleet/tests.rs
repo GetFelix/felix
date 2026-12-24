@@ -377,6 +377,20 @@ fn head_trim_can_be_finalized() {
     assert!(check_operator_finalizable("head_trim").is_ok());
 }
 
+/// **What a broker reports about itself cannot be finalized**: a finalize is
+/// one-way, and would refuse every broker without an encryption root key.
+#[test]
+fn a_report_cannot_be_finalized() {
+    for report in [
+        "peer_election",
+        "start_holders",
+        "non_voting",
+        "encryption_root_key",
+    ] {
+        assert!(check_operator_finalizable(report).is_err(), "{report}");
+    }
+}
+
 type Shared = Arc<MetadataStore>;
 
 fn memory() -> Arc<MetadataStore> {

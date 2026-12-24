@@ -224,7 +224,7 @@ fn reconnect_options_default_and_apply() {
     };
     let policy = read(&full).reconnect_policy().unwrap();
     let default = felix_client::ReconnectPolicy::default();
-    assert_eq!(policy.attempts, default.attempts);
+    assert_eq!(policy.attempts, None);
     assert_eq!(policy.deadline, None);
 
     let set = FelixConnectOptions {
@@ -235,7 +235,7 @@ fn reconnect_options_default_and_apply() {
         ..full
     };
     let policy = read(&set).reconnect_policy().unwrap();
-    assert_eq!(policy.attempts, 2);
+    assert_eq!(policy.attempts, Some(2));
     assert_eq!(policy.backoff, std::time::Duration::from_millis(50));
     assert_eq!(policy.max_backoff, std::time::Duration::from_millis(400));
     assert_eq!(
@@ -249,7 +249,7 @@ fn reconnect_options_default_and_apply() {
         ..set
     };
     let policy = read(&older).reconnect_policy().unwrap();
-    assert_eq!(policy.attempts, default.attempts);
+    assert_eq!(policy.attempts, None);
     assert_eq!(policy.deadline, None);
     assert_eq!(policy.backoff, default.backoff);
     assert_eq!(policy.max_backoff, default.max_backoff);
@@ -260,7 +260,7 @@ fn reconnect_options_default_and_apply() {
         ..set
     };
     let policy = read(&before_backoff).reconnect_policy().unwrap();
-    assert_eq!(policy.attempts, 2);
+    assert_eq!(policy.attempts, Some(2));
     assert_eq!(policy.backoff, default.backoff);
     assert_eq!(policy.max_backoff, default.max_backoff);
 }

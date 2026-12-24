@@ -19,6 +19,9 @@ struct Seen {
     handle: usize,
     broker: Option<Broker>,
     resume_from: Option<u64>,
+    /// The refused offset, and the one that would have worked.
+    cursor: Option<(u64, u64)>,
+    shard: Option<u32>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -60,6 +63,17 @@ fn saw(user_data: *mut c_void, status: FelixStatus, message: *const c_char, hand
     let mut resume_from = 0;
     // SAFETY: `resume_from` is writable.
     let lagged = unsafe { felix_last_lag_error(&raw mut resume_from) };
+    let mut shard = 0;
+    // SAFETY: `shard` is writable.
+    let sharded = unsafe { felix_last_error_shard(&raw mut shard) };
+    let mut cursor = std::mem::MaybeUninit::<FelixCursorError>::uninit();
+    // SAFETY: `cursor` is writable, and read only when it was written.
+    let cursor = unsafe {
+        felix_last_cursor_error(cursor.as_mut_ptr()).then(|| {
+            let cursor = cursor.assume_init();
+            (cursor.requested, cursor.available)
+        })
+    };
     // SAFETY: every call below passes a boxed sender, taken back here by its
     // one callback.
     let tx = unsafe { Box::from_raw(user_data.cast::<Sender<Seen>>()) };
@@ -69,6 +83,8 @@ fn saw(user_data: *mut c_void, status: FelixStatus, message: *const c_char, hand
         handle,
         broker: broker_error(),
         resume_from: lagged.then_some(resume_from),
+        cursor,
+        shard: sharded.then_some(shard),
     });
 }
 
@@ -556,4 +572,111 @@ fn a_name_that_does_not_resolve_is_worth_retrying() {
     let seen = connect_to("no-such-host.invalid:5000", None);
     assert_eq!(seen.status, FELIX_STATUS_CONNECTION, "{seen:?}");
     assert!(seen.message.contains("resolve"), "{}", seen.message);
+}
+
+unsafe extern "C" fn subscribed_to_all(
+    data: *mut c_void,
+    status: FelixStatus,
+    message: *const c_char,
+    subscription: *mut FelixShardedSubscription,
+) {
+    saw(data, status, message, subscription as usize);
+}
+
+fn subscribe_from(client: *const FelixClient, shards: &[u32], offsets: &[u64]) -> Seen {
+    call(|data| {
+        // SAFETY: null or a live client, live strings, two arrays of one length,
+        // and a callback for `data`.
+        unsafe {
+            felix_client_subscribe_sharded_from(
+                client,
+                c"t1".as_ptr(),
+                c"default".as_ptr(),
+                c"orders".as_ptr(),
+                shards.as_ptr(),
+                offsets.as_ptr(),
+                shards.len(),
+                FELIX_START_EARLIEST,
+                0,
+                ptr::null(),
+                Some(subscribed_to_all),
+                data,
+            )
+        }
+    })
+}
+
+fn trimmed() -> StubBroker {
+    StubBroker::start(Script {
+        publish: OnPublish::Vanish,
+        subscribe: OnSubscribe::Trimmed {
+            shard: 2,
+            oldest: 50,
+        },
+        durable: true,
+    })
+}
+
+/// The caller gave three offsets and one was refused. Without the shard it
+/// could not tell which of them to change.
+#[test]
+fn a_refused_offset_names_its_shard() {
+    let broker = trimmed();
+    let client = connect(&broker);
+    let seen = subscribe_from(client.0, &[0, 1, 2], &[10, 20, 30]);
+    assert_eq!(seen.status, FELIX_STATUS_CURSOR, "{seen:?}");
+    assert_eq!(seen.shard, Some(2));
+    assert_eq!(seen.cursor, Some((30, 50)));
+
+    // A failure that is not one shard's names none.
+    let mut shard = 7;
+    // SAFETY: a null client is refused, and `shard` is writable.
+    let status = unsafe { felix_client_flush(ptr::null(), ptr::null(), None, ptr::null_mut()) };
+    assert_ne!(status, FELIX_STATUS_OK);
+    // SAFETY: as above.
+    assert!(!unsafe { felix_last_error_shard(&raw mut shard) });
+    // SAFETY: null is allowed.
+    assert!(!unsafe { felix_last_error_shard(ptr::null_mut()) });
+    assert_eq!(shard, 7);
+}
+
+#[test]
+fn resume_offsets_fill_what_there_is_room_for() {
+    let broker = trimmed();
+    let client = connect(&broker);
+    let seen = subscribe_from(client.0, &[2, 0], &[50, 10]);
+    assert_eq!(seen.status, FELIX_STATUS_OK, "{seen:?}");
+    let subscription = seen.handle as *mut FelixShardedSubscription;
+    let read = |room: usize| {
+        let (mut shards, mut offsets, mut count) = ([9u32; 4], [9u64; 4], 0usize);
+        // SAFETY: a live subscription, and arrays longer than `room`.
+        let status = unsafe {
+            felix_sharded_resume_offsets(
+                subscription,
+                shards.as_mut_ptr(),
+                offsets.as_mut_ptr(),
+                room,
+                &raw mut count,
+            )
+        };
+        assert_eq!(status, FELIX_STATUS_OK);
+        (shards, offsets, count)
+    };
+    // Shard 1 was not given, so it began at the earliest record.
+    assert_eq!(read(4), ([0, 1, 2, 9], [10, 0, 50, 9], 3));
+    assert_eq!(read(2), ([0, 1, 9, 9], [10, 0, 9, 9], 3));
+    assert_eq!(read(0), ([9; 4], [9; 4], 3));
+    // SAFETY: a live subscription; null arrays are refused when there is room.
+    let status = unsafe {
+        felix_sharded_resume_offsets(
+            subscription,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            1,
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, FELIX_STATUS_INVALID_ARGUMENT);
+    // SAFETY: freed once.
+    unsafe { felix_sharded_subscription_free(subscription) };
 }

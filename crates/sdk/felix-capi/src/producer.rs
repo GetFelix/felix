@@ -26,8 +26,7 @@ use crate::groups::{Done, FelixDoneCallback};
 use crate::publish::{FelixPublishCallback, Published, laid_end_to_end, routing_key};
 use crate::sharded::lock;
 use crate::status::{
-    FELIX_STATUS_CANCELLED, FELIX_STATUS_CLOSED, FELIX_STATUS_OK, FELIX_STATUS_OUTCOME_UNKNOWN,
-    FELIX_STATUS_TIMEOUT, FelixStatus,
+    FELIX_STATUS_CANCELLED, FELIX_STATUS_CLOSED, FELIX_STATUS_OK, FELIX_STATUS_TIMEOUT, FelixStatus,
 };
 
 mod handed;
@@ -250,8 +249,13 @@ pub unsafe extern "C" fn felix_client_idempotent_producer(
 /// payloads and key**: the leader answers a batch it holds without
 /// appending it, so it cannot land twice. A different batch is refused
 /// without being sent until then. A cancel after the batch was handed to the
-/// producer reports `FELIX_STATUS_OUTCOME_UNKNOWN`; the batch is still sent,
-/// so settle it the same way and do not treat it as lost.
+/// producer reports `FELIX_STATUS_OUTCOME_UNKNOWN`. **Do not send that batch
+/// again**: the producer goes on with it, and sent again it is a new batch that
+/// is written too. If it ends in doubt the producer settles it itself before
+/// the shard's next batch, and that call fails without being sent when it
+/// cannot. If the next call is instead refused with `FELIX_STATUS_ERROR` and
+/// "failed without a definite answer", send the cancelled batch again then.
+/// `felix_last_write_was_cancelled` tells such a cancel from a doubt.
 ///
 /// A batch refused because there is no room to store it (`limit_exceeded` with
 /// reason `storage_quota` or `namespace_storage_quota`, `overloaded` with
@@ -718,6 +722,7 @@ async fn run_call<V, T, H, A, AF>(
     let Queued { state, handed } = queued;
     let handed = tokio::select! {
         biased;
+        handed = handed => handed,
         () = cancelled(&handle, user.as_ref()) => {
             // Before the hand-off starts this stops it; after, the batch is
             // sent regardless.
@@ -727,10 +732,9 @@ async fn run_call<V, T, H, A, AF>(
             return if stopped {
                 done.status(FELIX_STATUS_CANCELLED)
             } else {
-                done.fail(unknown())
+                done.fail(Failure::write_cancelled())
             };
         }
-        handed = handed => handed,
     };
     let handed = match handed {
         Ok(Ok(handed)) => handed,
@@ -738,13 +742,6 @@ async fn run_call<V, T, H, A, AF>(
         Err(_) => return done.status(FELIX_STATUS_CANCELLED),
     };
     handed::await_answer(done, handed, handle, user, answer, report).await;
-}
-
-fn unknown() -> Failure {
-    Failure::new(
-        FELIX_STATUS_OUTCOME_UNKNOWN,
-        "the write was cancelled after it may have been sent".to_string(),
-    )
 }
 
 /// A batch's payloads. An empty batch has no sequence to take, so the call

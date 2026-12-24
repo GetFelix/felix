@@ -26,7 +26,7 @@ placed. It runs its own Raft group, so it needs no external database. Brokers
 fetch their metadata from it at startup and do not accept traffic for a stream
 they have not yet been told about. See [`control-plane.md`](control-plane.md).
 
-**Clients** are the SDKs (Rust, Python, TypeScript, C and C#). They open one
+**Clients** are the SDKs (Rust, Python, TypeScript, C, C# and Go). They open one
 QUIC connection and multiplex streams over it. A browser cannot open QUIC, so
 it goes through a WebSocket gateway. **Front-ends** let existing tools talk to
 the same data: the broker also serves Kafka and MQTT listeners, which map those

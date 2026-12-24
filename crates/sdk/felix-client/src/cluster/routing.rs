@@ -1,11 +1,15 @@
 //! The owner cache: which broker to send a shard's publishes to, learned
 //! from acks that say the publish was forwarded.
 
-use anyhow::Result;
-
 use std::sync::Arc;
 
+use anyhow::Result;
+use bytes::Bytes;
+use tokio::time::Instant;
+
 use super::{Client, Owner, ShardKey, StreamKey};
+use crate::once::Once;
+use crate::publish::Width;
 
 impl Client {
     /// Which shard a routing key resolves to, using the same function the
@@ -24,6 +28,22 @@ impl Client {
             .shard_of(&key.0, &key.1, &key.2, routing_key)
             .await
             .0
+    }
+
+    /// The shard `key` resolves to and the stream's width, or `None` if the
+    /// broker has not said by `deadline`. The question stays open, so a later
+    /// publish finds the answer.
+    pub(super) async fn width_by(
+        &self,
+        deadline: Option<Instant>,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        key: &Bytes,
+    ) -> Option<(u32, Arc<Width>)> {
+        self.widths
+            .shard_of_by(deadline, tenant_id, namespace, stream, key)
+            .await
     }
 
     /// Drop the stream's width when a publish to it says the width may be
@@ -113,7 +133,7 @@ impl Client {
                         node_id: owner.node_id,
                         generation: owner.generation,
                         addr,
-                        client: tokio::sync::OnceCell::new_with(Some(client)),
+                        client: Arc::new(Once::made(Some(client))),
                         width,
                     }),
                 );

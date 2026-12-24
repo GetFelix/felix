@@ -9,6 +9,7 @@ use felix_wire::{ErrorCode, ErrorDetail, Message, RetryClass, limit_reason, over
 
 use super::stub_broker::StubBroker;
 use crate::client::Connection;
+use crate::cluster::retry::DEFAULT_ATTEMPTS;
 use crate::config::ClientConfig;
 use crate::publish::IdempotentProducer;
 use crate::test_support::build_client_config_with_overrides;
@@ -150,10 +151,9 @@ async fn a_producer_with_an_earlier_attempt_in_doubt_sends_only_the_same_batch()
     let coded = Say::Refused(ErrorCode::QuorumTimeout, RetryClass::OutcomeUnknown, None);
     // One answer for each attempt of the first call, so it ends in doubt and
     // the second is refused.
-    let attempts = crate::ReconnectPolicy::default().attempts;
     for (lost, typed) in [(coded, true), (Say::Uncoded, false)] {
         let same_call = vec![lost.clone(), quota()];
-        let call_before = [vec![lost; attempts], vec![quota()]].concat();
+        let call_before = [vec![lost; DEFAULT_ATTEMPTS], vec![quota()]].concat();
         for (answers, calls) in [(same_call, 1), (call_before, 2)] {
             let sent = answers.len();
             let (broker, producer) = cluster_producer(answers).await?;

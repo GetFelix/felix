@@ -839,10 +839,10 @@ export declare class Handed {
  * sequence has not advanced and the batch may have landed. Call again with the
  * same payloads and key to settle it; a different batch is rejected without
  * being sent until then. A promise you stop waiting for (a timeout race) does
- * not cancel the batch, which is then in doubt too. A `PublishRefusedError`
- * ends the producer on that stream. If it follows an attempt that may have
- * landed, the call rejects with `OutcomeUnknownError` and the next call rejects
- * with the refusal.
+ * not cancel the batch, so do not send it again unless that promise rejects.
+ * A `PublishRefusedError` ends the producer on that stream. If it follows an
+ * attempt that may have landed, the call rejects with `OutcomeUnknownError` and
+ * the next call rejects with the refusal.
  */
 export declare class Producer {
   /** The id the broker assigned this producer. */
@@ -1112,6 +1112,8 @@ export interface ConnectOptions {
   /**
    * How many times a call tries to reach a broker before it gives up; each
    * attempt tries every known endpoint. A whole number of at least 1. Default 5.
+   * Left out, a call whose shard has no leader ready is also retried for 30 s,
+   * however many attempts that takes. Set to any number, it is exact.
    */
   reconnectAttempts?: number;
   /**

@@ -15,7 +15,7 @@ one broker leads it, and every reader sees one order.
 
 A stream with four shards is four logs that share a name. Each shard has:
 
-- its own offsets, starting at 0,
+- its own offsets,
 - its own leader, the broker that accepts its writes,
 - its own replicas, other brokers that keep a copy of it,
 - its own generation, a counter that goes up each time its leader changes, so
@@ -258,8 +258,9 @@ flowchart TB
 
 Each shard replicates on its own. Its leader sends records to that shard's
 followers. A stream created with `--consistency quorum` acknowledges a publish
-once a majority of that shard's copies hold it. (Under `leader`,
-the leader acknowledges once it alone has the record.) When a leader fails, only
+once a majority of that shard's copies hold it. (That is the default for a
+durable stream. A `leader` stream is acknowledged once the leader alone has the
+record.) When a leader fails, only
 that shard's leadership changes, and its generation goes up. The other shards
 carry on. See
 [System design](/architecture/system-design/#clustered) and

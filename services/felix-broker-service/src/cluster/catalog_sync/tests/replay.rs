@@ -68,6 +68,7 @@ fn feed(since: u64) -> StreamChangesResponse {
     ];
     StreamChangesResponse {
         encrypting_tenants: Vec::new(),
+        encrypting_tenants_seq: None,
         items: items
             .into_iter()
             .filter(|change| change.seq.is_some_and(|seq| seq >= since))
@@ -81,6 +82,7 @@ fn router() -> Router {
     router_with(
         || StreamSnapshotResponse {
             encrypting_tenants: Vec::new(),
+            encrypting_tenants_seq: None,
             group_id: None,
             items: vec![Stream {
                 incarnation: 5,
@@ -128,6 +130,7 @@ fn router_with(
             get(|| async {
                 Json(CacheSnapshotResponse {
                     encrypting_tenants: Vec::new(),
+                    encrypting_tenants_seq: None,
                     group_id: None,
                     items: vec![],
                     next_seq: 1,
@@ -167,6 +170,7 @@ fn router_with(
             get(|| async {
                 Json(CacheChangesResponse {
                     encrypting_tenants: Vec::new(),
+                    encrypting_tenants_seq: None,
                     items: vec![],
                     next_seq: 1,
                     group_id: None,
@@ -276,6 +280,7 @@ async fn a_change_that_always_fails_does_not_replay_the_changes_before_it() -> R
 fn legacy_delete(since: u64) -> StreamChangesResponse {
     StreamChangesResponse {
         encrypting_tenants: Vec::new(),
+        encrypting_tenants_seq: None,
         items: [StreamChange {
             seq: Some(1),
             op: StreamChangeOp::Deleted,
@@ -306,6 +311,7 @@ async fn a_delete_naming_no_incarnation_keeps_an_incarnated_stream() -> Result<(
     let broker = Arc::new(Broker::new(EphemeralCache::new().into()).with_durable_storage(storage));
     let recreated = || StreamSnapshotResponse {
         encrypting_tenants: Vec::new(),
+        encrypting_tenants_seq: None,
         group_id: None,
         items: vec![Stream {
             incarnation: 7,
@@ -353,6 +359,7 @@ async fn a_delete_naming_no_incarnation_keeps_an_incarnated_stream() -> Result<(
 fn lagging_member(_since: u64) -> StreamChangesResponse {
     StreamChangesResponse {
         encrypting_tenants: Vec::new(),
+        encrypting_tenants_seq: None,
         items: vec![StreamChange {
             seq: Some(3),
             op: StreamChangeOp::Created,
@@ -371,6 +378,7 @@ fn lagging_member(_since: u64) -> StreamChangesResponse {
 fn live() -> StreamSnapshotResponse {
     StreamSnapshotResponse {
         encrypting_tenants: Vec::new(),
+        encrypting_tenants_seq: None,
         group_id: None,
         items: vec![Stream {
             incarnation: 8,
@@ -398,6 +406,7 @@ async fn a_replayed_create_of_an_older_incarnation_keeps_the_live_stream() -> Re
 
     let (addr, shutdown_tx, handle) = serve_router(router_with(live, |_| StreamChangesResponse {
         encrypting_tenants: Vec::new(),
+        encrypting_tenants_seq: None,
         items: vec![],
         next_seq: 10,
         group_id: None,
@@ -480,6 +489,7 @@ async fn a_snapshot_tombstone_deletes_a_stream_missed_while_down() -> Result<()>
 
     let recreated = || StreamSnapshotResponse {
         encrypting_tenants: Vec::new(),
+        encrypting_tenants_seq: None,
         group_id: None,
         items: vec![Stream {
             incarnation: 9,
@@ -496,6 +506,7 @@ async fn a_snapshot_tombstone_deletes_a_stream_missed_while_down() -> Result<()>
     let (addr, shutdown_tx, handle) =
         serve_router(router_with(recreated, |_| StreamChangesResponse {
             encrypting_tenants: Vec::new(),
+            encrypting_tenants_seq: None,
             items: vec![],
             next_seq: 12,
             group_id: None,

@@ -6,7 +6,10 @@ use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::error::{Details, clear_last_error, set_last_details, set_last_error};
-use crate::status::{FELIX_STATUS_INVALID_ARGUMENT, FELIX_STATUS_PANIC, FelixStatus, classify};
+use crate::status::{
+    FELIX_STATUS_INVALID_ARGUMENT, FELIX_STATUS_OUTCOME_UNKNOWN, FELIX_STATUS_PANIC, FelixStatus,
+    classify,
+};
 
 /// Why a call failed: the status to return, the message to record, and what
 /// the `felix_last_*_error` calls answer.
@@ -29,6 +32,16 @@ impl Failure {
 
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::new(FELIX_STATUS_INVALID_ARGUMENT, message)
+    }
+
+    /// A write that was cancelled too late to stop it.
+    pub(crate) fn write_cancelled() -> Self {
+        let mut failure = Self::new(
+            FELIX_STATUS_OUTCOME_UNKNOWN,
+            "the write was cancelled after it may have been sent",
+        );
+        failure.details.write_cancelled = true;
+        failure
     }
 }
 

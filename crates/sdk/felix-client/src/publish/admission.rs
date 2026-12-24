@@ -7,13 +7,17 @@
 //! than the whole budget waits for all of it and is sent alone.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
+use felix_wire::AckMode;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) struct PublishAdmission {
     semaphore: Arc<Semaphore>,
     limit: usize,
+    /// Whether any publish went without asking for an ack.
+    unacked: AtomicBool,
 }
 
 impl PublishAdmission {
@@ -22,7 +26,19 @@ impl PublishAdmission {
         Self {
             semaphore: Arc::new(Semaphore::new(limit)),
             limit,
+            unacked: AtomicBool::new(false),
         }
+    }
+
+    /// Call before queueing a publish.
+    pub(super) fn note(&self, ack: AckMode) {
+        if ack == AckMode::None {
+            self.unacked.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn sent_unacked(&self) -> bool {
+        self.unacked.load(Ordering::Relaxed)
     }
 
     pub(super) async fn acquire(&self, wire_bytes: usize) -> Result<OwnedSemaphorePermit> {

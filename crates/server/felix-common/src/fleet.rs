@@ -452,6 +452,14 @@ pub const STORAGE_REFUSALS: FleetFeature = FleetFeature::new("storage_refusals")
 /// (`docs/tenant-key-retirement-design.md`).
 pub const TENANT_KEY_RETIRE: FleetFeature = FleetFeature::new("tenant_key_retire");
 
+/// Not a feature: how a broker reports that it was started with an encryption
+/// root key, so it can hold tenant keys. The control plane places a shard of a
+/// tenant with a key only on nodes that report this, since any other refuses
+/// to open it. It follows the broker's settings, not its build, so it is never
+/// finalized. Kept out of [`IMPLEMENTED`], like [`PEER_ELECTION`]
+/// (`docs/encryption-at-rest-design.md`).
+pub const ENCRYPTION_ROOT_KEY: FleetFeature = FleetFeature::new("encryption_root_key");
+
 /// The most features one gate tracks. A report longer than this is cut, which
 /// only ever leaves features off.
 pub const MAX_FEATURES: usize = 64;

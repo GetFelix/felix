@@ -181,6 +181,35 @@ pub fn arm_power_loss_from_env() -> std::io::Result<()> {
     }
 }
 
+/// Roots whose node records are slow to sync, and by how much; see
+/// [`delay_records_under`].
+static RECORD_DELAYS: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
+
+/// Make each later durable write of a node record (a marker such as
+/// `head-trimmed`) under `root` wait `delay`, as a slow disk holds its sync.
+/// The wait is before the records' process-wide lock, so other roots and
+/// other writes are untouched. `Duration::ZERO` turns it off.
+pub fn delay_records_under(root: &std::path::Path, delay: Duration) {
+    let mut delays = RECORD_DELAYS.lock().unwrap_or_else(PoisonError::into_inner);
+    delays.retain(|(delayed, _)| delayed != root);
+    if !delay.is_zero() {
+        delays.push((root.to_path_buf(), delay));
+    }
+}
+
+/// Wait out the delay set for `root`'s node records, if there is one.
+pub(crate) fn hold_record(root: &std::path::Path) {
+    let delay = RECORD_DELAYS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(delayed, _)| delayed == root)
+        .map(|(_, delay)| *delay);
+    if let Some(delay) = delay {
+        std::thread::sleep(delay);
+    }
+}
+
 /// Make every flush in this process wait `delay` before it reaches the device.
 ///
 /// Process-wide, because the thing it stands in for is a slow disk, and a

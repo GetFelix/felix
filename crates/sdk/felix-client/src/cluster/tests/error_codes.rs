@@ -14,7 +14,7 @@ use crate::{BrokerError, ClientConfig};
 
 fn fast_policy() -> ReconnectPolicy {
     ReconnectPolicy {
-        attempts: 5,
+        attempts: Some(5),
         backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(1),
         deadline: None,
@@ -77,7 +77,7 @@ async fn a_fenced_owner_is_forgotten_and_the_publish_rerouted() -> Result<()> {
             node_id: "broker-old".into(),
             generation: 1,
             addr: old_owner.addr,
-            client: tokio::sync::OnceCell::new_with(Some(owner_client)),
+            client: Arc::new(crate::once::Once::made(Some(owner_client))),
             width: None,
         }),
     );
@@ -172,7 +172,7 @@ async fn at_least_once_resends_an_outcome_unknown() -> Result<()> {
         .await
         .expect_err("refused every time");
 
-    assert_eq!(entry.publishes(), fast_policy().attempts);
+    assert_eq!(entry.publishes(), fast_policy().max_attempts());
     Ok(())
 }
 
@@ -196,7 +196,7 @@ async fn a_subscribe_refusal_is_typed() -> Result<()> {
     assert_eq!(broker.reason(), Some("not_ready"));
     assert_eq!(
         entry.subscribes(),
-        fast_policy().attempts,
+        fast_policy().max_attempts(),
         "a shard that stays unready is asked once per attempt, then given up on"
     );
     Ok(())
@@ -230,6 +230,62 @@ async fn a_subscribe_waits_out_a_shard_that_is_still_opening() -> Result<()> {
 
     assert_eq!(entry.subscribes(), 3);
     Ok(())
+}
+
+/// **A misspelled stream name fails after the ordinary attempts**, whichever
+/// call names it. The default policy waits 30 s for a shard whose leader is
+/// not ready, and a stream that does not exist never gets one.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_stream_with_no_assignment_is_not_waited_for() -> Result<()> {
+    let policy = ReconnectPolicy {
+        attempts: None,
+        ..fast_policy()
+    };
+    let attempts = policy.max_attempts();
+    let why = Some("not_assigned");
+    let ack = AckMode::PerMessage;
+    let payload = || b"x".to_vec();
+
+    let (broker, cert) =
+        StubBroker::start(move |id| publish_error(id, ErrorCode::ShardUnavailable, why))?;
+    let config = build_client_config_with_overrides(cert, 1)?;
+    let client =
+        Client::connect_with_policy(&[broker.addr], "localhost", config, policy.clone()).await?;
+    let asked = |before: usize| broker.publishes() - before;
+
+    let before = broker.publishes();
+    let publish = client.publish("t1", "default", "ordres", payload(), ack);
+    assert_not_assigned(publish).await;
+    assert_eq!(asked(before), attempts, "publish");
+
+    let before = broker.publishes();
+    let key = bytes::Bytes::from_static(b"k");
+    let publish = client.publish_keyed("t1", "default", "ordres", payload(), key, ack);
+    assert_not_assigned(publish).await;
+    assert_eq!(asked(before), attempts, "publish_keyed");
+
+    let before = broker.publishes();
+    let publish = client.publish_at_least_once("t1", "default", "ordres", payload(), ack);
+    assert_not_assigned(publish).await;
+    assert_eq!(asked(before), attempts, "publish_at_least_once");
+
+    let (broker, cert) = StubBroker::start(move |_| error(ErrorCode::ShardUnavailable, why))?;
+    let config = build_client_config_with_overrides(cert, 1)?;
+    let client = Client::connect_with_policy(&[broker.addr], "localhost", config, policy).await?;
+    let client = Arc::new(client);
+    assert_not_assigned(client.subscribe("t1", "default", "ordres")).await;
+    assert_eq!(broker.subscribes(), attempts, "subscribe");
+    assert_not_assigned(client.group_ack("t1", "default", "ordres", 0, "g", 0)).await;
+    assert_eq!(broker.group_requests(), attempts, "group_ack");
+    Ok(())
+}
+
+async fn assert_not_assigned<T>(call: impl Future<Output = Result<T>>) {
+    let ended = tokio::time::timeout(Duration::from_secs(5), call).await;
+    let err = ended.expect("still retrying").err().expect("refused");
+    let broker = err.downcast_ref::<BrokerError>().expect("typed");
+    assert_eq!(broker.reason(), Some("not_assigned"), "{err:#}");
 }
 
 /// A fatal subscribe refusal is not retried.
@@ -328,7 +384,7 @@ async fn a_deadline_ends_retries_that_the_attempt_budget_would_allow() -> Result
     let (entry, cert) =
         StubBroker::start(|id| publish_error(id, ErrorCode::ShardUnavailable, Some("fenced")))?;
     let policy = ReconnectPolicy {
-        attempts: 10_000,
+        attempts: Some(10_000),
         backoff: Duration::from_millis(50),
         max_backoff: Duration::from_millis(100),
         deadline: Some(Duration::from_millis(600)),
@@ -424,7 +480,10 @@ async fn rotating_on_not_ready_stays_within_the_attempts() -> Result<()> {
         .err()
         .expect("nobody serves it");
 
-    assert_eq!(a.subscribes() + b.subscribes(), fast_policy().attempts);
+    assert_eq!(
+        a.subscribes() + b.subscribes(),
+        fast_policy().max_attempts()
+    );
     assert!(a.subscribes() > 0 && b.subscribes() > 0, "both were asked");
     Ok(())
 }

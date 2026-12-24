@@ -251,22 +251,10 @@ Resolving an owner is an atomic load of a routing snapshot the broker already
 holds, with no lock and no network call, because it is the hottest question a broker
 is asked. The snapshot is refreshed in the background.
 
-**One path does reach the control plane, and it is not an oversight.** A
-`Quorum` publish is released by the shard's quorum mark, and the leader sends
-its replica report *before* moving that mark, awaiting the answer. Releasing the
-publish first would leave a window where a leader has told a client its record
-is on a majority while the control plane knows nothing about which replica holds
-it, and a leader dying in that window is replaced by whichever replica scores
-highest, which may be the one without the record. The acknowledgement would then
-be a promise nothing could keep.
-
-So a quorum acknowledgement costs a control-plane round trip, and a control
-plane that cannot be reached stalls `Quorum` publishes rather than
-acknowledging them on a report that never landed. Once the fleet has finalized
-`majority_ack`, the leader no longer waits on the report, and a leader elected
-by its replicas keeps serving while the control plane is down. `Leader` publishes,
-subscribes and cache operations are untouched by this. Coalescing those round
-trips across a sweep is #479.
+No publish reaches the control plane. A durable shard is a Raft group. A `Quorum`
+publish is acknowledged once a majority of the copies has written it, or at the
+commit under `on_commit`. The group elects its own leader, so a control plane that
+cannot be reached does not stall it.
 
 ## Cross-Broker Delivery
 

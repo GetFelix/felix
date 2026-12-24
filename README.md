@@ -92,7 +92,7 @@ From 0.8 each durable shard is a Raft group. A publish can wait for a quorum of 
 before it is acknowledged, and a shard whose leader dies elects a new one, also while the
 control plane is down. The 0.7 releases replicate with leader leases and log shipping instead,
 and 0.8 cannot read their data: see
-[Upgrading to 0.8](https://docs.getfelix.dev/next/release-notes/upgrading-to-0-8/).
+[Upgrading to 0.8](https://docs.getfelix.dev/release-notes/upgrading-to-0-8/).
 
 [`docs/overview.md`](docs/overview.md) is the whole system in ten minutes, and
 [ARCHITECTURE.md](ARCHITECTURE.md) maps the code.
@@ -133,7 +133,7 @@ The 0.8 numbers come from the release gate
   not work. See [Kafka compatibility](https://docs.getfelix.dev/features/kafka/)
 - An MQTT 3.1.1 and 5.0 listener (`FELIX_MQTT_LISTEN`) for QoS 0 and 1 in clean sessions. See
   [MQTT](https://docs.getfelix.dev/features/mqtt/)
-- Rust, Python, TypeScript, C and C# clients. The others wrap the Rust client and are checked
+- Rust, Python, TypeScript, C and C# clients, and a Go client from 0.9. The others wrap the Rust client and are checked
   against the same conformance catalogue
 - A Helm chart and `felixctl` for operating a cluster
 
@@ -142,19 +142,21 @@ The 0.8 numbers come from the release gate
 - Tiered storage: copying sealed segments to a directory or an object store, and reading them
   back. A broker refuses to start with `FELIX_DURABLE_OFFLOAD_DIR` set
 - Cross-region bridges beyond keeping a stream's replicas in its region
-- Encryption at rest and audit logging
+- Audit logging of data access (control-plane changes are audited)
 - MQTT QoS 2, retained messages and persistent sessions
 - Go and mobile clients
+
+Built for 0.9 and not in a release yet: encryption at rest for durable shards. It is off by
+default, and needs a root key on the brokers and the control plane and an encryption key for
+each tenant. The control plane's own store is not encrypted.
 
 Not planned: end-to-end payload encryption (TLS covers each hop, and a client can encrypt its
 own payloads) and compliance certification.
 
 ## Status
 
-0.8 makes Raft the only replication engine. The 0.7 engine is already gone from `main`, and
-the 0.8.0 previews are in the [changelog](CHANGELOG.md). The 0.8.0 release waits on the
-performance and stability gate ([#2646](https://github.com/GetFelix/felix/issues/2646)) and the
-last [0.8.0 issues](https://github.com/GetFelix/felix/milestone/20). 0.9 is the work toward 1.0:
+0.8.0 makes Raft the only replication engine, and removes the 0.7 one. What changed is in the
+[changelog](CHANGELOG.md). 0.9 is the work toward 1.0:
 stable wire, storage, client and config formats, a tested upgrade path, and a long-running
 deployment as evidence.
 
@@ -198,7 +200,7 @@ client's results against the same catalogue.
 ## License
 
 Felix uses a split license. The wire protocol (`felix-wire`), transport (`felix-transport`),
-client SDK (`felix-client` and its Python, TypeScript, C ABI and C# bindings) and the shared
+client SDK (`felix-client` and its Python, TypeScript, C ABI, C# and Go bindings) and the shared
 types (`felix-common`) are Apache-2.0. The broker, the control-plane server and the test tooling
 (including the conformance kit, which links the broker) are AGPL-3.0: running a modified Felix
 as a network service means publishing your changes. See [LICENSING.md](LICENSING.md).

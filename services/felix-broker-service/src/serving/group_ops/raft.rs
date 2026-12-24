@@ -114,7 +114,7 @@ pub(super) async fn served(
         ));
     }
     let Some(here) = here else {
-        return Err(not_open(&key));
+        return Err(missing_or_not_open(broker, &key).await);
     };
     let log = match here.in_memory {
         true => None,
@@ -137,6 +137,26 @@ pub(super) async fn served(
         timeout: publish_ctx.quorum_timeout,
         storage_guard: Arc::clone(broker.storage_guard()),
     })
+}
+
+/// Why no group of the shard is open here. A standalone broker routes every
+/// stream to itself, one that does not exist included, and "not open yet"
+/// would have a client wait for it. A stream parked for its tenant's key is
+/// known, so it is only not open.
+async fn missing_or_not_open(broker: &Broker, key: &ShardKey) -> ClientError {
+    let (tenant_id, namespace, stream) = (&key.tenant_id, &key.namespace, &key.stream);
+    let registered = broker.stream_metadata(tenant_id, namespace, stream).await;
+    if registered.is_none()
+        && let Err(err) = broker
+            .resolve_stream_handle(tenant_id, namespace, stream, key.shard)
+            .await
+    {
+        let refusal = ClientError::from_broker(&err, err.to_string());
+        if *refusal.code() == felix_wire::ErrorCode::NotFound {
+            return refusal;
+        }
+    }
+    not_open(key)
 }
 
 fn not_open(key: &ShardKey) -> ClientError {

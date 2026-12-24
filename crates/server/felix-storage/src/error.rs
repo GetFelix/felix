@@ -211,6 +211,7 @@ impl StorageError {
                     crate::encryption::KeyringError::UnknownTenantKey(_)
                         | crate::encryption::KeyringError::Unanswered(_)
                         | crate::encryption::KeyringError::MissingTenantKey(_)
+                        | crate::encryption::KeyringError::NoRootKey(_)
                 )
             ),
             _ => false,

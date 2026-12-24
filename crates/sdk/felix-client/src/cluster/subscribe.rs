@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
 use super::follow::ClusterSubscription;
+use super::retry::Pace;
 use super::sharded::{ShardOffsets, ShardedGroup, ShardedSubscription};
 use super::{Attempt, Client, MAX_REDIRECTS, Next, Retrying};
 use crate::client::Connection;
@@ -103,7 +104,7 @@ impl Client {
         stream: &str,
         start: Option<felix_wire::StartPosition>,
     ) -> Result<ShardedSubscription> {
-        self.subscribe_sharded_inner(tenant_id, namespace, stream, start, None)
+        self.subscribe_sharded_from(tenant_id, namespace, stream, ShardOffsets::new(), start)
             .await
     }
 
@@ -111,7 +112,8 @@ impl Client {
     ///
     /// `offsets` comes from [`ShardedSubscription::positions`]. Each listed
     /// shard resumes at `offset + 1`; a shard not listed starts wherever
-    /// `start` says, which is what a shard that had delivered nothing should do.
+    /// `start` says. That skips or repeats records of a shard that had
+    /// delivered nothing; [`Self::subscribe_sharded_from`] does not.
     pub async fn resubscribe_sharded(
         self: &Arc<Self>,
         tenant_id: &str,
@@ -120,7 +122,31 @@ impl Client {
         offsets: ShardOffsets,
         start: Option<felix_wire::StartPosition>,
     ) -> Result<ShardedSubscription> {
-        self.subscribe_sharded_inner(tenant_id, namespace, stream, start, Some(offsets))
+        let from = offsets
+            .into_iter()
+            .map(|(shard, last)| (shard, last.saturating_add(1)))
+            .collect();
+        self.subscribe_sharded_from(tenant_id, namespace, stream, from, start)
+            .await
+    }
+
+    /// Resume a sharded subscription where another one stopped.
+    ///
+    /// `from` comes from [`ShardedSubscription::resume_offsets`]. Each listed
+    /// shard starts at its offset; a shard not listed starts wherever `start`
+    /// says.
+    pub async fn subscribe_sharded_from(
+        self: &Arc<Self>,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        from: ShardOffsets,
+        start: Option<felix_wire::StartPosition>,
+    ) -> Result<ShardedSubscription> {
+        let shards = self
+            .stream_shard_count(tenant_id, namespace, stream)
+            .await?;
+        super::sharded::subscribe_sharded(self, tenant_id, namespace, stream, shards, start, from)
             .await
     }
 
@@ -175,10 +201,8 @@ impl Client {
         shard: u32,
         start: Option<felix_wire::StartPosition>,
     ) -> Result<(Arc<Connection>, crate::Subscription)> {
-        let started = Instant::now();
+        let mut pace = Pace::new(&self.policy);
         let mut retrying = Retrying::default();
-        let attempts = self.policy.attempts.max(1);
-        let mut attempt = 0;
         let cursor = AtomicUsize::new(0);
         loop {
             let error = match self
@@ -193,19 +217,9 @@ impl Client {
                 Next::Reroute => Duration::ZERO,
                 Next::Backoff { at_least } => at_least,
             };
-            attempt += 1;
-            if attempt >= attempts {
+            if !pace.wait(&error, at_least).await {
                 return Err(error);
             }
-            let Some(delay) = self.policy.delay_for(attempt - 1, at_least) else {
-                return Err(error);
-            };
-            if let Some(budget) = self.policy.deadline
-                && started.elapsed() + delay >= budget
-            {
-                return Err(error);
-            }
-            tokio::time::sleep(delay).await;
         }
     }
 
@@ -361,21 +375,6 @@ impl Client {
         Err(anyhow::anyhow!(
             "still being redirected after {MAX_REDIRECTS} hops; the cluster has not settled on an owner"
         ))
-    }
-
-    async fn subscribe_sharded_inner(
-        self: &Arc<Self>,
-        tenant_id: &str,
-        namespace: &str,
-        stream: &str,
-        start: Option<felix_wire::StartPosition>,
-        resume: Option<ShardOffsets>,
-    ) -> Result<ShardedSubscription> {
-        let shards = self
-            .stream_shard_count(tenant_id, namespace, stream)
-            .await?;
-        super::sharded::subscribe_sharded(self, tenant_id, namespace, stream, shards, start, resume)
-            .await
     }
 
     /// How many shards a stream has, reconnecting once if the broker in hand
