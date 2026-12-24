@@ -3695,6 +3695,96 @@ async fn a_quorum_stream_fsynced_on_commit_is_not_answered_on_a_written_majority
     stop(&members).await;
 }
 
+/// **Raising a stream to `Quorum` reaches a shard other than 0: a publish to
+/// it then waits for the commit.** Left at `Leader`, it is answered on the
+/// leader's log while no follower holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raised_level_makes_another_shard_wait_for_the_commit() {
+    use crate::serving::direct_publish::publish_direct;
+
+    let net = Arc::new(Loopback::default());
+    let mut members = Vec::new();
+    let orders = |consistency| StreamMetadata {
+        durable: true,
+        shards: 2,
+        incarnation: INCARNATION,
+        replication_factor: Some(3),
+        consistency,
+        ..StreamMetadata::default()
+    };
+    for name in BROKERS {
+        let (leader, fsync) = (ConsistencyLevel::Leader, FsyncMode::OnCommit);
+        let member = Member::start_with(&net, name, INCARNATION, leader, fsync, false).await;
+        member
+            .broker
+            .register_stream("t1", "ns", "orders", orders(leader))
+            .await
+            .expect("two shards");
+        members.push(member);
+    }
+    // Shard 1 alone: no broker here has shard 0 open.
+    let shard = key("orders", 1);
+    let mut assignment = assigned(shard.clone(), INCARNATION);
+    assignment.replicas = BROKERS.iter().map(|name| name.to_string()).collect();
+    let all: Vec<_> = members.iter().map(|member| &member.shards).collect();
+    form_on(&all, assignment).await;
+    let mut leader = None;
+    until("a member serves its term", || {
+        leader = members
+            .iter()
+            .position(|member| member.shards.leading(&shard).is_some());
+        leader.is_some()
+    })
+    .await;
+    let leader = leader.expect("a leader");
+
+    for member in &members {
+        member
+            .broker
+            .register_stream("t1", "ns", "orders", orders(ConsistencyLevel::Quorum))
+            .await
+            .expect("raised");
+    }
+
+    let member = &members[leader];
+    let term = member.shards.leading(&shard).expect("term");
+    let handle = member
+        .broker
+        .resolve_stream_handle("t1", "ns", "orders", 1)
+        .await
+        .expect("handle");
+    let publish = |payload: &'static [u8]| {
+        let (handle, shard) = (handle.clone(), shard.clone());
+        async move {
+            publish_direct(
+                &member.broker,
+                None,
+                &member.engine,
+                target(handle, &shard, term),
+                &[bytes::Bytes::from_static(payload)],
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+        }
+    };
+    publish(b"first").await.expect("committed");
+
+    let mut logs = Vec::new();
+    for (at, member) in members.iter().enumerate() {
+        if at != leader {
+            logs.push(member.shards.log_of(&shard).await.expect("open"));
+        }
+    }
+    let held = futures::future::join_all(logs.iter().map(|log| log.hold_flushes())).await;
+    let mut waiting = std::pin::pin!(publish(b"second"));
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut waiting).await;
+    assert!(early.is_err(), "answered before its commit: {early:?}");
+    drop(held);
+    waiting.await.expect("committed once the followers flushed");
+    stop(&members).await;
+}
+
 /// **A leader nobody has answered for several leases answers no publish
 /// to a `Leader` stream, and the shard stays open.** The others may have
 /// elected by then. The group takes no write this late, so the lease is

@@ -358,11 +358,8 @@ impl StreamState {
 
     /// Apply a consistency change to a stream that is already live.
     ///
-    /// Registering a stream that already exists takes a fast path that only
-    /// refreshes the metadata map. Without this the live state kept whatever it
-    /// was built with, so raising a stream to `Quorum` did nothing until the
-    /// broker restarted — publishes carried on acknowledging on the leader
-    /// alone while the catalog said a majority was required.
+    /// The state holds its own copy, so registration has to reach every open
+    /// shard of the stream, not only the metadata map.
     pub(crate) fn set_consistency(&self, consistency: ConsistencyLevel) {
         self.consistency
             .store(consistency.as_u8(), Ordering::Release);

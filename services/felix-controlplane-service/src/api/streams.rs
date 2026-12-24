@@ -34,7 +34,8 @@ use crate::auth::rbac::authorize::{
     object_within_scope,
 };
 use crate::model::{
-    NodeLifecycle, Stream, StreamKey, StreamPatchRequest, StreamRouting, validate_identifier,
+    ConsistencyLevel, NodeLifecycle, Stream, StreamKey, StreamPatchRequest, StreamRouting,
+    validate_identifier,
 };
 use crate::store::StoreError;
 
@@ -111,7 +112,7 @@ pub(crate) async fn create_stream(
         .check(&tenant_id, &namespace, &body)?;
     validate_stream_request(&body)?;
     ensure_tenant_namespace(&state, &tenant_id, &namespace).await?;
-    let asked = body.routing;
+    let asked = Asked::of(&body);
     let stream = stream_to_create(&state, tenant_id, namespace, body).await?;
     match state.store.create_stream(stream.clone()).await {
         Ok(created) => {
@@ -249,7 +250,7 @@ pub(crate) fn new_stream(
         shards: body.shards,
         replication_factor: body.replication_factor,
         retention: body.retention,
-        consistency: body.consistency,
+        consistency: crate::model::new_consistency(body.consistency, body.durable),
         delivery: body.delivery,
         durable: body.durable,
         region: body.region,
@@ -267,26 +268,44 @@ pub(crate) fn new_stream(
     })
 }
 
+/// The settings a create request may leave to the server, as it gave them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Asked {
+    pub(crate) routing: Option<StreamRouting>,
+    pub(crate) consistency: Option<ConsistencyLevel>,
+}
+
+impl Asked {
+    pub(crate) fn of(body: &StreamCreateRequest) -> Self {
+        Self {
+            routing: body.routing,
+            consistency: body.consistency,
+        }
+    }
+}
+
 /// Whether creating `wanted` again would leave `existing` as it is, which
 /// makes the create a no-op rather than a conflict.
 ///
-/// Routing counts only when the caller asked for one. Left to the server it
-/// depends on fleet state, so a retry after a finalize would otherwise
-/// conflict with the stream the first attempt made.
-pub(crate) fn same_stream(
-    existing: &Stream,
-    wanted: &Stream,
-    routing_asked: Option<StreamRouting>,
-) -> bool {
-    let routing = match routing_asked {
+/// Routing and consistency count only when the caller asked for them. Left to
+/// the server, routing depends on fleet state, so a retry after a finalize
+/// would conflict with the stream the first attempt made, and a stream made
+/// when the default consistency was another would conflict with itself.
+pub(crate) fn same_stream(existing: &Stream, wanted: &Stream, asked: Asked) -> bool {
+    let routing = match asked.routing {
         Some(_) => wanted.routing,
         None => existing.routing,
+    };
+    let consistency = match asked.consistency {
+        Some(_) => wanted.consistency,
+        None => existing.consistency,
     };
     // A retry proposes another incarnation; the stream it would create is
     // the existing one all the same.
     *existing
         == Stream {
             routing,
+            consistency,
             incarnation: existing.incarnation,
             ..wanted.clone()
         }

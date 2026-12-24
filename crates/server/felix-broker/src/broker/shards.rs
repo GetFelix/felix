@@ -483,7 +483,7 @@ impl Broker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_stream_state(
+    pub(super) fn build_stream_state(
         &self,
         tenant_id: &str,
         namespace: &str,
@@ -515,7 +515,7 @@ impl Broker {
 
     /// Hydrate `state` and make it the shard's. With `only`, a shard that
     /// is already open is an error instead of the answer.
-    async fn install_stream_state(
+    pub(super) async fn install_stream_state(
         &self,
         tenant_id: &str,
         namespace: &str,
@@ -529,16 +529,19 @@ impl Broker {
 
         // Registry lock order: streams before topics.
         let streams = self.streams.read().await;
-        let registered = streams
-            .get(&StreamKeyRef::new(tenant_id, namespace, stream))
-            .map(|metadata| metadata.incarnation);
+        let registered = streams.get(&StreamKeyRef::new(tenant_id, namespace, stream));
         // Deleted, or created again, while this was opening. The state would
         // stand for a stream that is gone.
-        if registered != Some(state.incarnation) {
+        let Some(registered) =
+            registered.filter(|metadata| metadata.incarnation == state.incarnation)
+        else {
             return Err(BrokerError::Storage(format!(
                 "stream {stream} was deleted while shard {shard} was opening"
             )));
-        }
+        };
+        // The level may have changed since `state` was built; `streams` is
+        // held until the shard is where the next change will find it.
+        state.set_consistency(registered.consistency);
         let mut topics = self.topics.write().await;
         // No retry loop: a caller that lost the race takes the winner's state
         // rather than building another, so there is nothing to go round for.

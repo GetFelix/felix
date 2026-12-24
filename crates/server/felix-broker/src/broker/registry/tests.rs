@@ -330,3 +330,168 @@ async fn a_repeated_registration_does_not_hold_the_shards_lock() {
     drop(streams);
     again.await.expect("task").expect("registered again");
 }
+
+mod consistency {
+    use std::sync::Arc;
+
+    use felix_storage::EphemeralCache;
+    use felix_storage::disk_log::DiskLog;
+    use felix_storage::log::{FsyncMode, LogConfig};
+
+    use crate::broker::keys::TopicKey;
+    use crate::{Broker, ConsistencyLevel, DurableStorage, StreamLog, StreamMetadata};
+
+    const LEVELS: [ConsistencyLevel; 2] = [ConsistencyLevel::Quorum, ConsistencyLevel::Leader];
+
+    fn at(consistency: ConsistencyLevel, incarnation: u64) -> StreamMetadata {
+        StreamMetadata {
+            shards: 3,
+            consistency,
+            incarnation,
+            ..Default::default()
+        }
+    }
+
+    async fn scoped(broker: Broker) -> Broker {
+        broker.register_tenant("t1").await.expect("tenant");
+        broker
+            .register_namespace("t1", "ns")
+            .await
+            .expect("namespace");
+        broker
+    }
+
+    async fn register(broker: &Broker, stream: &str, metadata: StreamMetadata) {
+        broker
+            .register_stream("t1", "ns", stream, metadata)
+            .await
+            .expect("register");
+    }
+
+    async fn level(broker: &Broker, stream: &str, shard: u32) -> ConsistencyLevel {
+        broker
+            .resolve_stream_handle("t1", "ns", stream, shard)
+            .await
+            .expect("shard")
+            .consistency()
+    }
+
+    /// **A change of consistency reaches every open shard, and no other
+    /// stream's.**
+    #[tokio::test]
+    async fn every_open_shard_follows_its_stream() {
+        let broker = scoped(Broker::new(EphemeralCache::new().into())).await;
+        for stream in ["orders", "events"] {
+            register(&broker, stream, at(ConsistencyLevel::Leader, 1)).await;
+            for shard in 0..3 {
+                level(&broker, stream, shard).await;
+            }
+        }
+        for consistency in LEVELS {
+            register(&broker, "orders", at(consistency, 1)).await;
+            for shard in 0..3 {
+                assert_eq!(level(&broker, "orders", shard).await, consistency);
+                assert_eq!(
+                    level(&broker, "events", shard).await,
+                    ConsistencyLevel::Leader
+                );
+            }
+        }
+    }
+
+    /// A broker may serve other shards of a stream and not shard 0.
+    #[tokio::test]
+    async fn shards_follow_on_a_broker_without_shard_0() {
+        let broker = scoped(Broker::new(EphemeralCache::new().into())).await;
+        register(&broker, "orders", at(ConsistencyLevel::Leader, 1)).await;
+        level(&broker, "orders", 2).await;
+        broker
+            .close_stream_shard("t1", "ns", "orders", 0, None)
+            .await
+            .expect("close");
+
+        register(&broker, "orders", at(ConsistencyLevel::Quorum, 1)).await;
+        assert_eq!(level(&broker, "orders", 2).await, ConsistencyLevel::Quorum);
+    }
+
+    /// The same, where each shard is opened by its engine.
+    #[tokio::test]
+    async fn engine_shards_follow_on_a_broker_without_shard_0() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = LogConfig {
+            fsync_mode: FsyncMode::None,
+            preallocate_segments: false,
+            ..LogConfig::default()
+        };
+        let storage =
+            DurableStorage::open(dir.path().join("data"), config.clone()).expect("storage");
+        let broker = Broker::new(EphemeralCache::new().into()).with_durable_storage(storage);
+        broker.leave_durable_streams_to_engines();
+        let broker = scoped(broker).await;
+        let durable = |consistency| StreamMetadata {
+            durable: true,
+            ..at(consistency, 1)
+        };
+        register(&broker, "orders", durable(ConsistencyLevel::Leader)).await;
+        let log = DiskLog::open(dir.path().join("member"), "orders", config).expect("log");
+        let handle = broker
+            .open_stream_on_engine_log("t1", "ns", "orders", 1, StreamLog::from_log(log))
+            .await
+            .expect("open");
+
+        for consistency in LEVELS {
+            register(&broker, "orders", durable(consistency)).await;
+            assert_eq!(handle.consistency(), consistency);
+        }
+    }
+
+    /// **A shard built before a change and installed after it takes the new
+    /// level.**
+    #[tokio::test]
+    async fn a_shard_opening_across_a_change_takes_the_new_level() {
+        let broker = scoped(Broker::new(EphemeralCache::new().into())).await;
+        for (old, new) in [
+            (ConsistencyLevel::Leader, ConsistencyLevel::Quorum),
+            (ConsistencyLevel::Quorum, ConsistencyLevel::Leader),
+        ] {
+            register(&broker, "orders", at(old, 1)).await;
+            let opening =
+                broker.build_stream_state("t1", "ns", "orders", 1, None, &at(old, 1), false);
+            register(&broker, "orders", at(new, 1)).await;
+            let installed = broker
+                .install_stream_state("t1", "ns", "orders", 1, opening, false)
+                .await
+                .expect("installed");
+            assert_eq!(installed.consistency(), new);
+            broker
+                .close_stream_shard("t1", "ns", "orders", 1, None)
+                .await
+                .expect("close");
+        }
+    }
+
+    /// A state left over from an earlier incarnation of the name is not this
+    /// stream's to change.
+    #[tokio::test]
+    async fn an_older_incarnation_keeps_its_level() {
+        let broker = scoped(Broker::new(EphemeralCache::new().into())).await;
+        register(&broker, "orders", at(ConsistencyLevel::Leader, 2)).await;
+        let older = broker.build_stream_state(
+            "t1",
+            "ns",
+            "orders",
+            1,
+            None,
+            &at(ConsistencyLevel::Leader, 1),
+            false,
+        );
+        broker
+            .topics
+            .write()
+            .await
+            .insert(TopicKey::new("t1", "ns", "orders", 1), Arc::clone(&older));
+
+        register(&broker, "orders", at(ConsistencyLevel::Quorum, 2)).await;
+        assert_eq!(older.consistency(), ConsistencyLevel::Leader);
+    }
+}
