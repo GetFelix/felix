@@ -458,10 +458,10 @@ there for.
 is shard N.
 
 **Offsets are Felix's.** The offset kcat prints is the offset in the shard's
-log, the same one a Felix subscriber sees on `Event.offset`. They start at 0.
-A consumer can see a gap of one where a new leader wrote its generation-start
-record, which takes an offset but is never returned. Kafka allows such gaps, as
-it does for its own control records. The earliest offset is the oldest record
+log, the same one a Felix subscriber sees on `Event.offset`. Felix writes entries
+of its own to that log, which take an offset but are never returned. So a new
+topic's first record is usually at offset 2, and a consumer can see gaps. Kafka
+allows such gaps, as it does for its own control records. The earliest offset is the oldest record
 retention has kept. The latest is the log's tail, or on a `Quorum` shard the
 commit point if that is lower. Asking for an offset outside that range gets
 `OFFSET_OUT_OF_RANGE`, and the client falls back to its `auto.offset.reset`.

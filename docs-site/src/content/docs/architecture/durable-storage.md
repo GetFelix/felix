@@ -283,7 +283,7 @@ without `FELIX_NODE_ID` never register, so a control plane serving only them
 never finalizes either, and creating a deleted name again is refused with
 `409`. Once the
 fleet has finalized `stream_incarnations`, a stream deleted and
-created again under the same name starts empty: offset 0, no records, no
+created again under the same name starts with a new log: no records, no
 producer state, no group positions, no dead letters.
 
 ```mermaid
