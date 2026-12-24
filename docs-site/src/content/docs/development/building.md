@@ -633,6 +633,13 @@ release's tag as it shipped. `main` is published under `/next/`, marked
 `noindex` and left out of the sitemap, with a banner pointing back to the stable
 docs. Previews are opt-in: the root never recommends one.
 
+To change the released docs without a new release, push the change to a branch
+named after the tag, `docs/v0.8.1` for v0.8.1. Start it from the tag, change only
+`docs-site/`, and then run `gh workflow run pages.yml --ref main`. The root is
+built from that branch until the next stable release. Put the same change on
+`main`, and on the release branch if there will be another patch release, or the
+next release loses it.
+
 A plain `npm run build` builds `main` at `/`. `DOCS_BASE=/next/` builds it for
 the sub-path, and a small integration (`docs-site/plugins/prefix-base-links.mjs`)
 prefixes the base onto root-relative links in the built HTML, so keep writing
