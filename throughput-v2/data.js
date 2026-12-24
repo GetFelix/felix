@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798112226640,
+  "lastUpdate": 1798113168710,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90168,6 +90168,58 @@ window.BENCHMARK_DATA = {
             "range": "10478.62",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 985320.98\nmean: 988610.02\nstdev: 10478.62\ncv: 1.06%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3dd91993a0c87908b6aaae4d51a684d19cf91cb7",
+          "message": "docs: bring the 0.8.0 release docs and changelog to main (#4142)\n\n- CHANGELOG.md gets the 0.8.0 and preview.4 sections from the tag, plus the #4120 entry, which shipped but was left out of the release's section.\n- Removes the changelog fragments of changes that shipped in 0.8.0.\n- Brings over the release notes, upgrade guide, version strings and status tables. Crate versions stay at 0.9.0-preview.0.\n- Cache pages say a write is acknowledged once committed at either consistency level.\n- Release notes: throughput figures for #4111, whose fix is planned for 0.8.2.\n- Pages that called encryption at rest unbuilt now say it is built for 0.9 and not released.\n\nSpec-Unaffected: documentation and version strings only.",
+          "timestamp": "2026-12-24T11:44:28Z",
+          "tree_id": "4b51cd526b62caa26e152f4eeaf87ab4a8fee260",
+          "url": "https://github.com/GetFelix/felix/commit/3dd91993a0c87908b6aaae4d51a684d19cf91cb7"
+        },
+        "date": 1798113167921,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 360946.7,
+            "range": "12675.80",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 360946.70\nmean: 355196.94\nstdev: 12675.80\ncv: 3.57%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 360946.7,
+            "range": "12675.80",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 360946.70\nmean: 355196.94\nstdev: 12675.80\ncv: 3.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83446.35,
+            "range": "684.50",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83446.35\nmean: 83463.67\nstdev: 684.50\ncv: 0.82%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 834463.53,
+            "range": "6845.05",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 834463.53\nmean: 834636.69\nstdev: 6845.05\ncv: 0.82%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
