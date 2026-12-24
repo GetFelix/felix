@@ -168,7 +168,7 @@ func TestMisuseIsRefusedBeforeTheLibrary(t *testing.T) {
 		"empty batch":   func() error { _, err := echo.PublishBatch(t.Context(), nil); return err },
 		"key and shard": func() error { _, err := echo.Publish(t.Context(), nil, WithKey(nil), WithShard(0)); return err },
 		"batch at least once": func() error {
-			_, err := echo.PublishBatch(t.Context(), [][]byte{nil}, AtLeastOnce())
+			_, err := echo.Publish(t.Context(), nil, WithAtLeastOnce(), WithShard(0))
 			return err
 		},
 	} {

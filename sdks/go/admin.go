@@ -49,7 +49,7 @@ func decode[T any](op string, answer native.Answer, failure *native.Failure) (T,
 		return out, newError(op, failure)
 	}
 	if err := json.Unmarshal(answer.JSON, &out); err != nil {
-		return out, &Error{Op: op, Code: ErrFailed, Message: "the broker's answer cannot be read", Err: err}
+		return out, &Error{Op: op, Code: ErrFailed, Message: "the broker's answer cannot be read: " + err.Error()}
 	}
 	return out, nil
 }
@@ -353,11 +353,16 @@ type SubscriptionFilter struct {
 	Principal string
 	// Dropping lists only subscriptions that have lost records.
 	Dropping bool
+}
+
+// PageRequest says which part of a list to return. The zero value is the first
+// page.
+type PageRequest struct {
+	// Cursor is the NextCursor of the page before.
+	Cursor string
 	// Limit is the most to return at once. 0 is the broker's default of 100,
 	// and the broker returns 1000 at most.
 	Limit uint32
-	// Cursor is [SubscriptionPage.NextCursor] of the page before.
-	Cursor string
 }
 
 // SubscriptionPage is a part of the list of subscriptions.
@@ -403,20 +408,21 @@ type SubscriptionInfo struct {
 // ListSubscriptions lists the subscriptions that the broker in use serves. Like
 // [Stream.InspectShard] it speaks for that broker only, and needs the node.view
 // permission on the cluster.
-func (c *Client) ListSubscriptions(ctx context.Context, filter SubscriptionFilter) (SubscriptionPage, error) {
+func (c *Client) ListSubscriptions(ctx context.Context, filter SubscriptionFilter, request PageRequest) (SubscriptionPage, error) {
 	const op = "list subscriptions"
 	for _, text := range []struct{ name, value string }{
-		{"Tenant", filter.Tenant}, {"Namespace", filter.Namespace}, {"Stream", filter.Stream},
-		{"Principal", filter.Principal}, {"Cursor", filter.Cursor},
+		{"SubscriptionFilter.Tenant", filter.Tenant}, {"SubscriptionFilter.Namespace", filter.Namespace},
+		{"SubscriptionFilter.Stream", filter.Stream}, {"SubscriptionFilter.Principal", filter.Principal},
+		{"PageRequest.Cursor", request.Cursor},
 	} {
-		if err := native.CheckText("SubscriptionFilter."+text.name, text.value); err != nil {
+		if err := native.CheckText(text.name, text.value); err != nil {
 			return SubscriptionPage{}, invalid(op, err.Error())
 		}
 	}
 	answer, failure := c.native.ListSubscriptions(ctx, &native.SubscriptionFilter{
 		Tenant: filter.Tenant, Namespace: filter.Namespace, Stream: filter.Stream, Principal: filter.Principal,
 		Shard: filter.Shard, Dropping: filter.Dropping,
-	}, filter.Limit, filter.Cursor)
+	}, request.Limit, request.Cursor)
 	page, err := decode[struct {
 		NodeID        string             `json:"node_id"`
 		Subscriptions []SubscriptionInfo `json:"subscriptions"`

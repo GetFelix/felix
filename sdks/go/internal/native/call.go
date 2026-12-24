@@ -139,13 +139,23 @@ func invoke[T any](ctx context.Context, h *Handle, start starter) (value T, fail
 	// Collected any earlier, h would be freed and the call cancelled.
 	runtime.KeepAlive(h)
 
-	if f := c.failure; f != nil && (f.Status == StatusCancelled || f.Status == StatusOutcomeUnknown) {
-		if cancelled {
+	explain := func(f *Failure) {
+		switch {
+		case f.Status != StatusCancelled && f.Status != StatusOutcomeUnknown:
+		case cancelled:
 			f.Context = ctx.Err()
-		} else if h != nil {
+		case h != nil:
 			// Only closing the handle cancels a call whose context is live. An
 			// unknown outcome can also be a lost acknowledgement.
 			f.HandleClosed = f.Status == StatusCancelled || h.Closed()
+		}
+	}
+	if c.failure != nil {
+		explain(c.failure)
+	}
+	if parts, ok := any(c.value).(interface{ failures() []*Failure }); ok {
+		for _, f := range parts.failures() {
+			explain(f)
 		}
 	}
 	return c.value, c.failure

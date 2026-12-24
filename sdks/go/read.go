@@ -7,15 +7,21 @@ import (
 	"github.com/GetFelix/felix/sdks/go/internal/native"
 )
 
-// ReadOptions narrows a [Stream.ReadShard]. The zero value reads as much as the
-// broker gives at once.
-type ReadOptions struct {
-	// End stops the page before this offset. 0 is no end.
-	End uint64
-	// MaxRecords is the most records to return. 0 is the broker's limit, which
-	// also holds when this is larger.
-	MaxRecords uint32
+// ReadOption changes a [Stream.ReadShard]: [EndBefore] or [WithMaxRecords].
+type ReadOption interface{ applyRead(*readOptions) }
+
+type readOptions struct {
+	end        *uint64
+	maxRecords uint32
 }
+
+type maxRecords uint32
+
+func (n maxRecords) applyRead(o *readOptions) { o.maxRecords = uint32(n) }
+
+// WithMaxRecords returns n records at most. The broker's own limit holds when n
+// is larger, or 0.
+func WithMaxRecords(n uint32) ReadOption { return maxRecords(n) }
 
 // StoredRecord is one record of a [Page].
 type StoredRecord struct {
@@ -42,16 +48,16 @@ type Page struct {
 //
 // It fails with [ErrCursor] when from is past the end of the shard or its record
 // was removed. [Error.Cursor] says where the shard can be read.
-func (s *Stream) ReadShard(ctx context.Context, shard uint32, from uint64, opts ReadOptions) (Page, error) {
+func (s *Stream) ReadShard(ctx context.Context, shard uint32, from uint64, opts ...ReadOption) (Page, error) {
 	op := "read " + s.label
 	if s.err != nil {
 		return Page{}, invalid(op, s.err.Error())
 	}
-	var end *uint64
-	if opts.End != 0 {
-		end = &opts.End
+	var o readOptions
+	for _, opt := range opts {
+		opt.applyRead(&o)
 	}
-	in, failure := s.client.Read(ctx, &s.name, shard, from, end, opts.MaxRecords)
+	in, failure := s.client.Read(ctx, &s.name, shard, from, o.end, o.maxRecords)
 	if failure != nil {
 		return Page{}, newError(op, failure)
 	}

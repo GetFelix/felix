@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -71,7 +72,7 @@ func TestPublishKeyedReportsEachRecord(t *testing.T) {
 	// The fake's shard is the sum of the key's bytes, modulo 3.
 	records := []KeyedRecord{{[]byte{0}, []byte("a")}, {[]byte{2}, []byte("b")}, {[]byte{3}, []byte("c")}, {nil, []byte("d")}}
 	s := c.Stream("t", "n", fresh("wide-keyed"))
-	results, err := s.PublishKeyed(t.Context(), records, AtLeastOnce(), WithAck(AckPerMessage))
+	results, err := s.PublishKeyed(t.Context(), records, WithAtLeastOnce(), WithAck(AckPerMessage))
 	if err != nil || len(results) != 4 {
 		t.Fatal(results, err)
 	}
@@ -101,6 +102,39 @@ func TestPublishKeyedReportsEachRecord(t *testing.T) {
 		t.Error(class, pause)
 	}
 
+	// Each refusing shard has its own reason.
+	refusing := c.Stream("t", "n", "wide-refusing")
+	results, err = refusing.PublishKeyed(t.Context(), []KeyedRecord{{[]byte{0}, nil}, {[]byte{1}, nil}, {[]byte{2}, nil}, {[]byte{4}, nil}})
+	if len(results) != 4 || results[0].Err != nil || err == nil {
+		t.Fatal(results, err)
+	}
+	for i, want := range map[int]BrokerError{
+		1: {Code: "shard_unavailable", retry: RetryAfterPause, pause: 40 * time.Millisecond},
+		2: {Code: "overloaded", Reason: "tenant_rate", retry: RetryAfterPause, pause: 250 * time.Millisecond},
+		3: {Code: "shard_unavailable", retry: RetryAfterPause, pause: 40 * time.Millisecond},
+	} {
+		if !errors.As(results[i].Err, &e) || e.Broker == nil || *e.Broker != want {
+			t.Errorf("record %d: got %#v", i, results[i].Err)
+		}
+	}
+
+	// A cancel that comes with the answers.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+	defer cancel()
+	results, err = c.Stream("t", "n", "wide-cancelled").PublishKeyed(ctx, []KeyedRecord{{[]byte{1}, nil}, {[]byte{0}, nil}})
+	if len(results) != 2 || !errors.Is(err, ErrShardUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(results, err)
+	}
+	if err := results[1].Err; !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Error(err)
+	}
+	closing := connect(t)
+	time.AfterFunc(time.Millisecond, func() { closing.Close() })
+	results, _ = closing.Stream("t", "n", "wide-cancelled").PublishKeyed(t.Context(), []KeyedRecord{{[]byte{1}, nil}, {[]byte{0}, nil}})
+	if len(results) != 2 || !errors.Is(results[1].Err, ErrClosed) {
+		t.Error(results)
+	}
+
 	// No record has an outcome of its own.
 	if results, err := c.Stream("t", "n", "missing").PublishKeyed(t.Context(), records); results != nil || !errors.Is(err, ErrNotFound) {
 		t.Error(results, err)
@@ -115,16 +149,16 @@ func TestPublishIf(t *testing.T) {
 	two := [][]byte{[]byte("a"), []byte("b")}
 	for i, tc := range []struct {
 		expected uint64
-		opts     []PublishOption
+		opts     []ConditionalPublishOption
 		offset   uint64
 		written  bool
 	}{
 		{0, nil, 0, true},
 		{0, nil, 2, false},
-		{2, []PublishOption{WithKey([]byte{3})}, 2, true}, // Shard 0 too.
-		{2, []PublishOption{WithKey([]byte{1})}, 0, false},
-		{0, []PublishOption{WithKey([]byte{1})}, 0, true},
-		{0, []PublishOption{WithShard(2)}, 0, true},
+		{2, []ConditionalPublishOption{WithKey([]byte{3})}, 2, true}, // Shard 0 too.
+		{2, []ConditionalPublishOption{WithKey([]byte{1})}, 0, false},
+		{0, []ConditionalPublishOption{WithKey([]byte{1})}, 0, true},
+		{0, []ConditionalPublishOption{WithShard(2)}, 0, true},
 	} {
 		offset, written, err := s.PublishIf(t.Context(), two, tc.expected, tc.opts...)
 		if err != nil || offset != tc.offset || written != tc.written {
@@ -133,7 +167,33 @@ func TestPublishIf(t *testing.T) {
 	}
 }
 
-func TestPublishOptionsThatWouldBeIgnoredAreRefused(t *testing.T) {
+func TestAPublishTakesOnlyTheOptionsItUses(t *testing.T) {
+	publishes := map[string]reflect.Type{
+		"one":         reflect.TypeFor[PublishOption](),
+		"batch":       reflect.TypeFor[BatchPublishOption](),
+		"headers":     reflect.TypeFor[HeadersPublishOption](),
+		"keyed":       reflect.TypeFor[KeyedPublishOption](),
+		"conditional": reflect.TypeFor[ConditionalPublishOption](),
+		"producer":    reflect.TypeFor[ProducerPublishOption](),
+	}
+	for _, option := range []struct {
+		result reflect.Type
+		takes  []string
+	}{
+		{reflect.TypeOf(WithKey).Out(0), []string{"one", "batch", "conditional", "producer"}},
+		{reflect.TypeOf(WithShard).Out(0), []string{"one", "batch", "conditional"}},
+		{reflect.TypeOf(WithAck).Out(0), []string{"one", "batch", "headers", "keyed"}},
+		{reflect.TypeOf(WithAtLeastOnce).Out(0), []string{"one", "keyed"}},
+	} {
+		for name, publish := range publishes {
+			if got := option.result.Implements(publish); got != slices.Contains(option.takes, name) {
+				t.Errorf("a publish of kind %q takes a %v: %v", name, option.result, got)
+			}
+		}
+	}
+}
+
+func TestPublishesThatMakeNoSenseAreRefused(t *testing.T) {
 	noLeaks(t)
 	c := connect(t)
 	defer c.Close()
@@ -144,17 +204,11 @@ func TestPublishOptionsThatWouldBeIgnoredAreRefused(t *testing.T) {
 	s, batch := c.Stream("t", "n", "echo"), [][]byte{nil}
 	ctx := t.Context()
 	for name, err := range map[string]error{
-		"at least once in a batch":   second(s.PublishBatch(ctx, batch, AtLeastOnce())),
-		"at least once on a shard":   second(s.Publish(ctx, nil, AtLeastOnce(), WithShard(0))),
-		"a key with headers":         second(s.PublishWithHeaders(ctx, Record{}, WithKey(nil))),
-		"a shard with headers":       second(s.PublishBatchWithHeaders(ctx, []Record{{}}, WithShard(0))),
+		"at least once on a shard":   second(s.Publish(ctx, nil, WithAtLeastOnce(), WithShard(0))),
+		"a shard and a key":          second(s.PublishBatch(ctx, batch, WithShard(0), WithKey(nil))),
 		"no records with headers":    second(s.PublishBatchWithHeaders(ctx, nil)),
-		"a key for keyed records":    second(s.PublishKeyed(ctx, []KeyedRecord{{}}, WithKey(nil))),
 		"no keyed records":           second(s.PublishKeyed(ctx, nil)),
-		"an ack for a conditional":   third(s.PublishIf(ctx, batch, 0, WithAck(AckNone))),
 		"an empty conditional batch": third(s.PublishIf(ctx, nil, 0)),
-		"a shard for a producer":     second(p.Publish(ctx, s, nil, WithShard(0))),
-		"an ack for a hand-off":      second(p.HandOffBatch(ctx, s, batch, WithAck(AckNone))),
 		"an empty producer batch":    second(p.PublishBatch(ctx, s, nil)),
 		"no batches":                 p.PublishBatches(ctx, s, nil),
 		"an empty batch of several":  second(p.HandOffBatches(ctx, s, [][][]byte{batch, {}})),

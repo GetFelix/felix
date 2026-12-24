@@ -37,8 +37,56 @@ type PublishResult struct{ offset native.Offset }
 // on a stream without a log, and when the broker acknowledged before writing.
 func (r PublishResult) Offset() (offset uint64, ok bool) { return r.offset.N, r.offset.Valid }
 
-// PublishOption changes one publish.
-type PublishOption interface{ applyPublish(*publishOptions) }
+// Each kind of publish has an option type of its own, so that an option it
+// would ignore does not compile.
+type (
+	// PublishOption changes a [Stream.Publish]: [WithKey], [WithShard],
+	// [WithAck] or [WithAtLeastOnce].
+	PublishOption interface{ applyPublish(*publishOptions) }
+	// BatchPublishOption changes a [Stream.PublishBatch]: [WithKey],
+	// [WithShard] or [WithAck].
+	BatchPublishOption interface{ applyBatch(*publishOptions) }
+	// HeadersPublishOption changes a [Stream.PublishWithHeaders] or a
+	// [Stream.PublishBatchWithHeaders]: [WithAck].
+	HeadersPublishOption interface{ applyHeaders(*publishOptions) }
+	// KeyedPublishOption changes a [Stream.PublishKeyed]: [WithAck] or
+	// [WithAtLeastOnce].
+	KeyedPublishOption interface{ applyKeyed(*publishOptions) }
+	// ConditionalPublishOption changes a [Stream.PublishIf]: [WithKey] or
+	// [WithShard].
+	ConditionalPublishOption interface{ applyConditional(*publishOptions) }
+	// ProducerPublishOption changes a publish of a [Producer]: [WithKey].
+	ProducerPublishOption interface{ applyProducer(*publishOptions) }
+)
+
+// The options, each with the publishes that take it.
+type (
+	// KeyOption is what [WithKey] returns.
+	KeyOption interface {
+		PublishOption
+		BatchPublishOption
+		ConditionalPublishOption
+		ProducerPublishOption
+	}
+	// ShardOption is what [WithShard] returns.
+	ShardOption interface {
+		PublishOption
+		BatchPublishOption
+		ConditionalPublishOption
+	}
+	// AckOption is what [WithAck] returns.
+	AckOption interface {
+		PublishOption
+		BatchPublishOption
+		HeadersPublishOption
+		KeyedPublishOption
+	}
+	// AtLeastOnceOption is what [WithAtLeastOnce] returns.
+	AtLeastOnceOption interface {
+		PublishOption
+		KeyedPublishOption
+	}
+)
 
 type publishOptions struct {
 	key         []byte
@@ -47,65 +95,54 @@ type publishOptions struct {
 	atLeastOnce bool
 }
 
-// publishChoices are the options one kind of publish takes.
-type publishChoices uint8
-
-const (
-	takesKey publishChoices = 1 << iota
-	takesShard
-	takesAck
-	takesAtLeastOnce
-)
-
+// publishFunc is every option. The type it is returned as says who takes it.
 type publishFunc func(*publishOptions)
 
-func (f publishFunc) applyPublish(o *publishOptions) { f(o) }
+func (f publishFunc) applyPublish(o *publishOptions)     { f(o) }
+func (f publishFunc) applyBatch(o *publishOptions)       { f(o) }
+func (f publishFunc) applyHeaders(o *publishOptions)     { f(o) }
+func (f publishFunc) applyKeyed(o *publishOptions)       { f(o) }
+func (f publishFunc) applyConditional(o *publishOptions) { f(o) }
+func (f publishFunc) applyProducer(o *publishOptions)    { f(o) }
 
 // WithKey routes by key: records with the same key go to the same shard, in
 // order. An empty key is a key. Without this option records go to shard 0.
-func WithKey(key []byte) PublishOption {
+func WithKey(key []byte) KeyOption {
 	if key == nil {
 		key = []byte{}
 	}
 	return publishFunc(func(o *publishOptions) { o.key = key })
 }
 
-// WithAck sets what the publish waits for.
-func WithAck(ack Ack) PublishOption {
-	return publishFunc(func(o *publishOptions) { o.ack = &ack })
-}
-
-// AtLeastOnce makes the client send the record again when it cannot tell
-// whether the broker has it, so it can be written twice. Without it such a
-// publish returns [ErrOutcomeUnknown]. It works with [Stream.Publish] without
-// [WithShard], and with [Stream.PublishKeyed]. A [Producer] sends again without
-// writing twice.
-func AtLeastOnce() PublishOption {
-	return publishFunc(func(o *publishOptions) { o.atLeastOnce = true })
-}
-
 // WithShard names the shard to publish to. The broker refuses one the stream
-// does not have.
-func WithShard(shard uint32) PublishOption {
+// does not have. It does not go together with [WithKey] or [WithAtLeastOnce].
+func WithShard(shard uint32) ShardOption {
 	return publishFunc(func(o *publishOptions) { o.shard = &shard })
 }
 
-// readPublish applies opts, and refuses the ones the call would ignore.
-func readPublish(takes publishChoices, opts []PublishOption) (o publishOptions, problem string) {
+// WithAck sets what the publish waits for.
+func WithAck(ack Ack) AckOption {
+	return publishFunc(func(o *publishOptions) { o.ack = &ack })
+}
+
+// WithAtLeastOnce makes the client send the record again when it cannot tell
+// whether the broker has it, so it can be written twice. Without it such a
+// publish returns [ErrOutcomeUnknown]. A [Producer] sends again without writing
+// twice.
+func WithAtLeastOnce() AtLeastOnceOption {
+	return publishFunc(func(o *publishOptions) { o.atLeastOnce = true })
+}
+
+// readPublish applies opts, and refuses the ones that contradict each other.
+func readPublish[O any](apply func(O, *publishOptions), opts []O) (o publishOptions, problem string) {
 	for _, opt := range opts {
-		opt.applyPublish(&o)
+		apply(opt, &o)
 	}
 	switch {
-	case o.key != nil && takes&takesKey == 0:
-		problem = "WithKey does not work with this call"
-	case o.shard != nil && takes&takesShard == 0:
-		problem = "WithShard does not work with this call"
-	case o.ack != nil && takes&takesAck == 0:
-		problem = "WithAck does not work with this call"
-	case o.atLeastOnce && takes&takesAtLeastOnce == 0:
-		problem = "AtLeastOnce does not work with this call"
 	case o.shard != nil && o.key != nil:
 		problem = "WithShard and WithKey both choose the shard"
+	case o.shard != nil && o.atLeastOnce:
+		problem = "WithAtLeastOnce does not work with WithShard"
 	}
 	return o, problem
 }
@@ -125,11 +162,11 @@ func (o *publishOptions) delivery() int32 {
 }
 
 // begin reads the options of a publish of count records.
-func (s *Stream) begin(op string, takes publishChoices, opts []PublishOption, count int) (publishOptions, error) {
+func begin[O any](s *Stream, op string, apply func(O, *publishOptions), opts []O, count int) (publishOptions, error) {
 	if s.err != nil {
 		return publishOptions{}, invalid(op, s.err.Error())
 	}
-	o, problem := readPublish(takes, opts)
+	o, problem := readPublish(apply, opts)
 	if problem == "" && count == 0 {
 		problem = "the batch is empty"
 	}
@@ -146,15 +183,12 @@ func (s *Stream) begin(op string, takes publishChoices, opts []PublishOption, co
 // order, wait for each one or use [Stream.PublishBatch].
 func (s *Stream) Publish(ctx context.Context, payload []byte, opts ...PublishOption) (PublishResult, error) {
 	op := "publish to " + s.label
-	o, err := s.begin(op, takesKey|takesShard|takesAck|takesAtLeastOnce, opts, 1)
+	o, err := begin(s, op, PublishOption.applyPublish, opts, 1)
 	if err != nil {
 		return PublishResult{}, err
 	}
 	if o.shard != nil {
 		// The ABI names a shard only for a batch.
-		if o.atLeastOnce {
-			return PublishResult{}, invalid(op, "AtLeastOnce does not work with WithShard")
-		}
 		offsets, failure := s.client.PublishBatch(ctx, &s.name, [][]byte{payload}, nil, o.shard, o.ackOr(AckPerMessage))
 		if failure != nil {
 			return PublishResult{}, newError(op, failure)
@@ -171,9 +205,9 @@ func (s *Stream) Publish(ctx context.Context, payload []byte, opts ...PublishOpt
 // PublishBatch sends records to one shard as a unit: the broker writes them
 // next to each other, or none of them. It returns one result per record, or an
 // error for them all. An empty batch is an error.
-func (s *Stream) PublishBatch(ctx context.Context, payloads [][]byte, opts ...PublishOption) ([]PublishResult, error) {
+func (s *Stream) PublishBatch(ctx context.Context, payloads [][]byte, opts ...BatchPublishOption) ([]PublishResult, error) {
 	op := "publish batch to " + s.label
-	o, err := s.begin(op, takesKey|takesShard|takesAck, opts, len(payloads))
+	o, err := begin(s, op, BatchPublishOption.applyBatch, opts, len(payloads))
 	if err != nil {
 		return nil, err
 	}
@@ -211,15 +245,14 @@ func (r Record) native() native.Record {
 	return out
 }
 
-// PublishWithHeaders sends one record with a key and headers to shard 0. Of the
-// options it takes only [WithAck].
+// PublishWithHeaders sends one record with a key and headers to shard 0.
 //
 // It fails with [ErrInvalidArgument] on a header name the broker keeps for
 // itself, and with [ErrUnsupported] when the broker takes no record headers or
 // [Config.DisableRecordHeaders] is set.
-func (s *Stream) PublishWithHeaders(ctx context.Context, record Record, opts ...PublishOption) (PublishResult, error) {
+func (s *Stream) PublishWithHeaders(ctx context.Context, record Record, opts ...HeadersPublishOption) (PublishResult, error) {
 	op := "publish with headers to " + s.label
-	o, err := s.begin(op, takesAck, opts, 1)
+	o, err := begin(s, op, HeadersPublishOption.applyHeaders, opts, 1)
 	if err != nil {
 		return PublishResult{}, err
 	}
@@ -231,11 +264,11 @@ func (s *Stream) PublishWithHeaders(ctx context.Context, record Record, opts ...
 }
 
 // PublishBatchWithHeaders is [Stream.PublishBatch] for records with keys and
-// headers. It has the options and errors of [Stream.PublishWithHeaders]. One
+// headers. It has the errors of [Stream.PublishWithHeaders]. One
 // refused header fails the batch, and nothing is sent.
-func (s *Stream) PublishBatchWithHeaders(ctx context.Context, records []Record, opts ...PublishOption) ([]PublishResult, error) {
+func (s *Stream) PublishBatchWithHeaders(ctx context.Context, records []Record, opts ...HeadersPublishOption) ([]PublishResult, error) {
 	op := "publish batch with headers to " + s.label
-	o, err := s.begin(op, takesAck, opts, len(records))
+	o, err := begin(s, op, HeadersPublishOption.applyHeaders, opts, len(records))
 	if err != nil {
 		return nil, err
 	}
@@ -270,11 +303,9 @@ type KeyedResult struct {
 // first failure, and the results, in the order of records, say how each record
 // fared. The results are nil when no record has an outcome of its own, for
 // example because the context ended.
-//
-// It takes [WithAck] and [AtLeastOnce].
-func (s *Stream) PublishKeyed(ctx context.Context, records []KeyedRecord, opts ...PublishOption) ([]KeyedResult, error) {
+func (s *Stream) PublishKeyed(ctx context.Context, records []KeyedRecord, opts ...KeyedPublishOption) ([]KeyedResult, error) {
 	op := "publish keyed records to " + s.label
-	o, err := s.begin(op, takesAck|takesAtLeastOnce, opts, len(records))
+	o, err := begin(s, op, KeyedPublishOption.applyKeyed, opts, len(records))
 	if err != nil {
 		return nil, err
 	}
@@ -283,26 +314,18 @@ func (s *Stream) PublishKeyed(ctx context.Context, records []KeyedRecord, opts .
 		payloads[i], keys[i] = r.Payload, r.Key
 	}
 	outcomes, failure := s.client.PublishRecords(ctx, &s.name, payloads, keys, o.ackOr(AckPerBatch), o.delivery())
-	var first *Error
-	if failure != nil {
-		first = newError(op, failure)
-	}
 	var results []KeyedResult
 	if len(outcomes) > 0 {
 		results = make([]KeyedResult, len(outcomes))
 	}
 	for i, r := range outcomes {
 		results[i].offset = r.Offset
-		switch {
-		case r.Status == 0:
-		case first != nil && failure.Status == r.Status && failure.Message == r.Message:
-			results[i].Err = first // It also has the broker's details.
-		default:
-			results[i].Err = &Error{Op: op, Code: Code(r.Status), Message: r.Message}
+		if r.Failure != nil {
+			results[i].Err = newError(op, r.Failure)
 		}
 	}
-	if first != nil {
-		return results, first
+	if failure != nil {
+		return results, newError(op, failure)
 	}
 	return results, nil
 }
@@ -311,11 +334,9 @@ func (s *Stream) PublishKeyed(ctx context.Context, records []KeyedRecord, opts .
 // expected, the shard's next offset: that is, if nothing was written to the
 // shard since the caller looked. It returns where the first record was written,
 // or, when written is false, the shard's next offset now.
-//
-// It takes [WithKey] and [WithShard].
-func (s *Stream) PublishIf(ctx context.Context, payloads [][]byte, expected uint64, opts ...PublishOption) (offset uint64, written bool, err error) {
+func (s *Stream) PublishIf(ctx context.Context, payloads [][]byte, expected uint64, opts ...ConditionalPublishOption) (offset uint64, written bool, err error) {
 	op := "conditional publish to " + s.label
-	o, err := s.begin(op, takesKey|takesShard, opts, len(payloads))
+	o, err := begin(s, op, ConditionalPublishOption.applyConditional, opts, len(payloads))
 	if err != nil {
 		return 0, false, err
 	}

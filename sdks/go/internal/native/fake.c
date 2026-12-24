@@ -91,7 +91,16 @@ FelixStatus fake_refuse(const char *message) {
     has_message = true;
     return FELIX_STATUS_INVALID_ARGUMENT;
 }
-void fake_clear(void) { has_cursor = has_broker = has_lag = has_loss = false; }
+static _Thread_local const FelixBrokerError *last_records;
+static _Thread_local size_t last_records_count;
+
+void fake_clear(void) {
+    has_cursor = has_broker = has_lag = has_loss = false;
+    last_records = NULL, last_records_count = 0;
+}
+void fake_set_records(const FelixBrokerError *records, size_t count) {
+    last_records = records, last_records_count = count;
+}
 void fake_set_lag(uint64_t resume_from) { last_lag = resume_from, has_lag = true; }
 void fake_set_loss(const FelixShardLoss *loss) { last_loss = *loss, has_loss = true; }
 void fake_set_broker(const FelixBrokerError *broker) { last_broker = *broker, has_broker = true; }
@@ -105,6 +114,11 @@ bool felix_last_cursor_error(FelixCursorError *out) {
 bool felix_last_broker_error(FelixBrokerError *out) {
     if (has_broker) *out = last_broker;
     return has_broker;
+}
+bool felix_last_record_broker_error(size_t record, FelixBrokerError *out) {
+    if (record >= last_records_count || !last_records[record].code) return false;
+    *out = last_records[record];
+    return true;
 }
 bool felix_last_lag_error(uint64_t *out) {
     if (has_lag) *out = last_lag;

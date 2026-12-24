@@ -127,8 +127,18 @@ func (c *Client) PublishBatchWithHeaders(ctx context.Context, name *StreamName, 
 // RecordResult is how one record of [Client.PublishRecords] fared.
 type RecordResult struct {
 	Offset  Offset
-	Status  int32 // 0 when it was accepted.
-	Message string
+	Failure *Failure // Nil when it was accepted.
+}
+
+type recordResults []RecordResult
+
+func (results recordResults) failures() (out []*Failure) {
+	for _, r := range results {
+		if r.Failure != nil {
+			out = append(out, r.Failure)
+		}
+	}
+	return out
 }
 
 // PublishRecords sends each payload to the shard of the key beside it. The
@@ -136,7 +146,7 @@ type RecordResult struct {
 func (c *Client) PublishRecords(ctx context.Context, name *StreamName, payloads, keys [][]byte, ack, delivery int32) ([]RecordResult, *Failure) {
 	data, lens := flatten(payloads)
 	keyData, keyLens := flatten(keys)
-	return invoke[[]RecordResult](ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
+	return invoke[recordResults](ctx, c.Handle, func(ptr unsafe.Pointer, cancel *C.FelixCancelToken, call C.uintptr_t, err *C.felixgo_error) C.FelixStatus {
 		tenant, ns, stream := name.pointers()
 		return C.felixgo_publish_records((*C.FelixClient)(ptr), tenant, ns, stream,
 			bytePtr(data), unsafe.SliceData(lens), bytePtr(keyData), unsafe.SliceData(keyLens),
@@ -146,14 +156,18 @@ func (c *Client) PublishRecords(ctx context.Context, name *StreamName, payloads,
 
 //export felixgoOnRecords
 func felixgoOnRecords(call C.uintptr_t, err *C.felixgo_error, results *C.FelixRecordResult, count C.size_t) {
-	var out []RecordResult
+	var out recordResults
 	if count > 0 {
-		out = make([]RecordResult, int(count))
+		out = make(recordResults, int(count))
 		for i, r := range unsafe.Slice(results, int(count)) {
-			out[i] = RecordResult{Offset: Offset{uint64(r.offset), bool(r.has_offset)}, Status: int32(r.status)}
-			if r.message != nil {
-				out[i].Message = C.GoString(r.message)
+			out[i].Offset = Offset{uint64(r.offset), bool(r.has_offset)}
+			if r.status == C.FELIX_STATUS_OK {
+				continue
 			}
+			cerr := C.felixgo_error{status: r.status, message: r.message}
+			// Still in the library's callback, on its thread, where this can be asked.
+			cerr.has_broker = C.felix_last_record_broker_error(C.size_t(i), &cerr.broker)
+			out[i].Failure = borrowedFailure(&cerr)
 		}
 	}
 	complete(call, err, out)

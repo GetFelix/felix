@@ -21,7 +21,7 @@ func TestReadShard(t *testing.T) {
 	var got []string
 	next := uint64(0)
 	for {
-		page, err := s.ReadShard(t.Context(), 0, next, ReadOptions{})
+		page, err := s.ReadShard(t.Context(), 0, next)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -43,14 +43,14 @@ func TestReadShard(t *testing.T) {
 		t.Errorf("read %q up to %d", all, next)
 	}
 
-	page, err := s.ReadShard(t.Context(), 0, 1, ReadOptions{End: 3, MaxRecords: 10})
+	page, err := s.ReadShard(t.Context(), 0, 1, EndBefore(3), WithMaxRecords(10))
 	if err != nil || len(page.Records) != 2 || page.Next != 3 {
 		t.Error(page, err)
 	}
-	if page, err = s.ReadShard(t.Context(), 0, 1, ReadOptions{MaxRecords: 1}); err != nil || len(page.Records) != 1 {
+	if page, err = s.ReadShard(t.Context(), 0, 1, WithMaxRecords(1)); err != nil || len(page.Records) != 1 {
 		t.Error(page, err)
 	}
-	_, err = s.ReadShard(t.Context(), 0, 9, ReadOptions{})
+	_, err = s.ReadShard(t.Context(), 0, 9)
 	var e *Error
 	if !errors.As(err, &e) || e.Code != ErrCursor || e.Cursor == nil || !e.Cursor.InFuture || e.Cursor.Available != 5 {
 		t.Error(err)
@@ -104,7 +104,7 @@ func TestTrimBefore(t *testing.T) {
 	if _, wrote := again.Offset(); err != nil || !again.Trimmed || again.Oldest != 2 || wrote {
 		t.Error(again, err)
 	}
-	_, err = s.ReadShard(t.Context(), 0, 1, ReadOptions{})
+	_, err = s.ReadShard(t.Context(), 0, 1)
 	var e *Error
 	if !errors.As(err, &e) || e.Cursor == nil || e.Cursor.Available != 2 || !e.Cursor.Trimmed || string(e.Cursor.TrimHeaders) != "why" {
 		t.Error(err)
@@ -177,7 +177,7 @@ func TestListSubscriptions(t *testing.T) {
 	noLeaks(t)
 	c := connect(t)
 	defer c.Close()
-	all, err := c.ListSubscriptions(t.Context(), SubscriptionFilter{})
+	all, err := c.ListSubscriptions(t.Context(), SubscriptionFilter{}, PageRequest{})
 	if err != nil || len(all.Subscriptions) != 1 || all.NodeID != "b1" {
 		t.Fatal(all, err)
 	}
@@ -185,9 +185,9 @@ func TestListSubscriptions(t *testing.T) {
 		t.Errorf("no filter: %+v", s)
 	}
 	filter := SubscriptionFilter{
-		Tenant: "t", Namespace: "n", Stream: "s", Shard: new(uint32(0)), Principal: "p", Dropping: true, Limit: 7,
+		Tenant: "t", Namespace: "n", Stream: "s", Shard: new(uint32(0)), Principal: "p", Dropping: true,
 	}
-	page, err := c.ListSubscriptions(t.Context(), filter)
+	page, err := c.ListSubscriptions(t.Context(), filter, PageRequest{Limit: 7})
 	want := SubscriptionInfo{
 		Tenant: "t", Namespace: "n", Stream: "s", SubscriberID: 7, Principal: "p", Policy: "drop_new",
 		Depth: 1, Capacity: 8, Dropped: 2, Tail: 5, AgeMS: 6,
@@ -195,12 +195,17 @@ func TestListSubscriptions(t *testing.T) {
 	if err != nil || len(page.Subscriptions) != 1 || !reflect.DeepEqual(page.Subscriptions[0], want) {
 		t.Fatalf("%+v, %v", page, err)
 	}
-	filter.Cursor = page.NextCursor
-	if page, err = c.ListSubscriptions(t.Context(), filter); err != nil || len(page.Subscriptions) != 0 || page.NextCursor != "" {
+	next := PageRequest{Cursor: page.NextCursor, Limit: 7}
+	if page, err = c.ListSubscriptions(t.Context(), filter, next); err != nil || len(page.Subscriptions) != 0 || page.NextCursor != "" {
 		t.Error(page, err)
 	}
-	if _, err := c.ListSubscriptions(t.Context(), SubscriptionFilter{Principal: "a\x00b"}); !errors.Is(err, ErrInvalidArgument) {
-		t.Error(err)
+	for _, err := range []error{
+		second(c.ListSubscriptions(t.Context(), SubscriptionFilter{Principal: "a\x00b"}, PageRequest{})),
+		second(c.ListSubscriptions(t.Context(), SubscriptionFilter{}, PageRequest{Cursor: "a\x00b"})),
+	} {
+		if !errors.Is(err, ErrInvalidArgument) {
+			t.Error(err)
+		}
 	}
 }
 
@@ -213,7 +218,7 @@ func TestQuestionsThatFail(t *testing.T) {
 		_, _, timeErr := s.OffsetForTime(ctx, 0, time.Now())
 		return map[string]error{
 			"time":          timeErr,
-			"page":          second(s.ReadShard(ctx, 0, 0, ReadOptions{})),
+			"page":          second(s.ReadShard(ctx, 0, 0)),
 			"trim":          second(s.TrimBefore(ctx, 0, 0, 0, nil)),
 			"shards":        second(s.Shards(ctx)),
 			"cache shards":  second(cache.Shards(ctx)),
@@ -222,7 +227,7 @@ func TestQuestionsThatFail(t *testing.T) {
 			"cache owners":  second(cache.ShardOwners(ctx)),
 			"inspect":       second(s.InspectShard(ctx, 0)),
 			"cache inspect": second(cache.InspectShard(ctx, 0)),
-			"list":          second(c.ListSubscriptions(ctx, SubscriptionFilter{Stream: name})),
+			"list":          second(c.ListSubscriptions(ctx, SubscriptionFilter{Stream: name}, PageRequest{})),
 		}
 	}
 	check := func(name string, want Code, calls ...string) {
@@ -243,6 +248,11 @@ func TestQuestionsThatFail(t *testing.T) {
 	check("a\x00b", ErrInvalidArgument)
 	check("unknown", ErrNotFound, "shards", "cache shards", "routing")
 	check("garbled", ErrFailed, "owners", "cache owners", "inspect", "cache inspect", "list")
+	// Err is for the context's error and ErrClosed, so it has no JSON error.
+	var e *Error
+	if err := ask("garbled")["owners"]; !errors.As(err, &e) || e.Err != nil || !strings.Contains(e.Message, "JSON") {
+		t.Errorf("a garbled answer: got %#v", err)
+	}
 	c.Close()
 	check("echo", ErrCanceled)
 	for name, err := range map[string]error{

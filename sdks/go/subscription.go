@@ -50,23 +50,29 @@ func StartLatest() Start { return Start{0} }
 // StartEarliest delivers from the oldest record the stream still holds.
 func StartEarliest() Start { return Start{1} }
 
-type shardSubscribeFunc func(*native.Range)
-
-func (f shardSubscribeFunc) applyShardSubscribe(r *native.Range) { f(r) }
-
 // StartAt delivers from offset. To resume, pass the offset of the last event
 // handled plus one.
 func StartAt(offset uint64) ShardStart { return startAt(offset) }
 
-// EndBefore delivers records below offset and then ends with [EndedAtEnd]. It
-// needs a durable stream.
+// EndOption is what [EndBefore] returns.
+type EndOption interface {
+	ShardSubscribeOption
+	ReadOption
+}
+
+type endBefore uint64
+
+func (o endBefore) applyShardSubscribe(r *native.Range) { r.End, r.HasEnd = uint64(o), true }
+func (o endBefore) applyRead(r *readOptions)            { r.end = (*uint64)(&o) }
+
+// EndBefore delivers records below offset only. A page of [Stream.ReadShard]
+// stops there, and a subscription ends with [EndedAtEnd]. It needs a durable
+// stream.
 //
 // A subscription with an end does not follow its shard to another broker or
 // resume after a failure. Any error is final: subscribe again from the event
 // after the last one.
-func EndBefore(offset uint64) ShardSubscribeOption {
-	return shardSubscribeFunc(func(r *native.Range) { r.End, r.HasEnd = offset, true })
-}
+func EndBefore(offset uint64) EndOption { return endBefore(offset) }
 
 // Positions is where to resume a stream: for each shard, the first offset not
 // delivered yet. A shard is absent when the broker gave no offset for it, as on

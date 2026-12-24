@@ -52,12 +52,12 @@ func TestFixtureHeaders(t *testing.T) {
 	if last, _ := batch[2].Offset(); !ok || last != first+2 {
 		t.Fatal(batch)
 	}
-	page, err := stream.ReadShard(ctx, 0, first, ReadOptions{MaxRecords: 3})
+	page, err := stream.ReadShard(ctx, 0, first, WithMaxRecords(3))
 	must(t, err)
 	if len(page.Records) != 3 || page.Records[0].Offset != first || string(page.Records[2].Payload) != "c" || page.Next != first+3 {
 		t.Errorf("%+v", page)
 	}
-	page, err = stream.ReadShard(ctx, 0, first, ReadOptions{End: first + 1})
+	page, err = stream.ReadShard(ctx, 0, first, EndBefore(first+1))
 	must(t, err)
 	if len(page.Records) != 1 || time.Since(page.Records[0].Timestamp).Abs() > time.Hour {
 		t.Errorf("%+v", page)
@@ -95,7 +95,7 @@ func TestFixtureKeyedAndConditional(t *testing.T) {
 		}
 	}
 
-	for _, where := range []PublishOption{WithShard(0), WithKey([]byte(run))} {
+	for _, where := range []ConditionalPublishOption{WithShard(0), WithKey([]byte(run))} {
 		tail, written, err := stream.PublishIf(ctx, [][]byte{nil}, math.MaxInt64, where)
 		if err != nil || written {
 			t.Fatal(tail, written, err)
@@ -257,7 +257,7 @@ func TestFixtureTrim(t *testing.T) {
 	if at, ok := done.Offset(); err != nil || !done.Trimmed || done.Oldest != tail-1 || !ok || at != tail {
 		t.Fatal(done, err)
 	}
-	_, err = stream.ReadShard(ctx, 0, tail-2, ReadOptions{})
+	_, err = stream.ReadShard(ctx, 0, tail-2)
 	var e *Error
 	if !errors.As(err, &e) || e.Code != ErrCursor || e.Cursor == nil || e.Cursor.Available != tail-1 || string(e.Cursor.TrimHeaders) != "who" {
 		t.Errorf("a read below the trim: got %v", err)
@@ -321,7 +321,7 @@ func TestFixtureCluster(t *testing.T) {
 	if _, err := stream.InspectShard(ctx, 0); err == nil {
 		t.Error("a tenant's token may inspect a shard")
 	}
-	if _, err := c.ListSubscriptions(ctx, SubscriptionFilter{Stream: f.Stream}); err == nil {
+	if _, err := c.ListSubscriptions(ctx, SubscriptionFilter{Stream: f.Stream}, PageRequest{}); err == nil {
 		t.Error("a tenant's token may list subscriptions")
 	}
 
@@ -343,11 +343,12 @@ func TestFixtureCluster(t *testing.T) {
 	for range 3 {
 		subscribeShard(t, subscriber.Stream(f.Tenant, f.Namespace, f.Stream))
 	}
-	filter := SubscriptionFilter{Tenant: f.Tenant, Namespace: f.Namespace, Stream: f.Stream, Shard: new(uint32(0)), Limit: 2}
+	filter := SubscriptionFilter{Tenant: f.Tenant, Namespace: f.Namespace, Stream: f.Stream, Shard: new(uint32(0))}
+	request := PageRequest{Limit: 2}
 	seen := map[uint64]bool{}
 	pages := 0
 	for {
-		page, err := ops.ListSubscriptions(ctx, filter)
+		page, err := ops.ListSubscriptions(ctx, filter, request)
 		must(t, err)
 		pages++
 		for _, s := range page.Subscriptions {
@@ -356,7 +357,7 @@ func TestFixtureCluster(t *testing.T) {
 			}
 			seen[s.SubscriberID] = true
 		}
-		if filter.Cursor = page.NextCursor; filter.Cursor == "" {
+		if request.Cursor = page.NextCursor; request.Cursor == "" {
 			break
 		}
 	}

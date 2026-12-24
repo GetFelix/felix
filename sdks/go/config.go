@@ -79,9 +79,6 @@ const (
 	// then resubscribes and reads it again. On an in-memory stream the
 	// event is gone, and the subscription ends with [ErrDropped].
 	QueueDropNew QueuePolicy = 2
-	// QueueDropOld is meant to drop the oldest event. It does the same as
-	// QueueDropNew today.
-	QueueDropOld QueuePolicy = 3
 )
 
 // PublishSharding is how publishes spread over the client's publish streams.

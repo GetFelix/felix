@@ -60,11 +60,11 @@ func (p *Producer) check(op string, s *Stream) error {
 	return nil
 }
 
-func (p *Producer) begin(op string, s *Stream, opts []PublishOption, count int) (key []byte, err error) {
+func (p *Producer) begin(op string, s *Stream, opts []ProducerPublishOption, count int) (key []byte, err error) {
 	if err := p.check(op, s); err != nil {
 		return nil, err
 	}
-	o, err := s.begin(op, takesKey, opts, count)
+	o, err := begin(s, op, ProducerPublishOption.applyProducer, opts, count)
 	return o.key, err
 }
 
@@ -105,15 +105,14 @@ func (p *Producer) id(op string, name *native.StreamName) (uint64, error) {
 	return id, nil
 }
 
-// Publish sends one record. Of the options it takes only [WithKey], and without
-// it the record goes to shard 0.
-func (p *Producer) Publish(ctx context.Context, s *Stream, payload []byte, opts ...PublishOption) (PublishResult, error) {
+// Publish sends one record.
+func (p *Producer) Publish(ctx context.Context, s *Stream, payload []byte, opts ...ProducerPublishOption) (PublishResult, error) {
 	return p.PublishBatch(ctx, s, [][]byte{payload}, opts...)
 }
 
 // PublishBatch sends records to one shard as a unit and returns the place of the
-// first. It has the options of [Producer.Publish].
-func (p *Producer) PublishBatch(ctx context.Context, s *Stream, payloads [][]byte, opts ...PublishOption) (PublishResult, error) {
+// first.
+func (p *Producer) PublishBatch(ctx context.Context, s *Stream, payloads [][]byte, opts ...ProducerPublishOption) (PublishResult, error) {
 	op := "publish once to " + s.label
 	key, err := p.begin(op, s, opts, len(payloads))
 	if err != nil {
@@ -163,7 +162,7 @@ func (p *Producer) Abandon(ctx context.Context, s *Stream) error {
 //
 // The batch is sent whether or not the answer is read. An error that matches
 // [ErrOutcomeUnknown] means the producer may have it, so it is in doubt.
-func (p *Producer) HandOffBatch(ctx context.Context, s *Stream, payloads [][]byte, opts ...PublishOption) (*Handed, error) {
+func (p *Producer) HandOffBatch(ctx context.Context, s *Stream, payloads [][]byte, opts ...ProducerPublishOption) (*Handed, error) {
 	op := "hand off a batch for " + s.label
 	key, err := p.begin(op, s, opts, len(payloads))
 	if err != nil {

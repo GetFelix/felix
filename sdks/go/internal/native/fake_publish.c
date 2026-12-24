@@ -8,6 +8,9 @@
 
 /* The other ways to publish, to the streams of fake_stream.c. Besides those:
      wide-partial   shard 1 takes no records
+     wide-refusing  shard 2 neither, for another reason
+     wide-cancelled as wide-partial, but no answer comes before a cancel, and
+                    the other shards' answers are lost
      doubt          a producer's first batch is written, and its answer is lost
    A record with a key or headers is stored as "payload|key|name=value|...", so
    that a test can see what arrived. */
@@ -30,6 +33,30 @@ static uint64_t append_all(const char *stream, uint32_t shard, const uint8_t *da
     for (size_t i = 0; i < count; data += lens[i++]) fake_append(log, data, lens[i]);
     return first;
 }
+/* Why `stream` takes no records on `shard`, or null. */
+static const FelixRecordResult *refusal(const char *stream, uint32_t shard,
+                                        FelixBrokerError *broker) {
+    static const FelixRecordResult no_leader = {.status = FELIX_STATUS_SHARD_UNAVAILABLE,
+                                                .message = "shard 1 has no leader"};
+    static const FelixRecordResult busy = {.status = FELIX_STATUS_OVERLOADED,
+                                           .message = "shard 2 is busy"};
+    static const FelixRecordResult lost = {.status = FELIX_STATUS_OUTCOME_UNKNOWN,
+                                           .message = "the answer was lost"};
+    bool partial = !strcmp(stream, "wide-partial"), refusing = !strcmp(stream, "wide-refusing");
+    bool cancelled = !strcmp(stream, "wide-cancelled");
+    if (shard == 1 && (partial || refusing || cancelled)) {
+        *broker = (FelixBrokerError){.code = "shard_unavailable", .retry = FELIX_RETRY_AFTER,
+                                     .has_retry_after = true, .retry_after_ms = 40};
+        return &no_leader;
+    }
+    if (shard == 2 && refusing) {
+        *broker = (FelixBrokerError){.code = "overloaded", .retry = FELIX_RETRY_AFTER,
+                                     .has_retry_after = true, .retry_after_ms = 250,
+                                     .reason = "tenant_rate"};
+        return &busy;
+    }
+    return cancelled ? &lost : NULL;
+}
 static size_t total(const size_t *lens, size_t count) {
     size_t len = 0;
     for (size_t i = 0; i < count; i++) len += lens[i];
@@ -40,12 +67,18 @@ static bool write_step(fake_job *job) {
     write_job *j = (write_job *)job;
     FelixStatus status;
     const char *message;
-    if (!fake_outcome(job, true, &status, &message)) return false;
+    if (!strcmp(job->name, "wide-cancelled")) {
+        if (!fake_cancelled(job)) return false;
+        status = FELIX_STATUS_OK, message = NULL;
+    } else if (!fake_outcome(job, true, &status, &message)) {
+        return false;
+    }
     bool worked = status == FELIX_STATUS_OK, written = false;
     if (worked && j->kind != KEYED && j->shard >= fake_shards(job->name)) {
         status = FELIX_STATUS_NOT_FOUND, message = "the stream has no such shard", worked = false;
     }
     FelixRecordResult *results = fake_alloc(sizeof *results * (j->count + 1));
+    FelixBrokerError *brokers = fake_alloc(sizeof *brokers * (j->count + 1));
     uint64_t offset = 0;
     fake_lock();
     if (worked && j->kind == IF) {
@@ -56,19 +89,20 @@ static bool write_step(fake_job *job) {
     for (size_t i = 0; worked && i < j->count; at += j->lens[i++]) {
         uint32_t shard = j->kind == KEYED ? j->shards[i] : j->shard;
         if (j->kind == IF && !written) break;
-        if (shard == 1 && !strcmp(job->name, "wide-partial")) {
-            results[i] = (FelixRecordResult){.status = FELIX_STATUS_SHARD_UNAVAILABLE,
-                                             .message = "shard 1 has no leader"};
-            status = results[i].status, message = results[i].message;
+        const FelixRecordResult *refused = refusal(job->name, shard, &brokers[i]);
+        if (refused) {
+            results[i] = *refused;
+            if (status == FELIX_STATUS_OK) {
+                status = refused->status, message = refused->message;
+                if (brokers[i].code) fake_set_broker(&brokers[i]);
+            }
             continue;
         }
         results[i].offset = append_all(job->name, shard, at, &j->lens[i], 1);
         results[i].has_offset = true;
     }
     fake_unlock();
-    if (worked && status != FELIX_STATUS_OK)
-        fake_set_broker(&(FelixBrokerError){.code = "shard_unavailable", .retry = FELIX_RETRY_AFTER,
-                                            .has_retry_after = true, .retry_after_ms = 40});
+    fake_set_records(brokers, j->count);
     if (j->kind == ONE)
         ((FelixPublishCallback)j->callback)(job->user_data, status, message, results[0].has_offset,
                                             results[0].offset);
@@ -78,7 +112,8 @@ static bool write_step(fake_job *job) {
         ((FelixBatchCallback)j->callback)(job->user_data, status, message, worked ? results : NULL,
                                           worked ? j->count : 0);
     memset(results, 0xAA, sizeof *results * (j->count + 1));
-    free(results), free(j->data), free(j->lens), free(j->shards);
+    memset(brokers, 0xAA, sizeof *brokers * (j->count + 1));
+    free(brokers), free(results), free(j->data), free(j->lens), free(j->shards);
     return true;
 }
 static FelixStatus start_write(const FelixClient *client, int kind, const char *stream,

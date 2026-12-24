@@ -59,6 +59,9 @@ void fake_clear(void);
 void fake_set_lag(uint64_t resume_from);
 void fake_set_loss(const FelixShardLoss *loss);
 void fake_set_broker(const FelixBrokerError *broker);
+/* The refusal of each record of a batch, borrowed until the callback returns.
+   One without a code is none. */
+void fake_set_records(const FelixBrokerError *records, size_t count);
 void fake_set_cursor(const FelixCursorError *cursor);
 
 FelixStatus fake_ok(void);
