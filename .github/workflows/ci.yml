@@ -1104,9 +1104,16 @@ jobs:
           mkdir -p sdks/dotnet/runtimes/linux-x64
           cp target/release/libfelix.so sdks/dotnet/runtimes/linux-x64/
           dotnet pack sdks/dotnet/src/Felix.Client -c Release -p:Version=0.0.0-ci -o nupkg-smoke
-          docker run --rm -v "$PWD:/src" -w /src mcr.microsoft.com/dotnet/sdk:8.0-bookworm-slim \
-            dotnet run --project sdks/dotnet/smoke -c Release --artifacts-path /tmp/smoke \
-            -p:FelixVersion=0.0.0-ci -p:RestoreSources=/src/nupkg-smoke
+          # RestoreSources leaves the packed package as the only feed, and the
+          # empty package folder keeps any cached copy out. Published, then run:
+          # with SDK 8, `dotnet run --artifacts-path` looks in the wrong folder.
+          docker run --rm -v "$PWD:/src" -w /src -e NUGET_PACKAGES=/tmp/packages \
+            mcr.microsoft.com/dotnet/sdk:8.0-bookworm-slim sh -euc '
+              grep PRETTY_NAME /etc/os-release
+              dotnet publish sdks/dotnet/smoke -c Release -o /tmp/smoke \
+                -p:FelixVersion=0.0.0-ci -p:RestoreSources=/src/nupkg-smoke
+              dotnet /tmp/smoke/Smoke.dll
+            '
 
   dotnet:
     needs: changes
