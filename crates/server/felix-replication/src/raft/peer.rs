@@ -124,6 +124,16 @@ where
         {
             return Err(unreachable("it has not offered base pulls".into()));
         }
+        // The asker falls back on the leader, so it is told which refusal
+        // this is.
+        if matches!(request.body, super::network::Request::ReadPoint)
+            && !offered.contains(PeerCapabilities::RAFT_READ_POINT)
+        {
+            return Err(Refused::Predates(Box::new(super::network::Addressee {
+                group: request.group().clone(),
+                to: request.to().clone(),
+            })));
+        }
         wire::fit(&mut request);
         let body = wire::encode_request(&request).map_err(|err| unreachable(err.to_string()))?;
         let control = is_cache(request.group()) && wire::for_control_listener(&body);

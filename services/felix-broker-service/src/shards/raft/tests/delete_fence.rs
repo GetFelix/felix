@@ -115,3 +115,42 @@ async fn an_open_member_holds_the_fence_after_the_marker_is_written() {
     );
     shards.shutdown().await;
 }
+
+/// **A leader that has not applied a delete stops reads once its lease runs
+/// out.** A delete is no log entry, so no read barrier waits for it: what ends
+/// the reads is that the members a finished delete stopped no longer answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_that_missed_the_delete_stops_reads_when_its_lease_ends() {
+    let (_net, members, leader) = trio_past_the_marker().await;
+    let orders = key("orders", 0);
+    let lead = &members[leader];
+    let term = lead.shards.leading(&orders).expect("term");
+    let first = lead.publish(term, b"r0").await;
+
+    for (at, member) in members.iter().enumerate() {
+        if at != leader {
+            member
+                .broker
+                .delete_stream_through("t1", "ns", "orders", INCARNATION)
+                .await
+                .expect("delete");
+            assert_eq!(
+                member.shards.stopped(vec![orders_at(INCARNATION)]).await,
+                vec![orders_at(INCARNATION)]
+            );
+        }
+    }
+
+    let read = || {
+        lead.broker
+            .read_committed("t1", "ns", "orders", 0, first, 1 << 16)
+    };
+    // One that starts on the lease may still be served.
+    tokio::time::sleep(timers().lease * 4).await;
+    let late = read().await;
+    assert!(
+        matches!(late, Err(felix_broker::BrokerError::NotReadable { .. })),
+        "a deleted stream was read past the lease: {late:?}"
+    );
+    stop(&members).await;
+}

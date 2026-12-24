@@ -1451,6 +1451,10 @@ answer `204`, so no write to the deleted incarnation is acknowledged after
 it, at any ack level or fsync mode. A minority member still open cannot win an
 election or commit, as both need votes or acknowledgements from the stopped
 majority.
+Reads can outlast the answer briefly: a leader that has not applied the delete
+may serve the old records until its lease (`FELIX_SHARD_RAFT_LEASE_MS`, 1.5
+seconds by default) runs out, and its followers with it. After that every read
+needs a majority that no longer answers.
 
 If the fence is not complete within 20 seconds the delete answers `503`
 `deleting`. The stream is deleted, but its name is held: a create of it
