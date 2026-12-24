@@ -2,25 +2,17 @@
 
 [Felix](https://github.com/GetFelix/felix) is a broker that serves streams, work queues and a cache from one replicated log, over QUIC. This is the Go client. It publishes to and reads streams, runs consumer groups, uses the cache and counters, and follows a cluster as brokers fail and shards move. It binds the Felix C library over the Rust client with cgo, so reconnecting, retrying and counting offsets work as they do there.
 
-The Go client arrives with Felix 0.9 and has no released version yet.
+The Go client arrives with Felix 0.9 and has no released version yet. Until then, [build it from the repository](https://docs.getfelix.dev/clients/go/#link-your-own-libfelix).
 
-## Build
+## Install
 
-You need Go 1.26 or later, a C compiler, and a Rust toolchain to build the C library:
-
-```bash
-git clone https://github.com/GetFelix/felix
-cd felix
-source sdks/go/build-native.sh --release
-```
-
-The script builds `libfelix`, copies it to `sdks/go/.native` and sets `CGO_LDFLAGS` and `GOFLAGS` in your shell. Then point your own module at the checkout:
+You need Go 1.26 or later and a C compiler:
 
 ```bash
-cd /path/to/your/module
-go mod edit -require github.com/GetFelix/felix/sdks/go@v0.0.0
-go mod edit -replace github.com/GetFelix/felix/sdks/go=/path/to/felix/sdks/go
+go get github.com/GetFelix/felix/sdks/go
 ```
+
+The C library comes with it, for Linux with glibc 2.38 or later, macOS and Windows, on x64 and arm64. On Windows, `felix.dll` has to be [beside your program](https://docs.getfelix.dev/clients/go/#install). For Alpine Linux or an older glibc, [link your own libfelix](https://docs.getfelix.dev/clients/go/#link-your-own-libfelix).
 
 ## Quick start
 
@@ -111,11 +103,16 @@ if errors.As(err, &e) {
 
 The client has already retried what is safe to retry when it returns an error.
 
-## Supported platforms
+## Working on it
 
-Linux and macOS on x64 and arm64, and Windows on x64. It needs `CGO_ENABLED=1`.
+In a checkout of the repository, `go test -tags felixfake ./...` in `sdks/go` tests the client against a stand-in for the C library and needs no Rust. To test it against the library of the checkout, build that first:
 
-To run the tests, use `go test -tags felixfake ./...`, which needs no Rust, or `go test ./...` after the build above.
+```bash
+source sdks/go/build-native.sh
+go -C sdks/go test ./...
+```
+
+A build without either fails between releases, since the modules that hold the library are published with a release.
 
 ## Documentation
 

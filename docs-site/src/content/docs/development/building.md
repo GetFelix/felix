@@ -220,7 +220,7 @@ pins to update. The workflow:
   for `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`, `win-x64` and
   `win-arm64`, through `release-capi-archives.yml`. Each holds `lib/` (shared
   and static library, plus the import library on Windows), `include/felix.h`,
-  `LICENSE` and `LINKING.txt` with the platform's static-link system libraries
+  the licences of what is in them, and `LINKING.txt` with the platform's static-link system libraries
   and the link commands. Before an archive is kept, `scripts/package_libfelix.sh`
   compiles a C program against its header and links and runs it both ways, so
   a dry run exercises every platform and attaches nothing;
@@ -462,13 +462,32 @@ short-lived key through nuget.org trusted publishing. To turn it on:
 
 A dry run packs the nupkg and checks its contents without pushing.
 
-### The Go module
+### The Go modules
 
-Go has no registry to push to: a tag named `sdks/go/vX.Y.Z` is the release of the module in
-`sdks/go`. Every release run, dry runs included, tests the module against the release build
-of `libfelix`. The job that pushes the tag is off until the repository variable `PUBLISH_GO`
-is `true`. Leave it off until a user can get `libfelix` without building it: a Go version
-cannot be changed or taken back once the module proxy has it.
+Go has no registry to push to: a tag is a release. The client is `sdks/go`, tagged
+`sdks/go/vX.Y.Z` in this repository. It gets `libfelix` from one module per platform in
+[felix-go-native](https://github.com/GetFelix/felix-go-native), tagged
+`<goos>_<goarch>/vX.Y.Z`. Both are tagged at the version of the release, and
+`scripts/check_release_version.py` checks that the client asks for that version.
+
+Every release run, dry runs and nightlies included, makes the modules from the release's
+`libfelix` archives and installs the client from them on all six platforms
+(`scripts/ci/go_release_modules.sh` and `scripts/ci/go_install_check.sh`). A failure there
+does not hold back the other clients. For a stable release it holds back the redeploy of the
+docs, as a failure of any client does.
+
+Publishing is off until the repository variable `PUBLISH_GO` is `true`. Before that:
+
+1. Install the release bot App on `GetFelix/felix-go-native`, with Contents read and write.
+2. Do a dry run, and see the six "Go install" jobs pass.
+
+The job tags the libraries first, all six or none, then checks that Go gets from there what
+was tested, and tags the client last. If it fails halfway, no version of the client asks for
+the new libraries yet: run the failed job again. Nothing can be changed once it is tagged, not
+even a version that failed halfway, so a fix to the code needs a new version.
+
+The libraries are only on the commit that the tags name. The main branch of felix-go-native
+never gets them.
 
 ### npm's first publish
 

@@ -50,6 +50,10 @@ libfelix-v0.7.3-linux-x64/
   LICENSE
 ```
 
+From 0.9 it also holds `THIRD_PARTY_NOTICES.txt` and `COPYRIGHT-rust-library.html`, the
+licences of the code in the libraries. Pass them on with a program that contains one. The
+Linux libraries need glibc 2.38 or later, as in Ubuntu 24.04 or Debian 13.
+
 Include `felix.h` and link dynamically or statically. `LINKING.txt` has the
 exact commands for your platform. On Linux and macOS, from the unpacked
 directory:

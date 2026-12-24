@@ -1,6 +1,6 @@
 ---
 title: "Go Client"
-description: "Using the Felix Go client: building it, connecting, publishing, subscribing, idempotent producers, consumer groups, caches and watches, atomic commits, token refresh, errors and retries, and closing."
+description: "Using the Felix Go client: installing it, linking your own libfelix, connecting, publishing, subscribing, idempotent producers, consumer groups, caches and watches, atomic commits, token refresh, errors and retries, and closing."
 ---
 
 The Go client is the module `github.com/GetFelix/felix/sdks/go`, in `sdks/go` of the
@@ -9,33 +9,77 @@ cgo, so reconnecting, following a shard that moves, retrying and counting offset
 work as they do in every other client.
 
 :::note[Not released yet]
-The Go client arrives with 0.9 and has no released version yet. Until then, build it from
-the repository as below.
+The Go client arrives with 0.9 and has no released version yet. Until then, build it
+[from the repository](#link-your-own-libfelix).
 :::
 
-## Build it
+## Install
 
-You need Go 1.26 or later, a C compiler, and a Rust toolchain to build `libfelix`:
+You need Go 1.26 or later and a C compiler:
+
+```bash
+go get github.com/GetFelix/felix/sdks/go
+```
+
+The C library comes with it, from the module for your platform in
+[felix-go-native](https://github.com/GetFelix/felix-go-native). There is nothing else to
+install on these platforms:
+
+| Platform | What it needs |
+| --- | --- |
+| Linux x64 and arm64 | glibc 2.38 or later, as in Ubuntu 24.04, Debian 13 or RHEL 10 |
+| macOS x64 and arm64 | Nothing more |
+| Windows x64 and arm64 | A MinGW compiler, and `felix.dll` beside your program |
+
+On Linux and macOS the library is linked into your program. On Windows, copy the DLL next to
+the `.exe`, here for x64:
+
+```bash
+go list -f '{{.Dir}}' github.com/GetFelix/felix-go-native/windows_amd64
+```
+
+It prints the directory that holds `felix.dll`. The module for Arm is `windows_arm64`.
+
+`go get`, `go mod tidy` and `go mod vendor` read the modules of all six platforms, a download
+of about 40 MB. A vendor directory keeps them all too, and grows by about 140 MB. `go build`
+with a complete `go.sum`, as in CI, downloads only the one for its platform.
+
+Cross-compiling works with a C compiler for the target and `CGO_ENABLED=1`. The tests that
+need a broker run in CI on Linux x64 only.
+
+### Link your own libfelix
+
+Do this on Alpine Linux, with an older glibc, or to use the client from the repository. Build
+with the tag `felixexternal`, which links the `libfelix` that `CGO_LDFLAGS` points at, and
+leaves the modules above out.
+
+The repository has a script for it. It needs a Rust toolchain too:
 
 ```bash
 git clone https://github.com/GetFelix/felix
 cd felix
+git checkout v0.9.0 # the version of the client that you use
 source sdks/go/build-native.sh --release
 ```
 
-The script builds the library, copies it to `sdks/go/.native` and sets `CGO_LDFLAGS` and `GOFLAGS` in
-your shell, so run it with `source`. Then point your own module at the checkout:
+It builds the library, copies it to `sdks/go/.native`, and sets `CGO_LDFLAGS` and
+`GOFLAGS=-tags=felixexternal` in your shell, so run it with `source`. `go build` in the same
+shell then uses that library. Your program loads it from that directory, so to run the program
+elsewhere, set the `rpath` in `CGO_LDFLAGS` to where you install the library.
+
+Alpine is not tested. Rust installed with `rustup` builds no shared library there unless you
+first set `RUSTFLAGS="-C target-feature=-crt-static"`.
+
+The client and the library have to be of the same version. `Connect` returns an error that
+names both when they are not.
+
+Until 0.9 is released, leave the `git checkout` out and point your module at the repository:
 
 ```bash
 cd /path/to/your/module
 go mod edit -require github.com/GetFelix/felix/sdks/go@v0.0.0
 go mod edit -replace github.com/GetFelix/felix/sdks/go=/path/to/felix/sdks/go
 ```
-
-It runs on Linux and macOS, on x64 and arm64, and on Windows on x64. The tests that need a
-broker run in CI on Linux x64 only.
-`CGO_ENABLED=0` does not work, and neither does cross-compiling without a C compiler for
-the target.
 
 ## Quick start
 
@@ -771,4 +815,5 @@ out:
 | `ack.duplicate_reports_the_original_offset` | A `Producer` numbers its own batches, so a program cannot send one twice on purpose. |
 | `ack.offset_negotiated` | The library always asks the broker for offsets. |
 
-`CGO_ENABLED=0` builds and Alpine Linux are not supported.
+`CGO_ENABLED=0` builds are not supported, and Alpine Linux needs [a libfelix that you
+build](#link-your-own-libfelix).
