@@ -26,10 +26,11 @@ REPO = Path(__file__).resolve().parent.parent
 WIRE = REPO / "crates/protocol/felix-wire/src/client"
 PAGE = REPO / "docs-site/src/content/docs/reference/error-codes.md"
 
-# Reasons the broker service sends in `detail.reason` for `overloaded`. They are
-# constants in the service rather than the wire crate, so they are named here
-# and checked against it below.
-OVERLOADED_REASONS_SOURCE = (
+# Reasons the broker service sends in `detail.reason` for `overloaded` and
+# `limit_exceeded` that no client acts on. They are constants in the service
+# rather than the wire crate, so they are named here and checked against it
+# below.
+SERVICE_REASONS_SOURCE = (
     REPO / "services/felix-broker-service/src/serving/quic/client_error.rs"
 )
 
@@ -82,16 +83,17 @@ def module_constants(source: str, module: str) -> set[str]:
 def expected() -> dict[str, set[str]]:
     codes = (WIRE / "error_code.rs").read_text()
     fields = (WIRE / "message/fields.rs").read_text()
-    overloaded = OVERLOADED_REASONS_SOURCE.read_text()
+    service = SERVICE_REASONS_SOURCE.read_text()
     return {
         "Error codes": set(re.findall(r'ErrorCode::[A-Za-z]+ => "([a-z_]+)"', codes)),
         "Retry classes": set(re.findall(r'RetryClass::[A-Za-z]+ => "([a-z_]+)"', codes)),
         "Shard unavailable reasons": module_constants(codes, "shard_unavailable_reason"),
         "Head trim reasons": module_constants(codes, "trim_reason"),
         "Feature reasons": module_constants(codes, "feature_reason"),
-        "Overloaded reasons": set(
-            re.findall(r'(?:TENANT_QUOTA|QUEUE_FULL)_REASON: &str = "([a-z_]+)"', overloaded)
-        ),
+        "Overloaded reasons": module_constants(codes, "overloaded_reason")
+        | set(re.findall(r'(?:TENANT_QUOTA|QUEUE_FULL)_REASON: &str = "([a-z_]+)"', service)),
+        "Limit reasons": module_constants(codes, "limit_reason")
+        | set(re.findall(r'CACHE_FULL_REASON: &str = "([a-z_]+)"', service)),
         "Publish refusal reasons": {
             snake(v) for v in enum_variants(fields, "PublishRefusalReason")
         },

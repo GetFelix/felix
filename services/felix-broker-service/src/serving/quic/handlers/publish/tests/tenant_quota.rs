@@ -327,3 +327,60 @@ async fn a_conditional_publish_over_quota_is_refused_like_a_publish() {
     stop.cancel();
     groups.shutdown().await;
 }
+
+/// **A low disk refuses a durable publish before it is queued.** A client
+/// acknowledged when its publish is queued hears the refusal; one that asked
+/// for no answer has its publish dropped, and its stream stays open. One acked
+/// at commit is refused where it is written, so it is queued as before.
+#[tokio::test]
+async fn a_low_disk_refuses_a_publish_nobody_would_answer_later() {
+    let dir = tempfile::tempdir().expect("dir");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let (broker, groups, _) = durable_broker(dir.path(), &stop).await;
+    let (mut ctx, mut rx, _tx) = make_publish_context(8);
+    ctx.engine = Arc::clone(&groups.engine);
+    let handle = broker
+        .resolve_stream_handle("t1", "ns", "match", 0)
+        .await
+        .expect("handle");
+    let job = |acked_on_enqueue| PublishJob {
+        target: PublishTarget::Resolved {
+            handle: handle.clone(),
+            shard: None,
+            generation: 0,
+        },
+        acked_on_enqueue,
+        ..make_job()
+    };
+    broker
+        .storage_guard()
+        .set_disk_room(felix_broker::DiskRoom::Low);
+
+    let err = enqueue_tenant_publish(&ctx, "t1", job(true), EnqueuePolicy::Fail, None)
+        .await
+        .expect_err("refused");
+    let refusal = ClientError::not_enqueued(&err);
+    assert_eq!(refusal.code(), &felix_wire::ErrorCode::Overloaded);
+    assert_eq!(refusal.retry(), felix_wire::RetryClass::RetryAfter);
+    let detail = refusal.detail().expect("detail");
+    assert_eq!(detail.reason.as_deref(), Some("disk_low"));
+    assert!(
+        !enqueue_tenant_publish(&ctx, "t1", job(false), EnqueuePolicy::Drop, None)
+            .await
+            .expect("dropping is not an error")
+    );
+    assert!(rx.try_recv().is_err(), "a refused publish was queued");
+
+    let (response, _answer) = tokio::sync::oneshot::channel();
+    let answered = PublishJob {
+        response: Some(PublishReply::Channel(response)),
+        ..job(false)
+    };
+    assert!(
+        enqueue_tenant_publish(&ctx, "t1", answered, EnqueuePolicy::Wait, None)
+            .await
+            .expect("queued")
+    );
+    stop.cancel();
+    groups.shutdown().await;
+}

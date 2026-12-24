@@ -32,6 +32,8 @@ use crate::handoff::{Ending, FeedEnd, ShardHandoff, ShardMoved};
 #[derive(Debug)]
 pub(crate) struct StreamState {
     pub(crate) handle_id: u64,
+    /// The tenant the stream belongs to.
+    pub(crate) tenant: Arc<str>,
     /// The incarnation of the stream this shard belongs to. Fixed: a stream
     /// created again gets states of its own.
     pub(crate) incarnation: u64,
@@ -262,6 +264,12 @@ impl Drop for CommitInFlight {
 }
 
 impl StreamState {
+    /// The state of a stream of `tenant`.
+    pub(crate) fn of_tenant(mut self, tenant: &str) -> Self {
+        self.tenant = Arc::from(tenant);
+        self
+    }
+
     /// The state of the stream at `incarnation`.
     pub(crate) fn of_incarnation(mut self, incarnation: u64) -> Self {
         self.incarnation = incarnation;
@@ -295,6 +303,7 @@ impl StreamState {
     ) -> Self {
         Self {
             handle_id,
+            tenant: Arc::default(),
             incarnation: 0,
             consistency: AtomicU8::new(consistency.as_u8()),
             active: AtomicBool::new(true),

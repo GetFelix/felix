@@ -63,6 +63,10 @@ pub enum Refusal {
     /// A record is larger than the shard's replication can carry. Sending
     /// it again cannot succeed.
     TooLarge,
+    /// The tenant or the namespace is at its storage quota.
+    StorageQuota,
+    /// The leader's disk is below its reserve.
+    DiskLow,
 }
 
 /// Why a batch has no acknowledgement.

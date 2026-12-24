@@ -95,6 +95,7 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
     RAFT_BATCH_ENTRIES,
     RAFT_CACHE_BATCH_ENTRIES,
     ENCRYPTED_STORAGE,
+    STORAGE_REFUSALS,
 ];
 
 /// What every 0.8 broker reports and uses from the start: every feature in
@@ -432,6 +433,16 @@ pub const RAFT_CACHE_BATCH_ENTRIES: FleetFeature = FleetFeature::new("raft_cache
 /// that holds a sealed segment refuses a fleet without this. A lone broker
 /// seals from the start. See `docs/encryption-at-rest-design.md`.
 pub const ENCRYPTED_STORAGE: FleetFeature = FleetFeature::new("encrypted_storage");
+
+/// An owner answers a forwarded write it refuses for a storage quota or a low
+/// disk with a code of its own, internal codes 16 and 17. A peer that predates
+/// them cannot decode one, so the owner answers `Unavailable` until the whole
+/// fleet has finalized this: true, since nothing was written, but the
+/// forwarder sends the write again until its budget runs out. The refusals
+/// themselves need no feature. A new cluster finalizes it at its first
+/// registration; an upgraded one waits for its operator. A lone broker
+/// forwards nothing. See `docs/internal-protocol.md`.
+pub const STORAGE_REFUSALS: FleetFeature = FleetFeature::new("storage_refusals");
 
 /// Not a feature: how a broker reports that it keeps a tenant key version
 /// the control plane retired until a census of its own, started after it

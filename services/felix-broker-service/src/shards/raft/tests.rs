@@ -3924,6 +3924,7 @@ mod diskless;
 mod failed_open;
 mod fleet_wait;
 mod groups;
+mod low_disk;
 mod purge;
 mod reform;
 mod restore;

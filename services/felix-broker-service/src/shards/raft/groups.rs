@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use felix_broker::{
     BrokerError, FreshGroups, GroupConsensus, GroupEntry, GroupKey, NotReadable, Proposed,
-    RaftGroups, ShardGroups,
+    RaftGroups, ShardGroups, StorageGuard,
 };
 use felix_replication::engine::{CommitError, Written};
 use felix_replication::raft::{
@@ -30,11 +30,14 @@ pub(crate) struct OnRaft {
     /// The same runtime as `engine`'s, for the shards it runs as memory
     /// groups.
     runtime: GroupRuntime,
+    /// Meters the group entries written for a tenant at its storage quota.
+    storage_guard: Arc<StorageGuard>,
 }
 
 impl OnRaft {
-    pub(super) fn new(runtime: GroupRuntime) -> Self {
+    pub(super) fn new(runtime: GroupRuntime, storage_guard: Arc<StorageGuard>) -> Self {
         Self {
+            storage_guard,
             engine: RaftEngine::new(runtime.clone()),
             runtime,
         }
@@ -145,8 +148,15 @@ impl GroupConsensus for OnRaft {
         }
         // Refused by openraft unless this member leads `term`; an append
         // that may have happened closes the term before the error returns.
-        let written = self
-            .member(&shard)?
+        let member = self.member(&shard)?;
+        // Counted whether or not it lands: a write given up may be in the log.
+        self.storage_guard
+            .wrote_group_bytes(&shard.tenant_id, &shard.namespace, || {
+                let copies = member.voters().map_or(1, |voters| voters.len().max(1));
+                let bytes: usize = entries.iter().map(|entry| entry.encode().len()).sum();
+                (bytes * copies) as u64
+            });
+        let written = member
             .propose_groups(term, now_micros(), entries)
             .await
             .map_err(proposal_error)?;

@@ -162,7 +162,7 @@ async fn a_claim_from_before_a_seek_cannot_be_extended_or_dead_lettered() {
     assert_eq!(claim_at(&fx, base, None).await.len(), 2);
 
     fx.groups
-        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("seek");
 
@@ -392,7 +392,7 @@ async fn a_seek_backwards_replays_what_the_group_finished() {
 
     let seek = fx
         .groups
-        .seek(&key(G), 1, false, DEFAULT_CLAIMS, later())
+        .seek(&key(G), 1, false, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("seek");
     assert_eq!(
@@ -417,7 +417,7 @@ async fn an_ack_for_a_claim_from_before_a_seek_is_refused() {
     assert_eq!(claim_at(&fx, base, None).await.len(), 3);
 
     fx.groups
-        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later())
+        .seek(&key(G), 0, false, DEFAULT_CLAIMS, later(), || Ok(()))
         .await
         .expect("seek");
     let acked = fx.groups.ack(&key(G), 1, later()).await;

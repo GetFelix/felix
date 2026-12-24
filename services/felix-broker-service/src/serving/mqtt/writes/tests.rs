@@ -256,6 +256,56 @@ async fn a_message_for_a_raft_shard_lands_once_with_its_headers() {
     EngineShards::shutdown(&*shards).await;
 }
 
+/// **A leader with a low disk refuses an MQTT batch, of one message or
+/// several**, and the client is told so rather than left with an unknown
+/// outcome. The sequence stays free for the next batch.
+#[tokio::test]
+async fn a_low_disk_refuses_a_batch_for_a_raft_shard() {
+    use crate::shards::raft::tests as fixture;
+    use crate::shards::routing::EngineShards;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = fixture::broker(root.path()).await;
+    broker.record_headers_when(|| true);
+    broker.allow_raft_record_headers_when(|| true);
+    let shards = fixture::shards(&broker);
+    let orders = fixture::key("orders", 0);
+    let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
+    fixture::take_formed(&shards, assigned).await;
+    fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
+    let writes = BrokerWrites::new(
+        Arc::clone(&broker),
+        Arc::new(fixture::engine(&shards)),
+        Duration::from_secs(1),
+    );
+    let producer = writes.new_producer_id();
+    let message = |topics: &[&str]| {
+        let mut message = batch(0, producer, topics);
+        message.tenant_id = "t1".into();
+        message.target.stream = "orders".into();
+        message
+    };
+    let refusals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&refusals);
+    let guard = broker.storage_guard();
+    guard.observe_refusals(move |_, _| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    guard.set_disk_room(felix_broker::DiskRoom::Low);
+    for topics in [&["plant/a"][..], &["plant/a", "plant/b"]] {
+        let refused = writes.write(message(topics)).await;
+        assert_eq!(refused, Err(WriteError::Refused(Refusal::DiskLow)));
+        assert_eq!(
+            refusals.swap(0, std::sync::atomic::Ordering::Relaxed),
+            1,
+            "{topics:?} was offered again"
+        );
+    }
+    guard.set_disk_room(felix_broker::DiskRoom::Enough);
+    writes.write(message(&["plant/c"])).await.expect("written");
+    EngineShards::shutdown(&*shards).await;
+}
+
 /// **A batch of several MQTT messages for a Raft shard is written whole in
 /// one proposal**, each record at its own sequence, and sent again it
 /// proposes nothing. The next batch starts at the sequence after its last
@@ -520,6 +570,27 @@ fn a_raft_failure_is_refused_only_when_nothing_was_written() {
         (
             CommitError::TooLarge { bytes: 3, max: 2 }.into(),
             Sent::Refused(Refusal::TooLarge),
+        ),
+        (
+            BrokerError::StorageRefused {
+                limit: StorageLimit::Tenant,
+            }
+            .into(),
+            Sent::Refused(Refusal::StorageQuota),
+        ),
+        (
+            BrokerError::StorageRefused {
+                limit: StorageLimit::Namespace,
+            }
+            .into(),
+            Sent::Refused(Refusal::StorageQuota),
+        ),
+        (
+            BrokerError::StorageRefused {
+                limit: StorageLimit::Disk,
+            }
+            .into(),
+            Sent::Refused(Refusal::DiskLow),
         ),
     ] {
         let failed: WriteFailure = failed;

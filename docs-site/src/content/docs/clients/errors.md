@@ -46,7 +46,7 @@ The class column is the usual one. When the broker sends the class `outcome_unkn
 | `leadership_lost` | `outcome_unknown` | `BrokerError` | `OutcomeUnknownError` | `OutcomeUnknown` | `ErrOutcomeUnknown` | `FELIX_STATUS_OUTCOME_UNKNOWN` |
 | `unacknowledged` | `outcome_unknown` | `BrokerError` | `OutcomeUnknownError` | `OutcomeUnknown` | `ErrOutcomeUnknown` | `FELIX_STATUS_OUTCOME_UNKNOWN` |
 | `overloaded` | `retry_after` | `BrokerError` | `OverloadedError` | `Overloaded` | `ErrOverloaded` | `FELIX_STATUS_OVERLOADED` |
-| `limit_exceeded` | `fatal` | `BrokerError` | `FelixError` | `Error` | `ErrFailed` | `FELIX_STATUS_ERROR` |
+| `limit_exceeded` | `fatal`, or `retry_after` for a storage quota | `BrokerError` | `FelixError` | `Error` | `ErrFailed` | `FELIX_STATUS_ERROR` |
 | `draining` | `retry` | `BrokerError` | `ConnectionError` | `Connection` | `ErrConnection` | `FELIX_STATUS_CONNECTION` |
 | `internal` | `outcome_unknown` | `BrokerError` | `OutcomeUnknownError`, or `FelixError` when the broker sends another class | `OutcomeUnknown`, or `Error` | `ErrOutcomeUnknown`, or `ErrFailed` | `FELIX_STATUS_OUTCOME_UNKNOWN`, or `FELIX_STATUS_ERROR` |
 | `storage` | `outcome_unknown` | `BrokerError` | `OutcomeUnknownError`, or `FelixError` when the broker sends another class | `OutcomeUnknown`, or `Error` | `ErrOutcomeUnknown`, or `ErrFailed` | `FELIX_STATUS_OUTCOME_UNKNOWN`, or `FELIX_STATUS_ERROR` |
@@ -58,6 +58,8 @@ The class column is the usual one. When the broker sends the class `outcome_unkn
 | a code from a newer broker | the class sent | `BrokerError` with the unknown code | `FelixError` | `Error` | `ErrFailed` | `FELIX_STATUS_ERROR` |
 
 In Rust every row is a `BrokerError` with `code`, `retry` and `detail`. Recover it with `err.downcast_ref::<BrokerError>()`. In Python and TypeScript every exception carries `code`, `retry` and `detail`, so you can read the broker's code even when the class is generic. C# has them on `FelixException.Broker`, Go on `Error.Broker`, and C from `felix_last_broker_error`.
+
+Two refusals mean there is no room to store what you sent: `overloaded` with reason `disk_low`, and `limit_exceeded` with reason `storage_quota` or `namespace_storage_quota` (no broker sends the quota ones yet). Nothing was written. `detail` suggests a wait of 30 seconds, longer than the clients sleep on their own, so you hear at once and can drop, buffer or tell someone. An idempotent producer that was refused this way may send a different batch next, unless an earlier attempt at the refused one went unanswered.
 
 ## Errors that do not come from a code
 

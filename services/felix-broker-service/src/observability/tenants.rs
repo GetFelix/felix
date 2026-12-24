@@ -52,9 +52,14 @@ pub(crate) fn set_max_tenants(max: usize) {
     MAX_TENANTS.store(max, Ordering::Relaxed);
 }
 
+/// How many tenants may have a label of their own.
+pub(super) fn max_tenants() -> usize {
+    MAX_TENANTS.load(Ordering::Relaxed)
+}
+
 /// Count a publish `tenant` made.
 pub(crate) fn record_published(tenant: &str, messages: u64, bytes: u64) {
-    let label = labels().label(tenant, MAX_TENANTS.load(Ordering::Relaxed));
+    let label = labels().label(tenant, max_tenants());
     metrics::counter!(PUBLISHED_MESSAGES_TOTAL, "tenant" => label.clone()).increment(messages);
     metrics::counter!(PUBLISHED_BYTES_TOTAL, "tenant" => label).increment(bytes);
 }
@@ -105,13 +110,7 @@ pub(crate) struct PublishedCache {
 impl PublishedCache {
     /// Count a publish `tenant` made.
     pub(crate) fn record(&self, tenant: &str, messages: u64, bytes: u64) {
-        self.record_with(
-            labels(),
-            MAX_TENANTS.load(Ordering::Relaxed),
-            tenant,
-            messages,
-            bytes,
-        );
+        self.record_with(labels(), max_tenants(), tenant, messages, bytes);
     }
 
     fn record_with(
@@ -156,13 +155,13 @@ impl PublishedCache {
 
 /// Count a publish held back by `tenant`'s quota.
 pub(crate) fn record_throttled(tenant: &str, action: &'static str) {
-    let label = labels().label(tenant, MAX_TENANTS.load(Ordering::Relaxed));
+    let label = labels().label(tenant, max_tenants());
     metrics::counter!(THROTTLED_TOTAL, "tenant" => label, "action" => action).increment(1);
 }
 
 /// Count a publish `tenant` made that found no room in the publish queue.
 pub(crate) fn record_queue_full(tenant: &str, action: &'static str) {
-    let label = labels().label(tenant, MAX_TENANTS.load(Ordering::Relaxed));
+    let label = labels().label(tenant, max_tenants());
     metrics::counter!(QUEUE_FULL_TOTAL, "tenant" => label, "action" => action).increment(1);
 }
 
@@ -176,7 +175,7 @@ pub(crate) struct TenantDelivery {
 
 impl TenantDelivery {
     pub(crate) fn for_tenant(tenant: &str) -> Self {
-        let label = labels().label(tenant, MAX_TENANTS.load(Ordering::Relaxed));
+        let label = labels().label(tenant, max_tenants());
         Self {
             messages: metrics::counter!(DELIVERED_MESSAGES_TOTAL, "tenant" => label.clone()),
             bytes: metrics::counter!(DELIVERED_BYTES_TOTAL, "tenant" => label),
@@ -189,7 +188,8 @@ impl TenantDelivery {
     }
 }
 
-fn labels() -> &'static TenantLabels {
+/// The labels every metric of this process shares.
+pub(super) fn labels() -> &'static TenantLabels {
     LABELS.get_or_init(TenantLabels::default)
 }
 

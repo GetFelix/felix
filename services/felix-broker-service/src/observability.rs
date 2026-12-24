@@ -8,6 +8,7 @@
 
 pub(crate) mod backup;
 pub mod log_writer;
+pub(crate) mod storage_refusals;
 pub(crate) mod tenants;
 pub mod timings;
 

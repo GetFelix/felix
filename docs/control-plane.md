@@ -336,6 +336,14 @@ leaves it to the operator, so an upgrade can still be rolled back until
 then. Once it is finalized, no broker may be downgraded to a build that
 does not report it.
 
+`storage_refusals` lets a shard's owner answer a forwarded write it refuses for
+want of storage with internal codes 16 and 17 (`internal-protocol.md`), which a
+build before it cannot decode. Until the feature is finalized the owner answers
+`Unavailable`, and the forwarding broker sends the write again until its budget
+runs out. The refusals themselves do not wait for it. It is not in the
+baseline. A new cluster finalizes it with the others; a cluster that is not new
+leaves it to the operator, so an upgrade can still be rolled back until then.
+
 `generation_start`, `majority_ack`, `lease_free_reads`, `fenced_caches`, `joint_fence` and `replica_election` belonged to 0.7's replication protocol. In 0.8 they are always on, there is nothing to finalize, and their names are never reused for another meaning (`crates/server/felix-common/src/fleet.rs`). The same goes for the report markers `peer_election`, `start_holders`, `fences_every_change` and `non_voting`.
 
 **Finalizing is one-way.** From then on a broker that registers without the
@@ -356,8 +364,9 @@ of no return, and a rollback after it would fail.
 **Every 0.8 cluster runs the baseline.** The 0.8 baseline
 (`felix_common::fleet::BASELINE`) is every implemented feature but
 `publisher_principal`, which stays the operator's,
-`raft_written_commit`, which relaxes durability, and `raft_batch_entries`
-and `raft_cache_batch_entries`, which wait for the control plane. A broker that does not
+`raft_written_commit`, which relaxes durability, `raft_batch_entries`
+and `raft_cache_batch_entries`, which wait for the control plane, and
+`encrypted_storage` and `storage_refusals`, which are newer than 0.8. A broker that does not
 report all of it is refused at registration with 409 `below_baseline`, so
 no serving broker can lack it and there is no older build to roll back to.
 A broker of this build uses the baseline from its own start, without
@@ -368,8 +377,9 @@ of it is enabled, and placement does the same before a pass
 (`settle_before_first_placement`), whether the store is new, restored from
 a backup, or held shards before, and `raft_batch_entries` and
 `raft_cache_batch_entries` after it. A new
-cluster also finalizes `raft_written_commit` and `encrypted_storage`
-(`cluster::fleet::NEW_CLUSTER` is the baseline and those four). A cluster is new when no broker has served it yet and every node
+cluster also finalizes `raft_written_commit`, `encrypted_storage` and
+`storage_refusals` (`cluster::fleet::NEW_CLUSTER` is the baseline and those
+five). A cluster is new when no broker has served it yet and every node
 record is at node incarnation 0, which a broker leaves when it registers
 again. No broker has served it when no stream or cache shard was ever
 placed (the assignment feed has never written anything), the store was
@@ -381,8 +391,9 @@ registration wakes a placement pass that can put a shard on that broker
 before the finalize runs (`cluster::fleet::never_placed`). A cluster that is
 not new keeps fsyncing on every Raft commit until an operator finalizes
 `raft_written_commit`, since its brokers may hold data written under the
-strict mode, and seals nothing until an operator finalizes
-`encrypted_storage`, since its brokers may still be rolled back.
+strict mode. It seals nothing until an operator finalizes `encrypted_storage`,
+and sends no storage refusal code until one finalizes `storage_refusals`, since
+its brokers may still be rolled back.
 
 Under Raft the control plane first waits for every member to report this
 build's metadata level. It finalizes each feature in order, prerequisites

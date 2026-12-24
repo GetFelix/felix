@@ -131,8 +131,13 @@ MQTT as the `CONNECT` password.
   port. They are for development, and a Kafka connection under that switch is
   not ended at credential expiry
   ([#2903](https://github.com/GetFelix/felix/issues/2903)).
-- No storage quota per tenant: a tenant with publish rights can fill a
-  broker's disk ([#2804](https://github.com/GetFelix/felix/issues/2804)).
+- No storage quota per tenant
+  ([#2804](https://github.com/GetFelix/felix/issues/2804)). By default a tenant
+  with publish rights can fill a broker's disk, which stops the broker's shards
+  for every tenant: the broker only warns. With `FELIX_DISK_RESERVE_BYTES` set
+  it refuses new data first, from every tenant alike, so one tenant can still
+  hold up the others' publishes and, further down, their consumers. A follower
+  appends whatever its leader sends, so its disk can still fill.
 - `stream.create` lets a component make streams without being able to read,
   change, delete or trim them. It can still take a name first, bring back a
   deleted one, and create as many streams and shards as its scope allows: no

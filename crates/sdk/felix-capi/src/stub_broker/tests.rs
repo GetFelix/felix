@@ -107,6 +107,15 @@ unsafe extern "C" fn published(
     saw(data, status, message, 0);
 }
 
+unsafe extern "C" fn produced(
+    data: *mut c_void,
+    status: FelixStatus,
+    message: *const c_char,
+    producer: *mut FelixProducer,
+) {
+    saw(data, status, message, producer as usize);
+}
+
 unsafe extern "C" fn batched(
     data: *mut c_void,
     status: FelixStatus,
@@ -369,6 +378,102 @@ fn the_pause_a_broker_asks_for_reaches_the_caller() {
     assert_eq!(refusal.retry, FELIX_RETRY_AFTER);
     assert_eq!(refusal.retry_after_ms, Some(60_000));
     assert_eq!(refusal.reason.as_deref(), Some("tenant_quota"));
+}
+
+/// A refusal for want of storage applied nothing. `limit_exceeded` has no
+/// status of its own, so the class and the wait are what say to try later.
+#[test]
+fn a_storage_refusal_reaches_the_caller_with_its_reason_and_wait() {
+    for (code, reason, status) in [
+        (
+            ErrorCode::LimitExceeded,
+            "storage_quota",
+            FELIX_STATUS_ERROR,
+        ),
+        (
+            ErrorCode::LimitExceeded,
+            "namespace_storage_quota",
+            FELIX_STATUS_ERROR,
+        ),
+        (ErrorCode::Overloaded, "disk_low", FELIX_STATUS_OVERLOADED),
+    ] {
+        let detail = ErrorDetail {
+            reason: Some(reason.into()),
+            retry_after_ms: Some(30_000),
+            ..ErrorDetail::default()
+        };
+        let broker = StubBroker::start(Script {
+            publish: OnPublish::Answer(Message::PublishError {
+                request_id: 0,
+                message: "refused".into(),
+                code: Some(code.clone()),
+                retry: Some(felix_wire::RetryClass::RetryAfter),
+                detail: Some(detail),
+            }),
+            subscribe: OnSubscribe::Disconnect,
+            durable: true,
+        });
+        let client = connect(&broker);
+        let seen = client.publish(None, FELIX_ACK_PER_MESSAGE, FELIX_DELIVERY_AT_LEAST_ONCE);
+        assert_eq!(broker.records(), 1, "{reason} was sent again");
+        assert_eq!(seen.status, status, "{reason}");
+        assert_eq!(
+            seen.broker,
+            Some(Broker {
+                code: code.as_str().into(),
+                retry: FELIX_RETRY_AFTER,
+                retry_after_ms: Some(30_000),
+                reason: Some(reason.into()),
+                limit_bytes: None,
+            })
+        );
+    }
+}
+
+/// A producer whose batch had no room holds nothing: a different batch goes
+/// to the broker instead of failing unsent, as it does after a refusal that
+/// says nothing of the kind.
+#[test]
+fn a_producer_refused_for_want_of_storage_sends_a_different_batch() {
+    for (reason, sent) in [("disk_low", 2), ("something_else", 1)] {
+        let detail = ErrorDetail {
+            reason: Some(reason.into()),
+            retry_after_ms: Some(30_000),
+            ..ErrorDetail::default()
+        };
+        let broker = refusing(ErrorCode::Overloaded, detail);
+        let client = connect(&broker);
+        // SAFETY: a live client, and a callback for `data`.
+        let made = call(|data| unsafe {
+            felix_client_idempotent_producer(client.0, ptr::null(), Some(produced), data)
+        });
+        assert_eq!(made.status, FELIX_STATUS_OK, "{}", made.message);
+        let producer = made.handle as *mut FelixProducer;
+        for payload in [b"a", b"b"] {
+            let lens = [1usize];
+            // SAFETY: a live producer, strings and lengths, and a callback for `data`.
+            let seen = call(|data| unsafe {
+                felix_producer_publish(
+                    producer,
+                    c"t1".as_ptr(),
+                    c"default".as_ptr(),
+                    c"orders".as_ptr(),
+                    payload.as_ptr(),
+                    lens.as_ptr(),
+                    1,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    Some(published),
+                    data,
+                )
+            });
+            assert_ne!(seen.status, FELIX_STATUS_OK, "{reason}");
+        }
+        assert_eq!(broker.records(), sent, "{reason}");
+        // SAFETY: made above and not used again.
+        unsafe { felix_producer_free(producer) };
+    }
 }
 
 #[test]

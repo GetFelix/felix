@@ -66,6 +66,16 @@ pub enum ErrorCode {
     /// in answer to a forwarded cache op on a Raft shard. Not retryable: it
     /// cannot fit later.
     TooLarge = 15,
+    /// The owner refused a forwarded write because the tenant or the
+    /// namespace is at its storage quota. Nothing was written. Not
+    /// retryable: room comes back only once data is trimmed, retained away
+    /// or deleted. Sent only once the fleet has finalized
+    /// `storage_refusals`, since an older peer cannot decode it.
+    StorageQuota = 16,
+    /// The owner refused a forwarded write because its disk is below the
+    /// reserve its operator set. Nothing was written. Not retryable, and
+    /// sent under the same condition as [`Self::StorageQuota`].
+    DiskLow = 17,
 }
 
 impl ErrorCode {
@@ -87,6 +97,8 @@ impl ErrorCode {
             13 => Ok(ErrorCode::LeadershipLost),
             14 => Ok(ErrorCode::CacheFull),
             15 => Ok(ErrorCode::TooLarge),
+            16 => Ok(ErrorCode::StorageQuota),
+            17 => Ok(ErrorCode::DiskLow),
             other => Err(Error::UnknownInternalErrorCode(other)),
         }
     }

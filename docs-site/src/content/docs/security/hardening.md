@@ -151,6 +151,11 @@ metrics, bootstrap or Raft peer ports behind a public load balancer.
       at rest. The Raft store holds every tenant's signing keys
       ([#2801](https://github.com/GetFelix/felix/issues/2801)), so treat its
       volume and backups like a key store.
+- [ ] **Set `FELIX_DISK_RESERVE_BYTES`** on every broker. Without it a tenant
+      with publish rights can fill the disk and stop the broker for everyone.
+      5 GiB suits most volumes; keep it below 0.8 of the free space that
+      retention leaves. See the
+      [environment reference](/reference/environment-variables/#felix_disk_reserve_bytes).
 - [ ] **Keep secret files readable by the service user only**: private keys,
       `FELIX_NODE_TOKEN_FILE`, `FELIX_NODE_REFRESH_TOKEN_FILE`, the lease key
       file.

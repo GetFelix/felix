@@ -243,7 +243,8 @@ fn the_baseline_is_every_implemented_feature_but_the_publisher_opt_in_written_co
             PUBLISHER_PRINCIPAL.name(),
             RAFT_BATCH_ENTRIES.name(),
             RAFT_CACHE_BATCH_ENTRIES.name(),
-            RAFT_WRITTEN_COMMIT.name()
+            RAFT_WRITTEN_COMMIT.name(),
+            STORAGE_REFUSALS.name()
         ],
     );
     assert!(baseline.is_subset(&implemented));
@@ -359,6 +360,9 @@ fn every_feature_is_safe_to_read_as_off_before_registration() {
         // Off, a shard without a keyring opens plaintext, which every build
         // reads; one with a keyring still opens under it.
         "encrypted_storage" => Off::FailsClosed,
+        // Off, an owner answers a storage refusal as `Unavailable`, which
+        // every build decodes.
+        "storage_refusals" => Off::FailsClosed,
         // Read by the control plane, which refuses an abandon until it is
         // finalized.
         "raft_abandon"

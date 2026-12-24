@@ -1038,3 +1038,51 @@ async fn the_client_chain_goes_only_to_an_owner_that_offered_to_read_it() {
     assert_eq!(cache.kinds(), vec![Kind::ClientCertified]);
     assert_eq!(cache.chains(), vec![Some(chain.to_vec())]);
 }
+
+/// **A storage refusal is not sent again.** The owner wrote nothing and will
+/// not until space is freed, so the client hears it at once.
+#[tokio::test]
+async fn a_storage_refusal_is_not_sent_again() {
+    use crate::serving::quic::client_error::ClientError;
+    use felix_wire::internal::ForwardCacheError;
+
+    for (code, client, reason) in [
+        (
+            ErrorCode::StorageQuota,
+            felix_wire::ErrorCode::LimitExceeded,
+            "storage_quota",
+        ),
+        (
+            ErrorCode::DiskLow,
+            felix_wire::ErrorCode::Overloaded,
+            "disk_low",
+        ),
+    ] {
+        let owner = ScriptedOwner::new([Ok(refused(code)), Ok(accepted(3, 3))]);
+        let publish = forward(&owner).await.expect_err("refused");
+        assert_eq!(owner.attempts(), 1, "{code:?} was sent again");
+
+        let owner =
+            ScriptedOwner::new([Ok(InternalMessage::ForwardCacheError(ForwardCacheError {
+                correlation_id: 0,
+                code,
+                detail: "d".to_string(),
+            }))]);
+        let put = CacheRequest::Put {
+            value: Bytes::from_static(b"v"),
+            ttl_ms: 0,
+        };
+        let put = forward_cache_request(&owner, &target(), &key(), "k", "token", &put)
+            .await
+            .expect_err("refused");
+        assert_eq!(owner.attempts(), 1, "{code:?} was sent again");
+
+        for err in [publish, put] {
+            let answered = ClientError::from_anyhow(&err.into());
+            assert_eq!(answered.code(), &client);
+            assert_eq!(answered.retry(), felix_wire::RetryClass::RetryAfter);
+            let detail = answered.detail().expect("a detail");
+            assert_eq!(detail.reason.as_deref(), Some(reason));
+        }
+    }
+}

@@ -80,6 +80,12 @@ pub enum BrokerError {
     /// so the same request can succeed once space is freed.
     #[error("durable storage is full: {0}")]
     StorageFull(String),
+    /// This broker takes no new data for the tenant, for the reason given.
+    /// Refused before the write had any effect: no offset, no sequence and
+    /// nothing in the log. Unlike [`BrokerError::StorageFull`], which reports
+    /// a write the disk failed.
+    #[error("{limit}; nothing was written")]
+    StorageRefused { limit: crate::StorageLimit },
     /// The broker ran out of file descriptors opening a log. Nothing was
     /// opened, so the same request can succeed once files close.
     #[error("durable storage: {0}")]

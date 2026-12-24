@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use felix_broker::StorageGuard;
 use felix_replication::engine::{CommitError, Unreadable};
 
 use super::ShardKey;
@@ -57,6 +58,14 @@ impl StreamEngine {
     /// counts.
     pub(crate) fn set_raft(&self, raft: Arc<super::raft::RaftShards>) {
         let _ = self.raft.set(raft);
+    }
+
+    /// The broker's [`StorageGuard`], for the writes that do not go through
+    /// `Broker::propose`: caches and counters, and publishes nobody waits on.
+    /// `None` on an engine with no Raft shards, which writes nothing to a
+    /// disk.
+    pub(crate) fn storage_guard(&self) -> Option<&StorageGuard> {
+        Some(self.raft.get()?.storage_guard())
     }
 
     /// `shard`'s Raft group on this broker, looked up once: what its writes
