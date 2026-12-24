@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use felix_broker::{Attribution, Broker, BrokerError, PublishOutcome, SequenceReuse, StreamHandle};
+use felix_broker::{
+    Attribution, Broker, BrokerError, PublishOutcome, SequenceReuse, StorageLimit, StreamHandle,
+};
 use felix_mqtt::{Refusal, Unwritten, WriteBatch, WriteError, Writes};
 use felix_replication::engine::CommitError;
 use felix_replication::peer::{PeerPool, PeerRequester};
@@ -230,20 +232,28 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         let mut lost = None;
         if self.engine.on_raft(key)
             && let Some(term) = self.engine.raft_term(key)
-            // Nothing handed over: sent one by one below.
             && let Ok(handle) = self.local_handle(key, stream).await
-            && let Ok(proposed) = self
+        {
+            match self
                 .propose(batch, key, &handle, term, false, deadline)
                 .await
-        {
-            handed = true;
-            match committed(proposed).await {
-                Sent::Written => return Ok(()),
-                Sent::Unknown(reason) => return Err(WriteError::OutcomeUnknown(reason)),
-                Sent::Unanswered(reason) => lost = Some(reason),
-                Sent::Refused(_) | Sent::Leaderless => {
-                    unreachable!("a proposed batch is written or unanswered")
+            {
+                Ok(proposed) => {
+                    handed = true;
+                    match committed(proposed).await {
+                        Sent::Written => return Ok(()),
+                        Sent::Unknown(reason) => return Err(WriteError::OutcomeUnknown(reason)),
+                        Sent::Unanswered(reason) => lost = Some(reason),
+                        Sent::Refused(_) | Sent::Leaderless => {
+                            unreachable!("a proposed batch is written or unanswered")
+                        }
+                    }
                 }
+                Err(Sent::Refused(refusal)) if out_of_storage(refusal) => {
+                    return Err(WriteError::Refused(refusal));
+                }
+                // Nothing handed over: sent one by one below.
+                Err(_) => {}
             }
         }
         // Led elsewhere: the batch goes to the leader in one forward, which
@@ -253,6 +263,9 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 Some(Sent::Written) => return Ok(()),
                 Some(Sent::Unknown(reason)) => return Err(WriteError::OutcomeUnknown(reason)),
                 Some(Sent::Unanswered(reason)) => lost = Some(reason),
+                Some(Sent::Refused(refusal)) if out_of_storage(refusal) => {
+                    return Err(WriteError::Refused(refusal));
+                }
                 Some(Sent::Refused(_) | Sent::Leaderless) | None => {}
             }
         }
@@ -661,6 +674,8 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                     // failed: it may be in the log.
                     Some(ErrorCode::StorageFailed) => Sent::Unknown("write_failed"),
                     Some(ErrorCode::Unauthorized) => Sent::Refused(Refusal::NotAuthorized),
+                    Some(ErrorCode::StorageQuota) => Sent::Refused(Refusal::StorageQuota),
+                    Some(ErrorCode::DiskLow) => Sent::Refused(Refusal::DiskLow),
                     // The leader the forward went to died or has not opened
                     // its term: nothing was written, and the group elects or
                     // opens a successor within about a lease, so it is waited
@@ -729,13 +744,23 @@ fn raft_failure(failed: WriteFailure) -> Sent {
     }
 }
 
-/// A failure before the batch took its offsets. Only the two that are known
+/// Whether the broker is out of room for the write. Sending its records again
+/// one by one would only ask again.
+fn out_of_storage(refusal: Refusal) -> bool {
+    matches!(refusal, Refusal::StorageQuota | Refusal::DiskLow)
+}
+
+/// A failure before the batch took its offsets. Only those that are known
 /// to leave the log untouched are told to the client; anything else could
 /// have been partway, so it is not.
 fn claim_failure(err: BrokerError) -> Sent {
     match err {
         BrokerError::RecordHeadersNotEnabled { .. } => Sent::Refused(Refusal::HeadersDisabled),
         BrokerError::StreamHandleInactive(_) => Sent::Refused(Refusal::StreamUnavailable),
+        BrokerError::StorageRefused { limit } => Sent::Refused(match limit {
+            StorageLimit::Tenant | StorageLimit::Namespace => Refusal::StorageQuota,
+            StorageLimit::Disk => Refusal::DiskLow,
+        }),
         err => {
             tracing::debug!(error = %err, "mqtt write failed while claiming its offsets");
             Sent::Unknown("write_failed")

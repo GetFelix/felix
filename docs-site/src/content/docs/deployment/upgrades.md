@@ -159,9 +159,10 @@ records included, before it refuses to start.
 
 **Every 0.8 cluster starts with them finalized.** There is no older build to
 roll back to, so the control plane finalizes every feature its brokers
-report, in order, except three. `publisher_principal` stays an opt-in because
-it grows every record by its publisher's id. `encrypted_storage` is
-finalized only on a new cluster ([below](#encrypted_storage)).
+report, in order, except four. `publisher_principal` stays an opt-in because
+it grows every record by its publisher's id. `encrypted_storage` and
+`storage_refusals` are finalized only on a new cluster
+([below](#encrypted_storage)).
 `raft_written_commit` relaxes
 how often Raft logs fsync, so the control plane finalizes it only on a new
 cluster: one whose shards were never placed on a broker, whose control plane
@@ -175,8 +176,8 @@ no broker reports them, so neither can be finalized. If a control-plane
 member is still starting when the brokers register, the control plane
 retries in the background for up to ten minutes and then logs a warning;
 its placement passes keep trying after that. The runbook below applies to
-`publisher_principal`, to `raft_written_commit` and `encrypted_storage` on a
-cluster that is not new, and to features added after 0.8.
+`publisher_principal`, to `raft_written_commit`, `encrypted_storage` and
+`storage_refusals` on a cluster that is not new, and to features added after 0.8.
 
 #### The 0.8 baseline
 
@@ -620,6 +621,18 @@ retired version it still needs. See
 - A cluster upgraded from 0.8 waits for you. Finalize it once you no longer
   want to roll back; from then on no broker may run a build before 0.9.
 
+#### `storage_refusals`
+
+Once finalized, a broker that refuses a write forwarded to it because its disk
+is low says so, and the client gets `overloaded` with reason `disk_low`. A build
+before 0.9 cannot read that answer, so until then the broker answers
+"unavailable": the forwarding broker tries again until its budget runs out, and
+the client gets `shard_unavailable`. A write sent to the shard's leader directly
+gets the right error either way.
+
+- A new cluster starts with it finalized.
+- A cluster upgraded from 0.8 waits for you, as for `encrypted_storage`.
+
 - A new cluster starts with both finalized.
 
 A control plane older than fleet features sends none, so brokers keep them
@@ -762,6 +775,21 @@ a broker or control plane runs. `FELIX_SHARD_ENGINE` is retired: unset or
 "FELIX_SHARD_ENGINE=hybrid is refused". A group formed by an older control
 plane that recorded `hybrid` is not migrated. Start a new cluster with a new
 control-plane store and empty broker data directories.
+
+## Free disk space in 0.9
+
+A 0.9 broker watches the free space on its data volume. By default it only
+warns: below 5% of the volume or 5 GiB, whichever is smaller, it logs and sets
+`felix_storage_disk_low` to 1. It takes writes as before, so a disk can still
+fill up, and a full disk stops the broker's shards.
+
+A later release will refuse new data on a low disk by default. Before you
+upgrade to it, `felix_storage_disk_low` must be 0 on every broker. To get the
+refusal now, set
+[`FELIX_DISK_RESERVE_BYTES`](/reference/environment-variables/#felix_disk_reserve_bytes).
+First check how much space retention leaves free: a volume that normally runs
+with less than 1.25 times the reserve free stops taking writes and does not
+start again by itself.
 
 ## Upgrade order
 

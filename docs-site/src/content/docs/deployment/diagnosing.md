@@ -440,15 +440,16 @@ those keyrings and logs each directory, then drops it.
 
 ## A broker's disk is filling
 
-**What you see.** A broker's data disk keeps growing, writes are refused as the
-disk fills (the `FelixStorageFull` alert), or retention passes fail (the
+**What you see.** A broker's data disk keeps growing (the
+`FelixStorageDiskLow` alert), clients get `overloaded` with reason `disk_low`,
+writes are refused on a full disk (the `FelixStorageFull` alert), or retention passes fail (the
 `FelixRetentionFailing` alert).
 
 **What to run.** On each broker's `/metrics`, and in its data directory:
 
 ```bash
 curl -s http://broker-a:8080/metrics |
-  grep -E 'felix_broker_raft_retention_trims_refused_total|felix_storage_full_total'
+  grep -E 'felix_broker_raft_retention_trims_refused_total|felix_storage_(full|disk)'
 du -sh /var/lib/felix/* | sort -h | tail
 ```
 
@@ -457,8 +458,14 @@ space. Each stream shard's leader hides what retention drops, and every
 member then deletes the segments below it.
 `felix_broker_raft_retention_trims_refused_total` counts the leader's passes
 that could not do that, and the broker log names the shard and the reason.
+`felix_storage_disk_low` is 1 below 5% of the volume or 5 GiB, whichever is
+smaller, and below `FELIX_DISK_RESERVE_BYTES` if you set it.
 `felix_storage_full_total` counts writes refused on a full disk. Nothing of
 them was written.
+
+`disk_low` refusals come only from a reserve you set. Reads, trims and acks
+still work, so a tenant can trim its streams to free space. The broker logs the
+free space, the reserve and the figure at which it takes new data again.
 
 **Likely causes.**
 
@@ -471,6 +478,10 @@ them was written.
 - A copy is behind but still answers. The shard's leader keeps its own log
   until that copy has the records. The other members do not wait, and neither
   does the leader for a copy that has stopped answering.
+
+- With a reserve set, free space never gets back to 1.25 times the reserve,
+  because retention leaves less than that. Lower the reserve or the retention
+  bound, or enlarge the volume.
 
 **What to do.** Set a bound or fix the cause above, and the next pass frees the
 space. If the disk is already full, add space first: a member needs room to

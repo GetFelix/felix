@@ -242,6 +242,11 @@ impl Broker {
                 batch_first: None,
             });
         }
+        // Before anything is taken for the batch. A trim passes: it is how a
+        // tenant frees space.
+        if trim.is_none() {
+            self.storage_guard().admit_write(&state.tenant)?;
+        }
         let timestamp_micros = crate::append_time_now();
         let handed = state
             .proposals

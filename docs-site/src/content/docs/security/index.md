@@ -152,7 +152,9 @@ messages per second (`FELIX_TENANT_PUBLISH_*` in the
 [environment reference](/reference/environment-variables/#connection-limits-and-tenant-quotas)),
 and one source address can hold at most `FELIX_MAX_CONNECTIONS_PER_IP` client
 connections. Each subscriber has its own bounded queue, so a slow reader never
-blocks a publisher. Quotas on subscriptions, cache use and storage are not
+blocks a publisher. A broker can refuse new data before its disk is full
+([`FELIX_DISK_RESERVE_BYTES`](/reference/environment-variables/#felix_disk_reserve_bytes)),
+from every tenant alike. Quotas on subscriptions, cache use and storage are not
 built ([#2804](https://github.com/GetFelix/felix/issues/2804) for storage),
 and publish quotas are set in each broker's environment, not in the control
 plane.

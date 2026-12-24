@@ -33,6 +33,7 @@ mod sharded_entry_loss;
 mod sharded_lag;
 mod sharded_resume;
 mod stale_width;
+mod storage_refusal;
 mod stub_broker;
 mod timeouts;
 mod token_fetch;

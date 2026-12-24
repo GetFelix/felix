@@ -183,6 +183,9 @@ felix_storage_sync_duration_seconds
 felix_storage_sync_batch_appends       # records made durable per device flush
 felix_storage_sync_failures_total      # non-zero: acknowledged durability in doubt
 felix_storage_full_total               # writes refused on a full disk; nothing written
+felix_storage_disk_free_bytes          # free on the volume of the durable root
+felix_storage_disk_low                 # 1 below the warning line or the reserve
+felix_tenant_storage_refused_total     # requests refused for want of storage, by tenant and scope
 ```
 
 If sync dominates, the fsync policy is the cost.
@@ -282,7 +285,7 @@ NUL, or too long), and `not_authorized` one by a token without `stream.publish`
 on the mounted stream. A publish that was not written and nobody was told about
 is counted where it was dropped: `not_owner` (no broker could take it: see
 [MQTT](/features/mqtt/)),
-`record_headers_disabled`, `stream_unavailable`, `record_too_large` and `reserved_header`. `qos2_unsupported`,
+`record_headers_disabled`, `stream_unavailable`, `record_too_large`, `disk_low`, `storage_quota` and `reserved_header`. `qos2_unsupported`,
 `retain_unsupported`, `topic_alias_invalid` and `receive_maximum_exceeded` are
 publishes the client was not allowed to send. `leadership_lost`, `quorum_timeout`,
 `write_failed` and `forward_unanswered` (a forward to the shard's owner got no
@@ -468,6 +471,7 @@ under-replication alerts if you change `FELIX_SHARD_RESTORE_AFTER_MS`.
 | `FelixPublishWorkerRestarted` | A publish executor was replaced after a panic | warning | Should stay at zero. |
 | `FelixStorageSyncFailures` | A device flush failed | critical | Acknowledged durability is in doubt. |
 | `FelixStorageFull` | A write was refused on a full disk | critical | Nothing was written by the refused writes. |
+| `FelixStorageDiskLow` | `felix_storage_disk_low` is 1 for 5 minutes | warning | The disk is close to full. A full disk stops the broker's shards. See [A broker's disk is filling](/deployment/diagnosing/#a-brokers-disk-is-filling). |
 | `FelixRetentionFailing` | A shard leader's retention pass was refused in 30 minutes (`felix_broker_raft_retention_trims_refused_total`) | warning | The shard's log grows past its bounds. |
 | `FelixDrainForced` | A drain deadline cancelled work | warning | Work was dropped at shutdown. |
 | `FelixClientConnectionsRefused` | Connection limit refusals for 5 minutes | warning | A client or per-IP limit is full. |

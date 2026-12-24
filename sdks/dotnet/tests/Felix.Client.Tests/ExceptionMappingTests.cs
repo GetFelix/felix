@@ -37,6 +37,29 @@ public class ExceptionMappingTests
         Assert.Equal(source.Token, error.CancellationToken);
     }
 
+    [Theory]
+    [InlineData("limit_exceeded", "storage_quota")]
+    [InlineData("limit_exceeded", "namespace_storage_quota")]
+    [InlineData("overloaded", "disk_low")]
+    public unsafe void AStorageRefusalKeepsItsReasonAndWait(string code, string reason)
+    {
+        fixed (byte* codeUtf8 = System.Text.Encoding.UTF8.GetBytes(code + "\0"))
+        fixed (byte* reasonUtf8 = System.Text.Encoding.UTF8.GetBytes(reason + "\0"))
+        {
+            var native = new Native.NativeBrokerError
+            {
+                Code = codeUtf8,
+                Retry = (uint)RetryClass.RetryAfter,
+                HasRetryAfter = 1,
+                RetryAfterMs = 30_000,
+                Reason = reasonUtf8,
+            };
+            Assert.Equal(
+                new BrokerErrorDetails(code, RetryClass.RetryAfter, TimeSpan.FromSeconds(30), reason, null),
+                Native.NativeMethods.Details(native));
+        }
+    }
+
     [Fact]
     public void AMissingMessageStillSaysWhat()
     {

@@ -114,6 +114,7 @@ Per-tenant usage. The `tenant` label is capped; once the cap is reached further 
 | `felix_tenant_delivered_bytes_total` | counter | `tenant` | Payload bytes of those messages. |
 | `felix_tenant_publish_throttled_total` | counter | `tenant`, `action` | Publishes held back by the tenant's quota. `action` is `refused`, `dropped` or `delayed`. |
 | `felix_tenant_publish_queue_full_total` | counter | `tenant`, `action` | Publishes the publish queue had no room for. `action` is `refused` or `dropped`. |
+| `felix_tenant_storage_refused_total` | counter | `tenant_id`, `scope` | Requests this broker refused for want of storage. `scope` is `disk` for a disk below its reserve, `tenant` or `namespace` for a storage limit. No broker sets a storage limit yet. |
 | `felix_tenant_metrics_overflow_total` | counter | - | Recordings that went to the overflow label because the tenant cap was reached. |
 
 ## Broker: lifecycle, credentials and revocation
@@ -271,6 +272,8 @@ will not see `felix_storage_append_duration_seconds`, `felix_storage_read_*`,
 | `felix_storage_sync_batch_appends` | histogram | - | Records made durable by one `OnCommit` flush: the group-commit fan-in. Near 1 under concurrent load means appends are serializing on the device. |
 | `felix_storage_sync_failures_total` | counter | - | Flushes that failed. Any non-zero value means acknowledged durability is in doubt. |
 | `felix_storage_unsynced_bytes` | gauge | - | Bytes written but not yet flushed: what a crash would lose right now. |
+| `felix_storage_disk_free_bytes` | gauge | `root` | Bytes free on the volume of the durable root, read once a second. |
+| `felix_storage_disk_low` | gauge | `root` | 1 while less than 5% of the volume or 5 GiB is free, whichever is smaller, or while the broker refuses new data below `FELIX_DISK_RESERVE_BYTES`. 0 otherwise. |
 | `felix_storage_full_total` | counter | - | Writes and file creations refused because the device or quota was full. |
 | `felix_storage_index_write_failures_total` | counter | - | Sparse index writes that failed. Non-fatal, the index is rebuilt on open, but a persistent rise makes every restart pay a rebuild scan. |
 | `felix_storage_replica_state_writes_total` | counter | - | Replica-state files written: a raised accepted generation, a commit offset or a retention hold. |

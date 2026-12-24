@@ -173,6 +173,8 @@ Felix publish makes. `InitProducerId` needs only an authenticated connection.
 | A header name starting with `felix.`, or one Felix cannot store (empty), with `FELIX_KAFKA_RECORD_HEADERS` on and the broker accepting record headers | `INVALID_RECORD` | Fails the produce. Produce v8 and later carry the reason; older versions get the code alone |
 | Bad CRC, truncated batch, unknown codec | `CORRUPT_MESSAGE` | Retries, then fails |
 | Batch decompresses past 16 MiB, holds more than 2,097,152 records, or is past 32 MiB as the shard's Raft group stores it. Nothing is written | `MESSAGE_TOO_LARGE` | Fails the produce, or splits the batch and sends the parts |
+| The leader's disk is below its reserve (`FELIX_DISK_RESERVE_BYTES`). Nothing is written | `KAFKA_STORAGE_ERROR` | Retries until its delivery timeout |
+| The tenant's or the namespace's stored bytes are at their limit. Nothing is written. No broker sets such a limit yet | `POLICY_VIOLATION` | Fails the produce |
 | Idempotent batch ahead of the next sequence | `OUT_OF_ORDER_SEQUENCE_NUMBER` | Fatal for the idempotent producer |
 | Idempotent batch from a producer the partition's log does not know, not at sequence 0 | `UNKNOWN_PRODUCER_ID` | Takes a new producer id and carries on |
 | Idempotent re-send older than the offsets the log remembers | `DUPLICATE_SEQUENCE_NUMBER` | Counts the batch delivered, without an offset |

@@ -20,7 +20,10 @@
 //! refused rather than sent. A leader that advertises
 //! `FEATURE_SEQUENCE_REUSED` would refuse it too (`sequence_reused`), but an
 //! older one answers it from memory and reports success without appending
-//! it, so the check stays here. A typed refusal ends the
+//! it, so the check stays here. A single batch refused for want of storage
+//! (a tenant's quota, or a broker low on disk) is known not to have landed
+//! when no attempt before it is in doubt, so it leaves its sequence to
+//! whatever batch comes next. A typed refusal ends the
 //! producer on that stream, because a gap or a forgotten producer is not
 //! something a re-send can mend. A forgotten producer is not started
 //! again under a new id here: whether its last batch landed is exactly what
@@ -165,7 +168,10 @@ impl IdempotentProducer {
     /// different payloads fails without sending anything, because the leader
     /// may already hold the first batch under that sequence and would
     /// acknowledge the second without appending it. Re-send until it succeeds,
-    /// or replace the producer. A [`PublishRefused`] ends this producer on the
+    /// or replace the producer. A batch refused because the tenant's storage
+    /// quota or the broker's disk is used up is not in doubt when that was the
+    /// only answer it ever got: the next call may send anything.
+    /// A [`PublishRefused`] ends this producer on the
     /// stream: every later call fails with the same reason, because the
     /// broker no longer knows where this producer is. When an earlier attempt
     /// may have appended the batch, [`crate::outcome_unknown`] is true of the
@@ -801,7 +807,12 @@ impl Driver {
                     match retrying.next(&err, attempt) {
                         // A typed refusal or a fatal code is the broker's
                         // answer, and no other broker answers it differently.
-                        Next::Fail => return (acked, Err(doubts.settle(err))),
+                        Next::Fail => {
+                            return (
+                                acked,
+                                Err(refused_unapplied(doubts.settle(err), !ambiguous)),
+                            );
+                        }
                         Next::Reroute => {
                             self.leaders.lock().await.remove(key);
                             wait = None;
@@ -812,9 +823,10 @@ impl Driver {
                 }
                 let sequence = first + acked.len() as u64;
                 let last = last.unwrap_or_else(|| doubts.failed(anyhow::anyhow!("publish failed")));
+                let last = refused_unapplied(doubts.settle(last), !ambiguous);
                 (
                     acked,
-                    Err(doubts.settle(last).context(format!(
+                    Err(last.context(format!(
                         "gave up after {:?} and at most {} attempts; sequence {sequence} \
                              was not advanced; re-send the same batch under it",
                         started.elapsed(),
@@ -1172,14 +1184,30 @@ fn applied_nothing(err: &anyhow::Error) -> bool {
             .is_some_and(|err| err.retry != felix_wire::RetryClass::OutcomeUnknown)
 }
 
-/// Mark a `stale_width` refusal as unapplied, when no earlier attempt of the
-/// same run may have landed.
-fn refused_unapplied(err: anyhow::Error, only_attempt_answered: bool) -> anyhow::Error {
-    if only_attempt_answered && super::routing::is_stale_width(&err) {
+/// Mark a refusal that leaves the sequence free as unapplied, when no attempt
+/// of the same run may have landed: a stale width, or no room to store the
+/// batch, which may last too long to hold the stream for.
+fn refused_unapplied(err: anyhow::Error, nothing_landed: bool) -> anyhow::Error {
+    if nothing_landed && (super::routing::is_stale_width(&err) || is_storage_refusal(&err)) {
         err.context(NotApplied)
     } else {
         err
     }
+}
+
+/// Whether the broker refused the batch because the tenant's storage quota or
+/// the broker's disk is used up.
+fn is_storage_refusal(err: &anyhow::Error) -> bool {
+    use felix_wire::{ErrorCode, limit_reason, overloaded_reason};
+    err.downcast_ref::<crate::BrokerError>()
+        .is_some_and(|err| match (&err.code, err.reason()) {
+            (ErrorCode::LimitExceeded, Some(reason)) => {
+                reason == limit_reason::STORAGE_QUOTA
+                    || reason == limit_reason::NAMESPACE_STORAGE_QUOTA
+            }
+            (ErrorCode::Overloaded, Some(reason)) => reason == overloaded_reason::DISK_LOW,
+            _ => false,
+        })
 }
 
 #[cfg(test)]

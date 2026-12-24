@@ -84,6 +84,13 @@ counts them. Each new log reserves a whole segment up front
 consumer groups has three logs, so a disk can fill on the first group poll of
 a new shard. Free space or lower the segment size. Nothing needs repairing.
 
+A full disk also stops the broker's copies of the shards it can no longer write.
+`felix_storage_disk_low` warns before that, and
+[`FELIX_DISK_RESERVE_BYTES`](/reference/environment-variables/#felix_disk_reserve_bytes)
+makes the broker refuse new data while some space is left. Clients then get
+`overloaded` with reason `disk_low` until space is freed. See
+[A broker's disk is filling](/deployment/diagnosing/#a-brokers-disk-is-filling).
+
 ## Clients cannot connect
 
 A started listener logs its address:

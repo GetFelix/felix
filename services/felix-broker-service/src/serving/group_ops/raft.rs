@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use felix_broker::{Broker, BrokerError, GroupKey};
+use felix_broker::{Broker, BrokerError, GroupKey, GroupRequest, StorageGuard};
 use felix_wire::{GroupRecord, StartPosition};
 
 use super::{Settle, group_key, storage};
@@ -35,6 +35,7 @@ pub(super) struct Served {
     log: Option<felix_broker::StreamLog>,
     shard: ShardKey,
     timeout: Duration,
+    storage_guard: Arc<StorageGuard>,
 }
 
 /// The shard's groups, refused unless this broker serves them. A durable
@@ -134,6 +135,7 @@ pub(super) async fn served(
         log,
         shard: key,
         timeout: publish_ctx.quorum_timeout,
+        storage_guard: Arc::clone(broker.storage_guard()),
     })
 }
 
@@ -150,6 +152,18 @@ fn not_open(key: &ShardKey) -> ClientError {
 impl Served {
     fn deadline(&self) -> Instant {
         Instant::now() + self.timeout
+    }
+
+    /// Refuse `request` when the disk or a quota has no room for what it may
+    /// write. Called as it arrives, before it claims or proposes anything. An
+    /// in-memory shard's groups write nothing to the disk.
+    fn admit(&self, request: GroupRequest) -> Result<(), ClientError> {
+        if self.log.is_none() {
+            return Ok(());
+        }
+        self.storage_guard
+            .admit_group(&self.shard.tenant_id, &self.shard.namespace, request)
+            .map_err(broker)
     }
 
     /// One past the last committed record: nothing above the commit index
@@ -213,6 +227,8 @@ impl Served {
         let Some(log) = &self.log else {
             return self.wait_out(wait, recheck).await;
         };
+        // Once: a poll that has started, or is parked for records, finishes.
+        self.admit(GroupRequest::Consume)?;
         let until = Instant::now() + wait;
         let mut first = true;
         loop {
@@ -403,6 +419,11 @@ impl Served {
         offset: u64,
         redrive: bool,
     ) -> Result<bool, ClientError> {
+        // A discard frees no log bytes and writes an entry, as a poll does.
+        self.admit(match redrive {
+            true => GroupRequest::Reposition,
+            false => GroupRequest::Consume,
+        })?;
         let deadline = self.deadline();
         if redrive {
             self.groups.redrive(&self.key, offset, deadline).await
@@ -419,6 +440,7 @@ impl Served {
         if_new: bool,
         new_claims: felix_broker::ClaimsSetting,
     ) -> Result<felix_broker::Seek, ClientError> {
+        self.admit(GroupRequest::Reposition)?;
         let earliest = self.log.as_ref().map_or(0, |log| log.readable_base());
         // The tail a client sees is the records' end (see `describe`); the
         // group entries past it hold no record, so latest stops there too.
@@ -460,6 +482,7 @@ impl Served {
     }
 
     pub(super) async fn delete(&self) -> Result<bool, ClientError> {
+        self.admit(GroupRequest::Consume)?;
         self.groups
             .delete(&self.key, self.deadline())
             .await
@@ -479,6 +502,7 @@ impl Served {
             ))
             .with_retry(felix_wire::RetryClass::Fatal));
         }
+        self.admit(GroupRequest::Reposition)?;
         self.groups
             .configure(&self.key, claims, self.deadline())
             .await

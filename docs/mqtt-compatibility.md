@@ -282,6 +282,7 @@ dropped silently: each is counted in `felix_mqtt_refused_total{reason}`.
 | Broker does not accept record headers (`record_headers_disabled`) | `PUBACK` 0x83, reason string `record_headers_disabled` | Dropped, counted | Closes (QoS 0: dropped, counted) |
 | Mounted stream is gone or not durable (`stream_unavailable`) | `PUBACK` 0x80, reason string `stream_unavailable` | Dropped, counted | Closes (QoS 0: dropped, counted) |
 | Record larger than a Raft shard takes, 32 MiB (`record_too_large`) | `PUBACK` 0x83, reason string `record_too_large` | Dropped, counted | Closes (QoS 0: dropped, counted) |
+| The disk of the broker leading the shard is below its reserve (`disk_low`), or the tenant's stored bytes are at their limit (`storage_quota`; no broker sets such a limit yet) | `PUBACK` 0x97 (quota exceeded), reason string `disk_low` or `storage_quota` | Dropped, counted | Closes (QoS 0: dropped, counted) |
 | User property starting with `felix.` (`reserved_header`) | `PUBACK` 0x83 | `DISCONNECT` 0x83 | Not possible |
 | QoS 2 (`qos2_unsupported`) | `DISCONNECT` 0x9B | the same | Closes |
 | Retain flag set (`retain_unsupported`) | `DISCONNECT` 0x9A | the same | Closes |

@@ -15,6 +15,8 @@ use crate::shards::raft::RaftShards;
 use crate::shards::raft::tests as fixture;
 use crate::shards::routing::EngineShards;
 
+mod storage_refusals;
+
 const GROUP: &str = "workers";
 
 /// The settings a broker with durable storage serves groups with.

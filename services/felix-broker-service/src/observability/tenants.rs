@@ -52,6 +52,11 @@ pub(crate) fn set_max_tenants(max: usize) {
     MAX_TENANTS.store(max, Ordering::Relaxed);
 }
 
+/// The label `tenant` is counted under, within the cap.
+pub(crate) fn label(tenant: &str) -> SharedString {
+    labels().label(tenant, MAX_TENANTS.load(Ordering::Relaxed))
+}
+
 /// Count a publish `tenant` made.
 pub(crate) fn record_published(tenant: &str, messages: u64, bytes: u64) {
     let label = labels().label(tenant, MAX_TENANTS.load(Ordering::Relaxed));

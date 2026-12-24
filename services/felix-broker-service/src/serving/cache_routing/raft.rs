@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
+use felix_broker::{BrokerError, StorageGuard, StorageLimit};
 use felix_replication::engine::CommitError;
 use felix_wire::internal::ForwardCacheOutcome;
 
@@ -41,6 +42,9 @@ pub(crate) enum NotServed {
          nothing was written"
     )]
     Full(String),
+    /// This broker takes no new data for the tenant. Nothing was written.
+    #[error("{0}; nothing was written")]
+    Storage(StorageLimit),
     #[error("the Raft cache shard answered {0}")]
     Unexpected(String),
 }
@@ -53,6 +57,7 @@ impl NotServed {
             Self::Refused(refused) => refused.client_error().into(),
             Self::Commit(err) => ClientError::from_anyhow(&err.into()).into(),
             Self::Full(_) => ClientError::cache_full(self.to_string()).into(),
+            Self::Storage(limit) => ClientError::storage_refused(limit, self.to_string()).into(),
             Self::Unexpected(_) => ClientError::internal(self.to_string()).into(),
         }
     }
@@ -88,11 +93,13 @@ pub(crate) async fn apply(
         let runtime = engine.memory_runtime(shard)?;
         return Some(in_memory(runtime, shard, term, key, request));
     };
-    Some(apply_to(&raft, shard, term, key, request, timeout).await)
+    let guard = engine.storage_guard();
+    Some(apply_to(guard, &raft, shard, term, key, request, timeout).await)
 }
 
 /// [`apply`] to the group the caller looked up, and to no other.
 pub(crate) async fn apply_to(
+    guard: Option<&StorageGuard>,
     raft: &felix_replication::raft::RaftShard,
     shard: &ShardKey,
     term: u64,
@@ -105,7 +112,35 @@ pub(crate) async fn apply_to(
     if raft.open_term() != Some(term) {
         return Err(NotServed::Refused(NotLeading { term }));
     }
+    admit(guard, shard, request)?;
     on_group(raft, shard, key, request, timeout).await
+}
+
+/// Refuse a put or an add when this broker takes no new data. Deletes pass:
+/// they are how a cache frees space. A memory group keeps nothing on the
+/// disk, so it is not asked.
+fn admit(
+    guard: Option<&StorageGuard>,
+    shard: &ShardKey,
+    request: &CacheRequest,
+) -> Result<(), NotServed> {
+    let Some(guard) = guard else {
+        return Ok(());
+    };
+    match request {
+        CacheRequest::Put { .. } | CacheRequest::PutIf { .. } | CacheRequest::CounterAdd { .. } => {
+            match guard.admit_write(&shard.tenant_id) {
+                Err(BrokerError::StorageRefused { limit }) => Err(NotServed::Storage(limit)),
+                Err(other) => Err(NotServed::Unexpected(other.to_string())),
+                Ok(()) => Ok(()),
+            }
+        }
+        CacheRequest::Delete
+        | CacheRequest::DeleteIf { .. }
+        | CacheRequest::Get
+        | CacheRequest::GetVersioned
+        | CacheRequest::CounterGet => Ok(()),
+    }
 }
 
 /// [`apply`] on `shard`'s memory group, which checks the generation itself.

@@ -40,8 +40,8 @@ The class is the default the broker sends. `Number` is the `u16` a binary publis
 | `quorum_timeout` | 7 | `outcome_unknown` | The leader wrote the batch and a majority did not confirm it in time. It may survive. | A write to a `Quorum` stream or cache while followers are slow or down. | Do not resend a plain publish. Use an idempotent producer, or reconcile by reading the stream. |
 | `leadership_lost` | 8 | `outcome_unknown` | Leadership moved after the leader wrote the batch and before a majority held it. | A write to a `Quorum` stream or cache during a failover or move. | As for `quorum_timeout`. |
 | `unacknowledged` | 9 | `outcome_unknown` | The broker stopped waiting for the write's outcome. | A forwarded batch whose answer never came, a commit that outlasted the ack wait, a publish whose shard log was reset while it waited behind earlier publishes, or a head trim that waited 30 seconds to commit (`detail.reason` `trim_timed_out`). | As for `quorum_timeout`. The publish case reached no reader. A timed-out trim may still land, and a retry with the same expected offset then finds its floor in force and writes nothing: read the shard to tell. |
-| `overloaded` | 10 | `retry_after` | The broker is shedding load. | A full ingress queue or ack path, a full disk under durable storage, a full per-tenant publish queue, or a tenant over its quota. See [overloaded reasons](#overloaded-reasons). | Back off and retry. Sent as `outcome_unknown` when the batch was already queued before the broker ran out of room to track its ack. |
-| `limit_exceeded` | 11 | `fatal` | The request exceeds a configured limit. | Too many subscriptions on one connection, a full cache shard (`detail.reason` `cache_full`), or a frame over the frame limit (`detail.reason` `frame_too_large`, with the limit in `detail.limit_bytes`; the stream the frame came on is closed). | Reduce the request or raise the limit. It will keep failing. For a frame, send less than `detail.limit_bytes` in one request or raise `FELIX_MAX_FRAME_BYTES`. |
+| `overloaded` | 10 | `retry_after` | The broker is shedding load. | A full ingress queue or ack path, a full disk under durable storage, a disk below its reserve, a full per-tenant publish queue, or a tenant over its quota. See [overloaded reasons](#overloaded-reasons). | Back off and retry. Sent as `outcome_unknown` when the batch was already queued before the broker ran out of room to track its ack. |
+| `limit_exceeded` | 11 | `fatal` | The request exceeds a configured limit. | Too many subscriptions on one connection, a full cache shard (`detail.reason` `cache_full`), or a frame over the frame limit (`detail.reason` `frame_too_large`, with the limit in `detail.limit_bytes`; the stream the frame came on is closed). See [limit reasons](#limit-reasons). | Reduce the request or raise the limit. It will keep failing. For a frame, send less than `detail.limit_bytes` in one request or raise `FELIX_MAX_FRAME_BYTES`. |
 | `draining` | 12 | `retry` | The broker is shutting down and takes no new work. | A new control stream opened while the connection drains. | Connect to another broker. |
 | `internal` | 13 | `outcome_unknown` | Something failed inside the broker. | Anything not covered by another code. Sent as `retry` for reads and failures before any write, and `fatal` for configuration the request cannot change. | Follow the class sent. Report a persistent one with the broker log. |
 | `storage` | 14 | `outcome_unknown` | The storage layer failed. | A durable write, a group's state or a cache log could not be written or read. Sent as `retry` for reads. | Follow the class sent. Check the broker's disk and the `felix_storage_*` [metrics](/reference/metrics/#storage). |
@@ -76,6 +76,18 @@ A code this client does not know is kept as an unknown code with its retry class
 | --- | --- |
 | `publish_queue_full` | The broker's publish queue had no room for the publish's tenant. Nothing was queued. |
 | `tenant_quota` | The publish's tenant is over its publish quota. Nothing was queued. `retry_after_ms` says when the tenant is back under. |
+| `disk_low` | The disk of the broker leading the shard is below its reserve (`FELIX_DISK_RESERVE_BYTES`). Nothing was written, and an idempotent producer may send another batch next. The operator has to free space; reads, trims and acks still work. |
+
+## Limit reasons
+
+`detail.reason` on a `limit_exceeded` error, when the broker has one. The two storage quotas are sent as `retry_after`: the same request succeeds once a trim or retention frees space. No broker sets a storage limit yet, so none sends them; the clients already read them.
+
+| Reason | Meaning |
+| --- | --- |
+| `frame_too_large` | The frame is over the broker's frame limit, given in `limit_bytes`. It was not read, and the stream it came on is closed. |
+| `cache_full` | The cache shard's values and counters are at their bound. Nothing was written. Deletes and expiries of values free room. |
+| `storage_quota` | The tenant's stored bytes are at their limit. Nothing was written. |
+| `namespace_storage_quota` | The namespace's stored bytes are at their limit. Nothing was written. |
 
 ## Head trim reasons
 

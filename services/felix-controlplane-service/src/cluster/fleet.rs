@@ -250,7 +250,7 @@ pub(crate) const ELECTION_METADATA_LEVEL_READY: bool = true;
 /// operator's: it grows every record by its publisher's id and keeps
 /// principal ids in the log, an opt-in a lone broker also leaves off unless
 /// `FELIX_RECORD_PUBLISHERS` asks for it.
-pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 27] = [
+pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 28] = [
     felix_common::fleet::GENERATION_START,
     felix_common::fleet::MAJORITY_ACK,
     felix_common::fleet::LEASE_FREE_READS,
@@ -278,6 +278,7 @@ pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 27] = [
     felix_common::fleet::RAFT_BATCH_ENTRIES,
     felix_common::fleet::RAFT_CACHE_BATCH_ENTRIES,
     felix_common::fleet::ENCRYPTED_STORAGE,
+    felix_common::fleet::STORAGE_REFUSALS,
 ];
 
 /// The [`NEW_CLUSTER`] features a cluster that is not new leaves to its
@@ -286,10 +287,13 @@ pub(crate) const NEW_CLUSTER: [felix_common::fleet::FleetFeature; 27] = [
 /// fsync on every commit its data was written under until an operator
 /// finalizes it. Encrypted storage writes segments a broker before it takes
 /// for damage, so an upgraded cluster can roll back until its operator
-/// finalizes it; a new cluster has no older build to go back to.
-pub(crate) const ONLY_WHEN_NEW: [felix_common::fleet::FleetFeature; 2] = [
+/// finalizes it; a new cluster has no older build to go back to. Storage
+/// refusals are codes such a broker cannot decode, and are left for the same
+/// reason.
+pub(crate) const ONLY_WHEN_NEW: [felix_common::fleet::FleetFeature; 3] = [
     felix_common::fleet::RAFT_WRITTEN_COMMIT,
     felix_common::fleet::ENCRYPTED_STORAGE,
+    felix_common::fleet::STORAGE_REFUSALS,
 ];
 
 /// Whether no broker has served `store` yet: no stream or cache shard was

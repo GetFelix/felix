@@ -601,3 +601,116 @@ async fn a_raft_cache_member_that_does_not_lead_refuses_reads_and_writes() {
     );
     EngineShards::shutdown(&*shards).await;
 }
+
+/// **A low disk refuses a cache's puts and a counter's adds, and nothing
+/// else.** A delete passes, being how a cache frees space, and a read writes
+/// nothing. A memory group keeps nothing on the disk, so it is not asked.
+#[tokio::test]
+async fn a_low_disk_refuses_puts_and_adds_but_not_deletes() {
+    use crate::shards::raft::standalone::tests::standalone;
+
+    let (memory, started, memory_stop) = diskless().await;
+    let low = felix_broker::DiskRoom::Low;
+    memory.storage_guard().set_disk_room(low);
+    apply_cache_request(
+        (&started.engine, TIMEOUT),
+        None,
+        None,
+        &ForwardCredential::from(""),
+        TENANT,
+        NAMESPACE,
+        CACHE,
+        "a",
+        put_request(Bytes::from_static(b"v"), None),
+        None,
+    )
+    .await
+    .expect("a memory group's put");
+    memory_stop.cancel();
+    started.shutdown().await;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = fixture::cache_broker(root.path(), CACHE).await;
+    let (shards, engine, stop) = standalone(&broker);
+    let key = cache_key(0);
+    fixture::until("the term is served", || shards.leading(&key).is_some()).await;
+    let cache = |name: &'static str, request: CacheRequest| {
+        let engine = &engine;
+        async move {
+            apply_cache_request(
+                (engine, TIMEOUT),
+                None,
+                None,
+                &ForwardCredential::from(""),
+                TENANT,
+                NAMESPACE,
+                CACHE,
+                name,
+                request,
+                None,
+            )
+            .await
+        }
+    };
+    let counter = |request: CacheRequest| {
+        let (broker, engine) = (&broker, &engine);
+        async move {
+            apply_counter_op(
+                broker,
+                (engine, TIMEOUT),
+                None,
+                None,
+                &ForwardCredential::from(""),
+                TENANT,
+                NAMESPACE,
+                CACHE,
+                "hits",
+                request,
+            )
+            .await
+        }
+    };
+    let put = || put_request(Bytes::from_static(b"v"), None);
+    for name in ["a", "b"] {
+        cache(name, put()).await.expect("put");
+    }
+    counter(CacheRequest::CounterAdd { delta: 2 })
+        .await
+        .expect("add");
+    broker.storage_guard().set_disk_room(low);
+
+    let claim = CacheRequest::PutIf {
+        value: Bytes::from_static(b"v"),
+        ttl_ms: 0,
+        condition: CacheCondition::Absent,
+    };
+    let refused = [
+        cache("c", put()).await.map(drop),
+        cache("c", claim).await.map(drop),
+        counter(CacheRequest::CounterAdd { delta: 1 })
+            .await
+            .map(drop),
+    ];
+    for answered in refused {
+        let err = crate::serving::quic::client_error::ClientError::from_anyhow(
+            &answered.expect_err("refused"),
+        );
+        assert_eq!(err.code(), &felix_wire::ErrorCode::Overloaded);
+        let detail = err.detail().expect("a detail");
+        assert_eq!(detail.reason.as_deref(), Some("disk_low"));
+    }
+    let read = cache("c", CacheRequest::Get).await.expect("get");
+    assert_eq!(read.value, None, "a refused put landed");
+    let sum = counter(CacheRequest::CounterGet).await.expect("sum");
+    assert_eq!(sum, Some(2), "a refused add landed");
+
+    let removed = cache("a", CacheRequest::Delete).await.expect("delete");
+    assert_eq!(removed.value, Some(Bytes::from_static(b"v")));
+    let held = cache("b", CacheRequest::GetVersioned).await.expect("get");
+    let version = held.outcome.and_then(|o| o.version).expect("a version");
+    cache("b", CacheRequest::DeleteIf { version })
+        .await
+        .expect("a delete at a version");
+    stop.cancel();
+    EngineShards::shutdown(&*shards).await;
+}

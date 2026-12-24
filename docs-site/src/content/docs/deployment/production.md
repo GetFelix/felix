@@ -346,6 +346,9 @@ load balancer.
 - [ ] Container memory limit above the worst case you computed. The chart's
       defaults (`broker.resources`) are a floor for a small cluster, not a
       recommendation for yours. Disk volumes sized with the Disk section.
+- [ ] `FELIX_DISK_RESERVE_BYTES` set, so a broker refuses new data before its
+      disk is full, and an alert on `felix_storage_disk_low`.
+      [Disk reserve](/reference/environment-variables/#felix_disk_reserve_bytes)
 - [ ] Retention set on every durable stream (`FELIX_DURABLE_RETENTION_BYTES`
       or `_SECONDS`, or the stream's own `retention`). Unset means unbounded.
 - [ ] The hard open-file limit allows six files per shard you expect a

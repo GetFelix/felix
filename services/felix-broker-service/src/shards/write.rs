@@ -14,7 +14,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use felix_broker::{
     Attribution, Broker, BrokerError, ConsistencyLevel, IdempotentOutcome, ProducerTurn,
-    ProposedPublish, SequenceReuse, StateOp, StreamHandle, TrimFailed, TrimOutcome,
+    ProposedPublish, SequenceReuse, StateOp, StorageLimit, StreamHandle, TrimFailed, TrimOutcome,
 };
 use felix_replication::engine::CommitError;
 use felix_replication::raft::{AckAt, AnswerAt, IdempotentPublish};
@@ -470,8 +470,13 @@ impl WriteFailure {
     /// The code for a broker that forwarded the write. It sends a write again
     /// on a retryable one. `sequenced` says the forward names its producer's
     /// sequence, so it can be sent again even when its outcome is unknown.
-    pub(crate) fn peer_code(&self, sequenced: bool) -> PeerCode {
+    /// `storage_codes` says every peer knows the codes of a storage refusal;
+    /// until then it is `Unavailable`, which is true and costs the re-sends.
+    pub(crate) fn peer_code(&self, sequenced: bool, storage_codes: bool) -> PeerCode {
         match self {
+            Self::Broker(BrokerError::StorageRefused { limit }) if storage_codes => {
+                storage_code(*limit)
+            }
             Self::NotLeading(_) => PeerCode::Unavailable,
             // The forwarder saw a finalize this broker has not, and answers
             // `feature_not_enabled`.
@@ -491,6 +496,15 @@ impl WriteFailure {
             }
             Self::Engine(_) => PeerCode::StorageFailed,
         }
+    }
+}
+
+/// The code a peer is told a storage refusal by, once the fleet has finalized
+/// `storage_refusals`.
+pub(crate) fn storage_code(limit: StorageLimit) -> PeerCode {
+    match limit {
+        StorageLimit::Tenant | StorageLimit::Namespace => PeerCode::StorageQuota,
+        StorageLimit::Disk => PeerCode::DiskLow,
     }
 }
 

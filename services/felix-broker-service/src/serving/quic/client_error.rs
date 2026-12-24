@@ -5,6 +5,7 @@
 //! in the baseline and offers `FEATURE_ERROR_CODES`, so every client gets the
 //! code. See the error-code table in `docs/protocol.md`.
 
+use felix_broker::StorageLimit;
 use felix_wire::{ErrorCode, ErrorDetail, Message, RetryClass};
 
 use crate::serving::forward::ForwardError;
@@ -28,6 +29,10 @@ pub(crate) const CACHE_FULL_REASON: &str = "cache_full";
 /// fast as claims run, so the hint is short; it is there so a client backs off
 /// at all rather than resending into the same full queue.
 const QUEUE_FULL_RETRY_AFTER_MS: u64 = 10;
+/// What a write refused for a storage quota or a low disk is told to wait.
+/// Room comes back when data is trimmed or retained away, not in moments, and
+/// a client that will not wait this long hears about it at once.
+const STORAGE_RETRY_AFTER_MS: u64 = 30_000;
 
 /// A failed request, as the client will see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +142,27 @@ impl ClientError {
         ))
         .with_reason(QUEUE_FULL_REASON)
         .with_retry_after(QUEUE_FULL_RETRY_AFTER_MS)
+    }
+
+    /// This broker takes no new data for the tenant; nothing was written. A
+    /// quota is `limit_exceeded`, which an older client already treats as a
+    /// refusal, with a retry class saying it can pass: a trim or retention
+    /// makes room. A low disk is the operator's to fix, so it does not blame
+    /// the tenant.
+    pub(crate) fn storage_refused(limit: StorageLimit, message: impl Into<String>) -> Self {
+        let error = match limit {
+            StorageLimit::Tenant => {
+                Self::limit_exceeded(message).with_reason(felix_wire::limit_reason::STORAGE_QUOTA)
+            }
+            StorageLimit::Namespace => Self::limit_exceeded(message)
+                .with_reason(felix_wire::limit_reason::NAMESPACE_STORAGE_QUOTA),
+            StorageLimit::Disk => {
+                Self::overloaded(message).with_reason(felix_wire::overloaded_reason::DISK_LOW)
+            }
+        };
+        error
+            .with_retry(RetryClass::RetryAfter)
+            .with_retry_after(STORAGE_RETRY_AFTER_MS)
     }
 
     /// A failure inside the broker whose effect on the request is unknown.
@@ -263,6 +289,9 @@ impl ClientError {
         if let Some(known) = err.downcast_ref::<ClientError>() {
             return known.clone();
         }
+        if let Some(refused) = err.downcast_ref::<felix_broker::BrokerError>() {
+            return Self::from_broker(refused, refused.to_string());
+        }
         match err.downcast_ref::<Fenced>() {
             Some(refused) => Self::from(*refused),
             None => Self::overloaded(err.to_string()),
@@ -329,6 +358,7 @@ impl ClientError {
             }
             // Nothing was written, so the request can go again once space is freed.
             E::StorageFull(_) => Self::overloaded(message),
+            E::StorageRefused { limit } => Self::storage_refused(*limit, message),
             // Nothing was opened; it can go again once descriptors free up.
             E::OpenFileLimit(_) => Self::overloaded(message),
             // Nothing was opened or written; the tenant's key is on its way
@@ -391,6 +421,11 @@ impl ClientError {
                 Some(Internal::Unauthorized) => Self::forbidden(message),
                 Some(Internal::StorageFailed) => Self::new(ErrorCode::Storage, message),
                 Some(Internal::CacheFull) => Self::cache_full(message),
+                // One code for both quotas; the message says which it was.
+                Some(Internal::StorageQuota) => {
+                    Self::storage_refused(StorageLimit::Tenant, message)
+                }
+                Some(Internal::DiskLow) => Self::storage_refused(StorageLimit::Disk, message),
                 // As a direct write of the same record is answered.
                 Some(Internal::TooLarge) => Self::invalid(message).with_retry(RetryClass::Fatal),
                 // The write may be in the log. `forward_publish` and

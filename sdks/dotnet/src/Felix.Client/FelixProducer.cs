@@ -15,6 +15,11 @@ namespace Felix;
 /// <see cref="FelixStatus.OutcomeUnknown"/>; the batch is still sent, so settle it the same way.
 /// </para>
 /// <para>
+/// A batch refused because there is no room to store it (<c>limit_exceeded</c> with reason <c>storage_quota</c>
+/// or <c>namespace_storage_quota</c>, <c>overloaded</c> with <c>disk_low</c>) is not in doubt if that was the
+/// only answer it ever got: the next call may send a different batch.
+/// </para>
+/// <para>
 /// A refusal by the broker (for example, the shard no longer knows this producer) ends the producer on
 /// that stream: every later call fails with the same reason. Start a new producer, or call
 /// <see cref="AbandonInDoubtAsync"/>, after deciding whether the last batch landed.

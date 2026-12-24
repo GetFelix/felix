@@ -516,7 +516,9 @@ await producer.publishBatches("t1", "default", "orders", [
   the same sequence and lands once. A different batch rejects without being sent
   until the first one settles. After `publishBatches` fails, the batches already
   acknowledged stay acknowledged; call again with the same batches to send only
-  the rest.
+  the rest. A single batch refused because there is
+  [no room to store it](/clients/errors/#error-codes) is the
+  exception: it is not held, and the next call may send anything.
 - The producer retries inside a call. If one attempt may have landed and the
   next is refused, the call rejects with `OutcomeUnknownError`, and the next
   call rejects with the `PublishRefusedError`. The batch may still be in the log.

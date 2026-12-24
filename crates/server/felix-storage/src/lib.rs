@@ -67,6 +67,7 @@ mod compaction;
 pub mod controlplane_view;
 pub mod counter_log;
 pub mod disk_log;
+pub mod disk_space;
 pub mod encryption;
 mod error;
 #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
