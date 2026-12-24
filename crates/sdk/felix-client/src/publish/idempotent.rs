@@ -34,6 +34,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -306,7 +307,7 @@ impl IdempotentProducer {
     ) -> Result<Vec<Option<u64>>> {
         self.hand_off(tenant_id, namespace, stream, routing_key, batches, false)
             .await?
-            .answered
+            .answer()
             .await
     }
 
@@ -368,6 +369,7 @@ impl IdempotentProducer {
             "this producer's task stopped before the batch was answered; \
              call producer_init for a fresh producer",
         );
+        let unheard = Unheard::default();
         let request = Request {
             tenant_id: tenant_id.to_string(),
             namespace: namespace.to_string(),
@@ -376,31 +378,58 @@ impl IdempotentProducer {
             batches,
             abandon,
             answer,
+            unheard: Arc::clone(&unheard.flag),
         };
         self.requests
             .send(request)
             .await
             .map_err(|_| anyhow::anyhow!("this producer's task has stopped; nothing was sent"))?;
-        Ok(Handed { answered })
+        Ok(Handed { answered, unheard })
     }
 }
 
 /// A call the producer's task has been handed, not yet answered. Dropping it
-/// does not stop the call.
+/// does not stop the call. A batch left in doubt whose answer was never read,
+/// here or in a wait that was dropped, is settled by the producer itself
+/// before the shard's next batch.
 pub struct Handed {
     answered: Answer<Vec<Option<u64>>>,
+    unheard: Unheard,
+}
+
+/// Raises its flag when dropped, unless the answer was read. The answer's
+/// channel cannot say this: a send into it succeeds although the wait on the
+/// other side is dropped before it looks.
+#[derive(Default)]
+struct Unheard {
+    flag: Arc<AtomicBool>,
+    heard: bool,
+}
+
+impl Drop for Unheard {
+    fn drop(&mut self) {
+        if !self.heard {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl Handed {
     /// The log offset of a single batch's first record, as
     /// [`IdempotentProducer::publish_batch`] returns it.
     pub async fn offset(self) -> Result<Option<u64>> {
-        Ok(self.answered.await?.first().copied().flatten())
+        Ok(self.answer().await?.first().copied().flatten())
     }
 
     /// Whether the call succeeded.
     pub async fn done(self) -> Result<()> {
-        self.answered.await.map(|_| ())
+        self.answer().await.map(|_| ())
+    }
+
+    async fn answer(mut self) -> Result<Vec<Option<u64>>> {
+        let outcome = (&mut self.answered).await;
+        self.unheard.heard = true;
+        outcome
     }
 }
 
@@ -414,6 +443,8 @@ struct Request {
     /// Give up on the stream's batches in doubt instead of sending any.
     abandon: bool,
     answer: Reply<Vec<Option<u64>>>,
+    /// Raised if the caller goes away without reading the answer.
+    unheard: Arc<AtomicBool>,
 }
 
 /// The task that sends a producer's batches and owns its sequences.
@@ -464,6 +495,7 @@ impl Driver {
                 batches,
                 abandon,
                 answer,
+                unheard,
             } = request;
             if abandon {
                 let result = self
@@ -506,7 +538,7 @@ impl Driver {
             };
             let key = (tenant_id, namespace, stream, shard);
             let result = self
-                .publish_on_shard(&mut cursors, &key, routing_key, batches)
+                .publish_on_shard(&mut cursors, &key, routing_key, batches, &unheard)
                 .await;
             let result = result.map_err(|err| {
                 if super::routing::width_went_stale(last_attempt(&err))
@@ -524,13 +556,7 @@ impl Driver {
                     err
                 }
             });
-            // Nobody heard that these are in doubt, so nobody will re-send
-            // them; the next call on the shard does it instead.
-            if answer.send(result).is_err()
-                && let Some(Cursor::InDoubt { abandoned, .. }) = cursors.get_mut(&key)
-            {
-                *abandoned = true;
-            }
+            let _ = answer.send(result);
         }
     }
 
@@ -542,33 +568,31 @@ impl Driver {
         key: &ShardKey,
         routing_key: Option<Bytes>,
         batches: Vec<Vec<Vec<u8>>>,
+        unheard: &Arc<AtomicBool>,
     ) -> Result<Vec<Option<u64>>> {
+        // Nobody heard that these are in doubt, so nobody will re-send them.
         if let Some(Cursor::InDoubt {
-            abandoned: true,
+            unheard,
             routing_key: pending_key,
             batches: pending,
             settled,
             ..
         }) = cursors.get_mut(key)
+            && unheard.load(Ordering::Acquire)
         {
+            let unheard = Arc::clone(unheard);
             let (pending_key, pending) = (pending_key.clone(), pending.clone());
             // A re-send of exactly the batches in doubt; a settled prefix
             // from their own call would be mistaken for part of it.
             settled.clear();
-            let resent = self
-                .publish_batches_at(cursors, key, pending_key, pending)
-                .await;
-            if let Err(err) = resent {
-                if let Some(Cursor::InDoubt { abandoned, .. }) = cursors.get_mut(key) {
-                    *abandoned = true;
-                }
-                return Err(err.context(
+            self.publish_batches_at(cursors, key, pending_key, pending, &unheard)
+                .await
+                .context(
                     "an earlier batch on this shard, whose caller stopped waiting, is still in \
                      doubt and was re-sent without an answer, so this one was not sent",
-                ));
-            }
+                )?;
         }
-        self.publish_batches_at(cursors, key, routing_key, batches)
+        self.publish_batches_at(cursors, key, routing_key, batches, unheard)
             .await
     }
 
@@ -581,6 +605,7 @@ impl Driver {
         key: &ShardKey,
         routing_key: Option<Bytes>,
         batches: Vec<Vec<Vec<u8>>>,
+        unheard: &Arc<AtomicBool>,
     ) -> Result<Vec<Option<u64>>> {
         let mut batches = batches;
         // A re-send of batches in doubt stays in doubt whatever its answer:
@@ -653,7 +678,7 @@ impl Driver {
                         routing_key,
                         batches: doubted,
                         settled: Vec::new(),
-                        abandoned: false,
+                        unheard: Arc::clone(unheard),
                         doubt: earlier,
                     },
                 );
@@ -692,7 +717,7 @@ impl Driver {
                             routing_key,
                             batches: unsettled,
                             settled: batches,
-                            abandoned: false,
+                            unheard: Arc::clone(unheard),
                             doubt: Doubt::of(&err),
                         }
                     }
@@ -1136,8 +1161,9 @@ enum Cursor {
         /// The batches of the failing call that were acknowledged, so the
         /// same call made again re-sends only the rest.
         settled: Vec<Vec<Vec<u8>>>,
-        /// Their caller stopped waiting before it heard they were in doubt.
-        abandoned: bool,
+        /// Whether the caller that sent them went away before it heard they
+        /// are in doubt.
+        unheard: Arc<AtomicBool>,
         /// Why the first of them may have landed, when an attempt said so.
         doubt: Option<Doubt>,
     },
