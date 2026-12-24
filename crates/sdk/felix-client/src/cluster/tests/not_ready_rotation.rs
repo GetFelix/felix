@@ -16,7 +16,7 @@ use crate::test_support::{build_client_config_with_overrides, build_server_confi
 
 fn policy() -> ReconnectPolicy {
     ReconnectPolicy {
-        attempts: 5,
+        attempts: Some(5),
         backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(1),
         deadline: None,

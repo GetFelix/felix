@@ -188,10 +188,11 @@ group poll, which claims records, retries only on a broker's refusal that says
 nothing was applied.
 
 - **Attempts** is how many times a call tries to reach a broker. Each attempt
-  tries every broker the client knows. The default is 5. A client that changes
-  none of these options also waits out a failover: a call refused because its
-  shard has no leader ready is retried for 30 s, however many attempts that
-  takes. The broker applied nothing, so no write is repeated.
+  tries every broker the client knows. Left unset it is 5, and a
+  call also waits out a failover: one refused because its shard has no leader
+  ready is retried for 30 s, or until the deadline if that comes first, however
+  many attempts that takes. The broker applied nothing, so no write is
+  repeated. Set it to any number, 5 included, and a call makes only that many.
 - **Deadline** is a ceiling on one call across every attempt and every wait.
   It is off by default. A publish ends by it, and one still waiting for the
   broker's answer then fails with an unknown outcome. Every other call, and an
@@ -234,7 +235,7 @@ use felix_client::{Client, ReconnectPolicy};
 
 // `seeds` is the Vec<Seed> built in the previous section.
 let policy = ReconnectPolicy {
-    attempts: 8,
+    attempts: Some(8),
     backoff: Duration::from_millis(250),
     max_backoff: Duration::from_secs(4),
     // The longest any one call may spend retrying.

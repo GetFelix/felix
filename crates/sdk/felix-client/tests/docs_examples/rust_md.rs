@@ -909,7 +909,7 @@ mod connection_management_1 {
         use felix_client::{Client, ReconnectPolicy};
 
         let policy = ReconnectPolicy {
-            attempts: 10,
+            attempts: Some(10),
             max_backoff: Duration::from_secs(5),
             ..ReconnectPolicy::default()
         };
@@ -940,13 +940,13 @@ mod reconnecting_1 {
 
     async fn example(seeds: Vec<SocketAddr>, config: ClientConfig) -> Result<()> {
         let policy = ReconnectPolicy {
-            attempts: 10,
+            attempts: Some(10),
             deadline: Some(Duration::from_secs(30)),
             ..ReconnectPolicy::default()
         };
         let client = Client::connect_with_policy(&seeds, "localhost", config, policy).await?;
 
-        // Stops retrying once 30 s have passed, checked between attempts, and reports the last error.
+        // Over within 30 s, retries included. Reports the last error if none worked.
         client
             .publish_at_least_once("t1", "default", "orders", b"hello".to_vec(), AckMode::PerMessage)
             .await?;

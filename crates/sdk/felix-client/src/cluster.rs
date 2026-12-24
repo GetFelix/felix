@@ -132,10 +132,8 @@ const MAX_REDIRECTS: usize = 3;
 ///     "broker.internal",
 ///     config,
 ///     ReconnectPolicy {
-///         attempts: 5,
-///         backoff: Duration::from_millis(200),
-///         max_backoff: Duration::from_secs(2),
 ///         deadline: Some(Duration::from_secs(10)),
+///         ..ReconnectPolicy::default()
 ///     },
 /// )
 /// .await?;

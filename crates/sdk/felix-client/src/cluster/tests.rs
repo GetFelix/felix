@@ -47,7 +47,7 @@ use super::retry::{ReconnectPolicy, is_terminal};
 
 fn policy() -> ReconnectPolicy {
     ReconnectPolicy {
-        attempts: 5,
+        attempts: Some(5),
         backoff: Duration::from_millis(100),
         max_backoff: Duration::from_secs(2),
         deadline: None,

@@ -23,7 +23,7 @@ const TEST_LIMIT: Duration = Duration::from_secs(5);
 
 fn policy() -> ReconnectPolicy {
     ReconnectPolicy {
-        attempts: 5,
+        attempts: Some(5),
         backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(1),
         deadline: Some(Duration::from_millis(500)),

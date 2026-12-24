@@ -17,7 +17,7 @@ const ATTEMPTS: usize = 5;
 
 fn fast_policy() -> ReconnectPolicy {
     ReconnectPolicy {
-        attempts: ATTEMPTS,
+        attempts: Some(ATTEMPTS),
         backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(1),
         deadline: None,

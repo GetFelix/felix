@@ -15,7 +15,7 @@ use crate::{ClientConfig, Connection};
 
 pub(super) fn policy() -> ReconnectPolicy {
     ReconnectPolicy {
-        attempts: 3,
+        attempts: Some(3),
         backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(1),
         deadline: Some(Duration::from_secs(5)),
@@ -116,7 +116,7 @@ async fn one_connection_per_broker_under_light_mixed_role_use() -> Result<()> {
     // Redirects: A names B, B names A, and A is not asked twice in one
     // attempt. A cycle is a cluster that has not settled, so it is retried.
     assert!(cluster.subscribe("t1", "default", "orders").await.is_err());
-    assert_eq!(a.subscribes() + b.subscribes(), 3 * policy().attempts);
+    assert_eq!(a.subscribes() + b.subscribes(), 3 * policy().max_attempts());
     // Leader: what an idempotent producer reaches when refused.
     let leader = cluster.connect_to(b.addr).await?;
     assert!(leader.is_usable());

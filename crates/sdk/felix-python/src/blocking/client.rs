@@ -70,9 +70,9 @@ impl Client {
     /// older than ALPN support refuses them, which is why it is off by default.
     ///
     /// `reconnect_attempts` (default 5, at least 1) is how many times a call
-    /// tries to reach a broker before it gives up. With every reconnect option
-    /// left out, a call whose shard has no leader ready is retried for 30 s,
-    /// however many attempts that takes. `reconnect_deadline`
+    /// tries to reach a broker before it gives up. Left out, a call whose
+    /// shard has no leader ready is also retried for 30 s, however many
+    /// attempts that takes. `reconnect_deadline`
     /// (seconds, default none) bounds one call across every attempt and wait.
     /// A deadline shorter than one attempt's own timeout leaves the call a
     /// single attempt. Both apply to `with_identity` handles too. A bad value

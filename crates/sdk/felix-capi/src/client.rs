@@ -312,8 +312,8 @@ pub struct FelixConnectOptions {
     pub token_release: FelixTokenRelease,
     /// How many times a retried call tries to reach a broker before it gives
     /// up. Zero is the default, 5. Each attempt tries every known endpoint.
-    /// With every reconnect field zero, a call whose shard has no leader
-    /// ready is retried for 30 s, however many attempts that takes.
+    /// With zero, a call whose shard has no leader ready is also retried for
+    /// 30 s, however many attempts that takes. Any other number is exact.
     pub reconnect_attempts: u32,
     /// A ceiling in milliseconds on one retried call, across every attempt and
     /// every wait between them. Zero is no ceiling, the default. A ceiling
@@ -445,11 +445,11 @@ impl ConnectOptions {
     /// applied. Backoffs are capped at a year so a wait cannot overflow the clock.
     fn reconnect_policy(&self) -> Result<ReconnectPolicy, Failure> {
         const A_YEAR: Duration = Duration::from_secs(365 * 24 * 3600);
-        let mut policy = ReconnectPolicy::default();
-        if let Some(attempts) = self.reconnect_attempts {
-            policy.attempts = attempts;
-        }
-        policy.deadline = self.reconnect_deadline;
+        let mut policy = ReconnectPolicy {
+            attempts: self.reconnect_attempts,
+            deadline: self.reconnect_deadline,
+            ..ReconnectPolicy::default()
+        };
         if let Some(backoff) = self.reconnect_backoff {
             policy.backoff = backoff.min(A_YEAR);
         }

@@ -56,7 +56,7 @@ pub(crate) fn reconnect_policy(
                 "reconnectAttempts must be a whole number of at least 1, not {attempts}"
             )));
         }
-        policy.attempts = attempts as usize;
+        policy.attempts = Some(attempts as usize);
     }
     if let Some(ms) = deadline_ms {
         // NaN fails both comparisons. The cap keeps the clock from overflowing.

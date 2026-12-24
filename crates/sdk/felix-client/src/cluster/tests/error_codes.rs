@@ -14,7 +14,7 @@ use crate::{BrokerError, ClientConfig};
 
 fn fast_policy() -> ReconnectPolicy {
     ReconnectPolicy {
-        attempts: 5,
+        attempts: Some(5),
         backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(1),
         deadline: None,
@@ -172,7 +172,7 @@ async fn at_least_once_resends_an_outcome_unknown() -> Result<()> {
         .await
         .expect_err("refused every time");
 
-    assert_eq!(entry.publishes(), fast_policy().attempts);
+    assert_eq!(entry.publishes(), fast_policy().max_attempts());
     Ok(())
 }
 
@@ -196,7 +196,7 @@ async fn a_subscribe_refusal_is_typed() -> Result<()> {
     assert_eq!(broker.reason(), Some("not_ready"));
     assert_eq!(
         entry.subscribes(),
-        fast_policy().attempts,
+        fast_policy().max_attempts(),
         "a shard that stays unready is asked once per attempt, then given up on"
     );
     Ok(())
@@ -328,7 +328,7 @@ async fn a_deadline_ends_retries_that_the_attempt_budget_would_allow() -> Result
     let (entry, cert) =
         StubBroker::start(|id| publish_error(id, ErrorCode::ShardUnavailable, Some("fenced")))?;
     let policy = ReconnectPolicy {
-        attempts: 10_000,
+        attempts: Some(10_000),
         backoff: Duration::from_millis(50),
         max_backoff: Duration::from_millis(100),
         deadline: Some(Duration::from_millis(600)),
@@ -424,7 +424,10 @@ async fn rotating_on_not_ready_stays_within_the_attempts() -> Result<()> {
         .err()
         .expect("nobody serves it");
 
-    assert_eq!(a.subscribes() + b.subscribes(), fast_policy().attempts);
+    assert_eq!(
+        a.subscribes() + b.subscribes(),
+        fast_policy().max_attempts()
+    );
     assert!(a.subscribes() > 0 && b.subscribes() > 0, "both were asked");
     Ok(())
 }

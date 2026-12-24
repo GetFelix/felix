@@ -233,7 +233,7 @@ async fn a_shard_has_one_writer_however_it_is_named() -> Result<()> {
 /// A client that retries for as long as a width takes to be asked again.
 async fn patient(stubs: &[StubBroker], config: ClientConfig) -> Result<Arc<Client>> {
     let policy = ReconnectPolicy {
-        attempts: 20,
+        attempts: Some(20),
         backoff: std::time::Duration::from_millis(50),
         max_backoff: std::time::Duration::from_millis(50),
         deadline: None,

@@ -6,7 +6,7 @@ use std::time::Duration;
 use felix_wire::{ErrorCode, ErrorDetail, shard_unavailable_reason};
 use tokio::time::Instant;
 
-use crate::cluster::retry::{FAILOVER_BUDGET, Pace, ReconnectPolicy};
+use crate::cluster::retry::{DEFAULT_ATTEMPTS, FAILOVER_BUDGET, Pace, ReconnectPolicy};
 use crate::error::refused;
 
 fn refusal(code: ErrorCode, reason: Option<&str>) -> anyhow::Error {
@@ -78,34 +78,61 @@ async fn other_failures_keep_the_attempt_count() {
         anyhow::anyhow!("connection lost"),
     ] {
         let waits = exhaust(&mut Pace::new(&policy), &error).await;
-        assert_eq!(waits, policy.attempts - 1, "{error:#}");
+        assert_eq!(waits, DEFAULT_ATTEMPTS - 1, "{error:#}");
     }
 }
 
-/// **A policy the caller chose is kept to**, whichever field they changed.
+/// **A number of attempts the caller named is what they get**, the default's
+/// own number included.
 #[tokio::test(start_paused = true)]
-async fn a_callers_own_policy_waits_no_longer() {
-    let default = ReconnectPolicy::default();
-    for policy in [
-        ReconnectPolicy {
-            attempts: 3,
-            ..default.clone()
-        },
-        ReconnectPolicy {
-            backoff: Duration::from_millis(10),
-            ..default.clone()
-        },
-        ReconnectPolicy {
-            max_backoff: Duration::from_secs(1),
-            ..default.clone()
-        },
-        ReconnectPolicy {
-            deadline: Some(Duration::from_secs(60)),
-            ..default.clone()
-        },
-    ] {
+async fn named_attempts_are_kept_to() {
+    for attempts in [1, 3, DEFAULT_ATTEMPTS] {
+        let policy = ReconnectPolicy {
+            attempts: Some(attempts),
+            ..ReconnectPolicy::default()
+        };
         let waits = exhaust(&mut Pace::new(&policy), &still_opening()).await;
-        assert_eq!(waits, policy.attempts - 1, "{policy:?}");
+        assert_eq!(waits, attempts - 1);
+    }
+}
+
+/// **Setting something else does not give the failover up.** A deadline
+/// shorter than the budget still ends the call first.
+#[tokio::test(start_paused = true)]
+async fn other_options_keep_the_failover_budget() {
+    let secs = Duration::from_secs;
+    let default = ReconnectPolicy::default();
+    for (policy, until) in [
+        (
+            ReconnectPolicy {
+                deadline: Some(secs(60)),
+                ..default.clone()
+            },
+            FAILOVER_BUDGET,
+        ),
+        (
+            ReconnectPolicy {
+                backoff: Duration::from_millis(50),
+                max_backoff: secs(1),
+                ..default.clone()
+            },
+            FAILOVER_BUDGET,
+        ),
+        (
+            ReconnectPolicy {
+                deadline: Some(secs(8)),
+                ..default.clone()
+            },
+            secs(8),
+        ),
+    ] {
+        let started = Instant::now();
+        exhaust(&mut Pace::new(&policy), &still_opening()).await;
+        let waited = started.elapsed();
+        assert!(
+            waited >= until - policy.max_backoff && waited < until,
+            "{policy:?}: waited {waited:?}"
+        );
     }
 }
 
@@ -116,9 +143,9 @@ async fn a_callers_own_policy_waits_no_longer() {
 async fn a_failover_leaves_the_attempts_for_what_follows() {
     let policy = ReconnectPolicy::default();
     let mut pace = Pace::new(&policy);
-    for _ in 0..policy.attempts * 2 {
+    for _ in 0..DEFAULT_ATTEMPTS * 2 {
         assert!(pace.wait(&still_opening(), Duration::ZERO).await);
     }
     let waits = exhaust(&mut pace, &refusal(ErrorCode::NotFound, None)).await;
-    assert_eq!(waits, policy.attempts - 1);
+    assert_eq!(waits, DEFAULT_ATTEMPTS - 1);
 }

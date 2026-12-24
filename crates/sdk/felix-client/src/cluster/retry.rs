@@ -21,8 +21,11 @@ use crate::{AckLost, BrokerError, PublishRefused};
 /// whatever attempt budget the caller configured.
 pub(crate) const NOT_FOUND_GRACE: Duration = Duration::from_secs(5);
 
-/// How long a client with the default policy waits out a shard that has no
-/// leader ready.
+/// Attempts a call makes when the caller names no number.
+pub(crate) const DEFAULT_ATTEMPTS: usize = 5;
+
+/// How long a client whose caller names no number of attempts waits out a
+/// shard that has no leader ready.
 ///
 /// A Raft shard elects a leader in 3 to 4 s. An in-memory shard waits for the
 /// old owner's lease to run out, about 19 s with the default timeouts. The new
@@ -32,16 +35,17 @@ pub(crate) const FAILOVER_BUDGET: Duration = Duration::from_secs(30);
 /// How long to wait between reconnection attempts, how many to make, and how
 /// long the whole thing may take.
 ///
-/// The default also outlasts an ordinary failover: a call refused because its
-/// shard has no leader ready (`shard_unavailable`, `not_leader`, `draining`)
-/// is retried for 30 s, however many attempts that takes. The broker applied
-/// nothing, so this never repeats a write. A policy with any field changed
-/// gets exactly the attempts it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconnectPolicy {
     /// Attempts to reach *some* broker before giving up. Each attempt tries
-    /// every endpoint.
-    pub attempts: usize,
+    /// every endpoint. `Some(n)` is exactly `n`, and 0 counts as 1.
+    ///
+    /// `None`, the default, is five, and also waits out a failover: a call
+    /// refused because its shard has no leader ready (`shard_unavailable`,
+    /// `not_leader`, `draining`) is retried for 30 s, or until `deadline`
+    /// when that is sooner, however many attempts it takes. The broker applied
+    /// nothing, so this never repeats a write.
+    pub attempts: Option<usize>,
     /// The first retry waits somewhere in `[0, backoff]`. The ceiling doubles
     /// each attempt up to `max_backoff`.
     pub backoff: Duration,
@@ -50,10 +54,8 @@ pub struct ReconnectPolicy {
     ///
     /// It caps the broker's waits too. A refusal that asks for longer (a
     /// tenant over its publish quota says how long until it has room) is
-    /// returned to the caller at once instead of slept on, so a retrying call
-    /// never sleeps more than `max_backoff` times its attempts, whatever a
-    /// broker asks. Sleeping less than the broker asked would only be refused
-    /// again.
+    /// returned to the caller at once instead of slept on. Sleeping less than
+    /// the broker asked would only be refused again.
     pub max_backoff: Duration,
     /// A ceiling on the whole operation, across every attempt and every sleep.
     ///
@@ -79,9 +81,7 @@ pub struct ReconnectPolicy {
 impl Default for ReconnectPolicy {
     fn default() -> Self {
         Self {
-            // For a cluster that does not answer. One that answers but has no
-            // leader for the shard yet gets `FAILOVER_BUDGET`.
-            attempts: 5,
+            attempts: None,
             backoff: Duration::from_millis(200),
             max_backoff: Duration::from_secs(2),
             deadline: None,
@@ -91,9 +91,13 @@ impl Default for ReconnectPolicy {
 
 impl ReconnectPolicy {
     /// How long to keep retrying a shard with no leader ready, whatever the
-    /// attempts. `None` for a caller's own policy, which says how long itself.
+    /// attempts. `None` when the caller named a number of them.
     fn failover_budget(&self) -> Option<Duration> {
-        (*self == Self::default()).then_some(FAILOVER_BUDGET)
+        self.attempts.is_none().then_some(FAILOVER_BUDGET)
+    }
+
+    pub(crate) fn max_attempts(&self) -> usize {
+        self.attempts.unwrap_or(DEFAULT_ATTEMPTS).max(1)
     }
 
     /// How long a loop may run: the policy's deadline, or `otherwise` when it
@@ -223,7 +227,7 @@ impl<'a> Pace<'a> {
         if !waits_out {
             // Once the budget is gone, the attempts it covered count too.
             let used = if no_leader { self.made } else { self.spent };
-            if used >= self.policy.attempts.max(1) {
+            if used >= self.policy.max_attempts() {
                 return false;
             }
             self.spent += 1;
