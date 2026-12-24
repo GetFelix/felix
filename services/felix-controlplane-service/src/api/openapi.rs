@@ -73,6 +73,7 @@ use crate::model::{
         admin::remove_grouping,
         admin::revoke_principal_refresh_tokens,
         crate::auth::revocation::principal_revocation_changes,
+        crate::auth::revocation::tenant_principal_revocation_changes,
         crate::audit::list_audit,
         signing_keys::list_signing_keys,
         signing_keys::stage_signing_key,
