@@ -242,6 +242,11 @@ impl StubBroker {
         self.seen.cache_unanswered.store(true, Ordering::SeqCst);
     }
 
+    /// Leave the `Auth` of each stream opened while this is set unanswered.
+    pub(super) fn ignore_auth(&self, ignored: bool) {
+        self.seen.auth_ignored.store(ignored, Ordering::SeqCst);
+    }
+
     /// Refuse a larger frame from now on without reading it, and stop reading
     /// its stream.
     pub(super) fn limit_frames(&self, bytes: usize) {
@@ -423,6 +428,7 @@ struct Seen {
     record_headers: Arc<AtomicBool>,
     /// Take each cache request, then drop its stream without an answer.
     cache_unanswered: Arc<AtomicBool>,
+    auth_ignored: Arc<AtomicBool>,
     /// The largest frame it reads.
     frame_limit: Arc<AtomicUsize>,
     /// The record headers blocks of each acked batch, in arrival order.
@@ -466,6 +472,7 @@ impl Default for Seen {
             ack_durability: Arc::default(),
             record_headers: Arc::default(),
             cache_unanswered: Arc::default(),
+            auth_ignored: Arc::default(),
             frame_limit: Arc::new(AtomicUsize::new(crate::config::DEFAULT_MAX_FRAME_BYTES)),
             blocks: Arc::default(),
             offers: Arc::default(),
@@ -617,6 +624,9 @@ async fn serve_stream(
                 ..
             } => {
                 seen.tokens.lock().unwrap().push(token);
+                if seen.auth_ignored.load(Ordering::SeqCst) {
+                    continue;
+                }
                 seen.offers
                     .lock()
                     .unwrap()

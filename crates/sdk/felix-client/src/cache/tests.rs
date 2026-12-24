@@ -13,7 +13,7 @@ use crate::test_support::{
 
 #[tokio::test]
 #[serial_test::serial]
-async fn cache_worker_exits_on_stream_error() -> Result<()> {
+async fn cache_worker_stops_with_its_connection() -> Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("debug")
         .with_test_writer()
@@ -120,8 +120,8 @@ async fn cache_worker_exits_on_stream_error() -> Result<()> {
     let err = client
         .cache_get("t1", "default", "cache", "key")
         .await
-        .expect_err("cache worker should be closed");
-    assert!(err.to_string().contains("cache worker closed"));
+        .expect_err("the connection is gone");
+    assert!(err.to_string().contains("no cache stream"), "{err:#}");
 
     server_task.await.context("server task join")??;
     Ok(())

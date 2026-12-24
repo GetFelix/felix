@@ -450,7 +450,7 @@ The client methods in `crates/sdk/felix-client/src/client/cache.rs` are
 call:
 
 1. allocates a request ID;
-2. selects a cache worker round-robin;
+2. selects a cache worker round-robin, among those with an open stream;
 3. enqueues a `CacheRequest`; and
 4. waits on a one-shot response channel.
 
@@ -460,6 +460,9 @@ bidirectional QUIC stream and performs sequential round trips:
 ```text
 encode -> write -> read -> decode -> validate request ID
 ```
+
+A worker whose stream ends opens another (`client/cache_streams.rs`) and hands
+back the requests it had not written, for another worker to send.
 
 Different cache workers run concurrently. One worker stays sequential so
 response matching is simple and the stream has one writer.

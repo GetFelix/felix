@@ -15,7 +15,8 @@ pub use watch::{CacheChange, CacheWatch, CacheWatchFilter, CacheWatchItem};
 
 pub(crate) use watch::filter_fields;
 pub(crate) use worker::{
-    CacheRequest, CacheWorker, Ended, is_write, refuse_queued, run_cache_worker_with_limit,
+    CacheRequest, CacheWorker, Ended, StreamState, Unsent, hand_back_during, hand_back_queued,
+    is_write, run_cache_worker_with_limit,
 };
 
 #[cfg(test)]

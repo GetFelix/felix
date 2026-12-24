@@ -4,14 +4,20 @@
 //! Strictly sequential exchanges keep each response next to its request, so
 //! matching them is just a request-id check. Callers reach a worker through a
 //! bounded queue, which is what pushes back when it falls behind.
+//!
+//! A worker outlives its stream. When the stream ends it opens another, trying
+//! again after a backoff for as long as the connection lives, and hands back
+//! what reaches it meanwhile, so no request waits on a stream that is not there.
 
+use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use felix_wire::{Frame, Message};
 use quinn::{RecvStream, SendStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
 use super::{CacheConditionResult, LeaseToken, LeaseWrite, VersionedValue};
@@ -26,6 +32,19 @@ use crate::timings;
 pub(crate) struct CacheWorker {
     pub(crate) tx: mpsc::Sender<CacheRequest>,
     pub(crate) conn_index: usize,
+    pub(crate) stream: watch::Receiver<StreamState>,
+}
+
+/// Whether a worker has a stream to send requests on.
+#[derive(Debug, Clone)]
+pub(crate) enum StreamState {
+    Open,
+    /// The stream ended, and the first try at another is still going.
+    Reopening,
+    /// That try failed, for this reason. The worker keeps trying.
+    Down(Arc<anyhow::Error>),
+    /// The connection is gone, and the worker with it.
+    Stopped,
 }
 
 pub(crate) enum CacheRequest {
@@ -78,17 +97,53 @@ pub(crate) enum Ended {
 }
 
 impl CacheRequest {
-    fn refuse(self, message: &'static str) {
-        let refusal = anyhow::anyhow!(message);
+    pub(crate) fn into_message(self) -> Message {
         match self {
-            Self::Put { response, .. } => drop(response.send(Err(refusal))),
-            Self::Get { response, .. } => drop(response.send(Err(refusal))),
-            Self::Counter { response, .. } => drop(response.send(Err(refusal))),
-            Self::Versioned { response, .. } => drop(response.send(Err(refusal))),
-            Self::Conditional { response, .. } => drop(response.send(Err(refusal))),
+            Self::Put { message, .. }
+            | Self::Get { message, .. }
+            | Self::Counter { message, .. }
+            | Self::Versioned { message, .. }
+            | Self::Conditional { message, .. } => message,
+        }
+    }
+
+    /// Give a request that was never written back to its caller, which can
+    /// hand it to another worker.
+    fn hand_back(self) {
+        fn unsent<T>(message: Message, response: Reply<T>) {
+            drop(response.send(Err(Unsent(Box::new(message)).into())));
+        }
+        match self {
+            Self::Put {
+                message, response, ..
+            } => unsent(message, response),
+            Self::Get {
+                message, response, ..
+            } => unsent(message, response),
+            Self::Counter {
+                message, response, ..
+            } => unsent(message, response),
+            Self::Versioned {
+                message, response, ..
+            } => unsent(message, response),
+            Self::Conditional {
+                message, response, ..
+            } => unsent(message, response),
         }
     }
 }
+
+/// A request handed back unwritten, with its message.
+#[derive(Debug)]
+pub(crate) struct Unsent(pub(crate) Box<Message>);
+
+impl std::fmt::Display for Unsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the cache stream ended before the request was sent")
+    }
+}
+
+impl std::error::Error for Unsent {}
 
 pub(crate) async fn run_cache_worker_with_limit(
     conn_index: usize,
@@ -129,25 +184,7 @@ pub(crate) async fn run_cache_worker_with_limit(
         )
         .await;
 
-        // Decrement "in-flight ops" gauge for this connection, saturating at 0.
-        let counter = &cache_conn_counts[conn_index];
-        let mut current = counter.load(Ordering::Relaxed);
-        while current > 0 {
-            match counter.compare_exchange(
-                current,
-                current - 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    t_gauge!("felix_client_cache_conn_ops", "conn" => conn_index.to_string())
-                        .set((current - 1) as f64);
-                    break;
-                }
-                Err(next) => current = next,
-            }
-        }
-
+        count_done(cache_conn_counts, conn_index);
         if let Err(why) = result {
             debug!(conn_index, ?why, "cache worker request failed");
             ended = why;
@@ -159,12 +196,46 @@ pub(crate) async fn run_cache_worker_with_limit(
     ended
 }
 
-/// Refuse what is still queued for a worker that has stopped. None of it was
-/// written, and dropping it would read as a lost answer.
-pub(crate) async fn refuse_queued(mut rx: mpsc::Receiver<CacheRequest>) {
+/// Wait for `work`, handing back every request that arrives meanwhile. `None`
+/// means nothing can send another request.
+pub(crate) async fn hand_back_during<T>(
+    rx: &mut mpsc::Receiver<CacheRequest>,
+    cache_conn_counts: &[AtomicUsize],
+    conn_index: usize,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return Some(done),
+            request = rx.recv() => {
+                request?.hand_back();
+                count_done(cache_conn_counts, conn_index);
+            }
+        }
+    }
+}
+
+/// Hand back what is still queued for a worker that has stopped.
+pub(crate) async fn hand_back_queued(mut rx: mpsc::Receiver<CacheRequest>) {
     rx.close();
     while let Some(request) = rx.recv().await {
-        request.refuse("the cache stream lost its connection; nothing was sent");
+        request.hand_back();
+    }
+}
+
+/// Lower the connection's in-flight gauge, saturating at 0.
+fn count_done(cache_conn_counts: &[AtomicUsize], conn_index: usize) {
+    let counter = &cache_conn_counts[conn_index];
+    let lowered = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        current.checked_sub(1)
+    });
+    if let Ok(before) = lowered {
+        t_gauge!("felix_client_cache_conn_ops", "conn" => conn_index.to_string())
+            .set((before - 1) as f64);
+        #[cfg(not(feature = "telemetry"))]
+        let _ = before;
     }
 }
 

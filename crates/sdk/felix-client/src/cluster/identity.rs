@@ -33,9 +33,9 @@ impl Client {
     /// The limits are those of `Connection::with_identity`: per-identity publish
     /// admission on the client, and on each broker a per-identity
     /// subscription cap and publish byte budget under a ceiling the identities
-    /// on a connection share. A refused publish or cache request ends the
-    /// stream it was sent on, so a gateway that forwards requests its users
-    /// may not make should replace the client after a refusal.
+    /// on a connection share. A refused publish ends the stream it was
+    /// sent on, so a gateway that forwards publishes its users may not make
+    /// should replace the client after a refusal.
     pub async fn with_identity(
         &self,
         tenant_id: impl Into<String>,

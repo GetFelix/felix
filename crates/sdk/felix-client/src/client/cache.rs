@@ -4,18 +4,24 @@
 //! `crate::cache` for how a worker carries it.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use felix_wire::Message;
+use felix_wire::{CacheCondition, Message};
+use tokio::time::Instant;
 
 use super::Connection;
-use super::connect::open_cache_worker;
+use super::cache_streams::open_cache_worker;
+use crate::AuthError;
 use crate::answer::{self, Reply};
 use crate::cache::{
-    CacheConditionResult, CacheRequest, CacheWorker, LeaseWrite, VersionedValue, is_write,
+    CacheConditionResult, CacheRequest, CacheWorker, LeaseWrite, StreamState, Unsent,
+    VersionedValue, is_write,
 };
-use felix_wire::CacheCondition;
+
+/// How long a request waits for a stream that is being opened again.
+const STREAM_WAIT: Duration = Duration::from_secs(1);
 
 impl Connection {
     /// Cache requests in flight on each cache connection, for metrics.
@@ -258,29 +264,54 @@ impl Connection {
 
     /// Hand `message` to a cache worker, as the request `build` makes of it,
     /// and wait for the answer.
+    ///
+    /// A worker that lost its stream before writing the request hands it back,
+    /// and another takes it. A request that was written is never sent again
+    /// here, whatever became of it.
     async fn cache_exchange<T>(
         &self,
         message: Message,
-        build: impl FnOnce(Message, Reply<T>) -> CacheRequest,
+        build: impl Fn(Message, Reply<T>) -> CacheRequest,
     ) -> Result<T> {
         const STOPPED: &str = "the cache stream was stopped before the broker answered";
-        let (response, answer) = if is_write(&message) {
-            answer::for_write(STOPPED)
-        } else {
-            answer::for_read(STOPPED)
-        };
-        self.enqueue_cache(build(message, response)).await?;
-        answer.await
+        let workers = self
+            .cache_workers
+            .opened
+            .get_or_try_init(|| self.open_cache_workers())
+            .await?;
+        let give_up = Instant::now() + STREAM_WAIT;
+        let mut message = message;
+        loop {
+            let worker = self.cache_worker(workers, give_up).await?;
+            let (response, answer) = if is_write(&message) {
+                answer::for_write(STOPPED)
+            } else {
+                answer::for_read(STOPPED)
+            };
+            // Its queue closes only once the worker has stopped.
+            if let Err(unsent) = self.enqueue_cache(worker, build(message, response)).await {
+                message = unsent.into_message();
+                continue;
+            }
+            match answer.await {
+                Err(err) if err.is::<Unsent>() => {
+                    message = *err.downcast::<Unsent>()?.0;
+                }
+                outcome => return outcome,
+            }
+        }
     }
 
-    /// Hand a request to a cache worker and count it as in flight.
-    async fn enqueue_cache(&self, request: CacheRequest) -> Result<()> {
-        let (worker, conn_index) = self.cache_worker().await?;
-        worker
-            .tx
-            .send(request)
-            .await
-            .map_err(|_| anyhow::anyhow!("cache worker closed"))?;
+    /// Hand a request to `worker` and count it as in flight. The request comes
+    /// back if the worker has stopped.
+    async fn enqueue_cache(
+        &self,
+        worker: &CacheWorker,
+        request: CacheRequest,
+    ) -> Result<(), Box<CacheRequest>> {
+        let conn_index = worker.conn_index;
+        let sent = worker.tx.send(request).await;
+        sent.map_err(|back| Box::new(back.0))?;
         let current = self.cache_conn_counts[conn_index].fetch_add(1, Ordering::Relaxed) + 1;
         t_gauge!("felix_client_cache_conn_ops", "conn" => conn_index.to_string())
             .set(current as f64);
@@ -363,19 +394,59 @@ impl Connection {
         .await
     }
 
-    async fn cache_worker(&self) -> Result<(&CacheWorker, usize)> {
-        let workers = self
-            .cache_workers
-            .opened
-            .get_or_try_init(|| self.open_cache_workers())
-            .await?;
-        // Round-robin pick only.
-        //
-        // IMPORTANT: do not mutate metrics/counters here.
-        // We only consider an op "in-flight" once it is successfully enqueued.
-        let index = self.cache_worker_rr.fetch_add(1, Ordering::Relaxed) % workers.len();
-        let worker = &workers[index];
-        Ok((worker, worker.conn_index))
+    /// The next worker, round-robin, that has a stream.
+    ///
+    /// When none has, a worker still on its first try at another is waited for
+    /// until `give_up`: that is a round trip or two. Past it, or when every
+    /// worker's tries are failing, the request fails with nothing sent.
+    async fn cache_worker<'a>(
+        &self,
+        workers: &'a [CacheWorker],
+        give_up: Instant,
+    ) -> Result<&'a CacheWorker> {
+        let start = self.cache_worker_rr.fetch_add(1, Ordering::Relaxed) % workers.len();
+        let in_turn = || workers[start..].iter().chain(&workers[..start]);
+        loop {
+            let mut reopening = None;
+            let mut down = None;
+            for worker in in_turn() {
+                // A worker whose task was dropped never said it stopped.
+                if worker.tx.is_closed() {
+                    continue;
+                }
+                // Cloned so a change after this look is one `changed` reports.
+                let mut stream = worker.stream.clone();
+                let state = stream.borrow_and_update().clone();
+                match state {
+                    StreamState::Open => return Ok(worker),
+                    StreamState::Reopening => {
+                        reopening.get_or_insert(stream);
+                    }
+                    StreamState::Down(why) => {
+                        down.get_or_insert(why);
+                    }
+                    StreamState::Stopped => {}
+                }
+            }
+            if let Some(mut stream) = reopening {
+                match tokio::time::timeout_at(give_up, stream.changed()).await {
+                    Ok(_) => continue,
+                    Err(_) => return Err(no_cache_stream("still opening another", None)),
+                }
+            }
+            return Err(match down {
+                Some(why) => no_cache_stream(&format!("{why:#}"), why.downcast_ref().cloned()),
+                None => no_cache_stream("the connection to the broker was lost", None),
+            });
+        }
+    }
+
+    /// Each open cache worker's stream state.
+    #[cfg(test)]
+    pub(crate) fn cache_streams(&self) -> Vec<tokio::sync::watch::Receiver<StreamState>> {
+        let workers = self.cache_workers.opened.get();
+        let workers = workers.map(Vec::as_slice).unwrap_or_default();
+        workers.iter().map(|worker| worker.stream.clone()).collect()
     }
 
     async fn open_cache_workers(&self) -> Result<Vec<CacheWorker>> {
@@ -390,12 +461,23 @@ impl Connection {
                     &self.credentials,
                     &self.cache_conn_counts,
                     &mut connections,
-                    self.runtime_config.max_frame_bytes,
+                    self.runtime_config,
                 )
                 .await?,
             );
         }
         Ok(workers)
+    }
+}
+
+/// The error for a request no cache worker can take. An authentication failure
+/// behind it stays the error's type, so a caller can tell a bad token from a
+/// broker in trouble.
+fn no_cache_stream(why: &str, auth: Option<AuthError>) -> anyhow::Error {
+    let said = format!("no cache stream to the broker is open ({why}); nothing was sent");
+    match auth {
+        Some(auth) => anyhow::Error::new(auth).context(said),
+        None => anyhow::anyhow!(said),
     }
 }
 

@@ -4,6 +4,7 @@ mod auth_failure;
 mod batch;
 mod batch_copies;
 mod cache_outcome;
+mod cache_reopen;
 mod cache_routing;
 mod cancelled_producer;
 mod conditional_outcome;
