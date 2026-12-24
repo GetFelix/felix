@@ -517,9 +517,15 @@ by a deadline.
   that comes first, however many attempts that takes. A Raft shard elects a
   leader in 3 to 4 s; an in-memory one waits about 19 s for the old owner's
   lease. The broker applied nothing, so no write is repeated. Everything else
-  keeps the five attempts. A leader in a region the broker cannot reach
-  (`region_not_routable`) does not count as a failover. `Some(n)` is exactly `n`
-  attempts for every failure, `Some(5)` included.
+  keeps the five attempts. `Some(n)` is exactly `n` attempts for every failure,
+  `Some(5)` included.
+- **The reason decides what counts as a failover.** `shard_unavailable` does with
+  the reason `not_ready`, `owner_unavailable`, `stale`, `fenced` or `moving`: the
+  shard has an assignment, which outlives its leader. `not_assigned` does not.
+  That is the answer for a stream that does not exist as well as for one not
+  placed yet, and a misspelled name must fail in seconds. Neither does
+  `region_not_routable`, nor an answer with no reason or one this client does not
+  know.
 - **A call that gives up says so.** `publish` returns the last refusal with
   "gave up after N attempt(s) over T" around it; the code is still a
   `BrokerError` underneath. `Client::publish_resends` counts the plain

@@ -84,8 +84,8 @@ is safe. The retries follow the client's `ReconnectPolicy`. With `attempts`
 unset they go on for 30 s, with a wait of up to 200 ms that doubles to a 2 s
 ceiling, so a call against a broker that keeps answering `not_leader` takes
 about that long to fail with the error. A number of attempts or a `deadline`
-the caller set ends it sooner. An error that does not come from a shard
-without a leader gets 5 attempts.
+the caller set ends it sooner. Any other error ends the call without
+these retries, the `shard_unavailable` for a stream that does not exist included.
 
 `state_get(tenant, namespace, stream, entity_key, key)` answers with the
 value, the `version` (the offset of the commit that wrote it) and `as_of`,

@@ -41,10 +41,11 @@ pub struct ReconnectPolicy {
     /// every endpoint. `Some(n)` is exactly `n`, and 0 counts as 1.
     ///
     /// `None`, the default, is five, and also waits out a failover: a call
-    /// refused because its shard has no leader ready (`shard_unavailable`,
+    /// refused because its shard's leader is not ready (`shard_unavailable`,
     /// `not_leader`, `draining`) is retried for 30 s, or until `deadline`
     /// when that is sooner, however many attempts it takes. The broker applied
-    /// nothing, so this never repeats a write.
+    /// nothing, so this never repeats a write. A shard with no broker assigned
+    /// (`not_assigned`) gets the five: its stream may not exist.
     pub attempts: Option<usize>,
     /// The first retry waits somewhere in `[0, backoff]`. The ceiling doubles
     /// each attempt up to `max_backoff`.
@@ -306,15 +307,28 @@ impl super::Client {
     }
 }
 
-/// Whether a broker refused because the shard has no leader ready to serve it,
-/// which a failover settles by itself. It applied nothing.
+/// Whether a broker refused because the shard's leader is not ready to serve
+/// it, which a failover settles by itself. It applied nothing.
+///
+/// A shard placement never assigned (`not_assigned`) is not one of these. A
+/// stream that does not exist is answered that way, and a misspelled name must
+/// not look like a hang. An assignment outlives its leader, so a shard that is
+/// failing over is never `not_assigned`.
 pub(crate) fn no_leader_ready(error: &anyhow::Error) -> bool {
+    use shard_unavailable_reason as reason;
     error.downcast_ref::<BrokerError>().is_some_and(|broker| {
         matches!(broker.retry, RetryClass::Retry | RetryClass::Redirect)
             && match broker.code {
-                ErrorCode::ShardUnavailable => {
-                    broker.reason() != Some(shard_unavailable_reason::REGION_NOT_ROUTABLE)
-                }
+                ErrorCode::ShardUnavailable => matches!(
+                    broker.reason(),
+                    Some(
+                        reason::NOT_READY
+                            | reason::OWNER_UNAVAILABLE
+                            | reason::STALE
+                            | reason::FENCED
+                            | reason::MOVING
+                    )
+                ),
                 ErrorCode::NotLeader | ErrorCode::Draining => true,
                 _ => false,
             }

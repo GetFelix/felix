@@ -232,6 +232,62 @@ async fn a_subscribe_waits_out_a_shard_that_is_still_opening() -> Result<()> {
     Ok(())
 }
 
+/// **A misspelled stream name fails after the ordinary attempts**, whichever
+/// call names it. The default policy waits 30 s for a shard whose leader is
+/// not ready, and a stream that does not exist never gets one.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_stream_with_no_assignment_is_not_waited_for() -> Result<()> {
+    let policy = ReconnectPolicy {
+        attempts: None,
+        ..fast_policy()
+    };
+    let attempts = policy.max_attempts();
+    let why = Some("not_assigned");
+    let ack = AckMode::PerMessage;
+    let payload = || b"x".to_vec();
+
+    let (broker, cert) =
+        StubBroker::start(move |id| publish_error(id, ErrorCode::ShardUnavailable, why))?;
+    let config = build_client_config_with_overrides(cert, 1)?;
+    let client =
+        Client::connect_with_policy(&[broker.addr], "localhost", config, policy.clone()).await?;
+    let asked = |before: usize| broker.publishes() - before;
+
+    let before = broker.publishes();
+    let publish = client.publish("t1", "default", "ordres", payload(), ack);
+    assert_not_assigned(publish).await;
+    assert_eq!(asked(before), attempts, "publish");
+
+    let before = broker.publishes();
+    let key = bytes::Bytes::from_static(b"k");
+    let publish = client.publish_keyed("t1", "default", "ordres", payload(), key, ack);
+    assert_not_assigned(publish).await;
+    assert_eq!(asked(before), attempts, "publish_keyed");
+
+    let before = broker.publishes();
+    let publish = client.publish_at_least_once("t1", "default", "ordres", payload(), ack);
+    assert_not_assigned(publish).await;
+    assert_eq!(asked(before), attempts, "publish_at_least_once");
+
+    let (broker, cert) = StubBroker::start(move |_| error(ErrorCode::ShardUnavailable, why))?;
+    let config = build_client_config_with_overrides(cert, 1)?;
+    let client = Client::connect_with_policy(&[broker.addr], "localhost", config, policy).await?;
+    let client = Arc::new(client);
+    assert_not_assigned(client.subscribe("t1", "default", "ordres")).await;
+    assert_eq!(broker.subscribes(), attempts, "subscribe");
+    assert_not_assigned(client.group_ack("t1", "default", "ordres", 0, "g", 0)).await;
+    assert_eq!(broker.group_requests(), attempts, "group_ack");
+    Ok(())
+}
+
+async fn assert_not_assigned<T>(call: impl Future<Output = Result<T>>) {
+    let ended = tokio::time::timeout(Duration::from_secs(5), call).await;
+    let err = ended.expect("still retrying").err().expect("refused");
+    let broker = err.downcast_ref::<BrokerError>().expect("typed");
+    assert_eq!(broker.reason(), Some("not_assigned"), "{err:#}");
+}
+
 /// A fatal subscribe refusal is not retried.
 #[tokio::test]
 #[serial_test::serial]

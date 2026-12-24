@@ -193,7 +193,9 @@ nothing was applied.
   call also waits out a failover: one refused because its shard has no leader
   ready is retried for 30 s, or until the deadline if that comes first, however
   many attempts that takes. The broker applied nothing, so no write is
-  repeated. Set it to any number, 5 included, and a call makes only that many.
+  repeated. A stream with no broker assigned gets only the 5 attempts, because a
+  stream that does not exist gives the same answer. Set it to any number, 5
+  included, and a call makes only that many.
 - **Deadline** is a ceiling on one call across every attempt and every wait.
   It is off by default. A publish ends by it, and one still waiting for the
   broker's answer then fails with an unknown outcome. Every other call, and an

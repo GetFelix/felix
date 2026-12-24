@@ -60,7 +60,7 @@ A code this client does not know is kept as an unknown code with its retry class
 
 | Reason | Meaning | What to do |
 | --- | --- | --- |
-| `not_assigned` | Placement has not assigned the shard. | Retry. If it persists, check that the control plane is placing shards. |
+| `not_assigned` | Placement has not assigned the shard. The stream may have been created a moment ago, or may not exist: the broker cannot tell which. | Retry a few times. If it persists, check the stream's name, then that the control plane is placing shards. |
 | `owner_unavailable` | The owner is known but unreachable or not live. | Retry. The shard is served again once the owner returns or placement moves it. |
 | `not_ready` | The owner has not finished opening the shard. Also what a client sees when a forwarded write was refused because the owner's epoch was fenced, since the broker-to-broker answer does not say which. | Retry. |
 | `stale` | This broker's routing view is behind the request's. | Retry. The view catches up from the control plane. |

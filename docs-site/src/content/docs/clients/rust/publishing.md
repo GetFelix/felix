@@ -482,7 +482,8 @@ success. The codes and their classes are listed under
   cached shard owner drop that owner and go straight to the entry broker, even
   from `publish`, since nothing was applied. From the entry broker every
   publish backs off and goes again, within the policy's attempts and deadline.
-  With `attempts` unset that lasts for 30 s, long enough for a failover.
+  With `attempts` unset that lasts for 30 s, long enough for a failover. A
+  shard that is `not_assigned` gets five attempts: its stream may not exist.
   `stale_width` backs off too on the retrying paths, since it does not say the
   owner is wrong; `publish` returns it. `stale_claim` is never retried; the client marks it `fatal`.
 - `RetryAfter` backs off for at least `retry_after_ms`, if that is no more than

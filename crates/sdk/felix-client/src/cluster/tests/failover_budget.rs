@@ -43,8 +43,14 @@ async fn exhaust(pace: &mut Pace<'_>, error: &anyhow::Error) -> usize {
 /// the shard.
 #[tokio::test(start_paused = true)]
 async fn the_default_waits_out_a_shard_with_no_leader_ready() {
+    use shard_unavailable_reason as reason;
+    let unavailable = |reason| refusal(ErrorCode::ShardUnavailable, Some(reason));
     for error in [
         still_opening(),
+        unavailable(reason::OWNER_UNAVAILABLE),
+        unavailable(reason::STALE),
+        unavailable(reason::FENCED),
+        unavailable(reason::MOVING),
         refusal(ErrorCode::NotLeader, None),
         refusal(ErrorCode::Draining, None),
     ] {
@@ -75,6 +81,12 @@ async fn other_failures_keep_the_attempt_count() {
             ErrorCode::ShardUnavailable,
             Some(shard_unavailable_reason::REGION_NOT_ROUTABLE),
         ),
+        // The answer for a stream that does not exist, or is not placed yet.
+        refusal(
+            ErrorCode::ShardUnavailable,
+            Some(shard_unavailable_reason::NOT_ASSIGNED),
+        ),
+        refusal(ErrorCode::ShardUnavailable, None),
         anyhow::anyhow!("connection lost"),
     ] {
         let waits = exhaust(&mut Pace::new(&policy), &error).await;
