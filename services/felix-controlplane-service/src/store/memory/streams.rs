@@ -93,7 +93,7 @@ pub(super) async fn patch_stream(
     let current = streams
         .get(key)
         .ok_or_else(|| StoreError::NotFound("stream".into()))?;
-    let (consistency, durable) = (current.consistency.clone(), current.durable);
+    let (consistency, durable) = (current.consistency, current.durable);
     let mut updated = current.clone();
     let touches_mount = patch.mount.is_some() || patch.durable.is_some();
     if let Some(retention) = patch.retention {
