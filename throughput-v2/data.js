@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798152281255,
+  "lastUpdate": 1798157819942,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90636,6 +90636,58 @@ window.BENCHMARK_DATA = {
             "range": "5586.29",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 834040.43\nmean: 836887.75\nstdev: 5586.29\ncv: 0.67%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "114214e402c7d6ddc5c54aa61fab605f852a3119",
+          "message": "broker: start on a new Docker volume at /var/lib/felix (#4173)\n\nA new Docker named volume at `/var/lib/felix` started with the image's shell files, and a broker with that data directory took them for the data of another cluster and refused to start (#4171).\n\n- The broker and control-plane images keep nothing there, and CI checks it.\n- The broker does not count those three files as data.\n- The Docker Compose guide, two other docs pages and the failover demo use `/var/lib/felix/data`.\n\nSpec-Unaffected: only which files in a new data directory count as data.",
+          "timestamp": "2026-12-25T00:06:14Z",
+          "tree_id": "e115fdf13ec95f3daec07c2dd741d9b33e5bd3d8",
+          "url": "https://github.com/GetFelix/felix/commit/114214e402c7d6ddc5c54aa61fab605f852a3119"
+        },
+        "date": 1798157819221,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 407957.47,
+            "range": "9220.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 407957.47\nmean: 408134.09\nstdev: 9220.70\ncv: 2.26%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 407957.47,
+            "range": "9220.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 407957.47\nmean: 408134.09\nstdev: 9220.70\ncv: 2.26%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 100592.57,
+            "range": "3372.31",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 100592.57\nmean: 99345.23\nstdev: 3372.31\ncv: 3.39%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1005925.67,
+            "range": "33723.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1005925.67\nmean: 993452.34\nstdev: 33723.13\ncv: 3.39%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
