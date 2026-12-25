@@ -168,6 +168,7 @@ async fn feed_with(
         IdentityLimits::unlimited(),
         TenantDelivery::for_tenant("t1"),
         None,
+        std::future::pending(),
     ));
     Ok((feeder, guard))
 }
@@ -873,6 +874,7 @@ async fn feed_until_unregistered(
         IdentityLimits::unlimited(),
         TenantDelivery::for_tenant("t1"),
         None,
+        std::future::pending(),
     ));
     let mut delivered = 0;
     let last = loop {
@@ -1103,6 +1105,7 @@ async fn a_feeder_started_revoked_sends_only_the_refusal() -> Result<()> {
             IdentityLimits::unlimited(),
             TenantDelivery::for_tenant("t1"),
             Some(revocation),
+            std::future::pending(),
         ));
         match tokio::time::timeout(Duration::from_secs(2), lane_rx.recv())
             .await?
@@ -1184,6 +1187,7 @@ async fn writer_drops_resume_from_the_feeders_offsets() -> Result<()> {
         IdentityLimits::unlimited(),
         TenantDelivery::for_tenant("t1"),
         None,
+        std::future::pending(),
     ));
 
     let mut frames = Vec::new();
@@ -1322,6 +1326,7 @@ async fn a_writer_drop_ends_an_in_memory_subscription_with_subscription_dropped(
         IdentityLimits::unlimited(),
         TenantDelivery::for_tenant("t1"),
         None,
+        std::future::pending(),
     ));
 
     let mut frames = Vec::new();

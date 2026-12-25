@@ -1783,18 +1783,27 @@ async fn quic_subscribe_range_is_exact_while_publishing() -> Result<()> {
         assert!(range.reached_end());
         tail += 12;
     }
+    let released = || {
+        timeout(Duration::from_secs(10), async {
+            while broker
+                .registered_subscribers("t1", "default", "matches", 0)
+                .await?
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Result::<()>::Ok(())
+        })
+    };
     // The finished ranges must release their fanout slots.
-    timeout(Duration::from_secs(10), async {
-        while broker
-            .registered_subscribers("t1", "default", "matches", 0)
-            .await?
-            != 0
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        Result::<()>::Ok(())
-    })
-    .await??;
+    released().await??;
+    // So must a subscription the client drops, though nothing is published
+    // that would fail to reach it.
+    let dropped = client.subscribe("t1", "default", "matches").await?;
+    let registered = broker.registered_subscribers("t1", "default", "matches", 0);
+    assert_eq!(registered.await?, 1);
+    drop(dropped);
+    released().await??;
 
     server_task.abort();
     Ok(())

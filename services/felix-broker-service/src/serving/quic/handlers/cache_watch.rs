@@ -756,14 +756,22 @@ async fn run_watch_delivery(
             None => std::future::pending().await,
         }
     });
+    // Without this a watch on a quiet cache outlives its client: nothing else
+    // here notices until there is a change to write.
+    let mut gone = Box::pin(event_send.stopped());
     loop {
         let next = tokio::select! {
-            next = watch.recv() => next,
+            biased;
             () = &mut revocation => {
                 tracing::info!("ending a cache watch: its credential was revoked");
                 if let Some(message) = revoked_message.take() {
                     let _ = write_message(&mut event_send, message).await;
                 }
+                break;
+            }
+            next = watch.recv() => next,
+            _ = &mut gone => {
+                tracing::debug!("cache watch client went away");
                 break;
             }
         };

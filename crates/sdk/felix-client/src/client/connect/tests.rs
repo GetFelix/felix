@@ -253,6 +253,7 @@ fn only_auth_refusals_make_the_set_an_auth_error() {
     let auth = super::no_broker_answered(vec![
         (a, refusal(ErrorCode::Forbidden)),
         (b, refusal(ErrorCode::Unauthenticated)),
+        (a, refusal(ErrorCode::Revoked)),
     ]);
     assert!(
         format!("{auth:#}").contains("no broker accepted the token"),
