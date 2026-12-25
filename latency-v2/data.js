@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798152276948,
+  "lastUpdate": 1798157815967,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -115104,6 +115104,72 @@ window.BENCHMARK_DATA = {
             "range": "567.07",
             "unit": "us",
             "extra": "trials: 5\nmedian: 544.00\nmean: 811.80\nstdev: 567.07\ncv: 69.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "114214e402c7d6ddc5c54aa61fab605f852a3119",
+          "message": "broker: start on a new Docker volume at /var/lib/felix (#4173)\n\nA new Docker named volume at `/var/lib/felix` started with the image's shell files, and a broker with that data directory took them for the data of another cluster and refused to start (#4171).\n\n- The broker and control-plane images keep nothing there, and CI checks it.\n- The broker does not count those three files as data.\n- The Docker Compose guide, two other docs pages and the failover demo use `/var/lib/felix/data`.\n\nSpec-Unaffected: only which files in a new data directory count as data.",
+          "timestamp": "2026-12-25T00:06:14Z",
+          "tree_id": "e115fdf13ec95f3daec07c2dd741d9b33e5bd3d8",
+          "url": "https://github.com/GetFelix/felix/commit/114214e402c7d6ddc5c54aa61fab605f852a3119"
+        },
+        "date": 1798157789912,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 97,
+            "range": "3.19",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 97.00\nmean: 96.20\nstdev: 3.19\ncv: 3.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 143,
+            "range": "6.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 142.60\nstdev: 6.88\ncv: 4.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 192,
+            "range": "13.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 192.00\nmean: 188.20\nstdev: 13.79\ncv: 7.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 117,
+            "range": "11.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 117.00\nmean: 121.80\nstdev: 11.30\ncv: 9.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 256,
+            "range": "595.80",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 256.00\nmean: 525.40\nstdev: 595.80\ncv: 113.40%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 424,
+            "range": "1159.32",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 424.00\nmean: 1048.40\nstdev: 1159.32\ncv: 110.58%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
