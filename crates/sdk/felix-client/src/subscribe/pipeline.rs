@@ -61,7 +61,7 @@ impl Subscription {
         // The io task is woken per slice of arriving stream data, so it runs
         // colocated with the connection's drivers; dispatch has no
         // transport-facing wakeups and stays on the app runtime.
-        config.connection.spawn_pump(run_subscription_io_task(
+        let reader = config.connection.spawn_pump(run_subscription_io_task(
             config.recv,
             frame_tx,
             config.queue_policy,
@@ -90,6 +90,7 @@ impl Subscription {
             stream: config.stream,
             event_conn_index: config.event_conn_index,
             _lease: config.lease,
+            reader: reader.abort_handle(),
             event_conn_counts: config.event_conn_counts,
             #[cfg(feature = "telemetry")]
             bench_embed_ts: config.bench_embed_ts,
@@ -163,9 +164,6 @@ async fn run_subscription_io_task(
     live_offset: Option<u64>,
     end: Arc<End>,
 ) {
-    // Dropping `recv` is what tells the broker the subscription is over, and
-    // on a quiet stream no frame arrives to find the queue closed.
-    let mut dropped = std::pin::pin!(frame_tx.closed());
     let mut frame_scratch = BytesMut::with_capacity(64 * 1024);
     #[cfg(feature = "telemetry")]
     let mut last_poll = Instant::now();
@@ -179,34 +177,31 @@ async fn run_subscription_io_task(
             t_histogram!("client_sub_poll_gap_ns").record(poll_gap_ns as f64);
         }
 
-        let read = read_frame_into_with_limit(&mut recv, &mut frame_scratch, true, max_frame_bytes);
-        let read = tokio::select! {
-            biased;
-            read = read => read,
-            () = &mut dropped => break,
-        };
-        let first = match read {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break,
-            Err(err) => {
-                tracing::debug!(error = %err, "subscription io task stopped");
-                // Set before `frame_tx` drops, so dispatch sees it once the
-                // queued frames are drained. Reporting this as a clean end
-                // would let a consumer loop exit quietly on a dead broker.
-                let transport = err.chain().any(|cause| {
-                    cause.is::<quinn::ReadError>() || cause.is::<quinn::ReadExactError>()
-                });
-                let err = if transport {
-                    anyhow::Error::new(SubscriptionLost {
-                        reason: format!("{err:#}"),
-                    })
-                } else {
-                    err.context("read subscription stream")
-                };
-                end.broke(err);
-                break;
-            }
-        };
+        let first =
+            match read_frame_into_with_limit(&mut recv, &mut frame_scratch, true, max_frame_bytes)
+                .await
+            {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::debug!(error = %err, "subscription io task stopped");
+                    // Set before `frame_tx` drops, so dispatch sees it once the
+                    // queued frames are drained. Reporting this as a clean end
+                    // would let a consumer loop exit quietly on a dead broker.
+                    let transport = err.chain().any(|cause| {
+                        cause.is::<quinn::ReadError>() || cause.is::<quinn::ReadExactError>()
+                    });
+                    let err = if transport {
+                        anyhow::Error::new(SubscriptionLost {
+                            reason: format!("{err:#}"),
+                        })
+                    } else {
+                        err.context("read subscription stream")
+                    };
+                    end.broke(err);
+                    break;
+                }
+            };
         let control = first.header.flags == 0;
         let base_offset = felix_wire::binary::peek_event_batch_base_offset(&first);
         let history = is_history(base_offset, live_offset);
@@ -256,18 +251,7 @@ async fn run_subscription_dispatch_task(
     live_offset: Option<u64>,
     end: Arc<End>,
 ) {
-    let mut dropped = std::pin::pin!(event_tx.closed());
-    'frames: loop {
-        let queued_frame = tokio::select! {
-            biased;
-            queued = frame_rx.recv() => match queued {
-                Some(frame) => frame,
-                None => break,
-            },
-            // The subscription was dropped. Ending here closes the frame
-            // queue, which ends the read.
-            () = &mut dropped => return,
-        };
+    'frames: while let Some(queued_frame) = frame_rx.recv().await {
         let queue_wait_ns = queued_frame.enqueued_at.elapsed().as_nanos() as u64;
         #[cfg(feature = "telemetry")]
         {
