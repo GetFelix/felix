@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798181175727,
+  "lastUpdate": 1798204530291,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90896,6 +90896,58 @@ window.BENCHMARK_DATA = {
             "range": "42546.52",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1623425.19\nmean: 1610714.38\nstdev: 42546.52\ncv: 2.64%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c08e67337f5a7fcc0c1838e76f8193a09d938db6",
+          "message": "broker, client: let go of dropped watches, and treat a revoked token as an auth refusal (#4183)\n\nA dropped watch or subscription on a quiet cache or stream kept its broker\ntask, registration and connection slot until the next write. The broker's\ndelivery loops now also wait for the client to stop the stream or the\nconnection to end, and a dropped Subscription stops the task that reads it.\n\nThe client now treats `revoked` as a refusal of the token: it invalidates the\ntoken, retries once with a fresh one, and otherwise returns AuthError.\n\nFixes #4181\nFixes #4182\n\nSpec-Unaffected: the client stops reading a stream nobody reads; nothing about what is stored, committed or acknowledged changes.",
+          "timestamp": "2026-12-25T05:08:24-08:00",
+          "tree_id": "9abc8a088aa7dbee2802ee3ae86c855e275be347",
+          "url": "https://github.com/GetFelix/felix/commit/c08e67337f5a7fcc0c1838e76f8193a09d938db6"
+        },
+        "date": 1798204529351,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 712858.54,
+            "range": "71173.40",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 712858.54\nmean: 707942.00\nstdev: 71173.40\ncv: 10.05%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 712858.54,
+            "range": "71173.40",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 712858.54\nmean: 707942.00\nstdev: 71173.40\ncv: 10.05%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 169625.75,
+            "range": "3197.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 169625.75\nmean: 170095.71\nstdev: 3197.39\ncv: 1.88%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1696257.55,
+            "range": "31973.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1696257.55\nmean: 1700957.15\nstdev: 31973.96\ncv: 1.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
