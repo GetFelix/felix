@@ -35,9 +35,40 @@ const WRITES: u64 = 100;
 /// The longest one admission may take, as a share of the whole run. Spread
 /// across 100 writes, four writers each wait about 1/25 of it; one write
 /// that took the backlog's whole wait would take nearly all of it. A share
-/// rather than a fixed time, so a slow runner slows both alike. A third,
-/// not less: a busy CI runner has stalled one wake by a fifth of the run.
+/// rather than a fixed time, so a slow runner slows both alike.
 const LONGEST_SHARE: f64 = 1.0 / 3.0;
+
+/// How late this runtime's timers have fired at worst, so a wait the
+/// machine's own stall made longer isn't blamed on the pacing.
+struct Lateness {
+    worst: Arc<std::sync::Mutex<Duration>>,
+    probe: tokio::task::JoinHandle<()>,
+}
+
+impl Lateness {
+    fn watch() -> Self {
+        const TICK: Duration = Duration::from_millis(5);
+        let worst = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let probe = tokio::spawn({
+            let worst = Arc::clone(&worst);
+            async move {
+                loop {
+                    let slept = tokio::time::Instant::now();
+                    tokio::time::sleep(TICK).await;
+                    let late = slept.elapsed().saturating_sub(TICK);
+                    let mut worst = worst.lock().expect("lateness");
+                    *worst = late.max(*worst);
+                }
+            }
+        });
+        Self { worst, probe }
+    }
+
+    fn worst(self) -> Duration {
+        self.probe.abort();
+        *self.worst.lock().expect("lateness")
+    }
+}
 
 /// **Over the backlog bound, writes go at the measured rate and none waits
 /// long.** Four writers in steady overload each wait a few ms per write,
@@ -50,6 +81,7 @@ async fn a_log_ahead_of_its_disk_spreads_the_wait_across_writes() {
     put(&store, 0, 1).await;
 
     let next = Arc::new(tokio::sync::Mutex::new(1_u64));
+    let lateness = Lateness::watch();
     let started = tokio::time::Instant::now();
     let writers: Vec<_> = (0..4)
         .map(|_| {
@@ -74,14 +106,16 @@ async fn a_log_ahead_of_its_disk_spreads_the_wait_across_writes() {
         longest = longest.max(writer.await.expect("writer"));
     }
     let took = started.elapsed().as_secs_f64();
+    let late = lateness.worst();
     let paced = (WRITES * WRITE) as f64 / RATE;
     assert!(
         took >= paced * 0.9,
         "{WRITES} writes took {took:.3} s, under the {paced:.3} s the rate allows"
     );
     assert!(
-        longest.as_secs_f64() <= took * LONGEST_SHARE,
-        "one admission waited {longest:?}, over 1/3 of the {took:.3} s run"
+        longest.saturating_sub(late).as_secs_f64() <= took * LONGEST_SHARE,
+        "one admission waited {longest:?}, over 1/3 of the {took:.3} s run; \
+         timers were at most {late:?} late"
     );
     store.close().await.expect("close");
 }
