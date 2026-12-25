@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798160830626,
+  "lastUpdate": 1798181175727,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90844,6 +90844,58 @@ window.BENCHMARK_DATA = {
             "range": "19644.83",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1182650.76\nmean: 1174110.38\nstdev: 19644.83\ncv: 1.67%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "94096605a8d30e70914d6bbf03ccb3c462759499",
+          "message": "tests: two checks that blamed a slow runner's stall on the code (#4180)\n\nTwo tests failed on slow runners when nothing was wrong.\n\nThe admission pacing test now measures how late the runtime's own timers fire, and takes that off the longest wait before checking it.\n\nThe client's deadline test now also accepts the deadline itself as the reason a publish ended, because the deadline can come while an attempt is still waiting for its answer.\n\nSpec-Unaffected: test only.",
+          "timestamp": "2026-12-25T06:39:46Z",
+          "tree_id": "75770f5b32f15d1b24fbc3621f71a8e1e11f6d12",
+          "url": "https://github.com/GetFelix/felix/commit/94096605a8d30e70914d6bbf03ccb3c462759499"
+        },
+        "date": 1798181174987,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 706750.28,
+            "range": "46506.57",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 706750.28\nmean: 694070.97\nstdev: 46506.57\ncv: 6.70%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 706750.28,
+            "range": "46506.57",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 706750.28\nmean: 694070.97\nstdev: 46506.57\ncv: 6.70%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 162342.52,
+            "range": "4254.65",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 162342.52\nmean: 161071.44\nstdev: 4254.65\ncv: 2.64%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1623425.19,
+            "range": "42546.52",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1623425.19\nmean: 1610714.38\nstdev: 42546.52\ncv: 2.64%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
