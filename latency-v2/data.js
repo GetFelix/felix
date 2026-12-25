@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798157815967,
+  "lastUpdate": 1798158301884,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -115170,6 +115170,72 @@ window.BENCHMARK_DATA = {
             "range": "1159.32",
             "unit": "us",
             "extra": "trials: 5\nmedian: 424.00\nmean: 1048.40\nstdev: 1159.32\ncv: 110.58%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "93c3cc4dde63b483734fd73cfa4721d6dc60ffa3",
+          "message": "docs: change the released docs without a new release (#4170)\n\n- The docs site's root is built from the branch `docs/<tag>` when there is one, and from the newest release tag otherwise.\n- The build fails if that branch does not start from the tag or changes anything outside `docs-site/`.\n\nSpec-Unaffected: docs build and documentation only.",
+          "timestamp": "2026-12-25T00:07:49Z",
+          "tree_id": "9f1d24646e32f54fb3d01ef630020ec76b61088d",
+          "url": "https://github.com/GetFelix/felix/commit/93c3cc4dde63b483734fd73cfa4721d6dc60ffa3"
+        },
+        "date": 1798158279332,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 91,
+            "range": "6.35",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 91.00\nmean: 90.60\nstdev: 6.35\ncv: 7.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 139,
+            "range": "10.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 139.00\nmean: 136.40\nstdev: 10.64\ncv: 7.80%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 168,
+            "range": "15.34",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 168.00\nmean: 174.40\nstdev: 15.34\ncv: 8.80%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 103,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 103.00\nmean: 102.60\nstdev: 0.55\ncv: 0.53%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 239,
+            "range": "19.31",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 239.00\nmean: 242.40\nstdev: 19.31\ncv: 7.97%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 410,
+            "range": "935.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 410.00\nmean: 984.60\nstdev: 935.24\ncv: 94.99%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
