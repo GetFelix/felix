@@ -71,6 +71,7 @@ pub(crate) fn from_broker(err: &BrokerError) -> ResponseError {
         | BrokerError::TrimPastTail { .. }
         | BrokerError::TrimNeedsDurableStream
         | BrokerError::TrimOnCommitStream
+        | BrokerError::TrimBehindCommit
         | BrokerError::HeadTrimNotEnabled { .. }
         | BrokerError::TrimTimedOut { .. }
         | BrokerError::StateViewBusy

@@ -7,7 +7,7 @@ use felix_replication::engine::CommitError;
 use felix_replication::raft::AckAt;
 use felix_storage::log::AppendOnlyLog;
 
-use super::super::retention::{COMMIT_UNSETTLED, Pass};
+use super::super::retention::Pass;
 use super::trim::trim;
 use super::*;
 
@@ -117,23 +117,18 @@ async fn trims(member: &Member) -> (Result<u64, String>, Pass) {
     (trimmed.map(|outcome| outcome.oldest), pass)
 }
 
-/// Both are refused, retention for the reason `why`, and the floor stays.
-async fn refuses(member: &Member, why: &str, when: &str) {
+/// Both are refused for the reason `why`, and the floor stays.
+async fn refuses(member: &Member, why: BrokerError, when: &str) {
     let floor = log_of(member).await.readable_base();
     let (trimmed, pass) = trims(member).await;
-    let refused = BrokerError::TrimOnCommitStream.to_string();
-    assert_eq!(trimmed, Err(refused), "{} {when}", member.name);
-    assert_eq!(
-        pass,
-        Pass::Refused(why.to_string()),
-        "{} {when}",
-        member.name
-    );
+    let why = why.to_string();
+    assert_eq!(trimmed, Err(why.clone()), "{} {when}", member.name);
+    assert_eq!(pass, Pass::Refused(why), "{} {when}", member.name);
     assert_eq!(log_of(member).await.readable_base(), floor, "{when}");
 }
 
 async fn refuses_for_good(member: &Member, when: &str) {
-    refuses(member, &BrokerError::TrimOnCommitStream.to_string(), when).await;
+    refuses(member, BrokerError::TrimOnCommitStream, when).await;
 }
 
 async fn takes(member: &Member, when: &str) {
@@ -185,7 +180,12 @@ async fn deposed_with_a_commit_unanswered(survives: bool) {
         })
         .await;
     }
-    refuses(old, COMMIT_UNSETTLED, "with the commit in flight").await;
+    refuses(
+        old,
+        BrokerError::TrimBehindCommit,
+        "with the commit in flight",
+    )
+    .await;
     assert!(!unanswered.is_finished(), "the commit was answered");
     isolate(&net, old.name);
     net.unheard.lock().clear();
@@ -257,7 +257,7 @@ async fn a_commit_nobody_waits_for_refuses_trims_before_and_after_it_lands() {
                 "{answer:?}"
             );
         }
-        refuses(lead, COMMIT_UNSETTLED, "with nobody waiting").await;
+        refuses(lead, BrokerError::TrimBehindCommit, "with nobody waiting").await;
 
         net.starved.lock().clear();
         until("the commit lands", || lead.bound() > at).await;
@@ -286,15 +286,17 @@ async fn a_refused_commit_nobody_waits_for_leaves_trims_allowed_once_settled() {
         matches!(missed, Err(CommitError::NotAppended { .. })),
         "{missed:?}"
     );
-    refuses(lead, COMMIT_UNSETTLED, "before the refusal settled").await;
+    refuses(
+        lead,
+        BrokerError::TrimBehindCommit,
+        "before the refusal settled",
+    )
+    .await;
 
     net.starved.lock().clear();
-    let handle = lead.broker.resolve_stream_handle("t1", "ns", "orders", 0);
-    let handle = handle.await.expect("handle");
     until("the record ahead commits", || lead.bound() > at).await;
     // The refusal settles right behind it.
     fill(lead, term).await;
-    assert!(!handle.holds_commit());
     takes(lead, "once the commit was refused").await;
     stop(&members).await;
 }

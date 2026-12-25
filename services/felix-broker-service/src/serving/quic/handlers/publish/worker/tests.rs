@@ -1365,8 +1365,10 @@ mod on_raft {
         let mut answers = Vec::new();
         let mut held = 0;
         for (mut job, answer) in jobs(&handle, &orders, term) {
-            held += job.payloads.iter().map(Bytes::len).sum::<usize>();
-            let permit = admit_unqueued(&publish_ctx, "t1", &job.payloads).await;
+            let bytes = job.payloads.iter().map(Bytes::len).sum::<usize>();
+            held += bytes;
+            let messages = job.payloads.len() as u64;
+            let permit = admit_unqueued(&publish_ctx, "t1", messages, bytes).await;
             job.admission_permit = Some(permit.expect("room"));
             publish_ctx.scheduler.send(job).await;
             answers.push(answer);
@@ -1593,29 +1595,34 @@ mod on_raft {
             Ok(())
         }
 
-        /// **A merge stops at the record bound**: a publish joins only while
-        /// the proposal stays within the records one Raft proposal takes.
-        /// Past it the group refuses the whole proposal, and every publish
-        /// merged into it with the one that brought it there.
+        /// **A merge stops at what one Raft entry holds**: a publish joins
+        /// only while the records, each with its own header and publisher,
+        /// still fit. Past it the group refuses the whole proposal, and every
+        /// publish merged into it with the one that brought it there.
         #[tokio::test]
-        async fn a_merge_stops_at_the_record_bound() -> Result<()> {
+        async fn a_merge_stops_at_what_one_entry_holds() -> Result<()> {
             let at = Leading::new().await?;
             let (next, _answer) = at.job_of(2);
             let waiting = Waiting::default();
-            let joins = |records| {
-                joins_raft_proposal(
-                    &next,
-                    &at.handle,
-                    at.term,
-                    None,
-                    false,
-                    (0, records),
-                    (CLAIM_MAX_BYTES, CLAIM_MAX_RECORDS),
-                    &waiting,
-                )
-            };
-            assert!(joins(CLAIM_MAX_RECORDS - 2));
-            assert!(!joins(CLAIM_MAX_RECORDS - 1));
+            let long = Bytes::from(vec![b'p'; 255]);
+            // A record's header is 20 bytes, and a publisher adds its length.
+            for (publisher, per_record) in [(None, 20), (Some(&long), 20 + 256)] {
+                let joins = |records| {
+                    joins_raft_proposal(
+                        &next,
+                        &at.handle,
+                        at.term,
+                        publisher,
+                        false,
+                        (0, records),
+                        (CLAIM_MAX_BYTES, CLAIM_MAX_RECORDS),
+                        &waiting,
+                    )
+                };
+                let most = (32 * 1024 * 1024 - payload_bytes(&next.payloads)) / per_record;
+                assert!(joins(most - 2), "{per_record}");
+                assert!(!joins(most - 1), "{per_record}");
+            }
             at.stop().await;
             Ok(())
         }

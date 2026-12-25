@@ -171,8 +171,10 @@ pub(crate) struct ScanMark {
 pub(crate) enum ScanEnd {
     /// No commit has landed and none is in flight.
     Clear,
-    /// The log holds a commit, or one may be about to land.
-    Blocked,
+    /// The log holds a commit that cannot be cut.
+    Landed,
+    /// None has landed, but one may be about to.
+    InFlight,
     /// The log was cut back or rebuilt under the scan.
     Stale,
 }
@@ -203,10 +205,6 @@ impl CommitScan {
         self.0.lock().seen = true;
     }
 
-    pub(crate) fn seen(&self) -> bool {
-        self.0.lock().seen
-    }
-
     /// Whether a trim is refused without reading the log.
     pub(crate) fn blocked(&self) -> bool {
         let known = self.0.lock();
@@ -230,9 +228,10 @@ impl CommitScan {
         }
         known.below = known.below.max(below);
         known.seen |= found;
-        match known.seen || known.in_flight > 0 {
-            true => ScanEnd::Blocked,
-            false => ScanEnd::Clear,
+        match (known.seen, known.in_flight) {
+            (true, _) => ScanEnd::Landed,
+            (false, 0) => ScanEnd::Clear,
+            (false, _) => ScanEnd::InFlight,
         }
     }
 

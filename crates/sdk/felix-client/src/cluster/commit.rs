@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use felix_wire::ErrorCode;
+use felix_wire::{ErrorCode, trim_reason};
 
 use super::retry::Pace;
 use super::{Client, ShardKey};
@@ -17,13 +17,14 @@ use crate::commit::{CommitOp, CommitReceipt, StateValue, prepare};
 
 impl Client {
     /// [`Self::follow_shard`], run again after a backoff when a broker
-    /// answers a coded `not_leader`, as a plain publish is.
+    /// answers a coded `not_leader`, as a plain publish is, or refuses a trim
+    /// behind a commit in flight.
     ///
-    /// Safe for commits, conditional publishes and state reads because the
-    /// broker checks it leads the shard before it applies anything, so a
-    /// `not_leader` means nothing was written. Anything else, including
-    /// `leadership_lost` and `quorum_timeout`, which can follow an apply, is
-    /// returned as it came. Bounded by the policy's attempts and deadline.
+    /// Safe for commits, conditional publishes, trims and state reads because
+    /// the broker checks both before it applies anything, so nothing was
+    /// written. Anything else, including `leadership_lost` and
+    /// `quorum_timeout`, which can follow an apply, is returned as it came.
+    /// Bounded by the policy's attempts and deadline.
     pub(super) async fn on_write_shard<T, F, Fut>(&self, key: ShardKey, op: F) -> Result<T>
     where
         F: Fn(Arc<Connection>) -> Fut,
@@ -38,9 +39,16 @@ impl Client {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
-            let refused_unapplied = error
-                .downcast_ref::<BrokerError>()
-                .is_some_and(|broker| broker.code == ErrorCode::NotLeader);
+            let refused_unapplied =
+                error
+                    .downcast_ref::<BrokerError>()
+                    .is_some_and(|broker| match broker.code {
+                        ErrorCode::NotLeader => true,
+                        ErrorCode::StreamHasCommits => {
+                            broker.reason() == Some(trim_reason::COMMIT_IN_FLIGHT)
+                        }
+                        _ => false,
+                    });
             // The failed call dropped the cached route, so the next one asks
             // the entry broker for the current owner.
             if !refused_unapplied || !pace.wait(&error, Duration::ZERO).await {

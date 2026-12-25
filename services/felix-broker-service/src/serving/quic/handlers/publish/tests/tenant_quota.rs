@@ -328,6 +328,142 @@ async fn a_conditional_publish_over_quota_is_refused_like_a_publish() {
     groups.shutdown().await;
 }
 
+async fn commit(
+    broker: &Broker,
+    ctx: &PublishContext,
+    tenant: &str,
+    value: &'static [u8],
+) -> Result<u64, crate::serving::commit_ops::NotWritten> {
+    let change = felix_wire::StateChange::Put {
+        key: "k".to_string(),
+        value: Bytes::from_static(value),
+    };
+    crate::serving::commit_ops::commit(
+        broker,
+        ctx,
+        tenant,
+        "ns",
+        "match",
+        b"entity",
+        Some(0),
+        Bytes::from_static(b"tick"),
+        vec![change],
+        None,
+        None,
+    )
+    .await
+}
+
+async fn tail_of(broker: &Broker, tenant: &str) -> u64 {
+    let handle = broker
+        .resolve_stream_handle(tenant, "ns", "match", 0)
+        .await
+        .expect("handle");
+    let log = handle.log().expect("log");
+    log.tail_offset().await.expect("tail")
+}
+
+fn overloaded(result: Result<u64, crate::serving::commit_ops::NotWritten>) -> ClientError {
+    match result {
+        Err(crate::serving::commit_ops::NotWritten::Refused(refusal)) => {
+            assert_eq!(refusal.code(), &felix_wire::ErrorCode::Overloaded);
+            assert_eq!(refusal.retry(), felix_wire::RetryClass::RetryAfter);
+            refusal
+        }
+        other => panic!("expected an overloaded refusal, got {other:?}"),
+    }
+}
+
+/// **An atomic commit draws on the same bucket as a publish**, one message
+/// each, and over it is refused the same way with nothing written.
+#[tokio::test]
+async fn a_commit_over_quota_is_refused_like_a_publish() {
+    let dir = tempfile::tempdir().expect("dir");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let (broker, groups, tail) = durable_broker(dir.path(), &stop).await;
+    let (mut ctx, _rx, _tx) = make_publish_context(8);
+    ctx.engine = Arc::clone(&groups.engine);
+    one_per_second(&mut ctx);
+
+    // The first takes the bucket to zero, the second into debt.
+    for expected in tail..tail + 2 {
+        let offset = commit(&broker, &ctx, "t1", b"v").await;
+        assert_eq!(offset.expect("within quota"), expected);
+    }
+    let refusal = overloaded(commit(&broker, &ctx, "t1", b"v").await);
+    let detail = refusal.detail().expect("detail");
+    assert_eq!(detail.reason.as_deref(), Some(TENANT_QUOTA_REASON));
+    assert!(detail.retry_after_ms.is_some());
+    assert_eq!(tail_of(&broker, "t1").await, tail + 2, "it was written");
+
+    // The same bucket refuses a queued publish too, and only this tenant's.
+    enqueue_tenant_publish(&ctx, "t1", make_job(), EnqueuePolicy::Fail, None)
+        .await
+        .expect_err("over quota");
+    let offset = commit(&broker, &ctx, "t2", b"v").await;
+    assert_eq!(offset.expect("t2 is not throttled by t1"), tail);
+    stop.cancel();
+    groups.shutdown().await;
+}
+
+/// **A commit's state updates count toward the byte quota**, not only its
+/// event: a tenant cannot write past its rate in state.
+#[tokio::test]
+async fn a_commits_state_updates_count_toward_the_byte_quota() {
+    let dir = tempfile::tempdir().expect("dir");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let (broker, groups, tail) = durable_broker(dir.path(), &stop).await;
+    let (mut ctx, _rx, _tx) = make_publish_context(8);
+    ctx.engine = Arc::clone(&groups.engine);
+    ctx.tenant_rates = Arc::new(TenantRates::new(&LimitsConfig {
+        tenant_publish_default: TenantQuota {
+            bytes_per_sec: 100,
+            msgs_per_sec: 0,
+        },
+        tenant_publish_burst_ms: 1_000,
+        ..LimitsConfig::default()
+    }));
+
+    let offset = commit(&broker, &ctx, "t1", &[7; 400]).await;
+    assert_eq!(offset.expect("within quota"), tail);
+    let refusal = overloaded(commit(&broker, &ctx, "t1", b"v").await);
+    let detail = refusal.detail().expect("detail");
+    assert_eq!(detail.reason.as_deref(), Some(TENANT_QUOTA_REASON));
+    assert_eq!(tail_of(&broker, "t1").await, tail + 1);
+    stop.cancel();
+    groups.shutdown().await;
+}
+
+/// **A commit with no room in an ingress budget is refused with nothing
+/// written**, whichever budget is full, and its own bytes are given back once
+/// it is answered.
+#[tokio::test]
+async fn a_commit_over_an_ingress_budget_is_refused_and_writes_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let (broker, groups, tail) = durable_broker(dir.path(), &stop).await;
+    let (mut ctx, _rx, _tx) = make_publish_context(8);
+    ctx.engine = Arc::clone(&groups.engine);
+    ctx.admission = Arc::new(PublishAdmission::new(64));
+    ctx.conn_admission = Arc::new(PublishAdmission::new(64));
+
+    for budget in [&ctx.admission, &ctx.conn_admission] {
+        // Room for the event, but not for the state update with it.
+        let held = budget.acquire(56).await.expect("room");
+        overloaded(commit(&broker, &ctx, "t1", &[7; 32]).await);
+        assert_eq!(tail_of(&broker, "t1").await, tail, "it was written");
+        drop(held);
+        assert_eq!(ctx.admission.available(), 64, "the refusal kept its bytes");
+        assert_eq!(ctx.conn_admission.available(), 64);
+    }
+    let offset = commit(&broker, &ctx, "t1", &[7; 32]).await;
+    assert_eq!(offset.expect("room again"), tail);
+    assert_eq!(ctx.admission.available(), 64, "the commit kept its bytes");
+    assert_eq!(ctx.conn_admission.available(), 64);
+    stop.cancel();
+    groups.shutdown().await;
+}
+
 /// **A low disk refuses a durable publish before it is queued.** A client
 /// acknowledged when its publish is queued hears the refusal; one that asked
 /// for no answer has its publish dropped, and its stream stays open. One acked

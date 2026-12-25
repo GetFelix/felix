@@ -443,10 +443,11 @@ async fn acquire_permits(
     })
 }
 
-/// Charge a write that does not go through the publish queue, `publish_if`,
-/// exactly what an acked publish is charged on its way in: the tenant's
-/// quota first, then the identity's, the connection's and the broker's byte budgets, waiting
-/// for those no longer than a queued publish would. Hold the permit until the
+/// Charge a write that does not go through the publish queue, a `publish_if`
+/// or a `commit` of `bytes` in `messages` records, exactly what an acked
+/// publish is charged on its way in: the tenant's quota first, then the
+/// identity's, the connection's and the broker's byte budgets, waiting for
+/// those no longer than a queued publish would. Hold the permit until the
 /// write is done.
 ///
 /// Over quota is the same retryable `overloaded` refusal, with the wait, that
@@ -454,10 +455,9 @@ async fn acquire_permits(
 pub(crate) async fn admit_unqueued(
     publish_ctx: &PublishContext,
     tenant: &str,
-    payloads: &[Bytes],
+    messages: u64,
+    bytes: usize,
 ) -> Result<AdmissionPermit, ClientError> {
-    let messages = payloads.len() as u64;
-    let bytes: usize = payloads.iter().map(Bytes::len).sum();
     if let Err(wait) = publish_ctx
         .tenant_rates
         .try_admit(tenant, messages, bytes as u64)

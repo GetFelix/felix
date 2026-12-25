@@ -13,7 +13,7 @@ use felix_replication::engine::CommitError;
 use felix_wire::StateChange;
 
 use crate::serving::quic::client_error::ClientError;
-use crate::serving::quic::handlers::publish::PublishContext;
+use crate::serving::quic::handlers::publish::{PublishContext, admit_unqueued};
 use crate::shards::routing::{Dispatch, Reason, dispatch, dispatch_write};
 use crate::shards::write::{HeadTrim, Proposed, ShardWrite, WriteAt, WriteFailure};
 use crate::shards::{ShardKey, ShardKind};
@@ -50,6 +50,10 @@ impl From<WriteFailure> for NotWritten {
 /// Commit `event` and `changes` to the shard of `stream` that `entity_key`
 /// routes to, or to `shard` when the client named one, only at
 /// `expected_offset` when there is one, and return the commit's offset.
+///
+/// Charged as [`publish_at`] is: one message of the event's bytes and its
+/// changes' keys and values. A commit is never forwarded, so only the broker
+/// that takes the request charges it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn commit(
     broker: &Broker,
@@ -64,6 +68,8 @@ pub(crate) async fn commit(
     expected_offset: Option<u64>,
     publisher: Option<&Bytes>,
 ) -> Result<u64, NotWritten> {
+    let bytes = event.len() + changes.iter().map(change_bytes).sum::<usize>();
+    let _permit = admit_unqueued(publish_ctx, tenant_id, 1, bytes).await?;
     // A replica that predates the commit record would refuse it and stop
     // replicating, so a cluster member waits for the whole fleet. A single
     // broker has no replicas to disagree.
@@ -183,9 +189,8 @@ pub(crate) async fn publish_at(
     expected_offset: u64,
     publisher: Option<&Bytes>,
 ) -> Result<u64, NotWritten> {
-    let _permit =
-        crate::serving::quic::handlers::publish::admit_unqueued(publish_ctx, tenant_id, &payloads)
-            .await?;
+    let bytes = payloads.iter().map(Bytes::len).sum();
+    let _permit = admit_unqueued(publish_ctx, tenant_id, payloads.len() as u64, bytes).await?;
     let shard = shard_key(publish_ctx, tenant_id, namespace, stream, key, named)?;
     refuse_in_memory(
         broker,
@@ -446,6 +451,14 @@ fn owned(dispatched: Dispatch, key: &ShardKey) -> Result<u64, ClientError> {
             ),
         )),
         Dispatch::Unavailable(reason) => Err(ClientError::unavailable(&reason, reason.to_string())),
+    }
+}
+
+/// What a change counts for against the quota and the ingress budgets.
+fn change_bytes(change: &StateChange) -> usize {
+    match change {
+        StateChange::Put { key, value } => key.len() + value.len(),
+        StateChange::Delete { key } => key.len(),
     }
 }
 

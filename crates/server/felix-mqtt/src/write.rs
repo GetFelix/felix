@@ -116,6 +116,13 @@ pub trait Writes: Send + Sync {
         false
     }
 
+    /// The most bytes a record's payload and headers may take together. The
+    /// listener refuses a larger one with [`Refusal::TooLarge`] when it comes
+    /// in, so the records batched with it are still written.
+    fn max_record_bytes(&self) -> usize {
+        usize::MAX
+    }
+
     /// Whether a publish may have to be forwarded to another broker: this one
     /// forwards and its cluster lists more than one broker. A forward carries
     /// the connection's token for the owner to check, so while this holds the

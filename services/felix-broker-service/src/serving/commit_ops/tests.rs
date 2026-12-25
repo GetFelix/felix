@@ -212,3 +212,84 @@ async fn a_parked_stream_refuses_commits_trims_and_state_reads_as_not_ready() {
         );
     }
 }
+
+/// **A commit holds its bytes in every ingress budget until it is answered or
+/// its caller goes away**: a client could otherwise keep any amount in memory
+/// behind followers that lag.
+#[tokio::test]
+async fn a_commit_holds_its_budget_until_it_is_answered_or_dropped() {
+    use crate::shards::raft::tests as fixture;
+
+    let (net, members, leader) = fixture::trio().await;
+    let leading = &members[leader];
+    let publish_ctx = build_publish_context(
+        Arc::clone(&leading.broker),
+        &BrokerConfig {
+            publish_quorum_timeout_ms: 20_000,
+            ..BrokerConfig::default()
+        },
+        ClusterContext {
+            engine: Arc::clone(&leading.engine),
+            ..ClusterContext::default()
+        },
+    );
+    let free = || {
+        [
+            publish_ctx.identity.admission.available(),
+            publish_ctx.conn_admission.available(),
+            publish_ctx.admission.available(),
+        ]
+    };
+    let budgets = free();
+    let orders = fixture::key("orders", 0);
+    let raft = leading.shards.shard_for(&orders).expect("a member");
+    let send = || {
+        let changes = vec![
+            StateChange::Put {
+                key: "k".into(),
+                value: Bytes::from_static(b"value"),
+            },
+            StateChange::Delete { key: "old".into() },
+        ];
+        let event = Bytes::from_static(b"event");
+        commit(
+            &leading.broker,
+            &publish_ctx,
+            "t1",
+            "ns",
+            "orders",
+            b"entity",
+            Some(0),
+            event,
+            changes,
+            None,
+            None,
+        )
+    };
+    // The event, then a key and value, then a key.
+    let bytes = 5 + (1 + 5) + 3;
+
+    // The followers take heartbeats but no entries, so nothing commits.
+    for (at, member) in members.iter().enumerate() {
+        if at != leader {
+            net.starved.lock().insert(member.name.to_string());
+        }
+    }
+    for dropped in [true, false] {
+        let proposed = raft.proposals();
+        let mut answer = Box::pin(send());
+        tokio::select! {
+            answered = &mut answer => panic!("answered without a majority: {answered:?}"),
+            () = fixture::until("the commit to be proposed", || raft.proposals() > proposed) => {}
+        }
+        assert_eq!(free(), budgets.map(|free| free - bytes));
+        if dropped {
+            drop(answer);
+        } else {
+            net.starved.lock().clear();
+            answer.await.expect("committed");
+        }
+        assert_eq!(free(), budgets, "dropped: {dropped}");
+    }
+    fixture::stop(&members).await;
+}

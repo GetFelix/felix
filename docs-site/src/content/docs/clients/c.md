@@ -1513,7 +1513,7 @@ already stood at or past `before`.
 | Status | Meaning | Retry |
 | --- | --- | --- |
 | `FELIX_STATUS_AUTH` | the token lacks `stream.trim` | never |
-| `FELIX_STATUS_ERROR` | the fleet has not finalized head trims, the stream holds atomic commits, `before` is past `expected_offset`, or the stream is not durable; the message names which | not until fixed |
+| `FELIX_STATUS_ERROR` | the fleet has not finalized head trims, the stream holds atomic commits or has one in flight, `before` is past `expected_offset`, or the stream is not durable; the message names which | not until fixed; the client retries a commit in flight by itself, and returns this if it does not settle in time |
 | `FELIX_STATUS_OUTCOME_UNKNOWN` | the broker stopped waiting for the trim to commit, or the call was cancelled after it was sent | outcome unknown |
 
 A timed-out trim can be sent again as it is. If it landed, the same call finds its floor in force and

@@ -240,6 +240,14 @@ fn every_trim_refusal_has_its_own_code() {
         (ErrorCode::StreamHasCommits, RetryClass::Fatal, None)
     );
     assert_eq!(
+        classify(E::TrimBehindCommit),
+        (
+            ErrorCode::StreamHasCommits,
+            RetryClass::RetryAfter,
+            reason(trim_reason::COMMIT_IN_FLIGHT)
+        )
+    );
+    assert_eq!(
         classify(E::TrimTimedOut { offset: 9 }),
         (
             ErrorCode::Unacknowledged,

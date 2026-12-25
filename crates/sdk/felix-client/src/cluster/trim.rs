@@ -10,8 +10,11 @@ impl Client {
     /// Never forwarded between brokers; this follows the leader's redirect
     /// instead.
     ///
-    /// Asked again only after a coded `not_leader`, which the broker answers
-    /// before it writes anything. A stale tail is returned as
+    /// Asked again after a coded `not_leader`, and while an atomic commit on
+    /// the stream is in flight (`stream_has_commits` with reason
+    /// `commit_in_flight`): the broker answers both before it writes anything.
+    /// The client's [`crate::ReconnectPolicy`] bounds it, and the last refusal
+    /// is returned when that runs out. A stale tail is returned as
     /// [`ConditionalTrim::Refused`] and never retried, and `unacknowledged`
     /// is returned as it came because the trim may have landed.
     #[allow(clippy::too_many_arguments)]

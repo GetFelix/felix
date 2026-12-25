@@ -5197,7 +5197,8 @@ checked before anything is proposed. `Broker::propose_trim_at` runs these
 checks, in this order: `before` past
 `expected_offset` is `trim_past_tail`, a tail other than `expected_offset`
 is `offset_mismatch` with nothing written, a stream holding atomic commits
-is `stream_has_commits`, and a trim at or below the current floor writes
+is `stream_has_commits` (retryable while the commit is only in flight), and a
+trim at or below the current floor writes
 nothing and answers with the floor.
 
 Otherwise the trim is one entry, conditional on landing at
@@ -5486,8 +5487,10 @@ A head trim on a stream holding commits is refused (`stream_has_commits`),
 a client's or retention's. The leader decides it so:
 
 - From just before a commit is proposed until its outcome is known, every
-  trim is refused, since the commit may land.
-- Once a commit lands, every later trim is refused.
+  trim is refused, since the commit may land. The answer is `retry_after`
+  with reason `commit_in_flight`, and retention tries again on its next pass.
+- Once a commit lands, every later trim is refused, and that answer is
+  `fatal`.
 - A commit that was refused, or stored as a blank, wrote nothing and leaves
   nothing behind. Trims go through again as soon as it is answered.
 - A commit whose outcome is never learned (the leader stepped down, or its

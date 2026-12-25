@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use felix_storage::raft_log::LogPoint;
+use felix_storage::segment::format::MAX_PUBLISHER_BYTES;
 use felix_wire::internal::{MAX_IDENT_BYTES, RaftLayouts};
 use openraft::entry::RaftEntry;
 use openraft::impls::leader_id_std::LeaderId;
@@ -161,6 +162,12 @@ pub(crate) fn append_budget(deadline: Duration) -> usize {
 /// append carries. It keeps every entry well inside a frame and its deadline
 /// short, so the proposer refuses a larger record.
 pub(crate) const MAX_RECORD_BYTES: usize = MAX_APPEND_BYTES;
+
+/// The most payload and headers bytes together that every Raft shard takes
+/// in one record, whichever publisher its leader stores with it. A front end
+/// that refuses a larger one up front gives the same answer on every broker.
+pub const MAX_HEADERED_BYTES: usize =
+    MAX_RECORD_BYTES - (ATTRIBUTED_WRAPPER + 8) - MAX_PUBLISHER_BYTES;
 
 /// The deadline for an append, given the one openraft set. An append always
 /// carries its first entry, so a record past the budget of `deadline` gets

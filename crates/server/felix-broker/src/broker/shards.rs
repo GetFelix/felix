@@ -809,13 +809,6 @@ impl StreamHandle {
         self.state.tail_seq()
     }
 
-    /// Whether the shard is known to hold an atomic commit that landed, so
-    /// [`BrokerError::TrimOnCommitStream`] is for good. Otherwise the trim
-    /// was refused for a commit that is not settled yet.
-    pub fn holds_commit(&self) -> bool {
-        self.state.commits.seen()
-    }
-
     /// What an acknowledgement of a publish through this handle means.
     pub fn consistency(&self) -> ConsistencyLevel {
         self.state.consistency()

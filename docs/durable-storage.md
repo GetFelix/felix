@@ -2594,8 +2594,9 @@ turn. A refusal is `OffsetMismatch` with the tail, and writes nothing.
   trim (`TrimOnCommitStream`), since a commit's state lives in its record.
   The broker reads the log below `expected` once for commit records, from
   where its last scan stopped, and the trim then lands only at `expected`.
-  A commit being appended refuses trims until its outcome is known, and one
-  refused for its `expected_offset` leaves them allowed. A truncation forgets
+  A commit being appended refuses trims until its outcome is known, with an
+  error that can be retried (`TrimBehindCommit`), and one refused for its
+  `expected_offset` leaves them allowed. A truncation forgets
   where the scan stopped, so the next one starts over. The rules are in
   `docs/per-shard-raft.md`, "Atomic commits".
 - **Answered once the ring has it.** A trim on a `Quorum` stream is held from
@@ -2669,7 +2670,8 @@ shard's leader and is not forwarded. The
 answer is `trim_ok` with where the record landed and the new floor, or
 `publish_refused` with `offset_mismatch` and the tail, as for `publish_if`.
 Each other refusal has a code of its own: `feature_not_enabled` before the
-fleet finalizes `head_trim`, `stream_has_commits`, `invalid_request` with a
+fleet finalizes `head_trim`, `stream_has_commits` (retryable only while a
+commit is in flight, with reason `commit_in_flight`), `invalid_request` with a
 reason for a floor past the record or a stream with no log, and
 `unacknowledged` with `trim_timed_out` when the waits run out. The cursor
 error a reader gets below the floor carries `trim_headers`, sent only to a

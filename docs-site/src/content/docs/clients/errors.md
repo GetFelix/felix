@@ -53,7 +53,7 @@ The class column is the usual one. When the broker sends the class `outcome_unkn
 | `stale_claim` | `fatal` | `BrokerError`; the record is delivered again | `FelixError` | `Error` | `ErrFailed` | `FELIX_STATUS_ERROR` |
 | `stale_width` | `retry` | `BrokerError`; a `Client` re-asks the width itself | `FelixError` | `Error` | `ErrFailed` | `FELIX_STATUS_ERROR` |
 | `feature_not_enabled` | `fatal` | `BrokerError` | `FelixError` | `Error` | `ErrFailed` | `FELIX_STATUS_ERROR` |
-| `stream_has_commits` | `fatal` | `BrokerError` | `FelixError` | `Error` | `ErrFailed` | `FELIX_STATUS_ERROR` |
+| `stream_has_commits` | `fatal`; `retry_after` while a commit is in flight | `BrokerError` | `FelixError` | `Error` | `ErrFailed` | `FELIX_STATUS_ERROR` |
 | `below_baseline` | `fatal` | `BrokerError` | `FelixError` | `Error` | `ErrFailed` | `FELIX_STATUS_ERROR` |
 | a code from a newer broker | the class sent | `BrokerError` with the unknown code | `FelixError` | `Error` | `ErrFailed` | `FELIX_STATUS_ERROR` |
 

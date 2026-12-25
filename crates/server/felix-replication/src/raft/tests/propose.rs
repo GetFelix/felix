@@ -826,6 +826,28 @@ fn a_record_no_append_can_carry_is_refused_before_the_log() {
     ));
 }
 
+/// **A record at the limit a front end refuses past is taken whoever its
+/// publisher is**, so what one broker lets in no leader refuses.
+#[test]
+fn a_record_at_the_front_end_limit_fits_with_any_publisher() {
+    use super::super::wire::{MAX_HEADERED_BYTES, MAX_RECORD_BYTES};
+    let sized = |bytes: usize| {
+        let mut sized = batch(&[], AckAt::Flushed);
+        sized.publisher = Some(Bytes::from(vec![b'p'; 255]));
+        sized.records.push(Record {
+            timestamp_micros: 1,
+            payload: Bytes::from(vec![7u8; bytes - 100]),
+            headers: Some(Bytes::from(vec![8u8; 100])),
+        });
+        sized
+    };
+    assert!(split(sized(MAX_HEADERED_BYTES), false).is_ok());
+    assert!(matches!(
+        split(sized(MAX_HEADERED_BYTES + 1), false).err(),
+        Some(CommitError::TooLarge { bytes, .. }) if bytes == MAX_RECORD_BYTES + 1
+    ));
+}
+
 /// A batch of more records than the offset bucket holds is refused before
 /// it is queued: each record takes an offset, and a take past the capacity
 /// would leave the bucket deeper in debt than a new leader pays back. Empty

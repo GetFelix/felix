@@ -26,6 +26,8 @@ impl Connection {
     /// carries the tail, and nothing was written. Every other refusal is a
     /// [`crate::BrokerError`]. `feature_not_enabled` means the fleet has not
     /// finalized head trims, and is not worth retrying until it has.
+    /// `stream_has_commits` is final unless its reason is `commit_in_flight`,
+    /// when nothing was written and the trim can be sent again.
     /// `unacknowledged` (`trim_timed_out`) is ambiguous: the trim may have
     /// been written, and the same call again is then answered `Refused` with
     /// the current tail, one past the trim if nothing else was written since. Read the shard's earliest offset to tell the two

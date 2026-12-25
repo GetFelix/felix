@@ -365,6 +365,75 @@ async fn a_shard_owned_elsewhere_is_told_to_5_clients_and_closes_3_1_1() {
     assert!(h.client.closed().await);
 }
 
+/// **A record past the broker's limit is refused on its own**, before the
+/// broker sees it: the publishes around it are written, its `PUBACK` waits its
+/// turn, and it takes no sequence.
+#[tokio::test(start_paused = true)]
+async fn a_record_too_large_is_refused_without_its_neighbours() {
+    let writes = FakeWrites::new();
+    writes.sequence_per_record.store(true, Ordering::SeqCst);
+    writes.max_record.store(1024, Ordering::SeqCst);
+    writes.hold();
+    let mut h = connected_with(Version::V5, Settings::default(), Arc::clone(&writes)).await;
+    for id in 1..=4 {
+        let mut message = publish(QoS::AtLeastOnce, Some(id));
+        if id == 3 {
+            message.payload = Bytes::from(vec![7; 1024]);
+        }
+        h.client.send(Packet::Publish(message), Version::V5).await;
+        settle_down().await;
+    }
+    writes.release(2);
+    let mut answers = Vec::new();
+    for _ in 1..=4 {
+        let ack = puback(h.client.recv().await);
+        let text = ack.properties.reason_string.map(|s| s.as_str().to_owned());
+        answers.push((ack.packet_id, ack.reason, text));
+    }
+    let refused = Some("record_too_large".to_owned());
+    assert_eq!(
+        answers,
+        [
+            (1, ReasonCode::Success, None),
+            (2, ReasonCode::Success, None),
+            (3, ReasonCode::ImplementationSpecificError, refused),
+            (4, ReasonCode::Success, None),
+        ]
+    );
+    let batches = writes.batches();
+    let written: Vec<_> = batches
+        .iter()
+        .map(|batch| (batch.sequence, batch.records.len()))
+        .collect();
+    assert_eq!(written, [(0, 1), (1, 2)]);
+}
+
+/// Where nobody is owed a `PUBACK` the record is dropped and counted, and a
+/// 3.1.1 client that is owed one can only be closed.
+#[test]
+fn a_record_too_large_is_dropped_at_qos_0_and_closes_3_1_1_at_qos_1() {
+    let refusals = counting(async {
+        for version in [Version::V5, Version::V311] {
+            let writes = FakeWrites::new();
+            writes.max_record.store(1024, Ordering::SeqCst);
+            let mut h = connected_with(version, Settings::default(), Arc::clone(&writes)).await;
+            let mut message = publish(QoS::AtMostOnce, None);
+            message.payload = Bytes::from(vec![7; 1024]);
+            h.client.send(Packet::Publish(message), version).await;
+            h.client.send(Packet::PingReq, version).await;
+            assert!(matches!(h.client.recv().await, Some(Packet::PingResp)));
+            assert!(writes.batches().is_empty(), "it reached the broker");
+            if version == Version::V311 {
+                let mut message = publish(QoS::AtLeastOnce, Some(1));
+                message.payload = Bytes::from(vec![7; 1024]);
+                h.client.send(Packet::Publish(message), version).await;
+                assert!(h.client.closed().await);
+            }
+        }
+    });
+    assert_eq!(refusals.get("record_too_large"), 3);
+}
+
 #[test]
 fn a_dropped_qos_0_message_is_counted() {
     let refusals = counting(async {

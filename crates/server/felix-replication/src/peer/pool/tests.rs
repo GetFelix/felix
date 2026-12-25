@@ -32,6 +32,9 @@ mod errors {
                 detail: "refused".to_string(),
             },
             PeerError::ShuttingDown,
+            PeerError::TooLarge {
+                node_id: "broker-b".to_string(),
+            },
         ] {
             assert!(!error.is_retryable(), "{error} should not be retryable");
         }
@@ -65,6 +68,7 @@ mod errors {
                 },
                 false,
             ),
+            (PeerError::TooLarge { node_id: node_id() }, false),
             (PeerError::Disconnected { node_id: node_id() }, true),
             (
                 PeerError::Timeout {

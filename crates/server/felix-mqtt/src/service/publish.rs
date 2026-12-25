@@ -284,6 +284,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             }
             Err(RecordError::Encode) => return Err(End::Close("internal_error")),
         };
+        if record.payload.len() + record.headers.len() > shared.writes.max_record_bytes() {
+            return self.refuse_too_large(publishing, version, packet_id);
+        }
         let owed = packet_id.map(|id| publishing.owe(id));
         publishing.queue.push_back(Queued {
             target,
@@ -311,6 +314,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         let position = publishing.owe(packet_id);
         publishing.answer(position, refusal.reason, Some(refusal.label));
         Ok(())
+    }
+
+    /// Refuse a record no shard can take, as [`Self::settle`] answers one the
+    /// broker refused: at QoS 0 nobody is owed an answer, so it is dropped.
+    fn refuse_too_large(
+        &mut self,
+        publishing: &mut Publishing<'_>,
+        version: Version,
+        packet_id: Option<u16>,
+    ) -> Result<(), End> {
+        let (reason, label) = describe(Refusal::TooLarge);
+        if packet_id.is_none() {
+            metrics::refused(label);
+            return Ok(());
+        }
+        self.refuse(publishing, version, packet_id, Refused { reason, label })
     }
 
     /// Take the result of the batch at the broker: answer its `PUBACK`s, or

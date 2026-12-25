@@ -370,10 +370,9 @@ impl PeerConnection {
             _ => self.next_correlation.fetch_add(1, Ordering::Relaxed),
         };
         let message = with_correlation(message, correlation_id);
-        let frame = message.encode_frame().map_err(|err| PeerError::Handshake {
-            node_id: self.node_id.clone(),
-            detail: err.to_string(),
-        })?;
+        let frame = message
+            .encode_frame()
+            .map_err(|err| not_encoded(&self.node_id, err))?;
 
         let (tx, rx) = oneshot::channel();
         {
@@ -573,6 +572,18 @@ fn raft_lane(message: &InternalMessage) -> Option<usize> {
     }
     let _ = message;
     None
+}
+
+/// Why a request that could not be encoded was not sent.
+fn not_encoded(node_id: &str, err: felix_wire::Error) -> PeerError {
+    let node_id = node_id.to_string();
+    match err {
+        felix_wire::Error::FrameTooLarge => PeerError::TooLarge { node_id },
+        err => PeerError::Handshake {
+            node_id,
+            detail: err.to_string(),
+        },
+    }
 }
 
 /// Stamp the pool's correlation id onto a caller-supplied message.

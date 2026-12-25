@@ -239,9 +239,14 @@ refused like any other trim. Refusals:
 - An in-memory stream: `invalid_request`, `detail.reason` = `not_durable`.
 - A stream holding atomic commits: `stream_has_commits`. A commit's state
   lives in its record, which a trim would remove. The refusal is permanent
-  once a commit has landed. A commit still in flight gets the same answer,
-  since it may land. If it does not, and no other commit has, the trim can be
-  tried again once that commit is answered.
+  once a commit has landed.
+- A stream with a commit still in flight, and none known to have landed:
+  `stream_has_commits` with `retry_after` and `detail.reason` =
+  `commit_in_flight`. The commit may land, so the trim is refused, but it
+  can be sent again: it goes through if the commit was refused. If it landed,
+  the answer is the permanent one, or `offset_mismatch` when the commit moved
+  the tail past `expected_offset`. A client that predates the reason acts on
+  the retry class. A 0.8 broker sends `fatal` here too.
 - The fleet has not finalized `head_trim`: `feature_not_enabled`,
   `detail.reason` = `head_trim`. A lone broker allows trims from the start.
   On a shard that runs on Raft the fleet must also have finalized
@@ -2610,7 +2615,7 @@ client MUST act on the class it received, not on this table.
 | `revoked` | `fatal` | 16 | The credential was revoked: its principal, or the actor of a delegated token, was revoked after the token was issued. Also sent when the credential expired: the token's `exp` (plus its leeway) or the client certificate's `notAfter` passed. | In answer to `auth` with such a token. Also as the last frame of an open stream when the revocation reaches the broker or the credential expires: an `error` on a control stream, which is then closed, and on the event stream of a subscription or cache watch. A token minted after the revocation may still be accepted, so a client with a token provider can authenticate again. A client that does not know the code sees an unknown code with `fatal`; a client without `FEATURE_ERROR_CODES` gets the `error` with the text `credential revoked`. |
 | `stale_width` | `retry` | 17 | The keyed batch was routed by a width the stream does not have on this broker. Nothing was written. | A keyed batch to the stream named by the client's last `publish_width` on that control stream, when the width or mapping it names differs from the broker's routing snapshot: the stream was most likely deleted and created again. Ask `stream_shards` again before retrying. Only a client that sent `publish_width` can get it. |
 | `feature_not_enabled` | `fatal` | 18 | The request needs a fleet feature that has not been finalized. `detail.reason` names it. Nothing was applied. | A `trim_before` before the fleet finalizes `head_trim`, or `raft_head_trim` for a shard on Raft (`detail.reason` = `head_trim` for both). It keeps failing until an operator finalizes the feature. Only a client that offered `FEATURE_HEAD_TRIM` can get it. Also, with `detail.reason` = `record_headers`, a publish that carries record headers to a single broker whose `FELIX_RECORD_HEADERS` switch is off, or that is forwarded to an owner that predates headers or has not yet seen the finalize, or, for a shard on Raft, before the fleet finalizes `raft_record_headers`: [what the broker does with headers](#what-the-broker-does-with-headers). |
-| `stream_has_commits` | `fatal` | 19 | The stream holds atomic commits, whose state lives in the records a trim would remove. Nothing was written. | A `trim_before` on such a stream, or while a commit is in flight. Permanent once a commit has landed; if none has, try again after the one in flight is answered. Only a client that offered `FEATURE_HEAD_TRIM` can get it. |
+| `stream_has_commits` | `fatal` | 19 | The stream holds atomic commits, whose state lives in the records a trim would remove. Nothing was written. | A `trim_before` on such a stream, which is permanent. Also a `trim_before` while a commit is in flight and none is known to have landed, sent with `retry_after` and `detail.reason` = `commit_in_flight`: send it again. Only a client that offered `FEATURE_HEAD_TRIM` can get it. |
 | `below_baseline` | `fatal` | 20 | The `auth` did not offer the whole [0.8 baseline](#08-baseline). Nothing was applied and the stream is closed. | An `auth` missing a baseline flag or feature, or carrying no `client_flags`. Sent before the credential is checked. The `message` names the missing bits. |
 
 `Number` is the `u16` the binary ack carries. `0` is never sent.
