@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798160395933,
+  "lastUpdate": 1798160830626,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90792,6 +90792,58 @@ window.BENCHMARK_DATA = {
             "range": "25594.45",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1230661.30\nmean: 1235740.94\nstdev: 25594.45\ncv: 2.07%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a4a2ff40acc67f4b6604c8aedac8c04986e2967a",
+          "message": "broker, client: charge commits to the quota, refuse oversized MQTT records early, retry a trim behind a commit (#4000, #4025, #4077) (#4130)\n\n- Atomic commits go through the same rate limit and byte budgets as a publish, before anything else (#4000).\n- The MQTT listener refuses a record too large for a Raft shard as it comes in, with `record_too_large`, and its neighbours are still written (#4077).\n- A trim behind a commit in flight gets a retryable answer with the reason `commit_in_flight`, and the client sends the trim again. Which trims are refused does not change (#4025).\n\nFixes #4000, fixes #4025, fixes #4077.\n\nSpec-Unaffected: refusals happen before anything is proposed, and the same trims are refused at the same point; only answers and admission change.",
+          "timestamp": "2026-12-25T00:53:38Z",
+          "tree_id": "2221a5a10951e8950d7410bd82651f618d1c3e49",
+          "url": "https://github.com/GetFelix/felix/commit/a4a2ff40acc67f4b6604c8aedac8c04986e2967a"
+        },
+        "date": 1798160829863,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 499367.1,
+            "range": "17640.98",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 499367.10\nmean: 503102.50\nstdev: 17640.98\ncv: 3.51%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 499367.1,
+            "range": "17640.98",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 499367.10\nmean: 503102.50\nstdev: 17640.98\ncv: 3.51%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 118265.08,
+            "range": "1964.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 118265.08\nmean: 117411.04\nstdev: 1964.48\ncv: 1.67%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1182650.76,
+            "range": "19644.83",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1182650.76\nmean: 1174110.38\nstdev: 19644.83\ncv: 1.67%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
