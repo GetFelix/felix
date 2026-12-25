@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798160391688,
+  "lastUpdate": 1798160826032,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -115302,6 +115302,72 @@ window.BENCHMARK_DATA = {
             "range": "264.35",
             "unit": "us",
             "extra": "trials: 5\nmedian: 366.00\nmean: 510.40\nstdev: 264.35\ncv: 51.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a4a2ff40acc67f4b6604c8aedac8c04986e2967a",
+          "message": "broker, client: charge commits to the quota, refuse oversized MQTT records early, retry a trim behind a commit (#4000, #4025, #4077) (#4130)\n\n- Atomic commits go through the same rate limit and byte budgets as a publish, before anything else (#4000).\n- The MQTT listener refuses a record too large for a Raft shard as it comes in, with `record_too_large`, and its neighbours are still written (#4077).\n- A trim behind a commit in flight gets a retryable answer with the reason `commit_in_flight`, and the client sends the trim again. Which trims are refused does not change (#4025).\n\nFixes #4000, fixes #4025, fixes #4077.\n\nSpec-Unaffected: refusals happen before anything is proposed, and the same trims are refused at the same point; only answers and admission change.",
+          "timestamp": "2026-12-25T00:53:38Z",
+          "tree_id": "2221a5a10951e8950d7410bd82651f618d1c3e49",
+          "url": "https://github.com/GetFelix/felix/commit/a4a2ff40acc67f4b6604c8aedac8c04986e2967a"
+        },
+        "date": 1798160785698,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 100,
+            "range": "2.49",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 100.00\nmean: 99.20\nstdev: 2.49\ncv: 2.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 152,
+            "range": "4.97",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 152.00\nmean: 151.80\nstdev: 4.97\ncv: 3.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 184,
+            "range": "338.63",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 184.00\nmean: 423.00\nstdev: 338.63\ncv: 80.06%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 99,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 99.00\nmean: 99.40\nstdev: 0.55\ncv: 0.55%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 217,
+            "range": "28.09",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 217.00\nmean: 228.20\nstdev: 28.09\ncv: 12.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 713,
+            "range": "470.18",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 713.00\nmean: 746.80\nstdev: 470.18\ncv: 62.96%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
