@@ -8,7 +8,7 @@ use anyhow::Result;
 use felix_wire::{AckMode, ErrorCode, ErrorDetail, Message, RetryClass};
 
 use super::stub_broker::StubBroker;
-use crate::cluster::{Client, Owner, ReconnectPolicy, ShardKey};
+use crate::cluster::{Client, CutShort, Owner, ReconnectPolicy, ShardKey};
 use crate::test_support::{build_client_config_with_overrides, build_server_config};
 use crate::{BrokerError, ClientConfig};
 
@@ -415,7 +415,11 @@ async fn a_deadline_ends_retries_that_the_attempt_budget_would_allow() -> Result
         started.elapsed()
     );
     assert!(entry.publishes() > 1, "the deadline left room to retry");
-    assert!(err.downcast_ref::<BrokerError>().is_some() || format!("{err:#}").contains("refused"));
+    // The refusal, or the deadline itself when it came during an attempt.
+    assert!(
+        err.downcast_ref::<BrokerError>().is_some() || err.downcast_ref::<CutShort>().is_some(),
+        "neither the refusal nor the deadline: {err:#}"
+    );
     Ok(())
 }
 
