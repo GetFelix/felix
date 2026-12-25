@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798157819942,
+  "lastUpdate": 1798158305905,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90688,6 +90688,58 @@ window.BENCHMARK_DATA = {
             "range": "33723.13",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1005925.67\nmean: 993452.34\nstdev: 33723.13\ncv: 3.39%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "93c3cc4dde63b483734fd73cfa4721d6dc60ffa3",
+          "message": "docs: change the released docs without a new release (#4170)\n\n- The docs site's root is built from the branch `docs/<tag>` when there is one, and from the newest release tag otherwise.\n- The build fails if that branch does not start from the tag or changes anything outside `docs-site/`.\n\nSpec-Unaffected: docs build and documentation only.",
+          "timestamp": "2026-12-25T00:07:49Z",
+          "tree_id": "9f1d24646e32f54fb3d01ef630020ec76b61088d",
+          "url": "https://github.com/GetFelix/felix/commit/93c3cc4dde63b483734fd73cfa4721d6dc60ffa3"
+        },
+        "date": 1798158305050,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 490444.79,
+            "range": "26757.02",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 490444.79\nmean: 491998.65\nstdev: 26757.02\ncv: 5.44%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 490444.79,
+            "range": "26757.02",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 490444.79\nmean: 491998.65\nstdev: 26757.02\ncv: 5.44%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 116597.71,
+            "range": "9207.33",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 116597.71\nmean: 112282.09\nstdev: 9207.33\ncv: 8.20%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1165977.12,
+            "range": "92073.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1165977.12\nmean: 1122820.94\nstdev: 92073.34\ncv: 8.20%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
