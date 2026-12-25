@@ -185,6 +185,8 @@ async fn a_member_behind_a_purge_installs_the_snapshot_and_keeps_the_floor() {
 
     let mut moved = replicated();
     moved.leader = "broker-c".to_string();
+    // broker-b is cut off, and only an operator's move goes ahead with a voter silent.
+    moved.move_reason = Some("operator".to_string());
     for member in &members {
         member.shards.take(&mut assignments([moved.clone()])).await;
     }
@@ -287,6 +289,8 @@ async fn no_member_is_read_below_the_floor_after_a_purge() {
     purged_through(&members[2].shards, floor - 1).await;
     let mut moved = replicated();
     moved.leader = "broker-c".to_string();
+    // broker-b is cut off, and only an operator's move goes ahead with a voter silent.
+    moved.move_reason = Some("operator".to_string());
     for member in &members {
         member.shards.take(&mut assignments([moved.clone()])).await;
     }
