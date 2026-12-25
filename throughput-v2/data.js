@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798158305905,
+  "lastUpdate": 1798160395933,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90740,6 +90740,58 @@ window.BENCHMARK_DATA = {
             "range": "92073.34",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1165977.12\nmean: 1122820.94\nstdev: 92073.34\ncv: 8.20%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a25165dc0f7cd856cdaf3f93b347bc32d2a14e08",
+          "message": "raft tests: move the leader as an operator while a member is cut off (#4177)\n\nTwo purge tests move the leader to `broker-c` while `broker-b` is cut off. Unless an operator asked for the move, the broker holds it while a voter is silent, so the tests passed only when they asked within 4.6 s of the cut. On a slow disk they timed out.\n\nThe tests now ask as an operator. The time limits are unchanged.\n\nChecked with a 5 s stall before the move: both tests fail without the change and pass with it.\n\nCloses #4175\n\nSpec-Unaffected: test change only",
+          "timestamp": "2026-12-25T00:51:14Z",
+          "tree_id": "858cb4da89793e3b4e82f111ed96172b329d2f61",
+          "url": "https://github.com/GetFelix/felix/commit/a25165dc0f7cd856cdaf3f93b347bc32d2a14e08"
+        },
+        "date": 1798160395220,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 530567.48,
+            "range": "30473.55",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 530567.48\nmean: 514792.81\nstdev: 30473.55\ncv: 5.92%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 530567.48,
+            "range": "30473.55",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 530567.48\nmean: 514792.81\nstdev: 30473.55\ncv: 5.92%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 123066.13,
+            "range": "2559.44",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 123066.13\nmean: 123574.09\nstdev: 2559.44\ncv: 2.07%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1230661.3,
+            "range": "25594.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1230661.30\nmean: 1235740.94\nstdev: 25594.45\ncv: 2.07%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
