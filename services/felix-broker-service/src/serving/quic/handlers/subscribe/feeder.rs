@@ -48,7 +48,11 @@ pub(super) async fn run_lane_feeder(
     subscriptions: Arc<IdentityLimits>,
     delivery: TenantDelivery,
     mut revocation: Option<SubscriberRevocation>,
+    // Resolves when the client stops the event stream or its connection ends.
+    // On a quiet stream there is no write to fail and say so.
+    gone: impl Future<Output = ()>,
 ) {
+    let mut gone = std::pin::pin!(gone);
     let Some(share) = manager.upgrade().map(|manager| manager.egress.join()) else {
         subscriptions.release();
         return;
@@ -93,6 +97,7 @@ pub(super) async fn run_lane_feeder(
                     Some(next) => next,
                     None => break,
                 },
+                () = &mut gone => break,
             },
         };
         // Waits only on this subscription's own frames, so a stalled stream

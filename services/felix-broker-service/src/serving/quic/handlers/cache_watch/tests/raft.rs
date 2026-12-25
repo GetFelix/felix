@@ -545,6 +545,29 @@ async fn closing_a_raft_cache_member_ends_its_watches() -> Result<()> {
     Ok(())
 }
 
+/// **A watch nobody reads is let go on a cache nobody writes.** Neither a
+/// change nor a revocation comes to end it, only the client's leaving.
+#[tokio::test]
+async fn a_dropped_watch_leaves_a_quiet_raft_cache() -> Result<()> {
+    let cache = RaftCache::start().await;
+    let hub = cache.broker.cache_watches().expect("a hub");
+    let watchers = || hub.registered_watchers("t1", "ns", ORDERS, 0);
+    for keep_connection in [true, false] {
+        let events = cache.watch(true, None).await?.1.expect("events");
+        assert_eq!(watchers(), 1);
+        let Events { _held, stream, .. } = events;
+        let _connection = if keep_connection {
+            drop(stream);
+            Some(_held)
+        } else {
+            _held.1.close(0u32.into(), b"done");
+            None
+        };
+        fixture::until("the watch is let go", || watchers() == 0).await;
+    }
+    Ok(())
+}
+
 /// **A cache made again ends the old one's watches.** The hub keys watches
 /// by shard alone, so a watch left from the old incarnation would see the
 /// new group's low indexes and drop them as already delivered.

@@ -448,3 +448,69 @@ async fn subscription_empty_event_batch_returns_none() -> Result<()> {
     server_task.abort();
     Ok(())
 }
+
+/// Dropping a subscription stops its event stream at once. A broker with
+/// nothing to send on it has no other way to learn that nobody reads it.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_dropped_quiet_subscription_stops_its_stream() -> Result<()> {
+    let _env_guard = set_client_env();
+    let (server_config, cert) = build_server_config()?;
+    let server = QuicServer::bind(
+        "127.0.0.1:0".parse()?,
+        server_config,
+        TransportConfig::default(),
+    )?;
+    let addr = server.local_addr()?;
+    let (stopped_tx, mut stopped) = tokio::sync::mpsc::channel(1);
+
+    async fn serve(
+        connection: felix_transport::QuicConnection,
+        stopped: tokio::sync::mpsc::Sender<()>,
+    ) -> Result<()> {
+        let mut scratch = BytesMut::new();
+        let (mut send, mut recv) = connection.accept_bi().await?;
+        let _ = read_message(&mut recv, &mut scratch).await?;
+        write_message(&mut send, felix_wire::baseline_auth_ok()).await?;
+        while let Some(message) = read_message(&mut recv, &mut scratch).await? {
+            let Message::Subscribe { .. } = message else {
+                continue;
+            };
+            let answer = Message::Subscribed {
+                subscription_id: 1,
+                start_offset: None,
+                live_offset: None,
+                queue_capacity: None,
+            };
+            write_message(&mut send, answer).await?;
+            let mut uni = connection.open_uni().await?;
+            write_message(&mut uni, Message::EventStreamHello { subscription_id: 1 }).await?;
+            if uni.stopped().await?.is_some() {
+                stopped.send(()).await?;
+            }
+        }
+        Ok(())
+    }
+    let server_task = tokio::spawn(async move {
+        while let Ok(connection) = server.accept().await {
+            tokio::spawn(serve(connection, stopped_tx.clone()));
+        }
+    });
+
+    let client = Connection::connect_with_transport(
+        addr,
+        "localhost",
+        build_client_config_with_overrides(cert, 1)?,
+        TransportConfig::default(),
+    )
+    .await?;
+    let subscription = client.subscribe("t1", "default", "updates").await?;
+    let early = timeout(Duration::from_millis(100), stopped.recv()).await;
+    assert!(early.is_err(), "stopped while it was still held");
+    drop(subscription);
+    timeout(Duration::from_secs(5), stopped.recv())
+        .await?
+        .expect("the stream was stopped");
+    server_task.abort();
+    Ok(())
+}

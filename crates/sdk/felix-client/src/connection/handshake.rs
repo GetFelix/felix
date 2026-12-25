@@ -281,10 +281,7 @@ async fn authenticate_stream(
         }) => {
             // Only a refusal of the credential is an auth error; a draining or
             // overloaded broker is retried elsewhere like any coded refusal.
-            let credential = matches!(
-                code,
-                felix_wire::ErrorCode::Unauthenticated | felix_wire::ErrorCode::Forbidden
-            );
+            let credential = refuses_credential(&code);
             let err =
                 crate::error::refused("auth rejected", message.clone(), Some(code), retry, detail);
             Err(if credential {
@@ -299,8 +296,18 @@ async fn authenticate_stream(
     }
 }
 
+/// Whether `code`, answering an `auth`, is about the token presented.
+fn refuses_credential(code: &felix_wire::ErrorCode) -> bool {
+    use felix_wire::ErrorCode;
+    matches!(
+        code,
+        ErrorCode::Unauthenticated | ErrorCode::Forbidden | ErrorCode::Revoked
+    )
+}
+
 /// The broker refused the credential, in the sense the bindings report as an
-/// auth failure: an unauthenticated or forbidden code, or no code at all.
+/// auth failure: an unauthenticated, forbidden or revoked code, or no code at
+/// all.
 /// Overloaded and draining refusals say nothing about the token, so they
 /// neither count as auth failures nor invalidate it (which costs a provider
 /// call, a refresh-token rotation, per broker).
@@ -312,10 +319,7 @@ pub(crate) fn is_auth_refusal(err: &anyhow::Error) -> bool {
         return false;
     }
     match err.chain().find_map(|e| e.downcast_ref::<BrokerError>()) {
-        Some(broker) => matches!(
-            broker.code,
-            felix_wire::ErrorCode::Unauthenticated | felix_wire::ErrorCode::Forbidden
-        ),
+        Some(broker) => refuses_credential(&broker.code),
         None => true,
     }
 }

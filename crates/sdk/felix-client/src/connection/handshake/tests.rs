@@ -272,6 +272,7 @@ async fn a_credential_refusal_fetches_a_fresh_token() -> Result<()> {
     for code in [
         Some(ErrorCode::Unauthenticated),
         Some(ErrorCode::Forbidden),
+        Some(ErrorCode::Revoked),
         None,
     ] {
         assert_eq!(refused_with(code.clone()).await?, 2, "{code:?}");
@@ -297,7 +298,11 @@ async fn a_draining_or_overloaded_refusal_is_not_an_auth_error() -> Result<()> {
             "{code:?}"
         );
     }
-    for code in [ErrorCode::Unauthenticated, ErrorCode::Forbidden] {
+    for code in [
+        ErrorCode::Unauthenticated,
+        ErrorCode::Forbidden,
+        ErrorCode::Revoked,
+    ] {
         let (_, err) = refused_outcome(Some(code.clone())).await?;
         assert!(err.expect("refused").is::<crate::AuthError>(), "{code:?}");
     }

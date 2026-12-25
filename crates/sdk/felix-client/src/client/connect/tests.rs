@@ -235,7 +235,7 @@ fn refusal(code: felix_wire::ErrorCode) -> anyhow::Error {
         .context(crate::AuthError::refused("no"))
 }
 
-/// Only an unauthenticated or forbidden refusal is an auth failure; an
+/// Only a refusal of the token itself is an auth failure; an
 /// overloaded broker in the set keeps the connection-style error.
 #[test]
 fn only_auth_refusals_make_the_set_an_auth_error() {
@@ -253,6 +253,7 @@ fn only_auth_refusals_make_the_set_an_auth_error() {
     let auth = super::no_broker_answered(vec![
         (a, refusal(ErrorCode::Forbidden)),
         (b, refusal(ErrorCode::Unauthenticated)),
+        (a, refusal(ErrorCode::Revoked)),
     ]);
     assert!(
         format!("{auth:#}").contains("no broker accepted the token"),

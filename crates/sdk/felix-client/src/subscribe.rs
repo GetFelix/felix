@@ -41,6 +41,8 @@ pub struct Subscription {
     pub(crate) stream: Arc<str>,
     pub(crate) event_conn_index: usize,
     _lease: StreamLease,
+    /// The task that reads the stream.
+    reader: tokio::task::AbortHandle,
     pub(crate) event_conn_counts: Arc<Vec<AtomicUsize>>,
     #[cfg(feature = "telemetry")]
     bench_embed_ts: bool,
@@ -188,6 +190,9 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
+        // Ending the read is what tells the broker the subscription is over.
+        // On a quiet stream no frame arrives to find the queue closed.
+        self.reader.abort();
         // Update connection-level subscription counts for metrics.
         let counter = &self.event_conn_counts[self.event_conn_index];
         let mut current = counter.load(Ordering::Relaxed);

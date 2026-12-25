@@ -596,6 +596,7 @@ pub(crate) async fn handle_subscribe_message(
         {
             event_rx.end_on_loss();
         }
+        let stopped = event_send.stopped();
         if manager
             .enqueue(
                 lane_idx,
@@ -650,6 +651,9 @@ pub(crate) async fn handle_subscribe_message(
                 feeder_subscriptions,
                 delivery,
                 revocation,
+                async move {
+                    let _ = stopped.await;
+                },
             )
             .await;
         };

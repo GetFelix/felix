@@ -61,7 +61,7 @@ impl Subscription {
         // The io task is woken per slice of arriving stream data, so it runs
         // colocated with the connection's drivers; dispatch has no
         // transport-facing wakeups and stays on the app runtime.
-        config.connection.spawn_pump(run_subscription_io_task(
+        let reader = config.connection.spawn_pump(run_subscription_io_task(
             config.recv,
             frame_tx,
             config.queue_policy,
@@ -90,6 +90,7 @@ impl Subscription {
             stream: config.stream,
             event_conn_index: config.event_conn_index,
             _lease: config.lease,
+            reader: reader.abort_handle(),
             event_conn_counts: config.event_conn_counts,
             #[cfg(feature = "telemetry")]
             bench_embed_ts: config.bench_embed_ts,
