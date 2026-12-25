@@ -5,8 +5,10 @@
 #
 #   scripts/build-docs-versions.sh <stable-tag> <out-dir>
 #
-# The tag's docs-site is built as that tag shipped it. Any failure aborts; main
-# is never deployed at the root in place of the tag.
+# The root is the tag's docs-site as it shipped, or the branch docs/<tag> on
+# origin when there is one: docs changes made after the release. That branch must
+# start from the tag and change docs-site/ only. Any failure aborts; main is
+# never deployed at the root in place of the release.
 set -euo pipefail
 
 tag=${1:?usage: build-docs-versions.sh <stable-tag> <out-dir>}
@@ -17,7 +19,17 @@ trap 'git -C "$repo" worktree remove --force "$work/stable" >/dev/null 2>&1; rm 
 
 git -C "$repo" rev-parse --verify --quiet "refs/tags/$tag^{commit}" >/dev/null \
   || { echo "::error::tag $tag is not in this checkout (fetch tags)"; exit 1; }
-git -C "$repo" worktree add --detach "$work/stable" "refs/tags/$tag"
+stable="refs/tags/$tag"
+branch="refs/remotes/origin/docs/$tag"
+if git -C "$repo" rev-parse --verify --quiet "$branch^{commit}" >/dev/null; then
+  git -C "$repo" merge-base --is-ancestor "$stable" "$branch" \
+    || { echo "::error::docs/$tag does not start from $tag"; exit 1; }
+  other=$(git -C "$repo" diff --name-only "$stable" "$branch" -- ':/' ':(top,exclude)docs-site')
+  [ -z "$other" ] || { echo "::error::docs/$tag changes files outside docs-site/: $other"; exit 1; }
+  stable=$branch
+fi
+echo "Docs at /: $stable ($(git -C "$repo" rev-parse --short "$stable^{commit}"))"
+git -C "$repo" worktree add --detach "$work/stable" "$stable"
 
 echo "::group::Build $tag at /"
 npm ci --prefix "$work/stable/docs-site"
