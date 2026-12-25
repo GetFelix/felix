@@ -35,8 +35,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tini wget \
     && rm -rf /var/lib/apt/lists/*
 
+# `--skel /dev/null`: Docker copies this directory into a new named volume, and a
+# broker refuses a data directory that already holds files it does not know.
 RUN groupadd --gid 65532 felix \
-    && useradd --uid 65532 --gid 65532 --home-dir /var/lib/felix --create-home felix
+    && useradd --uid 65532 --gid 65532 --home-dir /var/lib/felix --create-home --skel /dev/null felix
 
 COPY --from=build /usr/local/bin/felix-controlplane /usr/local/bin/felix-controlplane
 
