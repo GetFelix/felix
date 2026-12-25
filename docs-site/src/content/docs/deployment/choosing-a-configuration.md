@@ -59,7 +59,7 @@ Raft group, not the control plane, decides which copy leads.
 [Kubernetes](/deployment/kubernetes/) or [Docker Compose](/deployment/docker-compose/):
 
 ```bash
-FELIX_DURABLE_STORAGE_DIR=/var/lib/felix
+FELIX_DURABLE_STORAGE_DIR=/var/lib/felix/data
 FELIX_DURABLE_FSYNC_MODE=on_commit
 FELIX_NODE_ZONE=zone-a                    # this broker's zone
 FELIX_DURABLE_RETENTION_BYTES=10737418240 # per shard; unset keeps everything
@@ -182,7 +182,7 @@ shards.
 `periodic` fsync (every 250 ms) applies:
 
 ```bash
-FELIX_DURABLE_STORAGE_DIR=/var/lib/felix
+FELIX_DURABLE_STORAGE_DIR=/var/lib/felix/data
 FELIX_NODE_ZONE=zone-a
 ```
 

@@ -296,6 +296,14 @@ jobs:
           docker logs smoke
           docker rm -f smoke
 
+          # Docker copies these into a new named volume, where a broker would
+          # take them for another cluster's data.
+          files="$(docker run --rm --entrypoint ls ${{ matrix.image }}:ci -A /var/lib/felix)"
+          test -z "$files" || {
+            echo "::error::the image keeps files in /var/lib/felix: $files"
+            exit 1
+          }
+
       - name: It runs, and is not root
         if: matrix.image == 'felixctl'
         run: |

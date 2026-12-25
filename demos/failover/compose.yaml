@@ -40,7 +40,7 @@ x-checker-build: &checker-build
 x-broker-env: &broker-env
   FELIX_CONTROLPLANE_URL: http://controlplane:8443
   FELIX_NODE_TOKEN_FILE: /state/node.jwt
-  FELIX_DURABLE_STORAGE_DIR: /var/lib/felix
+  FELIX_DURABLE_STORAGE_DIR: /var/lib/felix/data
   # A segment reserves its space up front: about 6 GB per broker otherwise.
   FELIX_DURABLE_PREALLOCATE: "false"
   # The default is `periodic`, which acknowledges before the disk. This is the

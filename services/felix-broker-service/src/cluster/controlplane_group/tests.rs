@@ -80,6 +80,23 @@ fn the_record_and_lost_and_found_are_not_data() {
     assert!(!holds_data(dir.path()));
 }
 
+/// A new Docker volume at the image's `/var/lib/felix` starts with the image's
+/// shell files, and a broker must start on it.
+#[test]
+fn a_new_docker_volume_adopts_the_group() {
+    let dir = tempfile::tempdir().expect("dir");
+    for name in [".bash_logout", ".bashrc", ".profile"] {
+        std::fs::write(dir.path().join(name), b"# shell").expect("shell file");
+    }
+    assert!(!holds_data(dir.path()));
+    let group = admit(dir.path(), &identity(Some("g-1"), "hybrid")).expect("admitted");
+    assert_eq!(group.as_deref(), Some("g-1"));
+
+    let used = used();
+    std::fs::write(used.path().join(".bashrc"), b"# shell").expect("shell file");
+    assert!(holds_data(used.path()));
+}
+
 /// A root that is a file cannot be listed: data, not empty.
 #[test]
 fn a_root_that_cannot_be_listed_holds_data() {
