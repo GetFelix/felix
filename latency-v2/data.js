@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798471452185,
+  "lastUpdate": 1798472005494,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -115566,6 +115566,72 @@ window.BENCHMARK_DATA = {
             "range": "854.87",
             "unit": "us",
             "extra": "trials: 5\nmedian: 442.00\nmean: 985.60\nstdev: 854.87\ncv: 86.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "672d52922f3c48083b432b5e7afa0d55467ef96b",
+          "message": "ci(deps): bump the actions-minor-and-patch group with 3 updates (#4186)\n\nBumps the actions-minor-and-patch group with 3 updates: [actions/create-github-app-token](https://github.com/actions/create-github-app-token), [softprops/action-gh-release](https://github.com/softprops/action-gh-release) and [msys2/setup-msys2](https://github.com/msys2/setup-msys2).\n\n\nUpdates `actions/create-github-app-token` from 3.4.0 to 3.5.0\n- [Release notes](https://github.com/actions/create-github-app-token/releases)\n- [Changelog](https://github.com/actions/create-github-app-token/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/actions/create-github-app-token/compare/f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc...acaece7d8da19e4b5d04e168913c70a76932682e)\n\nUpdates `softprops/action-gh-release` from 3.0.6 to 3.1.1\n- [Release notes](https://github.com/softprops/action-gh-release/releases)\n- [Changelog](https://github.com/softprops/action-gh-release/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/softprops/action-gh-release/compare/76df9a0d4636bcedaa4271df5a97749b18adabf5...4b16ca36ffa01f3b44351ceb81325d21f48602d5)\n\nUpdates `msys2/setup-msys2` from 2.34.0 to 2.35.0\n- [Release notes](https://github.com/msys2/setup-msys2/releases)\n- [Changelog](https://github.com/msys2/setup-msys2/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/msys2/setup-msys2/compare/3c51bf698df1e37b2261f53cb67797b97761185c...44f5200f40cc9c28b5d3fdc83540783f92d61f5e)\n\n---\nupdated-dependencies:\n- dependency-name: actions/create-github-app-token\n  dependency-version: 3.5.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: actions-minor-and-patch\n- dependency-name: softprops/action-gh-release\n  dependency-version: 3.1.1\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: actions-minor-and-patch\n- dependency-name: msys2/setup-msys2\n  dependency-version: 2.35.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: actions-minor-and-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-28T07:15:54-08:00",
+          "tree_id": "aa8eec3a820afdffeeb3d9a8f89da9d16470cb2c",
+          "url": "https://github.com/GetFelix/felix/commit/672d52922f3c48083b432b5e7afa0d55467ef96b"
+        },
+        "date": 1798471954188,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 120,
+            "range": "6.58",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 120.00\nmean: 122.40\nstdev: 6.58\ncv: 5.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 193,
+            "range": "13.98",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 193.00\nmean: 199.00\nstdev: 13.98\ncv: 7.03%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 782,
+            "range": "286.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 782.00\nmean: 644.80\nstdev: 286.64\ncv: 44.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 138,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 138.00\nmean: 138.40\nstdev: 1.14\ncv: 0.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 318,
+            "range": "12.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 318.00\nmean: 314.80\nstdev: 12.15\ncv: 3.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 809,
+            "range": "565.83",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 809.00\nmean: 975.40\nstdev: 565.83\ncv: 58.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
