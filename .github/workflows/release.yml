@@ -373,7 +373,7 @@ jobs:
 
       - name: Publish GitHub prerelease
         if: ${{ !inputs.dry_run && !inputs.nightly }}
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: Felix ${{ env.RELEASE_TAG }}
@@ -508,7 +508,7 @@ jobs:
 
       - name: Attach to the GitHub release
         if: ${{ !inputs.dry_run && !inputs.nightly }}
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: dist/*
@@ -1000,7 +1000,7 @@ jobs:
 
       - name: Attach to the GitHub release
         if: ${{ !inputs.dry_run && !inputs.nightly }}
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: dist/*
@@ -1199,7 +1199,7 @@ jobs:
 
       - name: Attach to the GitHub release
         if: ${{ !inputs.dry_run && !inputs.nightly }}
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: addons/*
@@ -1723,7 +1723,7 @@ jobs:
       - name: MinGW for Windows on Arm
         if: matrix.platform == 'windows_arm64'
         id: msys2
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
           msystem: CLANGARM64
           install: mingw-w64-clang-aarch64-clang
@@ -1806,7 +1806,7 @@ jobs:
       # The release bot has to be installed on felix-go-native.
       - name: Token for felix-go-native
         id: token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.FELIX_RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.FELIX_RELEASE_BOT_PRIVATE_KEY }}
@@ -2061,7 +2061,7 @@ jobs:
       - name: Create a token scoped to the companions
         id: token
         if: ${{ steps.list.outputs.repos != '' }}
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.FELIX_RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.FELIX_RELEASE_BOT_PRIVATE_KEY }}
