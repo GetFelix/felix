@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798204530291,
+  "lastUpdate": 1798471456094,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -90948,6 +90948,58 @@ window.BENCHMARK_DATA = {
             "range": "31973.96",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1696257.55\nmean: 1700957.15\nstdev: 31973.96\ncv: 1.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b1313b46373b11e7f55a3aece6fe1b92114e556a",
+          "message": "build(deps): bump libc (#4185)\n\nBumps the cargo-minor-and-patch group with 1 update: [libc](https://github.com/rust-lang/libc).\n\n\nUpdates `libc` from 0.2.191 to 0.2.192\n- [Release notes](https://github.com/rust-lang/libc/releases)\n- [Changelog](https://github.com/rust-lang/libc/blob/0.2.192/CHANGELOG.md)\n- [Commits](https://github.com/rust-lang/libc/compare/0.2.191...0.2.192)\n\n---\nupdated-dependencies:\n- dependency-name: libc\n  dependency-version: 0.2.192\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-and-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-28T07:15:39-08:00",
+          "tree_id": "e2ddb7352f2891ce2433bcdeca1ee2267aa40922",
+          "url": "https://github.com/GetFelix/felix/commit/b1313b46373b11e7f55a3aece6fe1b92114e556a"
+        },
+        "date": 1798471455647,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 562197.05,
+            "range": "29849.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 562197.05\nmean: 561847.06\nstdev: 29849.67\ncv: 5.31%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 562197.05,
+            "range": "29849.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 562197.05\nmean: 561847.06\nstdev: 29849.67\ncv: 5.31%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129880.91,
+            "range": "2186.88",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129880.91\nmean: 129306.24\nstdev: 2186.88\ncv: 1.69%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1298809.08,
+            "range": "21868.84",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1298809.08\nmean: 1293062.43\nstdev: 21868.84\ncv: 1.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
