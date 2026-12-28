@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798471456094,
+  "lastUpdate": 1798472009794,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91000,6 +91000,58 @@ window.BENCHMARK_DATA = {
             "range": "21868.84",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1298809.08\nmean: 1293062.43\nstdev: 21868.84\ncv: 1.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "672d52922f3c48083b432b5e7afa0d55467ef96b",
+          "message": "ci(deps): bump the actions-minor-and-patch group with 3 updates (#4186)\n\nBumps the actions-minor-and-patch group with 3 updates: [actions/create-github-app-token](https://github.com/actions/create-github-app-token), [softprops/action-gh-release](https://github.com/softprops/action-gh-release) and [msys2/setup-msys2](https://github.com/msys2/setup-msys2).\n\n\nUpdates `actions/create-github-app-token` from 3.4.0 to 3.5.0\n- [Release notes](https://github.com/actions/create-github-app-token/releases)\n- [Changelog](https://github.com/actions/create-github-app-token/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/actions/create-github-app-token/compare/f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc...acaece7d8da19e4b5d04e168913c70a76932682e)\n\nUpdates `softprops/action-gh-release` from 3.0.6 to 3.1.1\n- [Release notes](https://github.com/softprops/action-gh-release/releases)\n- [Changelog](https://github.com/softprops/action-gh-release/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/softprops/action-gh-release/compare/76df9a0d4636bcedaa4271df5a97749b18adabf5...4b16ca36ffa01f3b44351ceb81325d21f48602d5)\n\nUpdates `msys2/setup-msys2` from 2.34.0 to 2.35.0\n- [Release notes](https://github.com/msys2/setup-msys2/releases)\n- [Changelog](https://github.com/msys2/setup-msys2/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/msys2/setup-msys2/compare/3c51bf698df1e37b2261f53cb67797b97761185c...44f5200f40cc9c28b5d3fdc83540783f92d61f5e)\n\n---\nupdated-dependencies:\n- dependency-name: actions/create-github-app-token\n  dependency-version: 3.5.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: actions-minor-and-patch\n- dependency-name: softprops/action-gh-release\n  dependency-version: 3.1.1\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: actions-minor-and-patch\n- dependency-name: msys2/setup-msys2\n  dependency-version: 2.35.0\n  dependency-type: direct:production\n  update-type: version-update:semver-minor\n  dependency-group: actions-minor-and-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-28T07:15:54-08:00",
+          "tree_id": "aa8eec3a820afdffeeb3d9a8f89da9d16470cb2c",
+          "url": "https://github.com/GetFelix/felix/commit/672d52922f3c48083b432b5e7afa0d55467ef96b"
+        },
+        "date": 1798472008929,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 391358.22,
+            "range": "27457.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 391358.22\nmean: 388709.35\nstdev: 27457.08\ncv: 7.06%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 391358.22,
+            "range": "27457.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 391358.22\nmean: 388709.35\nstdev: 27457.08\ncv: 7.06%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 92325.78,
+            "range": "2502.11",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 92325.78\nmean: 91016.15\nstdev: 2502.11\ncv: 2.75%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 923257.77,
+            "range": "25021.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 923257.77\nmean: 910161.49\nstdev: 25021.06\ncv: 2.75%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
