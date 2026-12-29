@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798558636044,
+  "lastUpdate": 1798567062961,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -115698,6 +115698,72 @@ window.BENCHMARK_DATA = {
             "range": "900.77",
             "unit": "us",
             "extra": "trials: 5\nmedian: 1476.00\nmean: 1435.60\nstdev: 900.77\ncv: 62.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "26ad42a633d366b99ea048557bb69785546f90b5",
+          "message": "tests: wait past the recorded failed-open backoff in failed_open (#4193)\n\na_damaged_log_is_counted_and_shown_with_its_error slept a fixed 1200ms after each failed open, assuming the failed open took under 120ms so max(1s, 10 * took) would fit inside 1200ms. On a busy CI runner, a failed open that took 169-183ms set not_before 1.7-1.8s out and caused the second pass to skip retrying, flaking the test.\n\nExpose a test-only OpenFailures::not_before helper and sleep until that recorded deadline (+20ms) instead of guessing a fixed duration.\n\nSpec-Unaffected: test only.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-29T09:34:00-08:00",
+          "tree_id": "9141c4f8a4eac9cd254621eade45cf8beb9bed8e",
+          "url": "https://github.com/GetFelix/felix/commit/26ad42a633d366b99ea048557bb69785546f90b5"
+        },
+        "date": 1798567046948,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 63,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 63.00\nmean: 62.80\nstdev: 0.45\ncv: 0.71%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 90,
+            "range": "2.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 90.00\nmean: 89.60\nstdev: 2.07\ncv: 2.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 110,
+            "range": "2.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 110.00\nmean: 110.60\nstdev: 2.88\ncv: 2.60%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 80,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 80.00\nmean: 79.40\nstdev: 0.89\ncv: 1.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 185,
+            "range": "11.95",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 185.00\nmean: 184.20\nstdev: 11.95\ncv: 6.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 547,
+            "range": "522.29",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 547.00\nmean: 757.60\nstdev: 522.29\ncv: 68.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
