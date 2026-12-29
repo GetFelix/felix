@@ -183,3 +183,27 @@ fn a_sealed_file_opens_after_the_keyring_rotates() {
         "{err}"
     );
 }
+
+#[test]
+fn a_sealed_file_rejects_unknown_key_id_bad_format_and_cross_role_rename() {
+    let keys = keyring();
+    let sealed = FileSeal::seal(&keys, "head", b"floor").unwrap();
+
+    // Unknown key id in the right keyring returns SegmentKey.
+    let mut unknown_key = sealed.clone();
+    unknown_key[6..10].copy_from_slice(&999u32.to_be_bytes());
+    let err = FileSeal::open(&keys, "head", &unknown_key).unwrap_err();
+    assert!(
+        matches!(err.kind, CorruptionKind::SegmentKey { key_id: 999, .. }),
+        "{err}"
+    );
+
+    // Unsupported format value in header is rejected cleanly.
+    let mut bad_format = sealed.clone();
+    bad_format[4..6].copy_from_slice(&2u16.to_be_bytes());
+    assert!(FileSeal::open(&keys, "head", &bad_format).is_err());
+
+    // A sealed `head` copied over `producers` fails rename binding.
+    assert!(FileSeal::open(&keys, "producers", &sealed).is_err());
+    assert!(FileSeal::open(&keys, "producers.forgotten", &sealed).is_err());
+}

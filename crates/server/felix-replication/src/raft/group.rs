@@ -860,7 +860,7 @@ impl Group {
             .map_or_else(tokio::runtime::Handle::current, |thread| {
                 thread.handle().clone()
             });
-        let snapshots = snapshot_store(log.dir(), id.shard.kind)?;
+        let snapshots = snapshot_store(log.dir(), id.shard.kind, log.segment_keys())?;
         let log =
             RaftLog::<ShardTypes, ShardCodec, FrameStore>::on_frames(log, ShardCodec, tail_budget)?;
         let own_saves = Arc::new(AtomicU64::new(0));
@@ -4133,12 +4133,11 @@ enum Known {
 pub(crate) fn snapshot_store(
     dir: &std::path::Path,
     kind: ShardKind,
+    keys: Option<felix_storage::encryption::SegmentKeys>,
 ) -> std::io::Result<SnapshotStore> {
-    match kind {
-        ShardKind::Stream => SnapshotStore::open_reading_ends(
-            dir,
-            super::stream_snapshot::StreamSnapshot::next_offset_of,
-        ),
-        ShardKind::Cache => SnapshotStore::open_reading_ends(dir, super::cache::cache_snapshot_end),
-    }
+    let ends = match kind {
+        ShardKind::Stream => super::stream_snapshot::StreamSnapshot::next_offset_of,
+        ShardKind::Cache => super::cache::cache_snapshot_end,
+    };
+    SnapshotStore::open_with(dir, Some(ends), keys)
 }

@@ -152,3 +152,31 @@ fn the_file_is_sealed_under_a_keyring_and_unreadable_without_it() {
     store(dir.path(), None, 5, &entries).expect("store");
     assert_eq!(load(dir.path(), Some(&keys)), Some((5, entries)));
 }
+
+#[test]
+fn a_tampered_or_wrong_key_sealed_head_returns_none_and_does_not_open_as_producers() {
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    let keys = crate::encryption::Keyring::create(b"t", tenant.public_key(), 0)
+        .expect("keyring")
+        .1;
+    let other_keys = crate::encryption::Keyring::create(b"t", tenant.public_key(), 1)
+        .expect("other keyring")
+        .1;
+    let dir = tempfile::tempdir().expect("dir");
+    let entries = vec![entry(4, 3, "secret-header")];
+    store(dir.path(), Some(&keys), 5, &entries).expect("store");
+
+    // Wrong keyring fails to unseal and returns None so open rebuilds.
+    assert_eq!(load(dir.path(), Some(&other_keys)), None);
+
+    // A sealed head copied over `producers` fails rename binding.
+    let sealed_head = std::fs::read(dir.path().join(head_file_name())).expect("read");
+    assert!(open_whole_file(Some(&keys), "producers", sealed_head.clone()).is_err());
+
+    // Tampering with ciphertext causes load to reject the file.
+    let mut tampered = sealed_head;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    std::fs::write(dir.path().join(head_file_name()), tampered).expect("write");
+    assert_eq!(load(dir.path(), Some(&keys)), None);
+}

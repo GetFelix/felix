@@ -349,9 +349,18 @@ impl<'a> Cursor<'a> {
 /// A sealed file opens under `keys`. One that does not is unreadable too.
 fn load(dir: &Path, keys: Option<&OpenKeyring>) -> Option<(Offset, Vec<HeadEntry>)> {
     let bytes = crate::fs::read(path_in(dir)).ok()?;
-    let decoded = open_whole_file(keys, head_file_name(), bytes)
-        .ok()
-        .and_then(|bytes| decode(&bytes));
+    let opened = match open_whole_file(keys, head_file_name(), bytes) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %err,
+                "the head file seal could not be opened; rebuilding the head floor from the log",
+            );
+            return None;
+        }
+    };
+    let decoded = decode(&opened);
     if decoded.is_none() {
         tracing::warn!(
             dir = %dir.display(),

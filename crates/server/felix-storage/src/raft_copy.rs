@@ -81,9 +81,12 @@ pub use reclaim::{
     reason = "the re-form command, not built yet, uses them"
 )]
 pub(crate) use reform::{
-    BrokerCopies, CopyRead, KeptLog, kept_logs, read_copies, read_copy, read_kept,
+    BrokerCopies, CopyRead, KeptLog, kept_logs, read_copies_with_keys, read_copy_with_keys,
+    read_kept,
 };
-pub use report::{MembershipReader, VoterSets, build_report};
+#[cfg(test)]
+pub(crate) use reform::{read_copies, read_copy};
+pub use report::{MembershipReader, VoterSets, build_report, build_report_with_keys};
 pub use restore::{check_copy, restore_copy};
 #[allow(
     unused_imports,

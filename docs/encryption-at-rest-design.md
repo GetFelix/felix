@@ -210,6 +210,19 @@ and a reader can stream it chunk by chunk. A snapshot sent to a peer is
 opened by the sender and sealed again by the receiver as it writes `.recv`,
 because the receiver has its own keys.
 
+### Threat model for plaintext migration files
+
+When a shard already has a keyring, `open_whole_file` and `SnapshotStore::open_with`
+still accept a file without the `FXSF` or `FXSN` magic as plaintext. That is
+the live migration path from an unencrypted shard to an encrypted one, and the
+next rewrite seals the file. Because plaintext files are accepted, encryption
+at rest protects against unauthorized read access to disks, volume snapshots,
+and backups, not against an attacker with write access to the shard directory
+(who could replace a sealed state file with a plaintext one). Key pruning scans
+every sealed segment, whole-file state file (`head`, `producers`,
+`producers.forgotten`, `keys.idx`, `raft-floor`), and `raft-snapshot` before
+dropping any data key, so a key stays in the keyring until no file names it.
+
 ## The custody seam
 
 The root key is behind one trait in `felix-keys`:

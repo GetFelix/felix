@@ -627,7 +627,7 @@ pub(crate) async fn gap_snapshot(
         term: gap_end.term,
         index: gap_end.index,
     });
-    let snapshots = SnapshotStore::open(dir)?;
+    let snapshots = SnapshotStore::open_with(dir, None, log.segment_keys())?;
     let stored = snapshots.current().await?;
     let from = match stored.as_ref().and_then(|stored| stored.last) {
         Some(id) if base.is_none_or(|base| id.index > base.index) => {
