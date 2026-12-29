@@ -235,6 +235,8 @@ async fn router_serves_assets_enforces_security_headers_and_never_leaks_tokens()
         "/api/shard-moves",
         "/api/shard-moves/cancel",
         "/api/nodes/broker-0/drain",
+        "/api/bench/start",
+        "/api/bench/cancel",
     ] {
         let res = http
             .post(format!("{base}{path}"))
@@ -284,4 +286,186 @@ fn shard_kind_and_move_body_validate_inputs() {
         dry_run: false,
     };
     assert!(shard_move_body("acme", "default", &blank_dest).is_err());
+}
+
+#[test]
+fn prometheus_parser_extracts_broker_counters_quantiles_and_tenants() {
+    use super::metrics::{parse_broker_metrics, parse_prometheus_line};
+
+    assert!(parse_prometheus_line("# HELP foo bar").is_none());
+    assert!(parse_prometheus_line("   ").is_none());
+    assert!(parse_prometheus_line("metric_nan NaN").is_none());
+
+    let (name, labels, val) =
+        parse_prometheus_line(r#"felix_tenant_published_messages_total{tenant="a\"b"} 42.5"#)
+            .unwrap();
+    assert_eq!(name, "felix_tenant_published_messages_total");
+    assert_eq!(labels, vec![("tenant", "a\"b".to_string())]);
+    assert!((val - 42.5).abs() < 1e-6);
+
+    let sample = r#"
+# TYPE felix_publish_requests_total counter
+felix_publish_requests_total{result="ok"} 1200
+felix_publish_requests_total{result="error"} 3
+felix_publish_bytes_total 307200
+felix_tenant_published_messages_total{tenant="acme"} 4800
+felix_tenant_published_bytes_total{tenant="acme"} 307200
+felix_tenant_delivered_messages_total{tenant="acme"} 9600
+felix_tenant_delivered_bytes_total{tenant="acme"} 614400
+felix_sub_queue_dropped_total 5
+felix_subscribe_dropped_total 5
+felix_storage_sync_total 200
+felix_storage_sync_duration_seconds{quantile="0.99"} 0.0025
+felix_storage_sync_duration_seconds_sum 0.2
+felix_storage_sync_duration_seconds_count 200
+felix_ready_state 1
+felix_broker_lease_held 1
+felix_broker_raft_shards_led 4
+felix_storage_disk_free_bytes{root="/var/lib/felix"} 10737418240
+"#;
+    let raw = parse_broker_metrics(sample);
+    assert_eq!(raw.publish_requests_ok, 1200);
+    assert_eq!(raw.publish_requests_err, 3);
+    assert_eq!(raw.publish_bytes, 307_200);
+    assert_eq!(raw.storage_syncs, 200);
+    assert_eq!(raw.ready, Some(true));
+    assert_eq!(raw.lease_held, Some(true));
+    assert_eq!(raw.raft_shards_led, 4);
+    assert_eq!(raw.disk_free_bytes, Some(10_737_418_240));
+    let tenant = raw.tenants.get("acme").expect("acme tenant");
+    assert_eq!(tenant.published_messages, 4800);
+    assert_eq!(tenant.delivered_messages, 9600);
+}
+
+#[test]
+fn bench_validation_and_summary_handle_all_scenarios() {
+    use super::bench::{StartBenchRequest, summarize_detailed, validate_request};
+
+    let settings = sample_settings();
+    let valid = StartBenchRequest {
+        scenario: "ingest".to_string(),
+        namespace: None,
+        target: "orders".to_string(),
+        total: Some(10_000),
+        warmup: None,
+        payload_bytes: Some(256),
+        concurrency: Some(4),
+        batch: Some(64),
+        in_flight: Some(4),
+        keys: Some(8),
+        duration_secs: Some(3.0),
+        fanout: None,
+    };
+    let resolved = validate_request(valid, &settings)
+        .ok()
+        .expect("valid ingest");
+    assert_eq!(resolved.scenario, "ingest");
+    assert_eq!(resolved.namespace, "default");
+    assert_eq!(resolved.target, "orders");
+
+    let bad_scenario = StartBenchRequest {
+        scenario: "bogus".to_string(),
+        namespace: None,
+        target: "orders".to_string(),
+        total: None,
+        warmup: None,
+        payload_bytes: None,
+        concurrency: None,
+        batch: None,
+        in_flight: None,
+        keys: None,
+        duration_secs: None,
+        fanout: None,
+    };
+    assert!(validate_request(bad_scenario, &settings).is_err());
+
+    let bad_payload = StartBenchRequest {
+        scenario: "latency".to_string(),
+        namespace: None,
+        target: "orders".to_string(),
+        total: Some(100),
+        warmup: Some(10),
+        payload_bytes: Some(4),
+        concurrency: None,
+        batch: None,
+        in_flight: None,
+        keys: None,
+        duration_secs: None,
+        fanout: None,
+    };
+    assert!(validate_request(bad_payload, &settings).is_err());
+
+    let pubsub_json = serde_json::json!({
+        "scenario": "pubsub",
+        "publish_throughput_msg_s": 5000.0,
+        "delivered_throughput_msg_s": 50000.0,
+        "ack_latency_us": { "p50": 320, "p99": 1200, "p999": 2500, "max": 4100 },
+        "delivery_latency_us": { "p50": 450, "p99": 1800, "p999": 3200, "max": 5200 }
+    });
+    let lines = summarize_detailed(&pubsub_json, 256);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].p50_us, Some(320));
+    assert_eq!(lines[0].p999_us, Some(2500));
+    assert_eq!(lines[1].p99_us, Some(1800));
+    assert_eq!(lines[1].max_us, Some(5200));
+}
+
+#[tokio::test]
+async fn metrics_collector_scrapes_rates_from_mock_broker() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::metrics::{MetricsCollector, MetricsConfig};
+
+    let counter = Arc::new(AtomicU64::new(1000));
+    let counter_srv = Arc::clone(&counter);
+    let mock = axum::Router::new().route(
+        "/metrics",
+        axum::routing::get(move || {
+            let n = counter_srv.load(Ordering::Relaxed);
+            async move {
+                format!(
+                    "felix_ready_state 1\n\
+                     felix_broker_lease_held 1\n\
+                     felix_tenant_published_messages_total{{tenant=\"acme\"}} {n}\n\
+                     felix_tenant_published_bytes_total{{tenant=\"acme\"}} {}\n\
+                     felix_tenant_delivered_messages_total{{tenant=\"acme\"}} {}\n",
+                    n * 256,
+                    n * 2
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock).await;
+    });
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert("broker-0".to_string(), format!("http://{addr}"));
+    let collector = MetricsCollector::new(MetricsConfig {
+        metrics_port: addr.port(),
+        broker_overrides: overrides,
+        controlplane_url: None,
+    });
+    let settings = sample_settings();
+
+    collector.scrape_once(&settings, None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    counter.store(2200, Ordering::Relaxed);
+    collector.scrape_once(&settings, None).await;
+
+    let snap = collector.snapshot();
+    assert_eq!(snap.points.len(), 2);
+    assert_eq!(snap.brokers.len(), 1);
+    assert!(snap.brokers[0].ok);
+    let latest = snap.latest.expect("latest point");
+    assert_eq!(latest.brokers_up, 1);
+    assert!(latest.publish_msg_s > 0.0, "{latest:?}");
+    assert!(latest.deliver_msg_s > latest.publish_msg_s, "{latest:?}");
+    assert_eq!(snap.tenants.len(), 1);
+    assert_eq!(snap.tenants[0].tenant, "acme");
+
+    srv.abort();
 }

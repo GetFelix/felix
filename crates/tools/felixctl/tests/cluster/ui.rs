@@ -23,6 +23,10 @@ async fn spawn_ui(
         "--bind".to_string(),
         "127.0.0.1:0".to_string(),
     ];
+    for node in &cluster.nodes {
+        args.push("--broker-metrics".to_string());
+        args.push(format!("{}=http://{}", node.node_id, node.metrics_addr));
+    }
     let mut flags = env.flags(cluster);
     if let Some(pos) = flags.iter().position(|f| f == "--token") {
         flags[pos + 1] = broker_token.to_string();
@@ -309,6 +313,102 @@ async fn mission_control_ui_end_to_end_against_real_cluster() {
         entries.iter().any(|e| e["outcome"] == "refused"),
         "{activity}"
     );
+
+    // 10. Built-in live metrics scraper collects Prometheus telemetry from all 3 brokers.
+    let metrics_snap: serde_json::Value = http
+        .get(format!("{base}/api/metrics/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let scraped_brokers = metrics_snap["brokers"].as_array().unwrap();
+    assert_eq!(scraped_brokers.len(), 3, "{metrics_snap}");
+    assert!(
+        scraped_brokers.iter().all(|b| b["ok"] == true),
+        "all 3 brokers should scrape cleanly: {metrics_snap}"
+    );
+    assert_eq!(metrics_snap["latest"]["brokers_up"], 3, "{metrics_snap}");
+
+    let mut metrics_sse = http
+        .get(format!("{base}/api/metrics/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics_sse.status(), reqwest::StatusCode::OK);
+    let mut metrics_buf = String::new();
+    let got_metrics_snap = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(chunk) = metrics_sse.chunk().await.unwrap() {
+            metrics_buf.push_str(&String::from_utf8_lossy(&chunk));
+            if metrics_buf.contains("event: snapshot") && metrics_buf.contains("brokers_up") {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("metrics SSE sends initial snapshot");
+    assert!(got_metrics_snap, "metrics SSE output:\n{metrics_buf}");
+    drop(metrics_sse);
+
+    // 11. Interactive benchmark runner executes a real felix-loadgen latency run and records results.
+    let bench_refused = http
+        .post(format!("{base}/api/bench/start"))
+        .json(&serde_json::json!({ "scenario": "latency", "target": "orders" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bench_refused.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let bench_start = http
+        .post(format!("{base}/api/bench/start"))
+        .header("X-Felix-UI", "1")
+        .json(&serde_json::json!({
+            "scenario": "latency",
+            "namespace": cluster.namespace,
+            "target": "orders",
+            "total": 100,
+            "warmup": 20,
+            "payload_bytes": 128
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bench_start.status(), reqwest::StatusCode::ACCEPTED);
+    let started_run: serde_json::Value = bench_start.json().await.unwrap();
+    let run_id = started_run["id"].as_u64().expect("run id");
+
+    let finished_run = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let st: serde_json::Value = http
+                .get(format!("{base}/api/bench"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(found) = st["history"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|r| r["id"] == run_id))
+            {
+                return found.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("benchmark run finishes in time");
+    assert_eq!(finished_run["status"], "completed", "{finished_run}");
+    let summary = finished_run["summary"].as_array().unwrap();
+    assert!(summary.len() >= 2, "{finished_run}");
+    assert!(
+        summary[0]["rate"].as_f64().unwrap_or(0.0) > 0.0,
+        "{finished_run}"
+    );
+    assert!(summary[0]["p50_us"].is_u64(), "{finished_run}");
+    assert!(summary[1]["p99_us"].is_u64(), "{finished_run}");
     // Part B: Group operator token manages consumer groups; client token describes them.
     let (mut group_ui, group_base) =
         spawn_ui(&env, &cluster, &cluster.group_operator_token(), None).await;

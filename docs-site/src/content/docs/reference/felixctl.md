@@ -2081,6 +2081,9 @@ felixctl ui [OPTIONS]
 | `--bind` | `<ADDR>` | `127.0.0.1:8090` | Address and port to listen on. Must be loopback unless --allow-remote is set |
 | `--allow-remote` | - | - | Permit listening on a non-loopback address. Anyone who can reach the port acts with this context's credentials |
 | `--open` | - | - | Open the console URL in the default browser once the server is listening |
+| `--metrics-port` | `<PORT>` | `8080` | Port of the brokers' Prometheus metrics listeners |
+| `--broker-metrics` | `<NODE=URL>` | - | Metrics base URL of a broker, where the control plane host and --metrics-port do not reach it (for example node-1=http://127.0.0.1:8080). Repeat for more brokers |
+| `--controlplane-metrics` | `<URL>` | - | Optional metrics base URL of the control plane (for example http://127.0.0.1:8081) |
 
 Examples:
 

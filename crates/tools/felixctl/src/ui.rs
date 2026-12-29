@@ -6,6 +6,8 @@
 
 mod api;
 mod assets;
+mod bench;
+mod metrics;
 mod security;
 mod sse;
 mod state;
@@ -24,6 +26,7 @@ use crate::context::Settings;
 use crate::error::{Exit, MarkExit, fail};
 use crate::output::Output;
 
+use self::metrics::MetricsConfig;
 use self::state::AppState;
 
 /// Cap request bodies at 1 MiB so a malformed publish or put cannot exhaust RAM.
@@ -40,8 +43,19 @@ pub(crate) async fn run(args: &UiArgs, settings: &Settings, out: &Output) -> any
         .mark(Exit::Failure, "read bound address")?;
     let url = console_url(bound);
 
-    let state = Arc::new(AppState::new(settings.clone(), bound, args.allow_remote)?);
-    let app = router(state);
+    let metrics_config = MetricsConfig {
+        metrics_port: args.metrics_port,
+        broker_overrides: args.broker_metrics.iter().cloned().collect(),
+        controlplane_url: args.controlplane_metrics.clone(),
+    };
+    let state = Arc::new(AppState::with_metrics(
+        settings.clone(),
+        bound,
+        args.allow_remote,
+        metrics_config,
+    )?);
+    let sampler = state.spawn_metrics_sampler();
+    let app = router(Arc::clone(&state));
 
     if out.json {
         out.json_value(&serde_json::json!({
@@ -50,6 +64,7 @@ pub(crate) async fn run(args: &UiArgs, settings: &Settings, out: &Output) -> any
             "context": settings.context,
             "tenant": settings.tenant,
             "namespace": settings.namespace,
+            "metrics_port": args.metrics_port,
         }))?;
     } else {
         out.text(&format!(
@@ -68,10 +83,13 @@ pub(crate) async fn run(args: &UiArgs, settings: &Settings, out: &Output) -> any
         let _ = open_browser(&url);
     }
 
-    axum::serve(listener, app)
+    let served = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .mark(Exit::Failure, "serve the web console")
+        .mark(Exit::Failure, "serve the web console");
+    sampler.abort();
+    let _ = state.bench.cancel();
+    served
 }
 
 /// Build the full Axum router with security middleware and body cap.
@@ -150,6 +168,12 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/shard-moves/cancel", post(api::shard_move_cancel))
         .route("/api/nodes/{node}/drain", post(api::node_drain))
         .route("/api/rbac", get(api::rbac))
+        .route("/api/metrics/snapshot", get(api::metrics_snapshot))
+        .route("/api/metrics/stream", get(sse::metrics_stream))
+        .route("/api/bench", get(api::bench_state))
+        .route("/api/bench/start", post(api::bench_start))
+        .route("/api/bench/cancel", post(api::bench_cancel))
+        .route("/api/bench/stream", get(sse::bench_stream))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),

@@ -491,6 +491,119 @@ pub(super) fn parse_start(raw: &str) -> Result<Option<StartPosition>, String> {
     }
 }
 
+/// `GET /api/metrics/stream`: live 1 Hz cluster metrics feed over SSE.
+pub(super) async fn metrics_stream(State(state): State<Arc<AppState>>) -> Response {
+    let Ok(permit) = Arc::clone(&state.sse_slots).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many live streams open; close an existing tail, watch, or metrics stream",
+        );
+    };
+
+    if !state.metrics.has_samples() {
+        state
+            .metrics
+            .scrape_once(&state.settings, state.controlplane_opt())
+            .await;
+    }
+
+    let (tx, rx) = mpsc::channel(SSE_BUFFER);
+    let mut sub = state.metrics.subscribe();
+    let initial = state.metrics.snapshot();
+
+    tokio::spawn(async move {
+        if let Ok(val) = serde_json::to_value(&initial)
+            && !send_event(&tx, "snapshot", val).await
+        {
+            return;
+        }
+        loop {
+            match sub.recv().await {
+                Ok(tick) => {
+                    if let Ok(val) = serde_json::to_value(&tick)
+                        && !send_event(&tx, "sample", val).await
+                    {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    Sse::new(SseStream {
+        rx,
+        _permit: permit,
+    })
+    .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    .into_response()
+}
+
+/// `GET /api/bench/stream`: live benchmark runner status and completion feed over SSE.
+pub(super) async fn bench_stream(State(state): State<Arc<AppState>>) -> Response {
+    let Ok(permit) = Arc::clone(&state.sse_slots).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many live streams open; close an existing stream first",
+        );
+    };
+
+    let (tx, rx) = mpsc::channel(SSE_BUFFER);
+    let mut sub = state.bench.subscribe();
+    let bench = Arc::clone(&state.bench);
+
+    tokio::spawn(async move {
+        if let Ok(val) = serde_json::to_value(bench.snapshot())
+            && !send_event(&tx, "state", val).await
+        {
+            return;
+        }
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                ev = sub.recv() => {
+                    match ev {
+                        Ok(event) => {
+                            if let Ok(val) = serde_json::to_value(&event)
+                                && !send_event(&tx, event.kind, val).await
+                            {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Ok(val) = serde_json::to_value(bench.snapshot())
+                                && !send_event(&tx, "state", val).await
+                            {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = tick.tick() => {
+                    let snap = bench.snapshot();
+                    if let Some(active) = snap.active
+                        && let Ok(val) = serde_json::to_value(&active)
+                        && !send_event(&tx, "tick", val).await
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    Sse::new(SseStream {
+        rx,
+        _permit: permit,
+    })
+    .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    .into_response()
+}
+
 async fn send_event(tx: &mpsc::Sender<Result<Event, Infallible>>, name: &str, data: Value) -> bool {
     let Ok(payload) = serde_json::to_string(&data) else {
         return true;
