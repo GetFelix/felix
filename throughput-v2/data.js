@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798568990921,
+  "lastUpdate": 1798576631622,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91208,6 +91208,58 @@ window.BENCHMARK_DATA = {
             "range": "21228.69",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 844180.50\nmean: 836394.13\nstdev: 21228.69\ncv: 2.54%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "92125f14d809678444791865ec1ab21577bfa854",
+          "message": "tests: drop failed_opens lock before sleep_until in failed_open (#4196)\n\nBind not_before to a local before if let so the parking_lot MutexGuard\nis dropped before awaiting tokio::time::sleep_until, fixing\nclippy::await_holding_lock introduced in #4193.\n\nSpec-Unaffected: test only.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-29T12:26:06-08:00",
+          "tree_id": "3321d36c129c17484cabcf7a8be60ca9f1bee138",
+          "url": "https://github.com/GetFelix/felix/commit/92125f14d809678444791865ec1ab21577bfa854"
+        },
+        "date": 1798576630903,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 366068.05,
+            "range": "11399.59",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 366068.05\nmean: 362766.56\nstdev: 11399.59\ncv: 3.14%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 366068.05,
+            "range": "11399.59",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 366068.05\nmean: 362766.56\nstdev: 11399.59\ncv: 3.14%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84225.86,
+            "range": "3293.66",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84225.86\nmean: 82700.76\nstdev: 3293.66\ncv: 3.98%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 842258.64,
+            "range": "32936.61",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 842258.64\nmean: 827007.61\nstdev: 32936.61\ncv: 3.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
