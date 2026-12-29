@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798579315334,
+  "lastUpdate": 1798586229711,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91312,6 +91312,58 @@ window.BENCHMARK_DATA = {
             "range": "4508.47",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 849713.19\nmean: 849119.99\nstdev: 4508.47\ncv: 0.53%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "94ac8f9546f844af43e679c4aea774b71749d884",
+          "message": "encryption: hold unconfirmed tenants after rootless restart on encrypting clusters (#4124) (#4195)\n\nA durable broker without an encryption root key previously treated every\ntenant absent from encrypting_tenants as plaintext immediately after\nrestarting from its saved view. If another tenant received its first\nencryption key while the broker was down, restarting with the control\nplane unreachable could open that tenant's shards in the clear.\n\nPersist cluster_encrypts in encrypting_tenants (and infer it when\nopening an existing encrypting_tenants or tenant_keys copy). On restart,\nwhen cluster_encrypts is true, RootlessTenants answers\nTenantStatus::Unknown for tenants not already known to encrypt until\nGET /v1/encryption-keys answers, while clusters that have never\nencrypted anything continue serving plaintext shards with the control\nplane down.\n\nFixes #4124.\n\nSpec-Unaffected: only gates local shard opens on rootless brokers until\nthe control plane's encryption-key snapshot answers.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-29T22:51:11Z",
+          "tree_id": "5148f9a46878aaa97f2df801203d798a822551d6",
+          "url": "https://github.com/GetFelix/felix/commit/94ac8f9546f844af43e679c4aea774b71749d884"
+        },
+        "date": 1798586229162,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 495559.84,
+            "range": "45397.85",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 495559.84\nmean: 513291.72\nstdev: 45397.85\ncv: 8.84%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 495559.84,
+            "range": "45397.85",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 495559.84\nmean: 513291.72\nstdev: 45397.85\ncv: 8.84%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 126202.67,
+            "range": "8726.31",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 126202.67\nmean: 122678.21\nstdev: 8726.31\ncv: 7.11%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1262026.68,
+            "range": "87263.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1262026.68\nmean: 1226782.09\nstdev: 87263.15\ncv: 7.11%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
