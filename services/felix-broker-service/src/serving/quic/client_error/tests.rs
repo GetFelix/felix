@@ -81,12 +81,16 @@ fn broker_errors_map_to_codes() {
         code_of(missing.into()),
         (ErrorCode::NotFound, RetryClass::RetryAfter)
     );
+    let storage =
+        ClientError::from_anyhow(&felix_broker::BrokerError::Storage("disk".into()).into());
     assert_eq!(
-        code_of(felix_broker::BrokerError::Storage("disk".into()).into()),
+        (storage.code().clone(), storage.retry()),
         (ErrorCode::Storage, RetryClass::OutcomeUnknown)
     );
+    let full =
+        ClientError::from_anyhow(&felix_broker::BrokerError::StorageFull("disk".into()).into());
     assert_eq!(
-        code_of(felix_broker::BrokerError::StorageFull("disk".into()).into()),
+        (full.code().clone(), full.retry()),
         (ErrorCode::Overloaded, RetryClass::RetryAfter)
     );
     // A refused keyring open is retryable and unavailable, not a storage fault.
@@ -105,7 +109,9 @@ fn broker_errors_map_to_codes() {
         ),
         "{broker_error}"
     );
-    assert_eq!(code_of(broker_error.into()).0, ErrorCode::ShardUnavailable);
+    let classified = ClientError::from_anyhow(&broker_error.into());
+    assert_eq!(classified.code(), &ErrorCode::ShardUnavailable);
+    assert_eq!(classified.retry(), RetryClass::Retry);
     // Context on top does not hide the cause.
     let wrapped = anyhow::Error::from(felix_broker::BrokerError::TenantNotFound("t".into()))
         .context("publish");
@@ -344,4 +350,93 @@ fn a_frame_over_the_limit_names_the_limit() {
     );
     assert_eq!(detail.limit_bytes, Some(16 << 20));
     assert_eq!(detail.retry_after_ms, None);
+}
+
+/// Storage errors carrying paths under the broker's data root are answered
+/// with a fixed sentence while keeping their code and retry class (#3218).
+#[test]
+fn storage_errors_do_not_leak_data_root_paths_to_clients() {
+    use felix_broker::BrokerError as E;
+    use felix_wire::internal::ErrorCode as Internal;
+
+    let secret_path = "/var/lib/felix/data/streams/t1_ns_orders_0/00000000000000000001.frames";
+    let raw = format!("read {secret_path}: permission denied (os error 13)");
+
+    let cases = [
+        (
+            ClientError::from_anyhow(
+                &anyhow::Error::from(E::Storage(raw.clone())).context("publish"),
+            ),
+            ErrorCode::Storage,
+            RetryClass::OutcomeUnknown,
+        ),
+        (
+            ClientError::from_broker(&E::Storage(raw.clone()), format!("publish: {raw}")),
+            ErrorCode::Storage,
+            RetryClass::OutcomeUnknown,
+        ),
+        (
+            ClientError::not_enqueued(&E::Storage(raw.clone()).into()),
+            ErrorCode::Storage,
+            RetryClass::OutcomeUnknown,
+        ),
+        (
+            ClientError::storage(&raw),
+            ErrorCode::Storage,
+            RetryClass::OutcomeUnknown,
+        ),
+        (
+            ClientError::from_anyhow(&E::StorageFull(raw.clone()).into()),
+            ErrorCode::Overloaded,
+            RetryClass::RetryAfter,
+        ),
+        (
+            ClientError::from_anyhow(&E::OpenFileLimit(raw.clone()).into()),
+            ErrorCode::Overloaded,
+            RetryClass::RetryAfter,
+        ),
+        (
+            ClientError::from_anyhow(&E::TenantKeyUnavailable(raw.clone()).into()),
+            ErrorCode::ShardUnavailable,
+            RetryClass::Retry,
+        ),
+        (
+            ClientError::from_anyhow(
+                &ForwardError::Refused {
+                    stream: "orders".into(),
+                    detail: raw.clone(),
+                    code: Some(Internal::StorageFailed),
+                }
+                .into(),
+            ),
+            ErrorCode::Storage,
+            RetryClass::OutcomeUnknown,
+        ),
+    ];
+
+    for (classified, expected_code, expected_retry) in cases {
+        assert_eq!(classified.code(), &expected_code);
+        assert_eq!(classified.retry(), expected_retry);
+        let text = classified.message();
+        for forbidden in [
+            secret_path,
+            "/var/lib/felix",
+            "t1_ns_orders_0",
+            ".frames",
+            "permission denied",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "client error text leaked `{forbidden}`: {text:?}"
+            );
+        }
+        let Message::Error { message, .. } = classified.clone().into_message() else {
+            panic!("expected Error message");
+        };
+        assert!(!message.contains("/var/lib/felix"), "{message:?}");
+        let Message::PublishError { message, .. } = classified.into_publish_error(9) else {
+            panic!("expected PublishError message");
+        };
+        assert!(!message.contains("/var/lib/felix"), "{message:?}");
+    }
 }
