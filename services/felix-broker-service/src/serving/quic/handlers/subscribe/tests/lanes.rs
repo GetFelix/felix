@@ -413,7 +413,7 @@ fn lane_delivery(subscriber_id: u64) -> LaneCommand {
     let now = Instant::now();
     LaneCommand::Delivery {
         subscriber_id,
-        frame: Bytes::from_static(b"frame"),
+        frame: Bytes::from_static(b"frame").into(),
         item_count: 1,
         base_offset: None,
         first_enqueued_at: now,
@@ -426,7 +426,7 @@ fn connection_delivery(subscriber_id: u64) -> ConnectionCommand {
     let now = Instant::now();
     ConnectionCommand::Delivery {
         subscriber_id,
-        frame: Bytes::from_static(b"frame"),
+        frame: Bytes::from_static(b"frame").into(),
         item_count: 1,
         base_offset: None,
         first_enqueued_at: now,

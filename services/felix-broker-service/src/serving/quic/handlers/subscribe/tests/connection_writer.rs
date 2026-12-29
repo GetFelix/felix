@@ -76,7 +76,7 @@ async fn run_connection_writer_coalesces_multiple_deliveries() -> Result<()> {
     let now = Instant::now();
     tx.send(ConnectionCommand::Delivery {
         subscriber_id: 1,
-        frame: frame_a,
+        frame: (frame_a).into(),
         item_count: 1,
         base_offset: None,
         first_enqueued_at: now,
@@ -87,7 +87,7 @@ async fn run_connection_writer_coalesces_multiple_deliveries() -> Result<()> {
     .context("delivery a")?;
     tx.send(ConnectionCommand::Delivery {
         subscriber_id: 1,
-        frame: frame_b,
+        frame: (frame_b).into(),
         item_count: 1,
         base_offset: None,
         first_enqueued_at: now,
@@ -182,7 +182,7 @@ async fn run_connection_writer_handles_write_error() -> Result<()> {
     let now = Instant::now();
     tx.send(ConnectionCommand::Delivery {
         subscriber_id: 1,
-        frame,
+        frame: frame.into(),
         item_count: 1,
         base_offset: None,
         first_enqueued_at: now,
@@ -246,7 +246,7 @@ async fn run_connection_writer_unregister_drops_late_deliveries() -> Result<()> 
     let frame = felix_wire::binary::encode_event_batch_bytes(1, &[Bytes::from_static(b"a")])?;
     tx.send(ConnectionCommand::Delivery {
         subscriber_id: 1,
-        frame,
+        frame: frame.into(),
         item_count: 1,
         base_offset: None,
         first_enqueued_at: now,
@@ -280,7 +280,7 @@ async fn run_connection_writer_unregister_drops_late_deliveries() -> Result<()> 
     let late = felix_wire::binary::encode_event_batch_bytes(1, &[Bytes::from_static(b"late")])?;
     tx.send(ConnectionCommand::Delivery {
         subscriber_id: 1,
-        frame: late,
+        frame: (late).into(),
         item_count: 1,
         base_offset: None,
         first_enqueued_at: now,
@@ -359,7 +359,8 @@ async fn run_connection_writer_writes_queued_frames_before_an_unregister() -> Re
     let now = Instant::now();
     tx.send(ConnectionCommand::Delivery {
         subscriber_id: 1,
-        frame: felix_wire::binary::encode_event_batch_bytes(1, &[Bytes::from_static(b"last")])?,
+        frame: (felix_wire::binary::encode_event_batch_bytes(1, &[Bytes::from_static(b"last")])?)
+            .into(),
         item_count: 1,
         base_offset: None,
         first_enqueued_at: now,
@@ -479,7 +480,8 @@ async fn a_stalled_subscription_does_not_stop_the_others_on_its_connection() -> 
         let now = Instant::now();
         tx.send(ConnectionCommand::Delivery {
             subscriber_id: 1,
-            frame: felix_wire::binary::encode_event_batch_bytes(1, std::slice::from_ref(&big))?,
+            frame: (felix_wire::binary::encode_event_batch_bytes(1, std::slice::from_ref(&big))?)
+                .into(),
             item_count: 1,
             base_offset: None,
             first_enqueued_at: now,
@@ -496,7 +498,8 @@ async fn a_stalled_subscription_does_not_stop_the_others_on_its_connection() -> 
     let now = Instant::now();
     tx.send(ConnectionCommand::Delivery {
         subscriber_id: 2,
-        frame: felix_wire::binary::encode_event_batch_bytes(2, &[Bytes::from_static(b"hello")])?,
+        frame: (felix_wire::binary::encode_event_batch_bytes(2, &[Bytes::from_static(b"hello")])?)
+            .into(),
         item_count: 1,
         base_offset: None,
         first_enqueued_at: now,
@@ -585,10 +588,11 @@ async fn block_policy_writes_a_batch_that_overshoots_the_bound() -> Result<()> {
         let now = Instant::now();
         tx.send(ConnectionCommand::Delivery {
             subscriber_id: 1,
-            frame: felix_wire::binary::encode_event_batch_bytes(
+            frame: (felix_wire::binary::encode_event_batch_bytes(
                 1,
                 &[Bytes::from(index.to_string())],
-            )?,
+            )?)
+            .into(),
             item_count: 1,
             base_offset: None,
             first_enqueued_at: now,
@@ -687,7 +691,7 @@ async fn frames_dropped_over_the_bound_are_counted_as_the_subscribers_drops() ->
         let records = vec![Bytes::from_static(b"r"); RECORDS_PER_FRAME];
         tx.send(ConnectionCommand::Delivery {
             subscriber_id: 1,
-            frame: felix_wire::binary::encode_event_batch_bytes(1, &records)?,
+            frame: (felix_wire::binary::encode_event_batch_bytes(1, &records)?).into(),
             item_count: RECORDS_PER_FRAME,
             base_offset: Some((index * RECORDS_PER_FRAME) as u64),
             first_enqueued_at: now,
@@ -796,10 +800,11 @@ async fn shed_after_a_writer_drop(ends_on_lag: bool) -> Result<()> {
         let now = Instant::now();
         Ok(ConnectionCommand::Delivery {
             subscriber_id: 1,
-            frame: felix_wire::binary::encode_event_batch_bytes(
+            frame: (felix_wire::binary::encode_event_batch_bytes(
                 1,
                 &[Bytes::from(offset.to_string())],
-            )?,
+            )?)
+            .into(),
             item_count: 1,
             base_offset: Some(offset),
             first_enqueued_at: now,
@@ -1036,10 +1041,11 @@ async fn writer_drop_replaces_last(
         let now = Instant::now();
         tx.send(ConnectionCommand::Delivery {
             subscriber_id: 1,
-            frame: felix_wire::binary::encode_event_batch_bytes(
+            frame: (felix_wire::binary::encode_event_batch_bytes(
                 1,
                 &[Bytes::from(offset.to_string())],
-            )?,
+            )?)
+            .into(),
             item_count: 1,
             base_offset: Some(offset),
             first_enqueued_at: now,

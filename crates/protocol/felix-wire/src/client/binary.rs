@@ -148,5 +148,7 @@ fn present_blocks(
     Ok(blocks.iter().any(Option::is_some).then_some(blocks))
 }
 
+pub use event_batch::encode_shared_event_batch_parts_with_meta;
+
 #[cfg(test)]
 mod tests;

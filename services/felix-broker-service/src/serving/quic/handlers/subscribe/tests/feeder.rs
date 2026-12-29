@@ -308,7 +308,7 @@ fn filler() -> LaneCommand {
     let now = Instant::now();
     LaneCommand::Delivery {
         subscriber_id: 0,
-        frame: Bytes::new(),
+        frame: Bytes::new().into(),
         item_count: 0,
         base_offset: None,
         first_enqueued_at: now,
@@ -536,7 +536,7 @@ fn frame_contents(command: LaneCommand) -> Contents {
     let LaneCommand::Delivery { frame, .. } = command else {
         panic!("expected a delivery, got {command:?}");
     };
-    let frame = felix_wire::Frame::decode(frame).expect("decode the frame");
+    let frame = felix_wire::Frame::decode(frame.to_bytes()).expect("decode the frame");
     if frame.header.flags & felix_wire::FLAG_BINARY_EVENT_BATCH_SHARED != 0 {
         let batch = felix_wire::binary::decode_shared_event_batch(&frame).expect("decode");
         (batch.payloads, batch.record_headers)
@@ -1405,5 +1405,61 @@ async fn a_writer_drop_ends_an_in_memory_subscription_with_subscription_dropped(
     drop(tx);
     writer.await?;
     let _ = crate::observability::timings::take_samples();
+    Ok(())
+}
+
+/// Coalesced batches emit `WireFrame::Parts` referencing each published payload
+/// buffer directly rather than copying payloads into a per-subscriber buffer
+/// (#3440).
+#[tokio::test]
+async fn coalesced_batches_emit_zero_copy_parts_without_copying_payloads() -> Result<()> {
+    let Harness {
+        broker,
+        mut lane_rx,
+        feeder,
+        _manager,
+        _guard,
+    } = spawn_feeder_capped(Duration::ZERO, 64 * 1024).await?;
+
+    let first = Bytes::from(vec![b'a'; 2048]);
+    let second = Bytes::from(vec![b'b'; 2048]);
+    let first_ptr = first.as_ptr();
+    let second_ptr = second.as_ptr();
+    broker
+        .publish_batch("t1", "default", "orders", 0, &[first])
+        .await?;
+    broker
+        .publish_batch("t1", "default", "orders", 0, &[second])
+        .await?;
+
+    let command = tokio::time::timeout(Duration::from_secs(2), lane_rx.recv())
+        .await?
+        .expect("lane open");
+    feeder.abort();
+
+    let LaneCommand::Delivery {
+        frame, item_count, ..
+    } = command
+    else {
+        panic!("expected a delivery, got {command:?}");
+    };
+    assert_eq!(item_count, 2);
+    let super::super::lane::WireFrame::Parts(parts) = &frame else {
+        panic!("expected coalesced delivery to use WireFrame::Parts");
+    };
+    assert!(
+        parts.segments().iter().any(|s| s.as_ptr() == first_ptr),
+        "first payload was copied instead of referenced zero-copy"
+    );
+    assert!(
+        parts.segments().iter().any(|s| s.as_ptr() == second_ptr),
+        "second payload was copied instead of referenced zero-copy"
+    );
+    let decoded = felix_wire::binary::decode_shared_event_batch(&felix_wire::Frame::decode(
+        frame.to_bytes(),
+    )?)?;
+    assert_eq!(decoded.payloads.len(), 2);
+    assert_eq!(decoded.payloads[0].len(), 2048);
+    assert_eq!(decoded.payloads[1].len(), 2048);
     Ok(())
 }

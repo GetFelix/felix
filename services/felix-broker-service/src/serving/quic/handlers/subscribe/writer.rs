@@ -21,7 +21,7 @@ use crate::serving::quic::handlers::subscribe::feeder::{
     dropped_frame, encode_dropped, encode_lagged, lagged_frame,
 };
 use crate::serving::quic::handlers::subscribe::lane::{
-    ConnectionCommand, LaneCommand, LaneDelivery, LaneRuntimeConfig, LaneSubscriber,
+    ConnectionCommand, LaneCommand, LaneDelivery, LaneRuntimeConfig, LaneSubscriber, WireFrame,
     WriterLaneManager,
 };
 use crate::serving::quic::telemetry::{t_counter, t_histogram, t_now_if, t_should_sample};
@@ -319,14 +319,22 @@ pub(super) async fn run_connection_writer(
             in_flight.insert(subscriber_id);
             writes.push(async move {
                 let write_result = if frames.len() == 1 {
-                    write_frame(
-                        &mut subscriber.event_send,
-                        frames.pop().expect("single frame"),
-                    )
-                    .await
-                    .map(|_| coalesced_bytes)
+                    match frames.pop().expect("single frame") {
+                        WireFrame::Single(frame) => write_frame(&mut subscriber.event_send, frame)
+                            .await
+                            .map(|_| coalesced_bytes),
+                        WireFrame::Parts(parts) => {
+                            write_frames_many(&mut subscriber.event_send, parts.into_segments())
+                                .await
+                        }
+                    }
                 } else {
-                    write_frames_many(&mut subscriber.event_send, frames).await
+                    let chunk_count: usize = frames.iter().map(WireFrame::chunk_count).sum();
+                    let mut chunks = Vec::with_capacity(chunk_count);
+                    for frame in frames {
+                        frame.push_chunks(&mut chunks);
+                    }
+                    write_frames_many(&mut subscriber.event_send, chunks).await
                 };
                 let write_ns = write_start.map(|start| start.elapsed().as_nanos() as u64);
                 drop(held);
@@ -439,7 +447,7 @@ pub(super) async fn run_connection_writer(
                                     .or_default()
                                     .push_back(LaneDelivery {
                                         subscriber_id,
-                                        frame,
+                                        frame: WireFrame::Single(frame),
                                         item_count: 0,
                                         first_enqueued_at: now,
                                         enqueue_at: now,
