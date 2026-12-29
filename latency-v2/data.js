@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798579311024,
+  "lastUpdate": 1798586225925,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -115962,6 +115962,72 @@ window.BENCHMARK_DATA = {
             "range": "20.75",
             "unit": "us",
             "extra": "trials: 5\nmedian: 494.00\nmean: 500.80\nstdev: 20.75\ncv: 4.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "94ac8f9546f844af43e679c4aea774b71749d884",
+          "message": "encryption: hold unconfirmed tenants after rootless restart on encrypting clusters (#4124) (#4195)\n\nA durable broker without an encryption root key previously treated every\ntenant absent from encrypting_tenants as plaintext immediately after\nrestarting from its saved view. If another tenant received its first\nencryption key while the broker was down, restarting with the control\nplane unreachable could open that tenant's shards in the clear.\n\nPersist cluster_encrypts in encrypting_tenants (and infer it when\nopening an existing encrypting_tenants or tenant_keys copy). On restart,\nwhen cluster_encrypts is true, RootlessTenants answers\nTenantStatus::Unknown for tenants not already known to encrypt until\nGET /v1/encryption-keys answers, while clusters that have never\nencrypted anything continue serving plaintext shards with the control\nplane down.\n\nFixes #4124.\n\nSpec-Unaffected: only gates local shard opens on rootless brokers until\nthe control plane's encryption-key snapshot answers.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-29T22:51:11Z",
+          "tree_id": "5148f9a46878aaa97f2df801203d798a822551d6",
+          "url": "https://github.com/GetFelix/felix/commit/94ac8f9546f844af43e679c4aea774b71749d884"
+        },
+        "date": 1798586205057,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 94,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 94.00\nmean: 94.40\nstdev: 0.89\ncv: 0.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 127,
+            "range": "12.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 127.00\nmean: 132.40\nstdev: 12.10\ncv: 9.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 173,
+            "range": "36.17",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 173.00\nmean: 188.60\nstdev: 36.17\ncv: 19.18%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 126,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 126.00\nmean: 125.60\nstdev: 0.55\ncv: 0.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 253,
+            "range": "10.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 253.00\nmean: 258.00\nstdev: 10.51\ncv: 4.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 357,
+            "range": "833.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 357.00\nmean: 716.00\nstdev: 833.10\ncv: 116.35%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
