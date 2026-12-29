@@ -478,6 +478,18 @@ impl Status {
             metrics::gauge!(UNRESOLVED_TENANTS).set(pending.len() as f64);
         }
     }
+
+    /// Every previously unresolved tenant is now known after a full answer.
+    fn resolved_all(&self) {
+        let mut pending = self.pending.lock();
+        let mut warned = self.warned.lock();
+        let changed = !pending.is_empty();
+        pending.clear();
+        warned.clear();
+        if changed {
+            metrics::gauge!(UNRESOLVED_TENANTS).set(0.0);
+        }
+    }
 }
 
 /// The opened tenant keys, under one root key and cluster.

@@ -410,12 +410,17 @@ The code is in `cluster/tenant_keys/rootless.rs`.
   `encrypting_tenants` under the durable root, and also reads the `tenant_keys`
   copy an earlier start with a root key left. So a restart with the control
   plane down refuses the same tenants.
-- **A tenant it was never told of is plaintext.** A cluster that encrypts
-  nothing must start and serve without an answer about keys, also with a
-  control plane that has no such route. The cost is one gap: a tenant that got
-  its first key while the broker was down is opened in the clear if the broker
-  then starts from its saved view with the control plane away
-  (#4124).
+- **Plaintext clusters vs. encrypting clusters at start.** A cluster that has
+  never encrypted anything starts and serves without an answer about keys, also
+  with a control plane that has no such route. Once a broker without a root key
+  has observed any encrypting tenant (in `encrypting_tenants` or an earlier
+  `tenant_keys` copy), that fact is kept in `encrypting_tenants` even if those
+  tenants are later deleted; on any later start from the saved view, tenants
+  not yet confirmed by `GET /v1/encryption-keys` answer `Unknown` and wait
+  until the control plane answers, rather than opening in the clear. Only the
+  very first encrypting tenant on a previously plaintext cluster, added while
+  the broker was down before it ever saw encryption, cannot be told apart from
+  a cluster that encrypts nothing.
 - **Shards it already has.** A plaintext shard that is open when its tenant
   gets a key stays open and in the clear until it closes, as on a broker with a
   root key (#4123). From then on it is refused. A sealed shard is refused, since its

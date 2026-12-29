@@ -341,10 +341,11 @@ sealed form.
     That is normally one `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`, and longer on a
     broker that cannot reach the control plane, or is answered by a member that
     lags ([#4123](https://github.com/GetFelix/felix/issues/4123))
-  - a shard on a broker without a root key that was down when the key was added
-    and then starts from its saved view while the control plane is away. It has
-    not heard of the key
-    ([#4124](https://github.com/GetFelix/felix/issues/4124)).
+  - a shard on a broker without a root key that had never seen any encrypting
+    tenant before going down, when the cluster's very first tenant encryption
+    key is added while that broker is down and it starts from its saved view
+    while the control plane is away (once a broker has ever seen encryption in
+    the cluster, it holds unconfirmed tenants until the control plane answers).
 
   Such a shard stays in the clear until it is next opened by a broker that has
   the root key, has heard the finalize and knows the tenant has a key.
