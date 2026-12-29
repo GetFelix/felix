@@ -845,11 +845,6 @@ pub(super) fn parse_broker_metrics(text: &str) -> BrokerRaw {
                         Some(raw.publish_p99_ms.map_or(value, |cur| cur.max(value)));
                 }
             }
-            "felix_publish_latency_ms_bucket" => {
-                if let Some(le) = parse_le(&labels) {
-                    raw.publish_buckets.push((le, value));
-                }
-            }
             "felix_sub_queue_enqueued_total" => {
                 raw.sub_enqueued = raw.sub_enqueued.saturating_add(as_u64);
             }
@@ -893,17 +888,6 @@ pub(super) fn parse_broker_metrics(text: &str) -> BrokerRaw {
                 if label_value(&labels, "quantile") == Some("0.99") {
                     raw.storage_sync_p99_s =
                         Some(raw.storage_sync_p99_s.map_or(value, |cur| cur.max(value)));
-                }
-            }
-            "felix_storage_sync_duration_seconds_sum" => {
-                raw.storage_sync_sum_s += value.max(0.0);
-            }
-            "felix_storage_sync_duration_seconds_count" => {
-                raw.storage_sync_count = raw.storage_sync_count.saturating_add(as_u64);
-            }
-            "felix_storage_sync_duration_seconds_bucket" => {
-                if let Some(le) = parse_le(&labels) {
-                    raw.sync_buckets.push((le, value));
                 }
             }
             "felix_storage_disk_free_bytes" => {
@@ -996,10 +980,43 @@ pub(super) fn parse_broker_metrics(text: &str) -> BrokerRaw {
                     entry.throttled = entry.throttled.saturating_add(as_u64);
                 }
             }
-            _ => {}
+            // Prometheus appends `_bucket`, `_sum`, and `_count` to registered
+            // histogram/summary names; match those by stripping the suffix so
+            // every literal in this file stays a registered metric name.
+            _ => match split_prom_suffix(name) {
+                Some(("felix_publish_latency_ms", "bucket")) => {
+                    if let Some(le) = parse_le(&labels) {
+                        raw.publish_buckets.push((le, value));
+                    }
+                }
+                Some(("felix_storage_sync_duration_seconds", "sum")) => {
+                    raw.storage_sync_sum_s += value.max(0.0);
+                }
+                Some(("felix_storage_sync_duration_seconds", "count")) => {
+                    raw.storage_sync_count = raw.storage_sync_count.saturating_add(as_u64);
+                }
+                Some(("felix_storage_sync_duration_seconds", "bucket")) => {
+                    if let Some(le) = parse_le(&labels) {
+                        raw.sync_buckets.push((le, value));
+                    }
+                }
+                _ => {}
+            },
         }
     }
     raw
+}
+
+fn split_prom_suffix(name: &str) -> Option<(&str, &'static str)> {
+    if let Some(base) = name.strip_suffix("_bucket") {
+        Some((base, "bucket"))
+    } else if let Some(base) = name.strip_suffix("_sum") {
+        Some((base, "sum"))
+    } else if let Some(base) = name.strip_suffix("_count") {
+        Some((base, "count"))
+    } else {
+        None
+    }
 }
 
 fn parse_controlplane_metrics(url: &str, scrape_ms: u64, text: &str) -> ControlPlaneMetrics {
