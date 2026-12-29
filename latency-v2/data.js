@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798576626707,
+  "lastUpdate": 1798579311024,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -115896,6 +115896,72 @@ window.BENCHMARK_DATA = {
             "range": "167.87",
             "unit": "us",
             "extra": "trials: 5\nmedian: 609.00\nmean: 641.40\nstdev: 167.87\ncv: 26.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "848ac314b01732cad94287e098566a04abe501b9",
+          "message": "storage, raft: mark packed headered batches and track root markers per root (#4190)\n\nFixes #4152\nFixes #4151\n\n- Add zero-allocation packed_has_headers in felix-storage::segment::frame and check packed RecordMark::Batch entries in raft_log/writer.rs, raft/propose.rs (split/pack), and raft/group.rs (follower mark_ahead) so multi-record packed Raft batches with keys or headers write the record-headers marker on every member ahead of openraft.\n- Move the head-trim, record-headers, and encrypted-storage written flags from per-log AtomicBools on RaftLog to per-root RootMarker state on MarkLog (serialized in-flight with a per-marker mutex and set only after a successful synced write, never from file existence alone).\n- Have CopyRoot::mark_sealing delegate to MarkLog::mark_encrypted_storage so opening a sealing Raft group does not rewrite encrypted-storage again, and concurrent shards trimming on the same root share one synced write.\n\nSpec-Unaffected: marker files are not modelled; each marker is still durable before its entry or sealed segment, and no message, vote, or commit rule changes\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-29T20:56:52Z",
+          "tree_id": "008515c8162f11f8783fefcb1c8e7f704109629a",
+          "url": "https://github.com/GetFelix/felix/commit/848ac314b01732cad94287e098566a04abe501b9"
+        },
+        "date": 1798579285759,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 141,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 141.00\nmean: 141.60\nstdev: 0.89\ncv: 0.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 199,
+            "range": "7.58",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 199.00\nmean: 200.00\nstdev: 7.58\ncv: 3.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 273,
+            "range": "134.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 273.00\nmean: 358.80\nstdev: 134.48\ncv: 37.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 183,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 183.00\nmean: 182.80\nstdev: 0.45\ncv: 0.24%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 366,
+            "range": "2.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 366.00\nmean: 365.20\nstdev: 2.59\ncv: 0.71%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 494,
+            "range": "20.75",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 494.00\nmean: 500.80\nstdev: 20.75\ncv: 4.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
