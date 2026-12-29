@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798576631622,
+  "lastUpdate": 1798579315334,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91260,6 +91260,58 @@ window.BENCHMARK_DATA = {
             "range": "32936.61",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 842258.64\nmean: 827007.61\nstdev: 32936.61\ncv: 3.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "848ac314b01732cad94287e098566a04abe501b9",
+          "message": "storage, raft: mark packed headered batches and track root markers per root (#4190)\n\nFixes #4152\nFixes #4151\n\n- Add zero-allocation packed_has_headers in felix-storage::segment::frame and check packed RecordMark::Batch entries in raft_log/writer.rs, raft/propose.rs (split/pack), and raft/group.rs (follower mark_ahead) so multi-record packed Raft batches with keys or headers write the record-headers marker on every member ahead of openraft.\n- Move the head-trim, record-headers, and encrypted-storage written flags from per-log AtomicBools on RaftLog to per-root RootMarker state on MarkLog (serialized in-flight with a per-marker mutex and set only after a successful synced write, never from file existence alone).\n- Have CopyRoot::mark_sealing delegate to MarkLog::mark_encrypted_storage so opening a sealing Raft group does not rewrite encrypted-storage again, and concurrent shards trimming on the same root share one synced write.\n\nSpec-Unaffected: marker files are not modelled; each marker is still durable before its entry or sealed segment, and no message, vote, or commit rule changes\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-29T20:56:52Z",
+          "tree_id": "008515c8162f11f8783fefcb1c8e7f704109629a",
+          "url": "https://github.com/GetFelix/felix/commit/848ac314b01732cad94287e098566a04abe501b9"
+        },
+        "date": 1798579314379,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 372349.18,
+            "range": "10467.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 372349.18\nmean: 369560.44\nstdev: 10467.73\ncv: 2.83%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 372349.18,
+            "range": "10467.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 372349.18\nmean: 369560.44\nstdev: 10467.73\ncv: 2.83%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84971.32,
+            "range": "450.85",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84971.32\nmean: 84912.00\nstdev: 450.85\ncv: 0.53%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 849713.19,
+            "range": "4508.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 849713.19\nmean: 849119.99\nstdev: 4508.47\ncv: 0.53%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
