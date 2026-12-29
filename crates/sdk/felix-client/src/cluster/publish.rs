@@ -231,6 +231,10 @@ impl Client {
         let mut client = self.client().await;
 
         let last = 'attempts: loop {
+            if let Err(err) = self.nodes.ensure_publishing() {
+                let err = doubts.failed(err);
+                return Err(doubts.settle(err));
+            }
             let sent = self
                 .publisher(&client, pace.deadline())
                 .publish_reporting_owner(tenant_id, namespace, stream, payload.clone(), ack)
@@ -252,6 +256,10 @@ impl Client {
             loop {
                 if !pace.wait(&last, at_least).await {
                     break 'attempts last;
+                }
+                if let Err(err) = self.nodes.ensure_publishing() {
+                    let err = doubts.failed(err);
+                    return Err(doubts.settle(err));
                 }
                 if lost_only_a_listener(&client, &last).await {
                     break;

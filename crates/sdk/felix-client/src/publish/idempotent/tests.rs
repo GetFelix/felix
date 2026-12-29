@@ -9,6 +9,7 @@ fn recording(ids: Arc<std::sync::Mutex<Vec<u8>>>) -> IdempotentProducer {
             ids.lock().expect("ids").push(tag);
             let _ = request.answer.send(Ok(vec![Some(u64::from(tag))]));
         }
+        Ok(())
     });
     IdempotentProducer {
         producer_id: 1,
