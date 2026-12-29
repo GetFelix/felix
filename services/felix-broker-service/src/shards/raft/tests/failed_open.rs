@@ -53,14 +53,17 @@ async fn a_damaged_log_is_counted_and_shown_with_its_error() {
     let broker = broker(root.path()).await;
     let shards = shards(&broker);
     let engine = engine(&shards);
-    // Past any wait after a failed open.
-    let pass = || async {
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+    // Wait past the actual backoff recorded for this failed open (`max(1s << tries, 10 * took)`).
+    // On a loaded CI runner, `10 * took` can exceed a fixed 1.2s sleep.
+    let pass_after_backoff = || async {
+        if let Some(at) = shards.failed_opens.lock().not_before(&orders) {
+            tokio::time::sleep_until(at + Duration::from_millis(20)).await;
+        }
         shards
             .take(&mut assignments([assigned(orders.clone(), INCARNATION)]))
             .await;
     };
-    pass().await;
+    pass_after_backoff().await;
     assert!(shards.shard_for(&orders).is_none(), "the shard is refused");
 
     let failures = crate::shards::lifecycle::metrics::OPEN_FAILURES_TOTAL;
@@ -77,13 +80,12 @@ async fn a_damaged_log_is_counted_and_shown_with_its_error() {
     assert_eq!(gauges.get(OPEN_FAILED), Some(1.0));
 
     // Tried and counted again once its wait is over, still one shard.
-    pass().await;
+    pass_after_backoff().await;
     assert_eq!(gauges.get(failures), Some(2.0));
     assert_eq!(gauges.get(OPEN_FAILED), Some(1.0));
 
     repair();
-    pass().await;
-    pass().await;
+    pass_after_backoff().await;
     assert!(shards.shard_for(&orders).is_some(), "the shard opened");
     assert_eq!(engine.open_failure(&orders), None);
     assert_eq!(gauges.get(OPEN_FAILED), Some(0.0));

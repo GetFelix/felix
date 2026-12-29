@@ -115,6 +115,11 @@ impl OpenFailures {
         });
         self.0.values().filter(|failure| failure.placed).count()
     }
+
+    #[cfg(test)]
+    pub(super) fn not_before(&self, key: &ShardKey) -> Option<Instant> {
+        self.0.get(key).and_then(|failure| failure.not_before)
+    }
 }
 
 #[cfg(test)]
