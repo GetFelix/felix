@@ -299,19 +299,7 @@ impl ColdSegment {
                 }
                 let (index, rebuilt) = match self.file_index(loading.last_entry)? {
                     (Some(index), true) => (index, false),
-                    (unchecked, _) => match (self.rebuild(), unchecked) {
-                        (Ok(index), _) => (index, true),
-                        (Err(err @ StorageError::Corruption(_)), Some(index)) => {
-                            tracing::warn!(
-                                log = self.label,
-                                segment = %self.header.first_index,
-                                %err,
-                                "a sealed segment is damaged; reads fail where they reach it"
-                            );
-                            (index, false)
-                        }
-                        (Err(err), _) => return Err(err),
-                    },
+                    (unchecked, _) => self.resolve_rebuild(self.rebuild(), unchecked)?,
                 };
                 (Arc::new(index), rebuilt)
             }
@@ -326,6 +314,30 @@ impl ColdSegment {
                 .insert_frames(self.slot.key, &self.slot.forgotten, Arc::clone(&index));
         }
         Ok(Loaded { index, rebuilt })
+    }
+
+    /// Settle a rebuild attempt, falling back to an intact on-disk index when
+    /// damage or an unreadable tail sector stops the full scan.
+    fn resolve_rebuild(
+        &self,
+        rebuilt: Result<FrameIndex>,
+        unchecked: Option<FrameIndex>,
+    ) -> Result<(FrameIndex, bool)> {
+        match (rebuilt, unchecked) {
+            (Ok(index), _) => Ok((index, true)),
+            (Err(err @ (StorageError::Corruption(_) | StorageError::Io(_))), Some(index)) => {
+                if !self.forgotten() {
+                    tracing::warn!(
+                        log = self.label,
+                        segment = %self.header.first_index,
+                        %err,
+                        "a sealed segment is damaged; reads fail where they reach it"
+                    );
+                }
+                Ok((index, false))
+            }
+            (Err(err), _) => Err(err),
+        }
     }
 
     /// Whether the log has let go of the segment since.
@@ -360,8 +372,9 @@ impl ColdSegment {
         if *reader.header() != self.header {
             return Err(self.changed());
         }
-        let Some(index) = FrameIndex::load(&index_path(&self.dir, first), &self.header, self.end)
-            .filter(|index| index.entries().last() == last_entry.as_ref())
+        let Some((index, true)) =
+            FrameIndex::load_checked(&index_path(&self.dir, first), &self.header, self.end)
+                .filter(|(index, _)| index.entries().last() == last_entry.as_ref())
         else {
             return Ok((None, false));
         };
@@ -457,5 +470,77 @@ impl Warm {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cold_segment() -> (Sealed, ColdSegment, FrameIndex) {
+        let header = FrameSegmentHeader {
+            base_offset: 1,
+            first_index: Index::new(1),
+            created_at_micros: 0,
+            switched: false,
+            seal: None,
+        };
+        let mut index = FrameIndex::new(&header);
+        index.push(FrameIndexEntry {
+            index: Index::new(1),
+            base_offset: 1,
+            position: header.encoded_len(),
+        });
+        let config = FrameLogConfig {
+            segment_bytes: 1024,
+            index_spacing_bytes: 256,
+            preallocate: false,
+            repair_checksum_tail: false,
+            verify_all: false,
+            keys: None,
+        };
+        let cache = SealedFiles::new(4);
+        let sealed = Sealed::new(&cache, header, &index, 512, Index::new(10));
+        let cold = sealed.cold(Path::new("/tmp"), "test", &config);
+        (sealed, cold, index)
+    }
+
+    #[test]
+    fn resolve_rebuild_falls_back_to_intact_index_on_io_and_corruption() {
+        let (_sealed, cold, index) = cold_segment();
+
+        // Unreadable sector after the last index entry (`Io`): fall back to
+        // the intact index so reads of sound entries before it still succeed.
+        let io_err = || StorageError::Io(std::io::Error::from_raw_os_error(libc::EIO));
+        let (got, rebuilt) = cold
+            .resolve_rebuild(Err(io_err()), Some(index.clone()))
+            .expect("io fallback");
+        assert_eq!(got, index);
+        assert!(!rebuilt);
+
+        // Without an intact index file, `Io` still fails the load.
+        let err = cold
+            .resolve_rebuild(Err(io_err()), None)
+            .expect_err("io without index fails");
+        assert!(matches!(err, StorageError::Io(_)), "{err}");
+
+        // Checksum corruption fallback still works, including when forgotten
+        // concurrently by a cut.
+        _sealed.forget();
+        assert!(cold.forgotten());
+        let corrupt_err = corrupt(
+            "test",
+            Index::new(1),
+            400,
+            CorruptionKind::RecordChecksum {
+                expected: 1,
+                found: 2,
+            },
+        );
+        let (got, rebuilt) = cold
+            .resolve_rebuild(Err(corrupt_err), Some(index.clone()))
+            .expect("corruption fallback");
+        assert_eq!(got, index);
+        assert!(!rebuilt);
     }
 }

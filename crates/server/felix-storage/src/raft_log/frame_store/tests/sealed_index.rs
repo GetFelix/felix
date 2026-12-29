@@ -563,6 +563,126 @@ async fn an_encrypted_segment_is_read_through_a_loaded_and_a_rebuilt_index() {
     );
 }
 
+/// **An index file with a zeroed middle entry is treated as stale** on cold
+/// load, lookup repair, and reopen, and is rewritten on disk (#4038).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zeroed_middle_index_entry_is_repaired_on_load_lookup_and_reopen() {
+    let dir = tempdir().expect("dir");
+    let cache = SealedFileCache::new(1);
+    let store = reopened(dir.path(), &cache, 300).await;
+    let first = segments(&store)[1];
+    let from = middles(&store)[1];
+    let elsewhere = middles(&store)[3];
+    let file = index_file(&store, first);
+    let sound = std::fs::read(&file).expect("index");
+    let entry_count = (sound.len() - 24) / 24;
+    assert!(entry_count >= 3, "need a middle entry to zero");
+    let mid = 24 + (entry_count / 2) * 24;
+    let mut zeroed = sound.clone();
+    zeroed[mid..mid + 24].fill(0);
+
+    // 1. Cold page read detects the zeroed entry and rewrites the file.
+    page(&store, elsewhere).await.expect("evict");
+    std::fs::write(&file, &zeroed).expect("write zeroed");
+    assert_eq!(page(&store, from).await.expect("read")[0], from.get());
+    assert_eq!(
+        std::fs::read(&file).expect("index"),
+        sound,
+        "cold load did not repair zeroed index"
+    );
+
+    // 2. Lookup (`search_file`) detects the zeroed entry and repairs in background.
+    page(&store, elsewhere).await.expect("evict");
+    std::fs::write(&file, &zeroed).expect("write zeroed");
+    assert_eq!(
+        store.end_offset_of(from).expect("lookup"),
+        Some(from.get() + 1)
+    );
+    assert!(
+        until(|| std::fs::read(&file).is_ok_and(|bytes| bytes == sound)).await,
+        "lookup did not repair zeroed index"
+    );
+
+    // 3. Reopen (`open_sealed`) detects the zeroed entry and rewrites it.
+    store.close().await.expect("close");
+    drop(store);
+    std::fs::write(&file, &zeroed).expect("write zeroed");
+    let store = open_sharing(dir.path(), &SealedFileCache::new(4));
+    assert_eq!(
+        std::fs::read(&file).expect("index"),
+        sound,
+        "reopen did not repair zeroed index"
+    );
+    assert_eq!(page(&store, from).await.expect("read")[0], from.get());
+}
+
+/// **A background repair racing a close or a cut writes nothing** and does not
+/// put the forgotten segment back in the cache (#4038).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_background_repair_racing_a_close_or_cut_writes_nothing() {
+    for close in [true, false] {
+        let dir = tempdir().expect("dir");
+        let cache = SealedFileCache::new(4);
+        let store = reopened(dir.path(), &cache, 300).await;
+        let first = segments(&store)[1];
+        let from = middles(&store)[1];
+        let file = index_file(&store, first);
+        std::fs::remove_file(&file).expect("remove");
+
+        store.hold_seal(SealStep::IndexCold);
+        assert_eq!(
+            store.end_offset_of(from).expect("lookup"),
+            Some(from.get() + 1)
+        );
+        assert!(
+            until(|| store.seal_reached(SealStep::IndexCold) == 1).await,
+            "background repair never parked, close={close}"
+        );
+        if close {
+            store.close().await.expect("close");
+        } else {
+            RaftStore::truncate(&store, first).await.expect("truncate");
+        }
+        store.release_seals();
+        // Give the unparked background repair time to run and settle.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !file.exists(),
+            "background repair wrote a removed/closed segment's index (close={close})"
+        );
+        assert_eq!(
+            cache.0.len(),
+            0,
+            "forgotten segment leaked into cache (close={close})"
+        );
+    }
+}
+
+/// **A repair whose write fails still serves reads** from the rebuilt in-memory
+/// index without panicking (#4038).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_whose_write_fails_still_serves_reads() {
+    let dir = tempdir().expect("dir");
+    let cache = SealedFileCache::new(4);
+    let store = reopened(dir.path(), &cache, 300).await;
+    let first = segments(&store)[1];
+    let from = middles(&store)[1];
+    let file = index_file(&store, first);
+    std::fs::remove_file(&file).expect("remove");
+    // A directory at the index path makes `persist` fail with EISDIR.
+    std::fs::create_dir(&file).expect("dir in the way");
+
+    assert_eq!(page(&store, from).await.expect("read")[0], from.get());
+    assert!(file.is_dir(), "directory still blocks the write");
+    // The rebuilt index is still cached so a second read does not reload.
+    let loads = cache.0.loads();
+    assert_eq!(
+        page(&store, from).await.expect("cached read")[0],
+        from.get()
+    );
+    assert_eq!(cache.0.loads(), loads);
+}
+
 /// One entry at `index` whose record is `size` bytes.
 async fn put_sized(store: &FrameStore, index: u64, size: usize) {
     let record = AppendRecord {
