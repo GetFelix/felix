@@ -39,6 +39,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned to a known-good nightly date, matching ci.yml's fuzz job.
+  FUZZ_TOOLCHAIN: nightly-2026-12-28
 
 jobs:
   fuzz:
@@ -90,11 +92,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # toolchain-exempt: cargo-fuzz needs nightly, as in ci.yml's fuzz job.
+      # toolchain-exempt: cargo-fuzz needs nightly, pinned to a known-good date
+      # as in ci.yml's fuzz job.
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: nightly
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
 
       - name: Rust Cache
         if: runner.environment == 'github-hosted'
@@ -123,7 +126,7 @@ jobs:
           restore-keys: fuzz-corpus-${{ matrix.target }}-
 
       - name: Build
-        run: cargo +nightly fuzz build "$TARGET"
+        run: cargo +"$FUZZ_TOOLCHAIN" fuzz build "$TARGET"
 
       - name: Fuzz
         run: |
@@ -134,7 +137,7 @@ jobs:
           # The corpus first, so new coverage is written there and never into
           # the committed seeds. -timeout turns a hang into a reported crash
           # rather than a job that runs into its own timeout with nothing saved.
-          cargo +nightly fuzz run "$TARGET" "corpus/$TARGET" "${seeds[@]}" -- \
+          cargo +"$FUZZ_TOOLCHAIN" fuzz run "$TARGET" "corpus/$TARGET" "${seeds[@]}" -- \
             -max_total_time="$SECONDS_PER_TARGET" -timeout=30 -print_final_stats=1
           echo "corpus: $(ls "corpus/$TARGET" | wc -l) inputs after the run"
 
@@ -151,7 +154,7 @@ jobs:
             exit 0
           fi
           before=$(ls "corpus/$TARGET" | wc -l)
-          cargo +nightly fuzz cmin "$TARGET" "corpus/$TARGET"
+          cargo +"$FUZZ_TOOLCHAIN" fuzz cmin "$TARGET" "corpus/$TARGET"
           echo "corpus: $before -> $(ls "corpus/$TARGET" | wc -l) inputs after cmin"
 
       - name: Save corpus
@@ -193,8 +196,8 @@ jobs:
             echo
             echo '```sh'
             echo "cd ${{ matrix.dir }}"
-            echo "cargo +nightly fuzz run $TARGET path/to/crash-<hash>"
-            echo "cargo +nightly fuzz tmin $TARGET path/to/crash-<hash>   # optional: shrink it"
+            echo "cargo +$FUZZ_TOOLCHAIN fuzz run $TARGET path/to/crash-<hash>"
+            echo "cargo +$FUZZ_TOOLCHAIN fuzz tmin $TARGET path/to/crash-<hash>   # optional: shrink it"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           ls -l "artifacts/$TARGET" 2>/dev/null || true
