@@ -13,9 +13,8 @@ use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use felix_wire::{Frame, Message, RecordHeaders};
 use quinn::RecvStream;
-use tokio::sync::mpsc;
 
-use super::queue::{Enqueued, enqueue_with_policy};
+use super::queue::{Enqueued, QueueReceiver, QueueSender, channel, enqueue_with_policy};
 use super::{Ended, QueuedEvent, ShardMoved, Subscription};
 use crate::config::ClientSubQueuePolicy;
 use crate::connection::StreamLease;
@@ -53,8 +52,8 @@ pub(crate) struct SubscriptionPipelineConfig {
 impl Subscription {
     pub(crate) fn spawn_pipeline(config: SubscriptionPipelineConfig) -> Self {
         let capacity = config.queue_capacity.max(1);
-        let (frame_tx, frame_rx) = mpsc::channel(capacity);
-        let (event_tx, event_rx) = mpsc::channel(capacity);
+        let (frame_tx, frame_rx) = channel(capacity, config.queue_policy);
+        let (event_tx, event_rx) = channel(capacity, config.queue_policy);
         let ended = Arc::new(OnceLock::new());
         let end = Arc::new(End::default());
 
@@ -157,7 +156,7 @@ struct QueuedFrame {
 
 async fn run_subscription_io_task(
     mut recv: RecvStream,
-    frame_tx: mpsc::Sender<QueuedFrame>,
+    frame_tx: QueueSender<QueuedFrame>,
     queue_policy: ClientSubQueuePolicy,
     queue_capacity: usize,
     max_frame_bytes: usize,
@@ -214,17 +213,18 @@ async fn run_subscription_io_task(
         // So does replayed history: waiting here stops reading the stream,
         // which slows the broker's disk reads to the application's pace.
         let outcome = if control || history {
-            match frame_tx.send(queued).await {
-                Ok(()) => Enqueued::Queued,
-                Err(_) => Enqueued::Closed,
+            if frame_tx.send_blocking(queued).await {
+                Enqueued::Queued
+            } else {
+                Enqueued::Closed
             }
         } else {
             enqueue_frame(&frame_tx, queued, queue_policy, queue_capacity).await
         };
         match (outcome, base_offset) {
-            (Enqueued::Queued, _) => {}
-            // A subscription ends at the drop, so the subscriber learns of it
-            // without waiting for a later event.
+            (Enqueued::Queued | Enqueued::Evicted, _) => {}
+            // Under `DropNew`, a subscription ends at the drop so the
+            // subscriber learns of it without waiting for a later event.
             (Enqueued::Dropped, Some(offset)) => {
                 end.dropped(offset);
                 break;
@@ -242,8 +242,8 @@ async fn run_subscription_io_task(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_subscription_dispatch_task(
-    mut frame_rx: mpsc::Receiver<QueuedFrame>,
-    event_tx: mpsc::Sender<QueuedEvent>,
+    mut frame_rx: QueueReceiver<QueuedFrame>,
+    event_tx: QueueSender<QueuedEvent>,
     queue_policy: ClientSubQueuePolicy,
     queue_capacity: usize,
     subscription_id: u64,
@@ -263,8 +263,7 @@ async fn run_subscription_dispatch_task(
         #[cfg(not(feature = "telemetry"))]
         let _ = queue_wait_ns;
         metrics::counter!("felix_client_sub_queue_dequeued_total").increment(1);
-        metrics::gauge!("felix_client_sub_queue_len")
-            .set((queue_capacity.saturating_sub(frame_rx.capacity())) as f64);
+        metrics::gauge!("felix_client_sub_queue_len").set(frame_rx.len(queue_capacity) as f64);
 
         #[cfg(feature = "telemetry")]
         let sample = crate::telemetry::t_should_sample();
@@ -568,7 +567,7 @@ async fn run_subscription_dispatch_task(
             )
             .await;
             match (outcome, offset) {
-                (Enqueued::Queued, _) => {}
+                (Enqueued::Queued | Enqueued::Evicted, _) => {}
                 (Enqueued::Dropped, Some(offset)) => {
                     end.dropped(offset);
                     break 'frames;
@@ -610,7 +609,7 @@ fn is_history(offset: Option<u64>, live_offset: Option<u64>) -> bool {
 }
 
 async fn enqueue_frame(
-    tx: &mpsc::Sender<QueuedFrame>,
+    tx: &QueueSender<QueuedFrame>,
     item: QueuedFrame,
     policy: ClientSubQueuePolicy,
     queue_capacity: usize,
@@ -622,13 +621,12 @@ async fn enqueue_frame(
         queue_capacity,
         "felix_client_sub_queue_enqueued_total",
         "felix_client_sub_queue_dropped_total",
-        "felix_client_sub_queue_drop_old_emulated_total",
     )
     .await
 }
 
 async fn enqueue_event(
-    tx: &mpsc::Sender<QueuedEvent>,
+    tx: &QueueSender<QueuedEvent>,
     item: QueuedEvent,
     policy: ClientSubQueuePolicy,
     queue_capacity: usize,
@@ -640,7 +638,6 @@ async fn enqueue_event(
         queue_capacity,
         "felix_client_sub_dispatch_enqueued_total",
         "felix_client_sub_dispatch_dropped_total",
-        "felix_client_sub_dispatch_drop_old_emulated_total",
     )
     .await
 }

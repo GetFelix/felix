@@ -513,7 +513,7 @@ over one year throws `ArgumentOutOfRangeException` before anything is started.
 
 | Option | Default | What it sets |
 | --- | --- | --- |
-| `ClientSubQueuePolicy` | `DropNew` | What a subscription does when its client-side queue is full: `Block` stops reading the event stream until your code catches up, `DropNew` drops the arriving item. `DropOld` is meant to drop the oldest queued item and currently behaves as `DropNew`. |
+| `ClientSubQueuePolicy` | `DropNew` | What a subscription does when its client-side queue is full: `Block` stops reading the event stream until your code catches up, `DropNew` drops the arriving item, and `DropOld` drops the oldest queued live item to keep the newest. |
 | `ClientSubQueueCapacity` | 256 | Events each subscription's client-side queue holds. |
 | `BrokerSubQueueCapacity` | the stream's | Batches the broker's queue for each subscription should hold. The broker clamps it to its maximum, and `FelixSubscription.QueueCapacity` reports what was granted. |
 | `PublishConnPool`, `PublishStreamsPerConn`, `PublishQueueDepth` | 4, 2, 64 | Publish connections per client, publish streams per connection, and publishes queued per stream. |

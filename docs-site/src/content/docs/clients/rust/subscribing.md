@@ -358,12 +358,15 @@ See [Multi-node client](https://github.com/GetFelix/felix/blob/main/docs/multi-n
 
 ### When a subscription falls behind
 
-Under `DropNew` or `DropOld`, a subscriber that cannot keep up loses records,
+Under `DropNew`, a subscriber that cannot keep up loses the arriving records,
 in the broker's queue for it or in the client's own. On a durable stream the
 subscription then ends: `next_event` returns the events queued before the drop
-and then a `SubscriptionLagged` error whose `resume_from` is where the
-broker's queue first dropped. It arrives as soon as the drop happens, not with
-the next publish. Resubscribe after the last event you received, not at
+and then a `SubscriptionLagged` error whose `resume_from` is where the queue
+first dropped. Under `DropOld`, the client's own queue evicts the oldest queued
+live events to keep the newest (so the reader sees the gap in offsets without
+ending the subscription); a drop in the broker's queue still ends the
+subscription with `SubscriptionLagged`. It arrives as soon as the drop happens,
+not with the next publish. Resubscribe after the last event you received, not at
 `resume_from`. The broker can also drop a frame on its way out to a slow
 subscriber without reporting it, and that frame can sit below `resume_from`.
 
