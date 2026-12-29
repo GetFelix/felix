@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
-use felix_client::{Connection, InspectedAssignment, ShardInspection, ShardKind};
+use felix_client::{
+    Connection, InspectedAssignment, ShardInspection, ShardKind, SubscriptionFilter,
+};
 use serde_json::{Value, json};
 
 use crate::cli::{InspectCommand, InspectShardArgs};
@@ -83,13 +85,12 @@ impl Target {
     }
 }
 
-async fn shard(args: &InspectShardArgs, settings: &Settings, out: &Output) -> anyhow::Result<()> {
-    let target = Target::parse(
-        &args.name,
-        args.cache,
-        || Ok(settings.tenant()?.to_string()),
-        &settings.namespace,
-    )?;
+/// Gather multi-broker shard inspection reports for `target` (one shard or all).
+pub(crate) async fn shard_reports(
+    target: &Target,
+    shard: Option<u32>,
+    settings: &Settings,
+) -> anyhow::Result<Vec<Value>> {
     let broker = Broker::connect(settings).await?;
     let client = broker.cluster.client().await;
     let addresses: BTreeMap<String, String> = client
@@ -104,9 +105,9 @@ async fn shard(args: &InspectShardArgs, settings: &Settings, out: &Output) -> an
         None => None,
     };
 
-    let first_shard = args.shard.unwrap_or(0);
-    let first = ask(&client, &target, first_shard).await?;
-    let shards: Vec<u32> = match args.shard {
+    let first_shard = shard.unwrap_or(0);
+    let first = ask(&client, target, first_shard).await?;
+    let shards: Vec<u32> = match shard {
         Some(shard) => vec![shard],
         None if first.shards == 0 => {
             return Err(fail(
@@ -127,15 +128,16 @@ async fn shard(args: &InspectShardArgs, settings: &Settings, out: &Output) -> an
         addresses,
         connected: BTreeMap::new(),
     };
+    let mut reports = Vec::with_capacity(shards.len());
     for shard in shards {
         let local = if shard == first_shard {
             first.clone()
         } else {
-            ask(&client, &target, shard).await?
+            ask(&client, target, shard).await?
         };
         let assignment = planned
             .as_ref()
-            .and_then(|planned| planned_assignment(planned, &target, shard))
+            .and_then(|planned| planned_assignment(planned, target, shard))
             .or_else(|| local.assignment.clone());
         let mut views = BTreeMap::new();
         let mut unreachable = Vec::new();
@@ -144,7 +146,7 @@ async fn shard(args: &InspectShardArgs, settings: &Settings, out: &Output) -> an
                 views.insert(node, local.clone());
                 continue;
             }
-            match peers.ask(&node, &target, shard).await {
+            match peers.ask(&node, target, shard).await {
                 Ok(view) => {
                     views.insert(node, view);
                 }
@@ -154,7 +156,36 @@ async fn shard(args: &InspectShardArgs, settings: &Settings, out: &Output) -> an
         if assignment.is_none() {
             views.insert(local.node_id.clone(), local.clone());
         }
-        let report = report(&target, shard, assignment.as_ref(), &views, &unreachable);
+        reports.push(report(
+            target,
+            shard,
+            assignment.as_ref(),
+            &views,
+            &unreachable,
+        ));
+    }
+    Ok(reports)
+}
+
+pub(crate) async fn subs_pages(
+    filter: SubscriptionFilter,
+    node: Option<&str>,
+    limit: u32,
+    settings: &Settings,
+) -> anyhow::Result<Vec<Value>> {
+    subs::collect_pages(filter, node, limit, None, settings)
+        .await
+        .map(|pages| pages.iter().map(subs::page_json).collect())
+}
+
+async fn shard(args: &InspectShardArgs, settings: &Settings, out: &Output) -> anyhow::Result<()> {
+    let target = Target::parse(
+        &args.name,
+        args.cache,
+        || Ok(settings.tenant()?.to_string()),
+        &settings.namespace,
+    )?;
+    for report in shard_reports(&target, args.shard, settings).await? {
         if out.json {
             out.json_value(&report)?;
         } else {

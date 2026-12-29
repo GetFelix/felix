@@ -42,6 +42,7 @@ felixctl stream ls --json
 | [`felixctl rbac`](#felixctl-rbac) | List, grant and revoke RBAC policies and role assignments (control plane) |
 | [`felixctl inspect`](#felixctl-inspect) | Look at a cluster's live state, read-only (operators) |
 | [`felixctl data`](#felixctl-data) | Inspect and restore a broker's data directory (runs felix-broker) |
+| [`felixctl ui`](#felixctl-ui) | Run the local web console for the active context |
 | [`felixctl bench`](#felixctl-bench) | Run a load test against the cluster |
 | [`felixctl completions`](#felixctl-completions) | Print a shell completion script |
 
@@ -2063,6 +2064,30 @@ felixctl data inspect segments /var/lib/felix/data
 felixctl data inspect records /var/lib/felix/data acme/default/orders/3 --offset 1500
 felixctl data restore-point --check ./backup --point nightly.backup-point.json --node broker-1
 felixctl data restore-point --point nightly.backup-point.json --node broker-1
+```
+
+## `felixctl ui`
+
+Start a local web console for the active context: inspect nodes, shards, live streams, caches, counters, consumer groups and the control-plane audit log in a browser.
+
+Credentials stay in the felixctl process and are never sent to the browser. Every request goes through the context's broker and control-plane tokens under the same RBAC grants as the CLI. Listens on loopback only unless --allow-remote is passed.
+
+```text
+felixctl ui [OPTIONS]
+```
+
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--bind` | `<ADDR>` | `127.0.0.1:8090` | Address and port to listen on. Must be loopback unless --allow-remote is set |
+| `--allow-remote` | - | - | Permit listening on a non-loopback address. Anyone who can reach the port acts with this context's credentials |
+| `--open` | - | - | Open the console URL in the default browser once the server is listening |
+
+Examples:
+
+```bash
+felixctl ui
+felixctl ui --bind 127.0.0.1:9000 --open
+felixctl ui --context prod --bind 127.0.0.1:8090
 ```
 
 ## `felixctl bench`

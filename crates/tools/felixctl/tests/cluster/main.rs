@@ -14,6 +14,7 @@ mod data_plane;
 mod inspect;
 mod inspect_subs;
 mod rbac;
+mod ui;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

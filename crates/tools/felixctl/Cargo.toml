@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+axum = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 # `string` for the generated man page names.
@@ -25,6 +26,7 @@ clap_complete = { workspace = true }
 clap_mangen = { workspace = true }
 felix-client = { path = "../../sdk/felix-client", version = "0.9.0-preview.0" }
 felix-loadgen = { path = "../../testing/felix-loadgen", version = "0.9.0-preview.0" }
+futures-core = { workspace = true }
 quinn = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
