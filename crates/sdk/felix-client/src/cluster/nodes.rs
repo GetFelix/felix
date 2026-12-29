@@ -24,6 +24,7 @@ use crate::config::ClientConfig;
 use crate::error::is_token_failure;
 
 use super::seeds::{LOOKUP_TIMEOUT, Lookup};
+pub(crate) use retired::ClientFinished;
 use retired::Retired;
 
 mod retired;

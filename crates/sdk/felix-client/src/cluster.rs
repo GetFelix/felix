@@ -71,6 +71,7 @@ mod trim;
 
 pub use batch::{BatchReport, ShardPublish};
 pub use follow::{ClusterCacheWatch, ClusterSubscription};
+pub(crate) use nodes::ClientFinished;
 pub use retry::ReconnectPolicy;
 pub use seeds::Seed;
 pub use sharded::{
