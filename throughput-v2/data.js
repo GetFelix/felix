@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798567066705,
+  "lastUpdate": 1798568990921,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91156,6 +91156,58 @@ window.BENCHMARK_DATA = {
             "range": "27718.17",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1664082.44\nmean: 1664618.00\nstdev: 27718.17\ncv: 1.67%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "387c8937db3135e1067b936d422677d16bd0929c",
+          "message": "client: settle cancelled batches on producer close and enforce finish on retries (#4148, #4149) (#4189)\n\n* client: settle cancelled batches on producer close and enforce finish on retries\n\nFixes #4148\nFixes #4149\n\n- Check ensure_publishing inside publish_at_least_once's retry loop and before reconnecting so a call caught mid-way by finish never reconnects onto an unflushed connection.\n- Wrap failed replaced-connection flushes in AckLost and state that their outcome is unknown so felix_client::outcome_unknown returns true.\n- Settle any shard's leading unheard (cancelled) batches in doubt before the producer driver exits, and fail close()/close_within() if one still cannot be settled.\n- Use a typed ClientFinished error marked terminal and non-reconnecting so producer calls after client.finish() fail at once without leaving a sequence in doubt.\n- Update C# and Python producer doc comments to match csharp.md and python.md.\n- Fix a_dropped_shorter_resend_leaves_the_rest_to_their_caller to drop its Handed before the broker answers.\n\nSpec-Unaffected: client-side finish enforcement and producer driver close settlement are outside the TLA+ protocol models\n\n* docs: update publish/idempotent.rs line citations\n\nUpdate three shifted line citations in docs/tenant-storage-quotas-design.md for applied_nothing (1254) and refused_unapplied (1265) after the felix-client changes.\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-29T17:52:15Z",
+          "tree_id": "b95a9ecf02714fa3227c6c349335e09e7617f002",
+          "url": "https://github.com/GetFelix/felix/commit/387c8937db3135e1067b936d422677d16bd0929c"
+        },
+        "date": 1798568990095,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 363385.94,
+            "range": "5451.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 363385.94\nmean: 361056.94\nstdev: 5451.68\ncv: 1.51%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 363385.94,
+            "range": "5451.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 363385.94\nmean: 361056.94\nstdev: 5451.68\ncv: 1.51%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84418.05,
+            "range": "2122.87",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84418.05\nmean: 83639.41\nstdev: 2122.87\ncv: 2.54%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 844180.5,
+            "range": "21228.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 844180.50\nmean: 836394.13\nstdev: 21228.69\ncv: 2.54%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
