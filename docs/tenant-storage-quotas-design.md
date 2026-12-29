@@ -56,7 +56,7 @@ Four terms used below:
 - Retention removes old data if the stream has a bound. It is off unless
   configured.
 - Nothing looks at free disk space. A write that fails with `ENOSPC` is retried
-  for 60 seconds (`raft_log/writer.rs:815` `REFUSED_WRITE_RETRY`) and then the
+  for 60 seconds (`raft_log/writer.rs:825` `REFUSED_WRITE_RETRY`) and then the
   member stops.
 - Nothing caps a stream's shard count or a tenant's stream count
   ([#2948](https://github.com/GetFelix/felix/issues/2948)).
@@ -710,7 +710,7 @@ took an offset of its own, so the tenant trims once more to reach the tail.
 
 *Let the purge reach the end of the log.* Sealing is not enough with today's
 purge bound. A member purges up to the entry before the first one at or past
-the floor (`raft/group.rs:1547` `purge_below_floor`, `:3944` `below_floor`,
+the floor (`raft/group.rs:1547` `purge_below_floor`, `:3949` `below_floor`,
 `segment/frame/reader.rs:199` `index_at_offset`). An entry that holds no record
 counts as "at" the floor when it follows the last record. After a trim to the
 tail, the trim entry is such an entry, and so is any group entry behind it. The

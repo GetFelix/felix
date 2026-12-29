@@ -167,3 +167,103 @@ async fn a_slow_record_headers_marker_keeps_the_leader() {
     })
     .await;
 }
+
+/// #4152: A multi-record packed Raft batch entry carrying record headers must
+/// write the `record-headers` marker on every member ahead of openraft so no
+/// member's core stalls and no root stays unmarked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_packed_batch_with_headers_marks_every_member_and_keeps_the_leader() {
+    let mut cluster = Cluster::new(true);
+    for broker in BROKERS {
+        let runtime = cluster.runtime(broker);
+        runtime.carry_snapshot_offsets_when(|| true);
+        runtime.propose_batch_entries_when(|| true);
+    }
+    let (roots, logs) = formed(&mut cluster).await;
+    // Wait for the offset-rule marker to switch every member so multi-record
+    // batches pack into one Raft entry.
+    eventually(|| {
+        BROKERS
+            .iter()
+            .all(|broker| {
+                cluster
+                    .runtime(broker)
+                    .group(&shard(0))
+                    .is_some_and(|group| group.commits().borrow().switched())
+            })
+            .then_some(())
+    })
+    .await;
+    cluster.write_many(0, 3).await;
+    let leader = cluster.elected(0).await;
+    let term = |cluster: &Cluster| cluster.statuses(0).iter().map(|status| status.term).max();
+    let before = term(&cluster);
+
+    let paths = BROKERS.map(|broker| roots.dir.path().join(broker));
+    for path in &paths {
+        assert!(
+            !run_state::has_record_headers(path).expect("read"),
+            "marked before the append"
+        );
+        fault::delay_records_under(path, SLOW_SYNC);
+    }
+    let cores = BROKERS.map(|broker| {
+        let group = cluster.runtime(broker).group(&shard(0)).expect("group");
+        let raft = group.raft().clone();
+        tokio::spawn(async move { longest_answer(&raft, WINDOW).await })
+    });
+    let packed_batch = Batch {
+        records: vec![
+            Record {
+                timestamp_micros: 1_700_000_000,
+                payload: Bytes::from_static(b"first"),
+                headers: None,
+            },
+            Record {
+                timestamp_micros: 1_700_000_001,
+                payload: Bytes::from_static(b"second"),
+                headers: Some(Bytes::from_static(b"headers")),
+            },
+        ],
+        ack: AckAt::Written,
+        term: None,
+        producer: None,
+        expected: None,
+        trim: None,
+        commit: false,
+        publisher: None,
+    };
+    let engine = RaftEngine::new(cluster.runtime(&leader.broker));
+    let appended = engine.shard(&shard(0)).expect("a member here");
+    let written = tokio::time::timeout(PATIENCE, appended.propose(packed_batch)).await;
+    let mut answers = Vec::new();
+    for core in cores {
+        answers.push(core.await.expect("core"));
+    }
+    assert_eq!(cluster.elected(0).await, leader, "the leadership moved");
+    assert_eq!(term(&cluster), before, "an election was held");
+    let written = written.expect("in time").expect("written");
+    assert_eq!(
+        written.end - written.first,
+        2,
+        "both records landed in the packed entry"
+    );
+    for (broker, longest) in BROKERS.iter().zip(answers) {
+        assert!(
+            longest < CORE_BOUND,
+            "{broker}'s core answered nothing for {longest:?}"
+        );
+    }
+    let deadline = Instant::now() + PATIENCE;
+    while !paths
+        .iter()
+        .all(|path| run_state::has_record_headers(path).expect("read"))
+    {
+        assert!(Instant::now() < deadline, "a member is not marked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for path in &paths {
+        fault::delay_records_under(path, Duration::ZERO);
+    }
+    stop(cluster, logs).await;
+}

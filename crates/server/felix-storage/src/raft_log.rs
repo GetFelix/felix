@@ -240,12 +240,6 @@ struct Shared<K, S: RaftStore = DiskLog> {
     /// The copy's reservation (`raft-reserved`): no callback fires for an
     /// entry above it.
     reserved: tokio::sync::Mutex<Option<reserved::Reservation>>,
-    /// The root's head-trim marker is known to be on disk.
-    trim_marked: std::sync::atomic::AtomicBool,
-    /// The root's record-headers marker is known to be on disk.
-    headers_marked: std::sync::atomic::AtomicBool,
-    /// The root's encrypted-storage marker is known to be on disk.
-    encrypted_marked: std::sync::atomic::AtomicBool,
     /// Told when each vote save begins and ends, once
     /// [`RaftLog::time_vote_saves`] set it.
     vote_timer: std::sync::OnceLock<Arc<dyn VoteTimer>>,
@@ -279,58 +273,30 @@ impl<K, S: RaftStore> Shared<K, S> {
     /// ([`crate::run_state::head_trimmed`]). A log without marks has no
     /// root to mark.
     async fn mark_head_trimmed(&self) -> io::Result<()> {
-        self.mark_root(
-            &self.trim_marked,
-            "head-trim",
-            crate::run_state::record_head_trimmed,
-        )
-        .await
+        let Some(marking) = self.marking.get() else {
+            return Ok(());
+        };
+        marking.marks.mark_log().mark_head_trimmed().await
     }
 
     /// The same for a record with a key or headers block, so a copy holding
     /// one refuses a fleet that has not finalized `record_headers`
     /// ([`crate::run_state::has_record_headers`]).
     async fn mark_headers_stored(&self) -> io::Result<()> {
-        self.mark_root(
-            &self.headers_marked,
-            "record-headers",
-            crate::run_state::record_headers_stored,
-        )
-        .await
+        let Some(marking) = self.marking.get() else {
+            return Ok(());
+        };
+        marking.marks.mark_log().mark_record_headers().await
     }
 
     /// The same before a sealing log's first write, so the root says it
     /// may hold sealed segments ([`crate::run_state::has_encrypted_storage`])
     /// before any is on disk.
     async fn mark_encrypted_storage(&self) -> io::Result<()> {
-        self.mark_root(
-            &self.encrypted_marked,
-            "encrypted-storage",
-            crate::run_state::record_encrypted_storage,
-        )
-        .await
-    }
-
-    async fn mark_root(
-        &self,
-        marked: &std::sync::atomic::AtomicBool,
-        what: &str,
-        record: fn(&std::path::Path) -> crate::Result<()>,
-    ) -> io::Result<()> {
-        use std::sync::atomic::Ordering;
-        if marked.load(Ordering::Acquire) {
-            return Ok(());
-        }
         let Some(marking) = self.marking.get() else {
             return Ok(());
         };
-        let root = marking.marks.mark_log().root().to_path_buf();
-        felix_common::blocking::spawn(move || record(&root))
-            .await
-            .map_err(io::Error::other)?
-            .map_err(|err| io::Error::other(format!("record the {what} marker: {err}")))?;
-        marked.store(true, Ordering::Release);
-        Ok(())
+        marking.marks.mark_log().mark_encrypted_storage().await
     }
 }
 
@@ -338,12 +304,14 @@ impl<C, K, S: RaftStore> RaftLog<C, K, S> {
     /// Whether [`Self::mark_ahead`] has a marker to write for entries that
     /// hold `trim` and `headers`. Cheap enough to ask before every append.
     pub fn marks_due(&self, trim: bool, headers: bool) -> bool {
-        use std::sync::atomic::Ordering;
         let shared = &self.shared;
-        shared.marking.get().is_some()
-            && ((trim && !shared.trim_marked.load(Ordering::Acquire))
-                || (headers && !shared.headers_marked.load(Ordering::Acquire))
-                || (!shared.encrypted_marked.load(Ordering::Acquire) && shared.log.seals()))
+        let Some(marking) = shared.marking.get() else {
+            return false;
+        };
+        let root = marking.marks.mark_log();
+        (trim && !root.is_head_trimmed_marked())
+            || (headers && !root.is_record_headers_marked())
+            || (shared.log.seals() && !root.is_encrypted_storage_marked())
     }
 
     /// Write the data root's markers an append is about to need, so the
@@ -534,9 +502,6 @@ where
                     marking: std::sync::OnceLock::new(),
                     written_commit,
                     reserved: tokio::sync::Mutex::new(reserved),
-                    trim_marked: std::sync::atomic::AtomicBool::new(false),
-                    headers_marked: std::sync::atomic::AtomicBool::new(false),
-                    encrypted_marked: std::sync::atomic::AtomicBool::new(false),
                     vote_timer: std::sync::OnceLock::new(),
                     stopping: tokio::sync::watch::Sender::new(false),
                 }

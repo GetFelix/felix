@@ -425,7 +425,17 @@ where
             .iter()
             .chain([&batch])
             .flat_map(|batch| &batch.records)
-            .any(|record| record.headers.is_some())
+            .any(|record| {
+                record.headers.is_some()
+                    || matches!(
+                        record.mark,
+                        RecordMark::Batch(batch)
+                            if crate::segment::frame::packed_has_headers(
+                                &record.payload,
+                                batch.count,
+                            )
+                    )
+            })
         {
             shared.mark_headers_stored().await?;
         }

@@ -1857,7 +1857,12 @@ impl Group {
                     for entry in &rpc.entries {
                         if let EntryPayload::Normal(command) = &entry.payload {
                             trim |= command.trim.is_some();
-                            headers |= command.headers.is_some();
+                            headers |= command.headers.is_some()
+                                || (command.packed >= 2
+                                    && felix_storage::segment::frame::packed_has_headers(
+                                        &command.payload,
+                                        command.packed,
+                                    ));
                         }
                     }
                     if self.log.marks_due(trim, headers) {

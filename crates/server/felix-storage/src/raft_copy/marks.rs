@@ -99,6 +99,12 @@ struct Inner {
     /// Held across the marker's write, so callers that arrive while it is
     /// in flight wait for that one instead of each syncing their own.
     vouching: Arc<tokio::sync::Mutex<()>>,
+    /// Per-root markers written before an entry or sealed segment lands. Each
+    /// flag is set only after a synced write succeeds in this process, never
+    /// from file existence alone.
+    head_trimmed: RootMarker,
+    record_headers: RootMarker,
+    encrypted_storage: RootMarker,
     #[cfg(test)]
     vouch_writes: AtomicU64,
     #[cfg(any(test, feature = "fault-injection"))]
@@ -113,6 +119,14 @@ struct Inner {
     /// Every write and reopen fails while set, as on a bad disk.
     #[cfg(any(test, feature = "fault-injection"))]
     fail_writes: AtomicBool,
+}
+
+#[derive(Default)]
+struct RootMarker {
+    written: AtomicBool,
+    writing: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    writes: AtomicU64,
 }
 
 #[derive(Default)]
@@ -244,6 +258,9 @@ impl MarkLog {
                 compact_floor: AtomicU64::new(COMPACT_FLOOR),
                 vouched: AtomicBool::new(false),
                 vouching: Arc::default(),
+                head_trimmed: RootMarker::default(),
+                record_headers: RootMarker::default(),
+                encrypted_storage: RootMarker::default(),
                 #[cfg(test)]
                 vouch_writes: AtomicU64::new(0),
                 #[cfg(any(test, feature = "fault-injection"))]
@@ -273,6 +290,91 @@ impl MarkLog {
     /// The storage id the witness records the sequence under.
     pub fn storage_id(&self) -> StorageId {
         *self.inner.storage_id.lock()
+    }
+
+    /// Whether the root's head-trim marker was synced in this process.
+    pub fn is_head_trimmed_marked(&self) -> bool {
+        self.inner.head_trimmed.written.load(Ordering::Acquire)
+    }
+
+    /// Whether the root's record-headers marker was synced in this process.
+    pub fn is_record_headers_marked(&self) -> bool {
+        self.inner.record_headers.written.load(Ordering::Acquire)
+    }
+
+    /// Whether the root's encrypted-storage marker was synced in this process.
+    pub fn is_encrypted_storage_marked(&self) -> bool {
+        self.inner.encrypted_storage.written.load(Ordering::Acquire)
+    }
+
+    /// Sync the root's head-trim marker, once per process.
+    pub async fn mark_head_trimmed(&self) -> io::Result<()> {
+        self.mark_once(
+            |inner| &inner.head_trimmed,
+            "head-trim",
+            crate::run_state::record_head_trimmed,
+        )
+        .await
+    }
+
+    /// Sync the root's record-headers marker, once per process.
+    pub async fn mark_record_headers(&self) -> io::Result<()> {
+        self.mark_once(
+            |inner| &inner.record_headers,
+            "record-headers",
+            crate::run_state::record_headers_stored,
+        )
+        .await
+    }
+
+    /// Sync the root's encrypted-storage marker, once per process.
+    pub async fn mark_encrypted_storage(&self) -> io::Result<()> {
+        self.mark_once(
+            |inner| &inner.encrypted_storage,
+            "encrypted-storage",
+            crate::run_state::record_encrypted_storage,
+        )
+        .await
+    }
+
+    async fn mark_once(
+        &self,
+        marker: fn(&Inner) -> &RootMarker,
+        what: &'static str,
+        record: fn(&Path) -> crate::Result<()>,
+    ) -> io::Result<()> {
+        if marker(&self.inner).written.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let inner = Arc::clone(&self.inner);
+        self.spawn(async move {
+            let guard = Arc::clone(&marker(&inner).writing).lock_owned().await;
+            if marker(&inner).written.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            felix_common::blocking::spawn(move || {
+                let _guard = guard;
+                #[cfg(test)]
+                marker(&inner).writes.fetch_add(1, Ordering::Relaxed);
+                record(&inner.root)
+                    .map_err(|err| io::Error::other(format!("record the {what} marker: {err}")))?;
+                marker(&inner).written.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await
+            .map_err(io::Error::other)?
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_marker_writes(&self) -> (u64, u64, u64) {
+        (
+            self.inner.head_trimmed.writes.load(Ordering::Relaxed),
+            self.inner.record_headers.writes.load(Ordering::Relaxed),
+            self.inner.encrypted_storage.writes.load(Ordering::Relaxed),
+        )
     }
 
     /// Sync the root's vouched-unsynced marker, once per process. A copy
