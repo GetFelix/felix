@@ -90,10 +90,17 @@ async fn finish_flushes_a_replaced_connection() -> Result<()> {
         .publish_at_least_once("t1", "default", "orders", b"late".to_vec(), AckMode::None)
         .await
         .expect_err("publishing has ended");
-    producer
+    let started = std::time::Instant::now();
+    let err = producer
         .publish("t1", "default", "orders", b"late".to_vec())
         .await
         .expect_err("publishing has ended");
+    assert!(!crate::outcome_unknown(&err), "{err:#}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "producer retried after finish: {:?}",
+        started.elapsed()
+    );
     old.publisher_handle()
         .publish("t1", "default", "orders", b"late".to_vec(), AckMode::None)
         .await
@@ -118,6 +125,8 @@ async fn finish_errors_when_a_replaced_broker_no_longer_answers() -> Result<()> 
             .expect("finish hung")
             .expect_err("nothing took the record");
         assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        assert!(format!("{err:#}").contains("unknown"), "{err:#}");
+        assert!(crate::outcome_unknown(&err), "{err:#}");
     }
     Ok(())
 }
@@ -138,8 +147,10 @@ async fn finish_errors_for_records_on_a_lost_connection() -> Result<()> {
     let fresh = client.connect_to(a.addr).await?;
     assert!(fresh.is_usable());
 
-    let finished = tokio::time::timeout(TEST_LIMIT, client.finish()).await?;
-    finished.expect_err("the record never arrived");
+    let err = tokio::time::timeout(TEST_LIMIT, client.finish())
+        .await?
+        .expect_err("the record never arrived");
+    assert!(crate::outcome_unknown(&err), "{err:#}");
     Ok(())
 }
 
@@ -175,5 +186,60 @@ async fn replaced_connections_are_let_go() -> Result<()> {
         .expect("replaced connections are still held");
     client.finish().await?;
     assert_eq!(payloads(&a).len() + payloads(&b).len(), 4);
+    Ok(())
+}
+
+/// **`finish` stops an in-flight `publish_at_least_once` retry from
+/// reconnecting onto a fresh, unflushed connection.**
+#[tokio::test]
+async fn publish_at_least_once_caught_by_finish_does_not_reconnect_and_succeed() -> Result<()> {
+    let (a, b, cert) = two_brokers()?;
+    let mut slow_policy = policy();
+    slow_policy.backoff = Duration::from_millis(250);
+    slow_policy.max_backoff = Duration::from_millis(250);
+    slow_policy.attempts = Some(5);
+    let client = Arc::new(
+        Client::connect_with_policy(
+            &[a.addr, b.addr],
+            "localhost",
+            default_config(cert)?,
+            slow_policy,
+        )
+        .await?,
+    );
+    let dialled = client.client().await.dialled();
+    let (first, second) = if dialled == a.addr {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+
+    // Kill the active broker so the first attempt fails and enters backoff before reconnecting.
+    let old = client.client().await;
+    first.shut_down();
+    while old.is_usable() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(old);
+
+    let publishing = Arc::clone(&client);
+    let retrying = tokio::spawn(async move {
+        publishing
+            .publish_at_least_once("t1", "default", "orders", b"late".to_vec(), AckMode::None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Finish ends publishing while the retry is backing off.
+    let _ = tokio::time::timeout(TEST_LIMIT, client.finish()).await?;
+
+    let err = tokio::time::timeout(TEST_LIMIT, retrying)
+        .await
+        .expect("retrying publish hung")?
+        .expect_err("publish_at_least_once must not succeed after finish");
+    assert!(format!("{err:#}").contains("finished"), "{err:#}");
+    assert!(
+        payloads(second).is_empty(),
+        "nothing may be sent onto a new connection after finish"
+    );
     Ok(())
 }

@@ -49,7 +49,8 @@ use super::{StreamWidths, Width};
 use crate::answer::{self, Answer, Reply};
 use crate::client::Connection;
 use crate::cluster::{
-    Attempt, Client, Doubt, Doubts, Next, Pace, Retrying, last_attempt, lost_only_a_listener,
+    Attempt, Client, ClientFinished, Doubt, Doubts, Next, Pace, Retrying, last_attempt,
+    lost_only_a_listener,
 };
 use crate::{PublishRefusalReason, PublishRefused};
 
@@ -75,7 +76,7 @@ pub struct IdempotentProducer {
     producer_id: u64,
     numbered_by: NumberedBy,
     requests: mpsc::Sender<Request>,
-    driver: JoinHandle<()>,
+    driver: JoinHandle<Result<()>>,
 }
 
 impl IdempotentProducer {
@@ -278,12 +279,15 @@ impl IdempotentProducer {
     }
 
     /// Wait for every publish already handed to this producer to be
-    /// answered, then stop it.
+    /// answered, settle any cancelled batch left in doubt, then stop it.
+    ///
+    /// Returns an error if a cancelled batch could not be settled and stays in
+    /// doubt.
     pub async fn close(self) -> Result<()> {
         drop(self.requests);
         self.driver
             .await
-            .context("the producer's task failed before it finished")
+            .context("the producer's task failed before it finished")?
     }
 
     /// [`Self::close`], giving up after `timeout`. The producer's task is then
@@ -293,7 +297,7 @@ impl IdempotentProducer {
         drop(self.requests);
         let mut driver = self.driver;
         match tokio::time::timeout(timeout, &mut driver).await {
-            Ok(joined) => joined.context("the producer's task failed before it finished"),
+            Ok(joined) => joined.context("the producer's task failed before it finished")?,
             Err(_) => {
                 driver.abort();
                 anyhow::bail!("the producer had not finished after {timeout:?}, so it was stopped")
@@ -486,8 +490,8 @@ type NumberedBy = Arc<
 
 impl Driver {
     /// Serve calls in the order they were made until the producer is dropped
-    /// and its queue is empty.
-    async fn run(mut self, mut requests: mpsc::Receiver<Request>) {
+    /// and its queue is empty, then settle any cancelled batches left in doubt.
+    async fn run(mut self, mut requests: mpsc::Receiver<Request>) -> Result<()> {
         self.widths = Some(self.stream_widths().await);
         // Per shard, because that is what the leader numbers. An unkeyed
         // batch is shard 0's.
@@ -564,6 +568,60 @@ impl Driver {
             });
             let _ = answer.send(result);
         }
+
+        // Any batch left in doubt with nobody waiting has no caller left to
+        // re-send it. Settle each shard's unheard run before stopping so
+        // `close()` never returns `Ok` while a cancelled batch stays in doubt.
+        let mut first_err: Option<anyhow::Error> = None;
+        let keys: Vec<ShardKey> = cursors.keys().cloned().collect();
+        for key in keys {
+            if let Err(err) = self.settle_unheard(&mut cursors, &key).await {
+                first_err.get_or_insert_with(|| {
+                    err.context(format!(
+                        "a cancelled batch on {}/{}/{} shard {} is still in doubt",
+                        key.0, key.1, key.2, key.3
+                    ))
+                });
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Re-send the leading run of batches in doubt on `key` whose callers went
+    /// away before hearing they are in doubt.
+    async fn settle_unheard(
+        &self,
+        cursors: &mut HashMap<ShardKey, Cursor>,
+        key: &ShardKey,
+    ) -> Result<()> {
+        // Nobody heard that these are in doubt, so nobody will re-send them.
+        // Only the leading run of such batches: the ones behind it may belong
+        // to a caller that did hear, and will send them itself.
+        let Some(Cursor::InDoubt {
+            unheard: owners,
+            routing_key: pending_key,
+            batches: pending,
+            settled,
+            ..
+        }) = cursors.get_mut(key)
+        else {
+            return Ok(());
+        };
+        let count = owners
+            .iter()
+            .take_while(|owner| owner.load(Ordering::Acquire))
+            .count();
+        if count == 0 {
+            return Ok(());
+        }
+        let unheard = Arc::clone(&owners[0]);
+        let (pending_key, pending) = (pending_key.clone(), pending[..count].to_vec());
+        // A re-send of exactly the batches in doubt; a settled prefix
+        // from their own call would be mistaken for part of it.
+        settled.clear();
+        self.publish_batches_at(cursors, key, pending_key, pending, &unheard)
+            .await
+            .map(|_| ())
     }
 
     /// Settle any batches on the shard left in doubt with nobody waiting,
@@ -576,34 +634,10 @@ impl Driver {
         batches: Vec<Vec<Vec<u8>>>,
         unheard: &Arc<AtomicBool>,
     ) -> Result<Vec<Option<u64>>> {
-        // Nobody heard that these are in doubt, so nobody will re-send them.
-        // Only the leading run of such batches: the ones behind it may belong
-        // to a caller that did hear, and will send them itself.
-        if let Some(Cursor::InDoubt {
-            unheard: owners,
-            routing_key: pending_key,
-            batches: pending,
-            settled,
-            ..
-        }) = cursors.get_mut(key)
-            && let count = owners
-                .iter()
-                .take_while(|owner| owner.load(Ordering::Acquire))
-                .count()
-            && count > 0
-        {
-            let unheard = Arc::clone(&owners[0]);
-            let (pending_key, pending) = (pending_key.clone(), pending[..count].to_vec());
-            // A re-send of exactly the batches in doubt; a settled prefix
-            // from their own call would be mistaken for part of it.
-            settled.clear();
-            self.publish_batches_at(cursors, key, pending_key, pending, &unheard)
-                .await
-                .context(
-                    "an earlier batch on this shard, whose caller stopped waiting, is still in \
-                     doubt and was re-sent without an answer, so this one was not sent",
-                )?;
-        }
+        self.settle_unheard(cursors, key).await.context(
+            "an earlier batch on this shard, whose caller stopped waiting, is still in \
+             doubt and was re-sent without an answer, so this one was not sent",
+        )?;
         self.publish_batches_at(cursors, key, routing_key, batches, unheard)
             .await
     }
@@ -814,7 +848,11 @@ impl Driver {
                         // A typed refusal or a fatal code is the broker's
                         // answer, and no other broker answers it differently.
                         Next::Fail => {
-                            let free = !ambiguous && alone(acked.len());
+                            let free = !ambiguous
+                                && (alone(acked.len())
+                                    || (acked.is_empty()
+                                        && !resending
+                                        && err.is::<ClientFinished>()));
                             return (acked, Err(refused_unapplied(doubts.settle(err), free)));
                         }
                         // Again at once, through the entry broker.
@@ -1215,16 +1253,21 @@ impl std::fmt::Display for SequenceFree {
 /// Whether a failed attempt's answer says nothing it carried was written.
 fn applied_nothing(err: &anyhow::Error) -> bool {
     err.downcast_ref::<PublishRefused>().is_some()
+        || err.is::<ClientFinished>()
         || err
             .downcast_ref::<crate::BrokerError>()
             .is_some_and(|err| err.retry != felix_wire::RetryClass::OutcomeUnknown)
 }
 
 /// Mark a refusal of a batch known not to have landed as one that frees its
-/// sequence: a stale width, or no room to store the batch, which may last too
-/// long to hold the stream for.
+/// sequence: a stale width, a finished client, or no room to store the batch,
+/// which may last too long to hold the stream for.
 fn refused_unapplied(err: anyhow::Error, not_landed: bool) -> anyhow::Error {
-    if not_landed && (super::routing::is_stale_width(&err) || is_storage_refusal(&err)) {
+    if not_landed
+        && (super::routing::is_stale_width(&err)
+            || is_storage_refusal(&err)
+            || err.is::<ClientFinished>())
+    {
         err.context(SequenceFree)
     } else {
         err

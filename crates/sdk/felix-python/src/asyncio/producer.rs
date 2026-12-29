@@ -2,7 +2,9 @@
 //!
 //! Cancelling an awaited call after the batch was handed over does not stop
 //! it. Do not send that batch again, or it is written twice: if it ends in
-//! doubt the producer settles it before the shard's next batch.
+//! doubt the producer settles it before the shard's next batch. If the next
+//! call is instead refused with a `FelixError` saying "failed without a
+//! definite answer", send the interrupted batch again then.
 
 use std::sync::Arc;
 

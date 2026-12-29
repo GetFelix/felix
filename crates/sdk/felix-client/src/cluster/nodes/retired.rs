@@ -12,7 +12,14 @@ use anyhow::Result;
 use tokio::task::{JoinError, JoinSet};
 
 use super::Nodes;
+use crate::AckLost;
 use crate::client::Connection;
+
+/// Publishing through this [`crate::Client`] was ended by
+/// [`crate::Client::finish`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("this client was finished; nothing was sent")]
+pub(crate) struct ClientFinished;
 
 /// How often replaced connections are looked at again.
 const SWEEP: Duration = Duration::from_millis(500);
@@ -43,7 +50,10 @@ impl Flushing {
             Ok(Err(err)) => format!("{err:#}"),
             Err(join) => format!("finish task failed: {join}"),
         };
-        tracing::warn!(error = %why, "publishes on a replaced connection were not flushed");
+        tracing::warn!(
+            error = %why,
+            "publishes on a replaced connection could not be flushed; their outcome is unknown"
+        );
         self.failed.get_or_insert(why);
     }
 }
@@ -162,7 +172,10 @@ impl Nodes {
         self.retired.finished.store(true, Ordering::Release);
         if let Some(why) = &flushing.failed {
             first.get_or_insert_with(|| {
-                anyhow::anyhow!("publishes on a replaced connection were not flushed: {why}")
+                anyhow::Error::new(AckLost {
+                    reason: why.clone(),
+                })
+                .context("outcome of publishes on a replaced connection is unknown")
             });
         }
         first.map_or(Ok(()), Err)
@@ -172,7 +185,7 @@ impl Nodes {
     /// connections dialled since as well.
     pub(in crate::cluster) fn ensure_publishing(&self) -> Result<()> {
         if self.retired.finished.load(Ordering::Acquire) {
-            anyhow::bail!("this client was finished; nothing was sent");
+            return Err(anyhow::Error::new(ClientFinished));
         }
         Ok(())
     }
