@@ -129,7 +129,8 @@ async fn a_refused_shard_on_disk_is_left_as_it_is() {
 }
 
 /// A restart refuses the same tenants before the control plane has said
-/// anything, and so does one that follows a start with a root key.
+/// anything, and holds unconfirmed tenants as unknown until the control plane
+/// answers, also after an earlier start with a root key.
 #[test]
 fn a_restart_refuses_the_tenants_it_knew() {
     let dir = tempfile::tempdir().unwrap();
@@ -137,9 +138,19 @@ fn a_restart_refuses_the_tenants_it_knew() {
     let (key, _) = sealed(&LocalCustody::generate().unwrap(), CLUSTER, "t2");
     write(dir.path(), &snapshot(vec![("t2", tenant(&[&key], &key))])).unwrap();
     let restarted = open(dir.path());
-    assert!(refuses(&restarted, "t1"));
-    assert!(refuses(&restarted, "t2"));
-    assert!(!refuses(&restarted, "t3"));
+    assert_eq!(restarted.status("t1"), TenantStatus::NoRootKey);
+    assert_eq!(restarted.status("t2"), TenantStatus::NoRootKey);
+    assert_eq!(restarted.status("t3"), TenantStatus::Unknown);
+    assert!(matches!(
+        restarted.wrap_key("t3", None),
+        WrapKey::NotYet(Wait::Status)
+    ));
+
+    // Once the control plane answers, unconfirmed tenants resolve.
+    restarted.take(&listing(&["t1", "t2"], 3));
+    assert_eq!(restarted.status("t1"), TenantStatus::NoRootKey);
+    assert_eq!(restarted.status("t2"), TenantStatus::NoRootKey);
+    assert_eq!(restarted.status("t3"), TenantStatus::Plaintext);
 
     std::fs::write(dir.path().join(FILE_NAME), b"{").unwrap();
     let err = RootlessTenants::open(dir.path(), Arc::default())
@@ -148,8 +159,68 @@ fn a_restart_refuses_the_tenants_it_knew() {
     assert!(format!("{err:#}").contains(FILE_NAME), "{err:#}");
 }
 
+/// **A broker without a root key restarting from its saved view on an
+/// encrypting cluster writes nothing in the clear for a tenant that got its
+/// first key while the broker was down (#4124).** Meanwhile a cluster that has
+/// never encrypted anything still opens plaintext shards with the control
+/// plane away.
+#[tokio::test]
+async fn a_restart_on_an_encrypting_cluster_holds_unconfirmed_tenants_until_answered() {
+    // Plaintext cluster: never saw encryption, so a restart serves without
+    // hearing from the control plane.
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain_data = tempfile::tempdir().unwrap();
+    let plain = open(plain_dir.path());
+    storage(plain_data.path(), &plain)
+        .open_stream("t_plain", "ns", "orders", 0)
+        .unwrap();
+
+    // Encrypting cluster: the broker knew `t1` encrypted before going down.
+    // While it was down, `t2` got its first key and `t3` stayed plaintext.
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    open(dir.path()).encrypts("t1", Some(1));
+
+    let status = Arc::new(Status::default());
+    let restarted = Arc::new(RootlessTenants::open(dir.path(), Arc::clone(&status)).unwrap());
+    let store = storage(data.path(), &restarted);
+    let Err(err) = store.open_stream("t2", "ns", "orders", 0) else {
+        panic!("t2 opened in the clear before the control plane answered");
+    };
+    assert!(
+        matches!(err, felix_broker::BrokerError::TenantKeyUnavailable(_)),
+        "{err}"
+    );
+    assert!(
+        files(data.path()).is_empty(),
+        "nothing written in the clear"
+    );
+    assert_eq!(status.report().unresolved_tenants, 1);
+
+    // Control plane answers with `t2` now encrypting and `t3` plaintext.
+    restarted.take(&listing(&["t1", "t2"], 2));
+    assert_eq!(status.report().unresolved_tenants, 0);
+    assert_eq!(restarted.status("t2"), TenantStatus::NoRootKey);
+    let Err(err) = store.open_stream("t2", "ns", "orders", 0) else {
+        panic!("t2 opened without a root key after the control plane answered");
+    };
+    assert!(
+        matches!(err, felix_broker::BrokerError::TenantKeyUnavailable(_)),
+        "{err}"
+    );
+    assert!(
+        files(data.path()).is_empty(),
+        "still nothing on disk for t2"
+    );
+
+    // Plaintext tenant `t3` opens once confirmed.
+    store.open_stream("t3", "ns", "orders", 0).unwrap();
+}
+
 /// An answer that leaves a tenant out does not end its refusal; a deletion
-/// does, on disk too.
+/// does, on disk too. Even after the last encrypting tenant is deleted, a
+/// restart still waits for the control plane because the cluster has used
+/// encryption.
 #[test]
 fn a_tenant_is_refused_until_it_is_deleted() {
     let dir = tempfile::tempdir().unwrap();
@@ -159,7 +230,11 @@ fn a_tenant_is_refused_until_it_is_deleted() {
     assert!(refuses(&tenants, "t1"), "an older export put back");
     tenants.deleted("t1");
     assert!(!refuses(&tenants, "t1"));
-    assert!(!refuses(&open(dir.path()), "t1"));
+
+    let restarted = open(dir.path());
+    assert_eq!(restarted.status("t1"), TenantStatus::Unknown);
+    restarted.take(&listing(&[], 10));
+    assert!(!refuses(&restarted, "t1"));
 }
 
 /// A member that lags names a tenant that was deleted and made again without

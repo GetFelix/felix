@@ -10,8 +10,11 @@
 //! The names come from the feeds, beside what they list, and from
 //! `GET /v1/encryption-keys`, asked at the catalog's interval. They are kept in
 //! [`FILE_NAME`], so a start with the control plane down still refuses those
-//! tenants. A tenant this broker was never told of counts as plaintext: a
-//! cluster that encrypts nothing must not wait for an answer about keys.
+//! tenants. A cluster that has never encrypted anything still treats every
+//! tenant as plaintext so it can start and serve with the control plane down.
+//! Once a cluster has encrypted any tenant, that fact is persisted too, and
+//! after a restart any tenant not yet confirmed by the control plane answers
+//! [`TenantStatus::Unknown`] until `GET /v1/encryption-keys` answers.
 //!
 //! A name is taken back when the broker sees its tenant deleted, not when an
 //! answer leaves it out: that is as likely a control plane restored from an
@@ -48,6 +51,9 @@ pub(crate) struct RootlessTenants {
     deleted: Mutex<HashSet<String>>,
     /// The last write of the names failed.
     unsaved: AtomicBool,
+    /// True after opening on a cluster known to have encrypted at least one
+    /// tenant, until the control plane answers `GET /v1/encryption-keys`.
+    awaiting_answer: AtomicBool,
     status: Arc<Status>,
 }
 
@@ -56,6 +62,9 @@ pub(crate) struct RootlessTenants {
 struct Names {
     #[serde(default)]
     tenants: BTreeMap<String, Name>,
+    /// Whether this cluster has ever been observed with an encrypting tenant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cluster_encrypts: bool,
 }
 
 /// How a tenant was named.
@@ -85,15 +94,20 @@ impl RootlessTenants {
         for tenant in answers::read(dir)?.unwrap_or_default().tenants.into_keys() {
             names.tenants.entry(tenant).or_default();
         }
+        if !names.tenants.is_empty() {
+            names.cluster_encrypts = true;
+        }
         for tenant in names.tenants.keys() {
             log_refused(tenant);
         }
+        let awaiting_answer = names.cluster_encrypts;
         status.without_root_key(names.tenants.len());
         Ok(Self {
             dir: dir.to_owned(),
             names: RwLock::new(names),
             deleted: Mutex::default(),
             unsaved: AtomicBool::new(false),
+            awaiting_answer: AtomicBool::new(awaiting_answer),
             status,
         })
     }
@@ -106,17 +120,21 @@ impl RootlessTenants {
             for tenant in listed.keys() {
                 changed |= name(names, deleted, tenant, answer.seq);
             }
-            let Some(seq) = answer.seq else {
-                return changed;
-            };
-            let before = names.tenants.len();
-            names.tenants.retain(|tenant, name| {
-                listed.contains_key(tenant)
-                    || !name.after_delete
-                    || name.seq.is_none_or(|named| named > seq)
-            });
-            changed || names.tenants.len() != before
+            if let Some(seq) = answer.seq {
+                let before = names.tenants.len();
+                names.tenants.retain(|tenant, name| {
+                    listed.contains_key(tenant)
+                        || !name.after_delete
+                        || name.seq.is_none_or(|named| named > seq)
+                });
+                changed |= names.tenants.len() != before;
+            }
+            // Clear while holding the write lock so no concurrent caller can
+            // observe `awaiting_answer == false` before `listed` is recorded.
+            self.awaiting_answer.store(false, Ordering::Release);
+            changed
         });
+        self.status.resolved_all();
     }
 
     /// Change the names with `change`, which answers whether it did, and keep
@@ -149,9 +167,12 @@ impl RootlessTenants {
 /// Note that `tenant` encrypts as of the key counter at `seq`. Answers
 /// whether that changed anything.
 fn name(names: &mut Names, deleted: &HashSet<String>, tenant: &str, seq: Option<u64>) -> bool {
+    let mut changed = !names.cluster_encrypts;
+    names.cluster_encrypts = true;
     if let Some(held) = names.tenants.get_mut(tenant) {
         let seq = newest(held.seq, seq);
-        return std::mem::replace(&mut held.seq, seq) != seq;
+        changed |= std::mem::replace(&mut held.seq, seq) != seq;
+        return changed;
     }
     log_refused(tenant);
     names.tenants.insert(
@@ -188,20 +209,27 @@ impl TenantNews for RootlessTenants {
             return;
         }
         self.change(|names, deleted| name(names, deleted, tenant, seq));
+        self.status.resolved(&[tenant.to_owned()]);
     }
 }
 
 impl TenantKeys for RootlessTenants {
     fn status(&self, tenant: &str) -> TenantStatus {
-        if self.names.read().tenants.contains_key(tenant) {
+        let names = self.names.read();
+        if names.tenants.contains_key(tenant) {
             TenantStatus::NoRootKey
+        } else if self.awaiting_answer.load(Ordering::Acquire) {
+            drop(names);
+            self.status.refused(tenant);
+            TenantStatus::Unknown
         } else {
             TenantStatus::Plaintext
         }
     }
 
     fn wrap_key(&self, tenant: &str, _from: Option<KeyId>) -> WrapKey {
-        if self.names.read().tenants.contains_key(tenant) {
+        let names = self.names.read();
+        if names.tenants.contains_key(tenant) || self.awaiting_answer.load(Ordering::Acquire) {
             WrapKey::NotYet(Wait::Status)
         } else {
             WrapKey::Never
