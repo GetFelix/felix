@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798558641068,
+  "lastUpdate": 1798567066705,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91104,6 +91104,58 @@ window.BENCHMARK_DATA = {
             "range": "11056.40",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 840470.37\nmean: 836694.14\nstdev: 11056.40\ncv: 1.32%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "26ad42a633d366b99ea048557bb69785546f90b5",
+          "message": "tests: wait past the recorded failed-open backoff in failed_open (#4193)\n\na_damaged_log_is_counted_and_shown_with_its_error slept a fixed 1200ms after each failed open, assuming the failed open took under 120ms so max(1s, 10 * took) would fit inside 1200ms. On a busy CI runner, a failed open that took 169-183ms set not_before 1.7-1.8s out and caused the second pass to skip retrying, flaking the test.\n\nExpose a test-only OpenFailures::not_before helper and sleep until that recorded deadline (+20ms) instead of guessing a fixed duration.\n\nSpec-Unaffected: test only.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-29T09:34:00-08:00",
+          "tree_id": "9141c4f8a4eac9cd254621eade45cf8beb9bed8e",
+          "url": "https://github.com/GetFelix/felix/commit/26ad42a633d366b99ea048557bb69785546f90b5"
+        },
+        "date": 1798567066009,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 742817.21,
+            "range": "49867.33",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 742817.21\nmean: 755984.78\nstdev: 49867.33\ncv: 6.60%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 742817.21,
+            "range": "49867.33",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 742817.21\nmean: 755984.78\nstdev: 49867.33\ncv: 6.60%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 166408.24,
+            "range": "2771.82",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 166408.24\nmean: 166461.80\nstdev: 2771.82\ncv: 1.67%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1664082.44,
+            "range": "27718.17",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1664082.44\nmean: 1664618.00\nstdev: 27718.17\ncv: 1.67%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
