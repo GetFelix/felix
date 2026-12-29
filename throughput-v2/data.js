@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798472009794,
+  "lastUpdate": 1798558641068,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91052,6 +91052,58 @@ window.BENCHMARK_DATA = {
             "range": "25021.06",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 923257.77\nmean: 910161.49\nstdev: 25021.06\ncv: 2.75%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f30e9187b8d51cfa3725a5834c0ef6314b647cb1",
+          "message": "ci: pin fuzz jobs to nightly-2026-12-28 (#4191)\n\nFloating nightly switched to rustc 1.103.0-nightly (543beefeb 2026-12-28) on 2026-12-29, which broke third-party crate asn1-rs 0.7.2 with E0308 when building crates/server/felix-replication/fuzz (raft_request), failing both the per-PR fuzz job and the scheduled fuzz-nightly workflow.\n\nPin both workflows to nightly-2026-12-28 (the toolchain from the last green fuzz runs on 2026-12-28) via FUZZ_TOOLCHAIN, and add a FUZZ_TOOLCHAIN variable (defaulting to nightly) to task fuzz so CI passes the pinned toolchain through to cargo fuzz while local runs keep working with +nightly.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-29T07:24:34-08:00",
+          "tree_id": "100c8ee1b62a7ab5c04429b01b9656ca2cd34a7e",
+          "url": "https://github.com/GetFelix/felix/commit/f30e9187b8d51cfa3725a5834c0ef6314b647cb1"
+        },
+        "date": 1798558639983,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 355351.1,
+            "range": "28862.86",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 355351.10\nmean: 336583.64\nstdev: 28862.86\ncv: 8.58%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 355351.1,
+            "range": "28862.86",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 355351.10\nmean: 336583.64\nstdev: 28862.86\ncv: 8.58%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84047.04,
+            "range": "1105.64",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84047.04\nmean: 83669.42\nstdev: 1105.64\ncv: 1.32%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 840470.37,
+            "range": "11056.40",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 840470.37\nmean: 836694.14\nstdev: 11056.40\ncv: 1.32%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
