@@ -281,11 +281,18 @@ async fn a_dropped_shorter_resend_leaves_the_rest_to_their_caller() -> Result<()
         .await?;
     assert!(handed.done().await.is_err());
 
+    // Drop the shorter re-send's `Handed` before the broker answers it.
+    let before_resend = broker.sequences().len();
+    broker.hold_acks();
     let unread = hand_off(&producer, "orders", "one").await?;
+    while broker.sequences().len() <= before_resend {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(unread);
+    broker.release_acks();
     producer
         .publish("t1", "default", "other", b"after".to_vec())
         .await?;
-    drop(unread);
     let sent = broker.sequences().len();
 
     producer
@@ -412,5 +419,89 @@ async fn a_producer_closed_within_a_timeout_sends_nothing_after_it() -> Result<(
         vec![(None, 0)],
         "the queued batch went out after the producer was stopped"
     );
+    Ok(())
+}
+
+/// **`close` settles a cancelled batch left in doubt even when nothing else
+/// follows on its shard.**
+#[tokio::test]
+#[serial_test::serial]
+async fn close_settles_a_cancelled_batch_in_doubt_with_nothing_after_it() -> Result<()> {
+    let (broker, producer) = in_doubt_first().await?;
+    drop(hand_off(&producer, "orders", "abandoned").await?);
+
+    producer.close().await?;
+    assert_eq!(
+        broker.sequences(),
+        vec![(None, 0), (None, 0)],
+        "the cancelled batch must be re-sent and settled on close"
+    );
+    Ok(())
+}
+
+/// **`close` fails when a cancelled batch in doubt still cannot be settled.**
+#[tokio::test]
+#[serial_test::serial]
+async fn close_errors_when_a_cancelled_batch_stays_in_doubt() -> Result<()> {
+    let (_broker, producer) = producer_on(no_majority).await?;
+    drop(hand_off(&producer, "orders", "stuck").await?);
+
+    let err = producer
+        .close()
+        .await
+        .expect_err("close must not return Ok while a cancelled batch is still in doubt");
+    assert!(format!("{err:#}").contains("in doubt"), "{err:#}");
+    assert!(crate::outcome_unknown(&err), "{err:#}");
+    Ok(())
+}
+
+/// **A producer call made after `client.finish()` fails at once without
+/// retrying and without leaving the shard in doubt.**
+#[tokio::test]
+#[serial_test::serial]
+async fn producer_publish_after_client_finish_fails_immediately_without_doubt() -> Result<()> {
+    let (broker, cert) = StubBroker::start(ok)?;
+    let policy = crate::ReconnectPolicy {
+        backoff: Duration::from_secs(10),
+        max_backoff: Duration::from_secs(10),
+        attempts: Some(5),
+        ..Default::default()
+    };
+    let client = Arc::new(
+        Client::connect_with_policy(
+            &[broker.addr],
+            "localhost",
+            build_client_config_with_overrides(cert, 1)?,
+            policy,
+        )
+        .await?,
+    );
+    let producer = client.idempotent_producer().await?;
+    client.finish().await?;
+
+    let started = std::time::Instant::now();
+    let first = producer
+        .publish("t1", "default", "orders", b"first".to_vec())
+        .await
+        .expect_err("publishing has ended");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "producer retried after finish: {:?}",
+        started.elapsed()
+    );
+    assert!(format!("{first:#}").contains("finished"), "{first:#}");
+    assert!(!crate::outcome_unknown(&first), "{first:#}");
+
+    // A different batch afterwards also fails as finished, not as a batch in doubt.
+    let second = producer
+        .publish("t1", "default", "orders", b"different".to_vec())
+        .await
+        .expect_err("publishing has ended");
+    assert!(format!("{second:#}").contains("finished"), "{second:#}");
+    assert!(
+        !format!("{second:#}").contains("failed without a definite answer"),
+        "{second:#}"
+    );
+    assert!(broker.sequences().is_empty());
     Ok(())
 }

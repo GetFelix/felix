@@ -649,6 +649,7 @@ pub(crate) fn wants_reconnect(error: &anyhow::Error) -> bool {
     if error.is::<crate::AuthError>()
         || error.is::<crate::RecordHeadersError>()
         || error.is::<CutShort>()
+        || error.is::<super::ClientFinished>()
     {
         return false;
     }
@@ -692,6 +693,7 @@ pub(crate) fn is_terminal(error: &anyhow::Error) -> bool {
         || error.is::<crate::PublishRefused>()
         || error.is::<crate::AuthError>()
         || error.is::<crate::RecordHeadersError>()
+        || error.is::<super::ClientFinished>()
 }
 
 /// A uniform fraction in `[0, 1)`, without taking an RNG dependency.

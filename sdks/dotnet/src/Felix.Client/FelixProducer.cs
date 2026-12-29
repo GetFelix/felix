@@ -16,8 +16,9 @@ namespace Felix;
 /// <para>
 /// A cancel after the batch was handed over fails with <see cref="FelixStatus.OutcomeUnknown"/> too, but the
 /// producer goes on with that batch. Do not send it again: it would be a new batch, written as well. If it ends in
-/// doubt the producer settles it itself before the shard's next batch. <see cref="FelixException.WriteCancelled"/>
-/// tells the two apart.
+/// doubt the producer settles it itself before the shard's next batch. If the next call is instead refused with a
+/// <see cref="FelixException"/> of status <see cref="FelixStatus.Error"/> saying "failed without a definite answer",
+/// send the cancelled batch again then. <see cref="FelixException.WriteCancelled"/> tells the two apart.
 /// </para>
 /// <para>
 /// A batch refused because there is no room to store it (<c>limit_exceeded</c> with reason <c>storage_quota</c>

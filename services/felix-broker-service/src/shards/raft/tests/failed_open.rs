@@ -56,7 +56,8 @@ async fn a_damaged_log_is_counted_and_shown_with_its_error() {
     // Wait past the actual backoff recorded for this failed open (`max(1s << tries, 10 * took)`).
     // On a loaded CI runner, `10 * took` can exceed a fixed 1.2s sleep.
     let pass_after_backoff = || async {
-        if let Some(at) = shards.failed_opens.lock().not_before(&orders) {
+        let not_before = shards.failed_opens.lock().not_before(&orders);
+        if let Some(at) = not_before {
             tokio::time::sleep_until(at + Duration::from_millis(20)).await;
         }
         shards
