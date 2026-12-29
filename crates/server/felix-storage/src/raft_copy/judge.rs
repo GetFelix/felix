@@ -22,24 +22,16 @@ use felix_common::random::HashMap;
 /// Longer shard names do not fit a mark.
 const MAX_SHARD_NAME: usize = 4096;
 
-/// [`CopyRoot::mark_sealing`] for a caller that has only the root's path.
-pub(super) async fn mark_sealing_under(root: &Path, config: &LogConfig) -> io::Result<()> {
-    mark_sealing_if(root, config.may_seal()).await
-}
-
-/// [`mark_sealing_under`] for a caller that read the tenant's status once.
+/// Record the encrypted-storage marker under `root` for an offline caller
+/// (such as restore) that has no [`MarkLog`]. Always syncs, since a file left
+/// by a crashed process may not be on disk yet.
 pub(super) async fn mark_sealing_if(root: &Path, sealing: bool) -> io::Result<()> {
     if !sealing {
         return Ok(());
     }
     let root = root.to_path_buf();
-    off_runtime(move || {
-        if crate::run_state::has_encrypted_storage(&root).map_err(io::Error::other)? {
-            return Ok(());
-        }
-        crate::run_state::record_encrypted_storage(&root).map_err(io::Error::other)
-    })
-    .await
+    off_runtime(move || crate::run_state::record_encrypted_storage(&root).map_err(io::Error::other))
+        .await
 }
 
 /// A data root that passed the gate, opening shard directories as copies.
@@ -329,7 +321,10 @@ impl CopyRoot {
     /// it before its own first sealed append, but a base pull's staging and
     /// a re-form start write frames without it.
     pub(super) async fn mark_sealing(&self, config: &LogConfig) -> io::Result<()> {
-        mark_sealing_under(&self.root, config).await
+        if !config.may_seal() {
+            return Ok(());
+        }
+        self.marks.mark_encrypted_storage().await
     }
 
     /// `vote_kept` says the copy was judged against the marks a relaxed

@@ -602,3 +602,112 @@ async fn an_installed_base_is_marked_as_any_log() {
     drop(log);
     opened.log.close().await.expect("close");
 }
+
+/// #4151: Root marker written flags live per root (`MarkLog`), not per log:
+/// two shards sharing a root write each marker once, and a sealing copy open
+/// plus a Raft group `mark_ahead` writes `encrypted-storage` once. A freshly
+/// opened `MarkLog` on the same root never assumes an existing file on disk
+/// was synced before a crash, so its first mark still syncs once.
+#[tokio::test]
+async fn root_markers_are_written_once_per_root_and_not_assumed_from_disk() {
+    let root = Root::new();
+    let copies = root.open();
+    let dir_a = root.path().join("shards/a");
+    let dir_b = root.path().join("shards/b");
+    let opened_a = copies
+        .open_copy("t/ns/orders/0", &dir_a, "t/ns/orders/0", config())
+        .await
+        .expect("open a");
+    let opened_b = copies
+        .open_copy("t/ns/orders/1", &dir_b, "t/ns/orders/1", config())
+        .await
+        .expect("open b");
+    let log_a = Log::on_frames(
+        opened_a.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("log a");
+    log_a
+        .mark_with(opened_a.marks.clone(), LogMarkMode::Exact)
+        .expect("mark a");
+    let log_b = Log::on_frames(
+        opened_b.log.clone(),
+        Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("log b");
+    log_b
+        .mark_with(opened_b.marks.clone(), LogMarkMode::Exact)
+        .expect("mark b");
+
+    let mark_log = opened_a.marks.mark_log();
+    assert_eq!(mark_log.root_marker_writes(), (0, 0, 0));
+
+    // Concurrent trims/headers across two logs share one synced write each.
+    tokio::join!(log_a.mark_ahead(true, true), log_b.mark_ahead(true, true));
+    assert_eq!(mark_log.root_marker_writes(), (1, 1, 0));
+    assert!(!log_a.marks_due(true, true));
+    assert!(!log_b.marks_due(true, true));
+
+    // Marking encrypted-storage on the root (as CopyRoot::mark_sealing does)
+    // satisfies every sealing log on that root without a second write.
+    mark_log.mark_encrypted_storage().await.expect("mark enc");
+    assert_eq!(mark_log.root_marker_writes(), (1, 1, 1));
+    mark_log
+        .mark_encrypted_storage()
+        .await
+        .expect("mark enc again");
+    assert_eq!(mark_log.root_marker_writes(), (1, 1, 1));
+
+    drop(log_a);
+    drop(log_b);
+    opened_a.log.close().await.expect("close a");
+    opened_b.log.close().await.expect("close b");
+    drop(opened_a);
+    drop(opened_b);
+    drop(copies);
+
+    // A fresh MarkLog (simulating a restart after a crash) must not skip
+    // syncing merely because the marker files already exist on disk.
+    let reopened = root.open();
+    let again = reopened
+        .open_copy("t/ns/orders/0", &dir_a, "t/ns/orders/0", config())
+        .await
+        .expect("reopen a");
+    let fresh_log = again.marks.mark_log();
+    assert!(!fresh_log.is_head_trimmed_marked());
+    assert!(!fresh_log.is_record_headers_marked());
+    assert!(!fresh_log.is_encrypted_storage_marked());
+    fresh_log.mark_head_trimmed().await.expect("sync trim");
+    fresh_log.mark_record_headers().await.expect("sync headers");
+    fresh_log
+        .mark_encrypted_storage()
+        .await
+        .expect("sync encrypted");
+    assert_eq!(fresh_log.root_marker_writes(), (1, 1, 1));
+    again.log.close().await.expect("close");
+}
+
+/// #4152: `packed_has_headers` detects headers inside a packed Raft batch
+/// entry without copying, and ignores plain packed entries.
+#[test]
+fn packed_has_headers_detects_headered_records_in_a_packed_batch() {
+    use crate::segment::frame::{PackedRecords, packed_has_headers};
+
+    let mut plain = PackedRecords::with_capacity(2, 16);
+    plain.push(1, b"a", None, None);
+    plain.push(2, b"b", None, Some(b"pub"));
+    let (count, body) = plain.finish();
+    assert!(!packed_has_headers(&body, count));
+
+    let mut headered = PackedRecords::with_capacity(2, 32);
+    headered.push(1, b"a", None, None);
+    headered.push(2, b"b", Some(b"hdr"), None);
+    let (count, body) = headered.finish();
+    assert!(packed_has_headers(&body, count));
+
+    // Malformed / truncated body returns false rather than panicking.
+    assert!(!packed_has_headers(&body[..4], count));
+    assert!(!packed_has_headers(&body, 0));
+}

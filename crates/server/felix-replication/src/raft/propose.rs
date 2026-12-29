@@ -555,7 +555,12 @@ pub(crate) fn split(batch: Batch, whole: bool) -> Result<(Proposal, Waiting), Co
             written: None,
             packed: packed.count,
         };
-        return queued(vec![command], Vec::new(), term, packed.bytes, ack);
+        let (mut proposal, waiting) = queued(vec![command], Vec::new(), term, packed.bytes, ack)?;
+        proposal.holds = Holds {
+            trim: false,
+            headers: packed.headers,
+        };
+        return Ok((proposal, waiting));
     }
     let mut bytes = 0;
     // Each record stores the publisher; the last takes it, so a batch of
@@ -610,6 +615,8 @@ struct Packed {
     timestamp_micros: u64,
     /// The records' payload and headers bytes, as the drain counts them.
     bytes: usize,
+    /// Whether any packed record carries a key or headers block.
+    headers: bool,
 }
 
 /// Pack `records`, each stored with `publisher`. One buffer for the whole
@@ -631,7 +638,9 @@ fn pack(records: Vec<Record>, publisher: Option<&[u8]>) -> Result<Packed, Commit
     let timestamp_micros = records.first().map_or(0, |record| record.timestamp_micros);
     let headers = records.len() * FRAME_RECORD_HEADER_LEN as usize;
     let mut packed = PackedRecords::with_capacity(records.len(), encoded - headers);
+    let mut has_headers = false;
     for record in &records {
+        has_headers |= record.headers.is_some();
         packed.push(
             record.timestamp_micros,
             &record.payload,
@@ -645,6 +654,7 @@ fn pack(records: Vec<Record>, publisher: Option<&[u8]>) -> Result<Packed, Commit
         count,
         timestamp_micros,
         bytes,
+        headers: has_headers,
     })
 }
 

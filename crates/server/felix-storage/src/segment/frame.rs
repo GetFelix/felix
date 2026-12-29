@@ -560,6 +560,26 @@ pub fn packed_payloads(
     }))
 }
 
+/// Whether any of the `count` records `body` packs carries a headers block,
+/// without copying or allocating. Returns `false` if `body` does not decode.
+#[cfg(feature = "raft")]
+pub fn packed_has_headers(body: &[u8], count: u32) -> bool {
+    if check_packed(body, count).is_err() {
+        return false;
+    }
+    let mut at = 0usize;
+    for _ in 0..count {
+        let rest = &body[at..];
+        let body_len = (read_u32(rest, 0) & RECORD_LEN_MASK) as usize;
+        let headers_len = read_u32(rest, 4);
+        if headers_len > 0 {
+            return true;
+        }
+        at += FRAME_RECORD_HEADER_LEN as usize + body_len;
+    }
+    false
+}
+
 /// Why `body` is not `count` packed records a frame may hold, without
 /// copying or allocating: it walks the record headers only. The checks are
 /// [`decode_records`]' and [`check_frame`]'s per record.
