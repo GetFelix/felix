@@ -17,6 +17,7 @@ mod memory_engine;
 mod memory_group;
 mod on_raft;
 mod ownership_gate;
+mod reserved_headers;
 mod routing;
 mod stream_cache;
 mod tenant_quota;
