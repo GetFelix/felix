@@ -12,6 +12,8 @@ use felix_client::Client;
 use serde::Serialize;
 use tokio::sync::{RwLock, Semaphore};
 
+use super::bench::BenchRunner;
+use super::metrics::{MetricsCollector, MetricsConfig};
 use crate::context::Settings;
 use crate::controlplane::Api;
 use crate::error::{Exit, fail};
@@ -19,8 +21,8 @@ use crate::error::{Exit, fail};
 /// Maximum console activity rows kept in memory for the bottom activity strip.
 const MAX_ACTIVITY: usize = 200;
 
-/// Maximum concurrent live SSE streams (stream tails and cache watches).
-pub(super) const MAX_LIVE_STREAMS: usize = 16;
+/// Maximum concurrent live SSE streams (stream tails, cache watches, metrics, bench).
+pub(super) const MAX_LIVE_STREAMS: usize = 24;
 
 /// One action recorded by the console for the bottom activity strip.
 #[derive(Debug, Clone, Serialize)]
@@ -69,32 +71,62 @@ pub(super) struct AppState {
     pub(super) settings: Settings,
     pub(super) bind_addr: SocketAddr,
     pub(super) allow_remote: bool,
+    pub(super) metrics_port: u16,
+    pub(super) broker_metrics_overrides: usize,
     broker: RwLock<Option<Arc<Client>>>,
     controlplane: Option<Api>,
     pub(super) sse_slots: Arc<Semaphore>,
+    pub(super) metrics: Arc<MetricsCollector>,
+    pub(super) bench: Arc<BenchRunner>,
     activity: Mutex<ActivityLog>,
 }
 
 impl AppState {
+    #[cfg(test)]
     pub(super) fn new(
         settings: Settings,
         bind_addr: SocketAddr,
         allow_remote: bool,
+    ) -> anyhow::Result<Self> {
+        Self::with_metrics(settings, bind_addr, allow_remote, MetricsConfig::default())
+    }
+
+    pub(super) fn with_metrics(
+        settings: Settings,
+        bind_addr: SocketAddr,
+        allow_remote: bool,
+        metrics_config: MetricsConfig,
     ) -> anyhow::Result<Self> {
         let controlplane = if settings.controlplane_url.is_some() {
             Some(Api::new(&settings)?)
         } else {
             None
         };
+        let metrics_port = metrics_config.metrics_port;
+        let broker_metrics_overrides = metrics_config.broker_overrides.len();
         Ok(Self {
             settings,
             bind_addr,
             allow_remote,
+            metrics_port,
+            broker_metrics_overrides,
             broker: RwLock::new(None),
             controlplane,
             sse_slots: Arc::new(Semaphore::new(MAX_LIVE_STREAMS)),
+            metrics: Arc::new(MetricsCollector::new(metrics_config)),
+            bench: Arc::new(BenchRunner::new()),
             activity: Mutex::new(ActivityLog::default()),
         })
+    }
+
+    /// Spawn the 1 Hz background metrics scraper loop.
+    pub(super) fn spawn_metrics_sampler(&self) -> tokio::task::JoinHandle<()> {
+        let cp = self
+            .settings
+            .controlplane_url
+            .as_ref()
+            .and_then(|_| Api::new(&self.settings).ok());
+        self.metrics.spawn_sampler(self.settings.clone(), cp)
     }
 
     /// The shared cluster client, connected lazily on first use.
@@ -138,6 +170,10 @@ impl AppState {
                 "no control-plane URL is configured in this context",
             )
         })
+    }
+
+    pub(super) fn controlplane_opt(&self) -> Option<&Api> {
+        self.controlplane.as_ref()
     }
 
     pub(super) fn has_controlplane(&self) -> bool {

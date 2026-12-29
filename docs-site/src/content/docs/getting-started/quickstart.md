@@ -53,8 +53,11 @@ to use an installed `felixctl` instead. See
 the stack runs and why its credentials are safe locally. The rest of this page
 builds Felix from source.
 
-**Stop here if you only want to try Felix.** The [tutorials](/tutorials/overview/)
-build on this stack and take you from a first stream to a small app.
+**Stop here if you only want to try Felix.** Open the
+[Mission Control UI](/getting-started/mission-control/) (`felixctl ui`) to watch
+live broker metrics, run interactive benchmarks, and tail streams in your
+browser, or follow the [tutorials](/tutorials/overview/) to build a small app on
+this stack.
 
 ## Prerequisites
 

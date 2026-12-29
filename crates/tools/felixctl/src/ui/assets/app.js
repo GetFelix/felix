@@ -54,12 +54,55 @@ const state = {
   drainNotice: null,
   rbac: null,
   featuresExpanded: false,
+  // Live metrics state
+  metrics: null,
+  metricsSource: null,
+  metricsPaused: false,
+  metricsWindow: 60,
+  // Interactive benchmark runner state
+  benchActive: null,
+  benchHistory: [],
+  benchSelectedId: null,
+  benchSource: null,
+  benchNotice: null,
+  benchForm: {
+    scenario: 'ingest',
+    target: '',
+    total: 20000,
+    warmup: 200,
+    payload_bytes: 256,
+    concurrency: 4,
+    batch: 64,
+    in_flight: 4,
+    keys: 0,
+    duration_secs: '',
+    fanout: 10,
+  },
   // Auto-refresh timer
   lastUpdated: null,
   pollTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
+const SVG_NS = 'http://www.w3.org/2000/svg';
+let chartIdSeq = 0;
+
+function svgEl(tag, attrs = {}, children = []) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'text') node.textContent = String(v);
+    else node.setAttribute(k, String(v));
+  }
+  const list = Array.isArray(children) ? children : [children];
+  for (const child of list) {
+    if (child === undefined || child === null || child === false) continue;
+    node.appendChild(typeof child === 'string' || typeof child === 'number'
+      ? document.createTextNode(String(child))
+      : child);
+  }
+  return node;
+}
 
 function el(tag, props = {}, children = []) {
   const node = document.createElement(tag);
@@ -236,9 +279,13 @@ function leaderBalanceMeter(ledCount, totalShards, nodeCount) {
   ]);
 }
 
-function closeLiveStreams() {
+function closeLiveStreams(includeGlobal = false) {
   stopTail(false);
   stopWatch(false);
+  if (includeGlobal) {
+    stopMetricsStream();
+    stopBenchStream();
+  }
 }
 
 function stopTail(rerender = true) {
@@ -310,6 +357,15 @@ function navigate(page, opts = {}) {
 
   if (page === 'audit') loadAudit();
   if (page === 'access') loadRbac();
+  if (page === 'metrics') {
+    if (!state.metrics) loadMetricsSnapshot();
+    if (!state.metricsPaused && !state.metricsSource) startMetricsStream();
+  }
+  if (page === 'benchmark') {
+    loadBenchState();
+    startBenchStream();
+    if (!state.metricsPaused && !state.metricsSource) startMetricsStream();
+  }
   if (page === 'shards' && state.shardsTab === 'subscriptions') loadSubs();
   if (page === 'shards' && state.shardsTab === 'placement') loadPlacement();
   if (page === 'streams' && state.selectedStream && state.streamTab === 'shards') {
@@ -384,6 +440,7 @@ function updateTopBar() {
   $('nav-shards-count').textContent = String(ov?.shards?.length || 0);
   $('nav-streams-count').textContent = String(ov?.streams?.length || 0);
   $('nav-caches-count').textContent = String(ov?.caches?.length || 0);
+  updateTelemetryNavBadges();
 
   const attention = computeAttention();
   const badCount = attention.filter((a) => a.tone === 'bad' || a.tone === 'warn').length;
@@ -399,6 +456,22 @@ function updateTopBar() {
   const hasBrokerErr = Boolean(ov?.errors?.broker || ov?.errors?.controlplane);
   dot.className = `live-dot ${hasBrokerErr ? 'warn' : ''}`.trim();
   $('live-time').textContent = state.lastUpdated ? fmtTime(state.lastUpdated).slice(0, 8) : '--:--:--';
+}
+
+function updateTelemetryNavBadges() {
+  const metricsEl = $('nav-metrics-rate');
+  if (metricsEl) {
+    const latest = state.metrics?.latest;
+    if (latest && latest.brokers_up > 0) {
+      metricsEl.textContent = fmtCompactRate(latest.publish_msg_s + latest.deliver_msg_s);
+    } else {
+      metricsEl.textContent = '-';
+    }
+  }
+  const benchEl = $('nav-bench-badge');
+  if (benchEl) {
+    benchEl.textContent = state.benchActive ? 'RUN' : String(state.benchHistory.length);
+  }
 }
 
 function matchesSearch(text, kind) {
@@ -585,6 +658,9 @@ function renderPage() {
     case 'shards':
       renderShards(main);
       break;
+    case 'metrics':
+      renderMetrics(main);
+      break;
     case 'streams':
       renderStreams(main);
       break;
@@ -593,6 +669,9 @@ function renderPage() {
       break;
     case 'queues':
       renderQueues(main);
+      break;
+    case 'benchmark':
+      renderBenchmark(main);
       break;
     case 'access':
       renderAccess(main);
@@ -643,7 +722,8 @@ function renderOverview(main) {
       'One replicated log serving streams, caches and queues under a single placement and access model.',
       [
         copyCliButton('felixctl node ls && felixctl shard ls'),
-        el('button', { type: 'button', class: 'btn', text: 'Refresh', onClick: () => refreshAll() }),
+        el('button', { type: 'button', class: 'btn', text: 'Live metrics', onClick: () => navigate('metrics') }),
+        el('button', { type: 'button', class: 'btn', text: 'Run benchmark', onClick: () => navigate('benchmark') }),
         el('button', {
           type: 'button',
           class: 'btn primary',
@@ -726,6 +806,11 @@ function renderOverview(main) {
       ]),
     ]),
   );
+
+  // Live 1 Hz cluster telemetry sparkline strip (updated in place by metrics SSE)
+  const telemetryHost = el('div', { id: 'overview-telemetry' });
+  fillOverviewTelemetry(telemetryHost);
+  main.appendChild(telemetryHost);
 
   // Two-column main grid: Brokers table + Streams/Caches quick panel
   const brokerTable = buildNodesTable(nodes, shards, true);
@@ -3520,7 +3605,1439 @@ function bindEvents() {
       refreshAll();
     }
   });
-  window.addEventListener('beforeunload', closeLiveStreams);
+  window.addEventListener('beforeunload', () => closeLiveStreams(true));
+}
+
+// ============================================================================
+// Wave 2: Live Metrics, SVG Chart Engine, and Interactive Benchmark Runner
+// ============================================================================
+
+function fmtCompactRate(v) {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0/s';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M/s`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1)}k/s`;
+  return `${n >= 10 ? Math.round(n) : n.toFixed(1)}/s`;
+}
+
+function fmtRate(v, unit = 'msg/s') {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n) || n <= 0) return `0 ${unit}`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M ${unit}`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k ${unit}`;
+  if (n >= 1_000) return `${Math.round(n).toLocaleString()} ${unit}`;
+  return `${n >= 10 ? Math.round(n) : n.toFixed(1)} ${unit}`;
+}
+
+function fmtBytesRate(bytesPerSec) {
+  const n = Number(bytesPerSec || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B/s';
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)} GB/s`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)} MB/s`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)} KB/s`;
+  return `${Math.round(n)} B/s`;
+}
+
+function fmtBytes(bytes) {
+  if (bytes === undefined || bytes === null) return '-';
+  const n = Number(bytes);
+  if (!Number.isFinite(n)) return '-';
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GiB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MiB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${Math.round(n)} B`;
+}
+
+function fmtMicros(us) {
+  if (us === undefined || us === null) return '-';
+  const n = Number(us);
+  if (!Number.isFinite(n)) return '-';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)} s`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(1)} ms`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(2)} ms`;
+  return `${Math.round(n)} us`;
+}
+
+function fmtMs(ms) {
+  if (ms === undefined || ms === null) return '-';
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return '-';
+  if (n >= 1000) return `${(n / 1000).toFixed(2)} s`;
+  if (n >= 10) return `${n.toFixed(1)} ms`;
+  if (n >= 1) return `${n.toFixed(2)} ms`;
+  return `${Math.round(n * 1000)} us`;
+}
+
+function fmtDurationMs(ms) {
+  const n = Number(ms || 0);
+  if (n < 1000) return `${Math.round(n)} ms`;
+  return `${(n / 1000).toFixed(2)} s`;
+}
+
+function niceMax(rawMax) {
+  if (!Number.isFinite(rawMax) || rawMax <= 0) return 10;
+  const exp = Math.floor(Math.log10(rawMax));
+  const pow = 10 ** exp;
+  const frac = rawMax / pow;
+  const nice = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 5 ? 5 : 10;
+  return nice * pow;
+}
+
+function fmtAxisTick(val, unitKind) {
+  if (unitKind === 'mb_s') {
+    if (val === 0) return '0';
+    return val >= 10 ? `${val.toFixed(0)} MB/s` : `${val.toFixed(1)} MB/s`;
+  }
+  if (val === 0) return '0';
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(1)}M`;
+  if (val >= 1_000) return `${(val / 1_000).toFixed(val >= 10_000 ? 0 : 1)}k`;
+  return val >= 10 ? String(Math.round(val)) : val.toFixed(1);
+}
+
+function buildSparkline(values, seriesClass = 's1') {
+  const w = 160;
+  const h = 36;
+  const pad = 2;
+  const vals = values.length ? values : [0, 0];
+  const maxVal = Math.max(...vals, 1);
+  const id = `spark-g-${++chartIdSeq}`;
+
+  const pts = vals.map((v, i) => {
+    const x = vals.length === 1 ? w : (i / (vals.length - 1)) * w;
+    const y = h - pad - (Math.max(0, v) / maxVal) * (h - pad * 2);
+    return [x, y];
+  });
+  const lineD = pts.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+  const areaD = `${lineD} L${w.toFixed(1)},${h} L0,${h} Z`;
+  const last = pts[pts.length - 1];
+
+  return svgEl('svg', { class: 'spark-svg', viewBox: `0 0 ${w} ${h}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' }, [
+    svgEl('defs', {}, [
+      svgEl('linearGradient', { id, x1: '0', y1: '0', x2: '0', y2: '1' }, [
+        svgEl('stop', { offset: '0%', class: `chart-stop-top ${seriesClass}` }),
+        svgEl('stop', { offset: '100%', class: `chart-stop-bot ${seriesClass}` }),
+      ]),
+    ]),
+    svgEl('path', { d: areaD, fill: `url(#${id})` }),
+    svgEl('path', { d: lineD, class: `chart-line thin ${seriesClass}` }),
+    svgEl('circle', { cx: last[0].toFixed(1), cy: last[1].toFixed(1), r: '2.5', class: `chart-dot ${seriesClass}` }),
+  ]);
+}
+
+function buildTimeSeriesChart({ title, subtitle, points, series, unitKind = 'count', height = 190 }) {
+  const w = 640;
+  const h = height;
+  const padL = 56;
+  const padR = 14;
+  const padT = 12;
+  const padB = 24;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  const sliced = points.slice(-state.metricsWindow);
+  const allVals = [];
+  for (const s of series) {
+    for (const p of sliced) allVals.push(Math.max(0, Number(s.get(p) || 0)));
+  }
+  const yMax = niceMax(Math.max(...allVals, 0));
+
+  const xAt = (i, n) => (n <= 1 ? padL + plotW : padL + (i / (n - 1)) * plotW);
+  const yAt = (v) => padT + plotH - (Math.max(0, v) / yMax) * plotH;
+
+  const defs = svgEl('defs');
+  const gridGroup = svgEl('g');
+  const ticks = 4;
+  for (let i = 0; i <= ticks; i++) {
+    const frac = i / ticks;
+    const val = yMax * (1 - frac);
+    const y = padT + frac * plotH;
+    gridGroup.appendChild(svgEl('line', {
+      x1: padL, y1: y.toFixed(1), x2: w - padR, y2: y.toFixed(1), class: 'chart-grid',
+    }));
+    gridGroup.appendChild(svgEl('text', {
+      x: padL - 8, y: (y + 4).toFixed(1), 'text-anchor': 'end', class: 'chart-axis',
+      text: fmtAxisTick(val, unitKind),
+    }));
+  }
+
+  // X-axis window labels
+  const spanSecs = sliced.length >= 2
+    ? Math.max(1, Math.round((sliced[sliced.length - 1].timestamp_ms - sliced[0].timestamp_ms) / 1000))
+    : state.metricsWindow;
+  const xLabels = [
+    { x: padL, anchor: 'start', text: `-${spanSecs}s` },
+    { x: padL + plotW / 2, anchor: 'middle', text: `-${Math.round(spanSecs / 2)}s` },
+    { x: padL + plotW, anchor: 'end', text: 'now' },
+  ];
+  for (const lbl of xLabels) {
+    gridGroup.appendChild(svgEl('text', {
+      x: lbl.x.toFixed(1), y: h - 4, 'text-anchor': lbl.anchor, class: 'chart-axis', text: lbl.text,
+    }));
+  }
+
+  const pathsGroup = svgEl('g');
+  const dotsGroup = svgEl('g');
+  const n = sliced.length;
+
+  series.forEach((s, sIdx) => {
+    if (!n) return;
+    const pts = sliced.map((p, i) => [xAt(i, n), yAt(Number(s.get(p) || 0))]);
+    const lineD = pts.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+    if (sIdx === 0 && n >= 2) {
+      const gid = `area-g-${++chartIdSeq}`;
+      defs.appendChild(
+        svgEl('linearGradient', { id: gid, x1: '0', y1: '0', x2: '0', y2: '1' }, [
+          svgEl('stop', { offset: '0%', class: `chart-stop-top ${s.cls}` }),
+          svgEl('stop', { offset: '100%', class: `chart-stop-bot ${s.cls}` }),
+        ]),
+      );
+      const areaD = `${lineD} L${pts[pts.length - 1][0].toFixed(1)},${(padT + plotH).toFixed(1)} L${pts[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+      pathsGroup.appendChild(svgEl('path', { d: areaD, fill: `url(#${gid})` }));
+    }
+    pathsGroup.appendChild(svgEl('path', { d: lineD, class: `chart-line ${s.cls}` }));
+    const last = pts[pts.length - 1];
+    dotsGroup.appendChild(svgEl('circle', {
+      cx: last[0].toFixed(1), cy: last[1].toFixed(1), r: '6', class: `chart-dot chart-dot-halo ${s.cls}`,
+    }));
+    dotsGroup.appendChild(svgEl('circle', {
+      cx: last[0].toFixed(1), cy: last[1].toFixed(1), r: '3', class: `chart-dot ${s.cls}`,
+    }));
+  });
+
+  const hairline = svgEl('line', {
+    x1: padL, y1: padT, x2: padL, y2: padT + plotH, class: 'chart-hairline hidden',
+  });
+  const hoverDots = series.map((s) =>
+    svgEl('circle', { cx: padL, cy: padT, r: '4', class: `chart-dot ${s.cls} hidden` }),
+  );
+  const hit = svgEl('rect', {
+    x: padL, y: padT, width: plotW, height: plotH, class: 'chart-hit',
+  });
+
+  const readout = el('div', { class: 'chart-readout' });
+  const setDefaultReadout = () => {
+    clear(readout);
+    if (!n) {
+      readout.appendChild(el('span', { class: 'dim', text: 'Waiting for broker samples...' }));
+      return;
+    }
+    const lastP = sliced[n - 1];
+    readout.appendChild(el('span', { class: 'dim', text: fmtTime(lastP.timestamp_ms).slice(0, 8) }));
+    for (const s of series) {
+      const cur = Number(s.get(lastP) || 0);
+      const peak = Math.max(...sliced.map((p) => Number(s.get(p) || 0)));
+      readout.appendChild(
+        el('span', { class: 'legend-item' }, [
+          el('span', { class: `legend-swatch ${s.cls}` }),
+          el('span', { text: `${s.label}: ` }),
+          el('span', { class: 'strong', text: s.fmt(cur) }),
+          el('span', { class: 'dim', text: `(peak ${s.fmt(peak)})` }),
+        ]),
+      );
+    }
+  };
+  setDefaultReadout();
+
+  const svg = svgEl('svg', {
+    class: 'chart-svg',
+    viewBox: `0 0 ${w} ${h}`,
+    role: 'img',
+    'aria-label': title,
+  }, [defs, gridGroup, pathsGroup, dotsGroup, hairline, ...hoverDots, hit]);
+
+  hit.addEventListener('pointermove', (ev) => {
+    if (n < 2) return;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+    const relX = ((ev.clientX - rect.left) / rect.width) * w;
+    const frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
+    const idx = Math.round(frac * (n - 1));
+    const p = sliced[idx];
+    const x = xAt(idx, n);
+    hairline.setAttribute('x1', x.toFixed(1));
+    hairline.setAttribute('x2', x.toFixed(1));
+    hairline.classList.remove('hidden');
+
+    clear(readout);
+    readout.appendChild(el('span', { class: 'strong', text: fmtTime(p.timestamp_ms).slice(0, 8) }));
+    series.forEach((s, sIdx) => {
+      const val = Number(s.get(p) || 0);
+      const y = yAt(val);
+      hoverDots[sIdx].setAttribute('cx', x.toFixed(1));
+      hoverDots[sIdx].setAttribute('cy', y.toFixed(1));
+      hoverDots[sIdx].classList.remove('hidden');
+      readout.appendChild(
+        el('span', { class: 'legend-item' }, [
+          el('span', { class: `legend-swatch ${s.cls}` }),
+          el('span', { text: `${s.label}: ` }),
+          el('span', { class: 'strong', text: s.fmt(val) }),
+        ]),
+      );
+    });
+  });
+
+  hit.addEventListener('pointerleave', () => {
+    hairline.classList.add('hidden');
+    for (const d of hoverDots) d.classList.add('hidden');
+    setDefaultReadout();
+  });
+
+  return el('div', { class: 'panel chart-card' }, [
+    el('div', { class: 'panel-head' }, [
+      el('h2', { class: 'panel-title', text: title }),
+      subtitle ? el('span', { class: 'panel-meta', text: subtitle }) : null,
+    ]),
+    readout,
+    el('div', { class: 'chart-wrap' }, [svg]),
+  ]);
+}
+
+function buildLatencyBars(label, line) {
+  const rows = [
+    { key: 'p50', val: line.p50_us, cls: 's1' },
+    { key: 'p99', val: line.p99_us, cls: 's2' },
+    { key: 'p99.9', val: line.p999_us, cls: 's3' },
+    { key: 'max', val: line.max_us, cls: 's4' },
+  ].filter((r) => r.val !== undefined && r.val !== null);
+
+  if (!rows.length) return null;
+
+  const w = 520;
+  const rowH = 26;
+  const padL = 52;
+  const padR = 82;
+  const barW = w - padL - padR;
+  const h = rows.length * rowH + 6;
+  const maxVal = Math.max(...rows.map((r) => Number(r.val || 0)), 1);
+
+  const svg = svgEl('svg', {
+    class: 'lat-bars-svg',
+    viewBox: `0 0 ${w} ${h}`,
+    role: 'img',
+    'aria-label': `${label} latency percentiles`,
+  });
+
+  rows.forEach((r, idx) => {
+    const y = idx * rowH + 4;
+    const fillW = Math.max(4, (Number(r.val) / maxVal) * barW);
+    svg.appendChild(svgEl('text', { x: 0, y: y + 13, class: 'lat-label', text: r.key }));
+    svg.appendChild(svgEl('rect', { x: padL, y: y + 3, width: barW, height: 12, rx: 4, class: 'lat-track' }));
+    svg.appendChild(svgEl('rect', { x: padL, y: y + 3, width: fillW.toFixed(1), height: 12, rx: 4, class: `lat-fill ${r.cls}` }));
+    svg.appendChild(svgEl('text', { x: w, y: y + 13, 'text-anchor': 'end', class: 'lat-val', text: fmtMicros(r.val) }));
+  });
+
+  return el('div', { class: 'tile' }, [
+    el('div', { class: 'spark-head' }, [
+      el('span', { class: 'label', text: label }),
+      line.rate != null ? el('span', { class: 'mono xs muted', text: fmtRate(line.rate, line.unit) }) : null,
+    ]),
+    svg,
+  ]);
+}
+
+// --- Live Metrics SSE & Views ---
+
+async function loadMetricsSnapshot() {
+  try {
+    const snap = await apiGet('/api/metrics/snapshot');
+    state.metrics = snap;
+    updateTelemetryNavBadges();
+    updateLiveMetricsRegions();
+  } catch {
+    // non-fatal when brokers do not expose metrics yet
+  }
+}
+
+function startMetricsStream() {
+  if (state.metricsSource || state.metricsPaused) return;
+  const src = new EventSource('/api/metrics/stream');
+  state.metricsSource = src;
+
+  src.addEventListener('snapshot', (ev) => {
+    try {
+      state.metrics = JSON.parse(ev.data);
+      updateTelemetryNavBadges();
+      updateLiveMetricsRegions();
+    } catch {}
+  });
+
+  src.addEventListener('sample', (ev) => {
+    try {
+      const tick = JSON.parse(ev.data);
+      if (!state.metrics) {
+        state.metrics = {
+          sampled_at_ms: tick.sampled_at_ms,
+          sample_interval_ms: 1000,
+          metrics_port: state.session?.metrics_port || 8080,
+          latest: tick.point,
+          points: [tick.point],
+          brokers: tick.brokers || [],
+          tenants: tick.tenants || [],
+          controlplane: tick.controlplane || null,
+        };
+      } else {
+        state.metrics.sampled_at_ms = tick.sampled_at_ms;
+        state.metrics.latest = tick.point;
+        state.metrics.points.push(tick.point);
+        if (state.metrics.points.length > 180) {
+          state.metrics.points.splice(0, state.metrics.points.length - 180);
+        }
+        state.metrics.brokers = tick.brokers || [];
+        state.metrics.tenants = tick.tenants || [];
+        state.metrics.controlplane = tick.controlplane || null;
+      }
+      updateTelemetryNavBadges();
+      updateLiveMetricsRegions();
+    } catch {}
+  });
+}
+
+function stopMetricsStream() {
+  if (state.metricsSource) {
+    state.metricsSource.close();
+    state.metricsSource = null;
+  }
+}
+
+function updateLiveMetricsRegions() {
+  if (state.page === 'overview') {
+    const host = $('overview-telemetry');
+    if (host) fillOverviewTelemetry(host);
+  } else if (state.page === 'metrics') {
+    const host = $('metrics-live-body');
+    if (host) fillMetricsBody(host);
+  } else if (state.page === 'benchmark') {
+    const pulse = $('bench-live-pulse');
+    if (pulse) fillBenchLivePulse(pulse);
+  }
+}
+
+function fillOverviewTelemetry(host) {
+  clear(host);
+  const m = state.metrics;
+  const latest = m?.latest;
+  const points = m?.points || [];
+
+  if (!latest || latest.brokers_up === 0) {
+    const port = state.session?.metrics_port || 8080;
+    host.appendChild(
+      el('div', { class: 'callout calm' }, [
+        el('div', { class: 'chip-wrap' }, [
+          el('span', { class: 'strong', text: 'Live broker metrics:' }),
+          el('span', {
+            class: 'muted',
+            text: `No broker /metrics endpoint answered on port ${port}. Start felixctl ui with --metrics-port or --broker-metrics node=http://host:port to stream live charts.`,
+          }),
+          el('button', { type: 'button', class: 'btn sm', text: 'Metrics diagnostics', onClick: () => navigate('metrics') }),
+          el('button', { type: 'button', class: 'btn sm primary', text: 'Open benchmark runner', onClick: () => navigate('benchmark') }),
+        ]),
+      ]),
+    );
+    return;
+  }
+
+  const pubSeries = points.slice(-60).map((p) => p.publish_msg_s);
+  const delSeries = points.slice(-60).map((p) => p.deliver_msg_s);
+  const bwSeries = points.slice(-60).map((p) => (p.publish_bytes_s + p.deliver_bytes_s) / 1_000_000);
+  const dropSeries = points.slice(-60).map((p) => p.sub_dropped_s + p.publish_err_s);
+  const totalDropsErrs = latest.sub_dropped_s + latest.publish_err_s;
+
+  host.appendChild(
+    el('section', { class: 'telemetry-strip', 'aria-label': 'Live cluster telemetry' }, [
+      el('div', { class: 'spark-card', onClick: () => navigate('metrics') }, [
+        el('div', { class: 'spark-head' }, [
+          el('span', { class: 'label', text: 'Publish rate' }),
+          el('span', { class: 'xs muted mono', text: fmtBytesRate(latest.publish_bytes_s) }),
+        ]),
+        el('div', { class: 'spark-val', text: fmtRate(latest.publish_msg_s) }),
+        buildSparkline(pubSeries, 's1'),
+      ]),
+      el('div', { class: 'spark-card', onClick: () => navigate('metrics') }, [
+        el('div', { class: 'spark-head' }, [
+          el('span', { class: 'label', text: 'Delivery rate' }),
+          el('span', { class: 'xs muted mono', text: `${latest.sub_subscribers} sub(s)` }),
+        ]),
+        el('div', { class: 'spark-val', text: fmtRate(latest.deliver_msg_s) }),
+        buildSparkline(delSeries, 's2'),
+      ]),
+      el('div', { class: 'spark-card', onClick: () => navigate('metrics') }, [
+        el('div', { class: 'spark-head' }, [
+          el('span', { class: 'label', text: 'Total bandwidth' }),
+          el('span', { class: 'xs muted mono', text: `${latest.brokers_up}/${latest.brokers_total} brokers` }),
+        ]),
+        el('div', { class: 'spark-val', text: fmtBytesRate(latest.publish_bytes_s + latest.deliver_bytes_s) }),
+        buildSparkline(bwSeries, 's4'),
+      ]),
+      el('div', { class: 'spark-card', onClick: () => navigate('metrics') }, [
+        el('div', { class: 'spark-head' }, [
+          el('span', { class: 'label', text: 'Drops & errors' }),
+          el('span', {
+            class: `xs mono ${totalDropsErrs > 0 ? 'bad' : 'good'}`,
+            text: totalDropsErrs > 0 ? 'attention' : 'clean',
+          }),
+        ]),
+        el('div', {
+          class: `spark-val ${totalDropsErrs > 0 ? 'bad' : 'good'}`,
+          text: `${totalDropsErrs.toFixed(totalDropsErrs > 0 ? 1 : 0)}/s`,
+        }),
+        buildSparkline(dropSeries, 's3'),
+      ]),
+    ]),
+  );
+}
+
+function renderMetrics(main) {
+  const port = state.session?.metrics_port || 8080;
+  main.appendChild(
+    pageHeader(
+      [{ label: 'Cluster' }, { label: 'Live metrics' }],
+      'Live metrics',
+      'Real-time Prometheus telemetry scraped directly from your brokers at 1 Hz with zero external Prometheus or Grafana required.',
+      [
+        el('div', { class: 'seg', role: 'group', 'aria-label': 'Chart time window' }, [
+          el('button', {
+            type: 'button',
+            class: `btn sm ${state.metricsWindow === 60 ? 'on' : ''}`.trim(),
+            text: '60s',
+            onClick: () => {
+              state.metricsWindow = 60;
+              renderPage();
+            },
+          }),
+          el('button', {
+            type: 'button',
+            class: `btn sm ${state.metricsWindow === 180 ? 'on' : ''}`.trim(),
+            text: '3m',
+            onClick: () => {
+              state.metricsWindow = 180;
+              renderPage();
+            },
+          }),
+        ]),
+        el('button', {
+          type: 'button',
+          class: `btn sm ${state.metricsPaused ? 'on' : ''}`.trim(),
+          text: state.metricsPaused ? 'Resume live' : 'Pause live',
+          onClick: () => {
+            state.metricsPaused = !state.metricsPaused;
+            if (state.metricsPaused) stopMetricsStream();
+            else startMetricsStream();
+            renderPage();
+          },
+        }),
+        el('button', {
+          type: 'button',
+          class: 'btn primary',
+          text: 'Run benchmark',
+          onClick: () => navigate('benchmark'),
+        }),
+      ],
+    ),
+  );
+
+  const body = el('div', { id: 'metrics-live-body' });
+  fillMetricsBody(body);
+  main.appendChild(body);
+  if (!state.metrics) {
+    loadMetricsSnapshot();
+  }
+  void port;
+}
+
+function fillMetricsBody(host) {
+  clear(host);
+  const m = state.metrics;
+  if (!m) {
+    host.appendChild(el('div', { class: 'callout calm', text: 'Scraping broker /metrics endpoints...' }));
+    return;
+  }
+
+  const latest = m.latest;
+  const points = m.points || [];
+  const brokers = m.brokers || [];
+  const tenants = m.tenants || [];
+  const upBrokers = brokers.filter((b) => b.ok).length;
+
+  if (upBrokers === 0) {
+    const cliHint = brokers.length
+      ? `felixctl ui ${brokers.map((b) => `--broker-metrics ${b.node_id}=http://127.0.0.1:<METRICS_PORT>`).join(' ')}`
+      : `felixctl ui --metrics-port ${m.metrics_port}`;
+    host.appendChild(
+      el('div', { class: 'callout warn' }, [
+        el('div', { class: 'strong', text: 'No broker metrics endpoints are reachable yet' }),
+        el('p', {
+          class: 'xs muted',
+          text: `Mission Control tried scraping /metrics on port ${m.metrics_port}. If your brokers listen on a different metrics port (such as felix-cluster random ports), restart felixctl ui with --metrics-port or --broker-metrics.`,
+        }),
+        el('div', { class: 'chip-wrap' }, [
+          el('code', { class: 'xs', text: cliHint }),
+          copyCliButton(cliHint, 'Copy command'),
+        ]),
+      ]),
+    );
+  }
+
+  // Hero & summary KPIs (at most 2 hero cards)
+  const syncLabel = latest?.storage_sync_p99_ms != null
+    ? fmtMs(latest.storage_sync_p99_ms)
+    : latest?.storage_sync_avg_ms != null
+      ? fmtMs(latest.storage_sync_avg_ms)
+      : '-';
+  const dropsErrs = (latest?.sub_dropped_s || 0) + (latest?.publish_err_s || 0);
+
+  host.appendChild(
+    el('section', { class: 'kpis' }, [
+      el('div', { class: 'kpi hero', dataset: { hero: 'primary' } }, [
+        el('span', { class: 'label', text: 'Publish throughput' }),
+        el('div', { class: 'stat-value', text: fmtRate(latest?.publish_msg_s || 0) }),
+        el('span', {
+          class: 'kpi-sub',
+          text: `${fmtBytesRate(latest?.publish_bytes_s || 0)} · ${fmtRate(latest?.publish_req_s || 0, 'req/s')}`,
+        }),
+      ]),
+      el('div', { class: 'kpi hero', dataset: { hero: 'secondary' } }, [
+        el('span', { class: 'label', text: 'Delivery throughput' }),
+        el('div', { class: 'stat-value', text: fmtRate(latest?.deliver_msg_s || 0) }),
+        el('span', {
+          class: 'kpi-sub',
+          text: `${latest?.sub_subscribers || 0} subscriber(s) on ${latest?.sub_active_connections || 0} conn(s)`,
+        }),
+      ]),
+      el('div', { class: 'kpi' }, [
+        el('span', { class: 'label', text: 'Storage fsync' }),
+        el('div', { class: 'stat-value', text: syncLabel }),
+        el('span', {
+          class: 'kpi-sub',
+          text: `${fmtRate(latest?.storage_append_records_s || 0, 'rec/s')} · ${fmtRate(latest?.storage_sync_s || 0, 'sync/s')}`,
+        }),
+      ]),
+      el('div', { class: 'kpi' }, [
+        el('span', { class: 'label', text: 'Drops & publish errors' }),
+        el('div', {
+          class: `stat-value ${dropsErrs > 0 ? 'bad' : 'good'}`,
+          text: `${dropsErrs.toFixed(dropsErrs > 0 ? 1 : 0)}/s`,
+        }),
+        el('span', {
+          class: 'kpi-sub',
+          text: `${upBrokers}/${brokers.length} broker(s) scraped · ${latest?.inflight_requests || 0} inflight`,
+        }),
+      ]),
+    ]),
+  );
+
+  // 2x2 live chart grid
+  host.appendChild(
+    el('div', { class: 'cols-even' }, [
+      buildTimeSeriesChart({
+        title: 'Message throughput',
+        subtitle: `1 Hz · last ${state.metricsWindow}s`,
+        points,
+        series: [
+          { label: 'Publish', cls: 's1', get: (p) => p.publish_msg_s, fmt: (v) => fmtRate(v) },
+          { label: 'Deliver', cls: 's2', get: (p) => p.deliver_msg_s, fmt: (v) => fmtRate(v) },
+        ],
+      }),
+      buildTimeSeriesChart({
+        title: 'Bandwidth',
+        subtitle: 'MB/s across publish, delivery & log',
+        points,
+        unitKind: 'mb_s',
+        series: [
+          { label: 'Publish', cls: 's1', get: (p) => p.publish_bytes_s / 1_000_000, fmt: (v) => `${v.toFixed(2)} MB/s` },
+          { label: 'Deliver', cls: 's2', get: (p) => p.deliver_bytes_s / 1_000_000, fmt: (v) => `${v.toFixed(2)} MB/s` },
+          { label: 'Log append', cls: 's3', get: (p) => p.storage_append_bytes_s / 1_000_000, fmt: (v) => `${v.toFixed(2)} MB/s` },
+        ],
+      }),
+    ]),
+  );
+
+  host.appendChild(
+    el('div', { class: 'cols-even' }, [
+      buildTimeSeriesChart({
+        title: 'Durable storage & forwarding',
+        subtitle: latest?.storage_sync_p99_ms != null ? `sync p99 ${fmtMs(latest.storage_sync_p99_ms)}` : 'Appends, fsyncs & peer forwards',
+        points,
+        series: [
+          { label: 'Log appends', cls: 's1', get: (p) => p.storage_append_records_s, fmt: (v) => fmtRate(v, 'rec/s') },
+          { label: 'Fsyncs', cls: 's2', get: (p) => p.storage_sync_s, fmt: (v) => fmtRate(v, 'sync/s') },
+          { label: 'Forwards', cls: 's4', get: (p) => p.forwards_s, fmt: (v) => fmtRate(v, 'fwd/s') },
+        ],
+      }),
+      buildTimeSeriesChart({
+        title: 'Slow-consumer isolation & errors',
+        subtitle: `Sub queue: ${latest?.sub_queue_len || 0} queued (${fmtBytes(latest?.sub_queue_bytes || 0)}) · Replay ring: ${fmtBytes(latest?.replay_ring_bytes || 0)}`,
+        points,
+        series: [
+          { label: 'Sub drops', cls: 's3', get: (p) => p.sub_dropped_s, fmt: (v) => fmtRate(v, 'drop/s') },
+          { label: 'Publish errors', cls: 's4', get: (p) => p.publish_err_s, fmt: (v) => fmtRate(v, 'err/s') },
+        ],
+      }),
+    ]),
+  );
+
+  // Per-broker live metrics table
+  const bBody = el('tbody');
+  for (const b of brokers) {
+    const statusChip = b.ok
+      ? chip(`${b.scrape_ms} ms`, 'ok')
+      : chip(b.error ? b.error.slice(0, 32) : 'unreachable', 'danger');
+    const healthChip = !b.ok
+      ? chip('-', '')
+      : b.ready === false
+        ? chip('draining', 'warn')
+        : b.lease_held === false
+          ? chip('no lease', 'warn')
+          : chip('ready', 'ok');
+    bBody.appendChild(
+      el('tr', { class: 'click', onClick: () => navigate('nodes', { node: b.node_id }) }, [
+        el('td', { class: 'mono strong', text: b.node_id }),
+        el('td', {}, [statusChip]),
+        el('td', {}, [healthChip]),
+        el('td', { class: 'num', text: fmtRate(b.publish_msg_s) }),
+        el('td', { class: 'num', text: fmtRate(b.deliver_msg_s) }),
+        el('td', { class: 'num', text: b.storage_sync_p99_ms != null ? fmtMs(b.storage_sync_p99_ms) : '-' }),
+        el('td', { class: `num ${b.sub_dropped_total > 0 ? 'bad' : ''}`.trim(), text: String(b.sub_dropped_total) }),
+        el('td', { class: 'num', text: String(b.sub_subscribers) }),
+        el('td', { class: 'num', text: String(b.raft_shards_led) }),
+        el('td', { class: `num ${b.disk_low ? 'bad' : ''}`.trim(), text: fmtBytes(b.disk_free_bytes) }),
+        el('td', { class: 'mono xs dim ell', text: b.url }),
+      ]),
+    );
+  }
+
+  host.appendChild(
+    el('div', { class: 'panel flush' }, [
+      el('div', { class: 'panel-head' }, [
+        el('h2', { class: 'panel-title', text: 'Per-broker telemetry' }),
+        el('span', { class: 'panel-meta', text: `${upBrokers}/${brokers.length} reachable · click a broker to inspect` }),
+      ]),
+      brokers.length
+        ? el('div', { class: 'scroll' }, [
+            el('table', { class: 'table dense sticky' }, [
+              el('thead', {}, [
+                el('tr', {}, [
+                  el('th', { text: 'Broker' }),
+                  el('th', { text: 'Scrape' }),
+                  el('th', { text: 'Probe' }),
+                  el('th', { class: 'num', text: 'Publish' }),
+                  el('th', { class: 'num', text: 'Deliver' }),
+                  el('th', { class: 'num', text: 'Sync p99' }),
+                  el('th', { class: 'num', text: 'Drops' }),
+                  el('th', { class: 'num', text: 'Subs' }),
+                  el('th', { class: 'num', text: 'Raft led' }),
+                  el('th', { class: 'num', text: 'Disk free' }),
+                  el('th', { text: 'Endpoint' }),
+                ]),
+              ]),
+              bBody,
+            ]),
+          ])
+        : el('div', { class: 'panel-body muted sm', text: 'No broker targets resolved yet.' }),
+    ]),
+  );
+
+  // Per-tenant table + optional control-plane metrics
+  const extras = [];
+  if (tenants.length) {
+    const tBody = el('tbody');
+    for (const t of tenants) {
+      tBody.appendChild(
+        el('tr', {}, [
+          el('td', { class: 'mono strong', text: t.tenant }),
+          el('td', { class: 'num', text: fmtRate(t.publish_msg_s) }),
+          el('td', { class: 'num', text: fmtBytesRate(t.publish_bytes_s) }),
+          el('td', { class: 'num', text: fmtRate(t.deliver_msg_s) }),
+          el('td', { class: 'num', text: t.published_total.toLocaleString() }),
+          el('td', { class: 'num', text: t.delivered_total.toLocaleString() }),
+          el('td', { class: `num ${t.throttled_total > 0 ? 'warn' : ''}`.trim(), text: String(t.throttled_total) }),
+        ]),
+      );
+    }
+    extras.push(
+      el('div', { class: 'panel flush' }, [
+        el('div', { class: 'panel-head' }, [
+          el('h2', { class: 'panel-title', text: 'Per-tenant traffic' }),
+          el('span', { class: 'panel-meta', text: `${tenants.length} active tenant(s)` }),
+        ]),
+        el('div', { class: 'scroll' }, [
+          el('table', { class: 'table dense' }, [
+            el('thead', {}, [
+              el('tr', {}, [
+                el('th', { text: 'Tenant' }),
+                el('th', { class: 'num', text: 'Publish' }),
+                el('th', { class: 'num', text: 'Ingress' }),
+                el('th', { class: 'num', text: 'Deliver' }),
+                el('th', { class: 'num', text: 'Total pub' }),
+                el('th', { class: 'num', text: 'Total del' }),
+                el('th', { class: 'num', text: 'Throttled' }),
+              ]),
+            ]),
+            tBody,
+          ]),
+        ]),
+      ]),
+    );
+  }
+
+  if (m.controlplane) {
+    const cp = m.controlplane;
+    extras.push(
+      el('div', { class: 'panel' }, [
+        el('div', { class: 'panel-head' }, [
+          el('h2', { class: 'panel-title', text: 'Control plane metrics' }),
+          cp.ok ? chip(`${cp.scrape_ms} ms`, 'ok') : chip(cp.error || 'unreachable', 'danger'),
+        ]),
+        el('dl', { class: 'kv' }, [
+          el('dt', { text: 'Endpoint' }),
+          el('dd', { class: 'mono xs', text: cp.url }),
+          el('dt', { text: 'Placement lease' }),
+          el('dd', { text: cp.placement_lease_held === true ? 'held' : cp.placement_lease_held === false ? 'standby' : '-' }),
+          el('dt', { text: 'Shards unplaceable / under-rep' }),
+          el('dd', { class: 'mono', text: `${cp.shards_unplaceable} / ${cp.shards_under_replicated}` }),
+          el('dt', { text: 'Shards without majority' }),
+          el('dd', { class: `mono ${cp.shards_without_majority > 0 ? 'bad' : ''}`.trim(), text: String(cp.shards_without_majority) }),
+          el('dt', { text: 'Metadata Raft' }),
+          el('dd', {
+            class: 'mono',
+            text: cp.meta_raft_term != null
+              ? `${cp.meta_raft_is_leader ? 'leader' : 'follower'} · term ${cp.meta_raft_term} · log #${cp.meta_raft_last_log_index ?? 0}`
+              : 'not reported',
+          }),
+          el('dt', { text: 'Auth refusals' }),
+          el('dd', { class: 'mono', text: String(cp.auth_rejected_total) }),
+        ]),
+      ]),
+    );
+  }
+
+  if (extras.length) {
+    host.appendChild(el('div', { class: extras.length > 1 ? 'cols-even' : '' }, extras));
+  }
+}
+
+// --- Interactive Benchmark Runner SSE & Workbench ---
+
+async function loadBenchState() {
+  try {
+    const snap = await apiGet('/api/bench');
+    applyBenchSnapshot(snap);
+  } catch {}
+}
+
+function applyBenchSnapshot(snap) {
+  state.benchActive = snap.active || null;
+  state.benchHistory = snap.history || [];
+  if (!state.benchSelectedId && state.benchHistory.length) {
+    state.benchSelectedId = state.benchHistory[0].id;
+  }
+  updateTelemetryNavBadges();
+  updateBenchLiveRegions();
+}
+
+function startBenchStream() {
+  if (state.benchSource) return;
+  const src = new EventSource('/api/bench/stream');
+  state.benchSource = src;
+
+  src.addEventListener('state', (ev) => {
+    try {
+      applyBenchSnapshot(JSON.parse(ev.data));
+    } catch {}
+  });
+  src.addEventListener('started', (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      state.benchActive = payload.run;
+      state.benchNotice = null;
+      updateTelemetryNavBadges();
+      updateBenchLiveRegions();
+    } catch {}
+  });
+  src.addEventListener('tick', (ev) => {
+    try {
+      state.benchActive = JSON.parse(ev.data);
+      updateBenchLiveRegions();
+    } catch {}
+  });
+  for (const kind of ['completed', 'failed', 'cancelled']) {
+    src.addEventListener(kind, (ev) => {
+      try {
+        const payload = JSON.parse(ev.data);
+        const run = payload.run;
+        state.benchActive = null;
+        state.benchHistory = [run, ...state.benchHistory.filter((r) => r.id !== run.id)].slice(0, 25);
+        state.benchSelectedId = run.id;
+        updateTelemetryNavBadges();
+        updateBenchLiveRegions();
+        refreshActivity().catch(() => {});
+      } catch {}
+    });
+  }
+}
+
+function stopBenchStream() {
+  if (state.benchSource) {
+    state.benchSource.close();
+    state.benchSource = null;
+  }
+}
+
+function updateBenchLiveRegions() {
+  if (state.page !== 'benchmark') return;
+  const statusSlot = $('bench-status-slot');
+  if (statusSlot) fillBenchStatus(statusSlot);
+  const resultsSlot = $('bench-results-slot');
+  if (resultsSlot) fillBenchResults(resultsSlot);
+  const historySlot = $('bench-history-slot');
+  if (historySlot) fillBenchHistory(historySlot);
+  const runBtn = $('bench-run-btn');
+  if (runBtn) {
+    runBtn.disabled = Boolean(state.benchActive);
+    runBtn.textContent = state.benchActive ? 'Benchmark running...' : 'Run benchmark';
+  }
+}
+
+function defaultBenchTarget(scenario) {
+  const ov = state.overview;
+  const shards = ov?.shards || [];
+  if (scenario === 'cache') {
+    const caches = ov?.caches || [];
+    const assigned = caches.find((c) =>
+      shards.some((s) => s.kind === 'cache' && s.name === c.cache && s.namespace === state.namespace),
+    );
+    return assigned?.cache || caches[0]?.cache || '';
+  }
+  const streams = ov?.streams || [];
+  const assigned = streams.find((st) =>
+    shards.some((s) => s.kind === 'stream' && s.name === st.stream && s.namespace === state.namespace),
+  );
+  return assigned?.stream || streams[0]?.stream || '';
+}
+
+function benchFormCli() {
+  const f = state.benchForm;
+  const target = f.target || defaultBenchTarget(f.scenario) || '<target>';
+  const ns = state.namespace || 'default';
+  if (f.scenario === 'ingest') {
+    const dur = f.duration_secs ? ` --duration-secs ${f.duration_secs}` : ` --total ${f.total}`;
+    const keys = Number(f.keys) > 0 ? ` --keys ${f.keys}` : '';
+    return `felixctl --namespace ${ns} bench ingest ${target} --payload-bytes ${f.payload_bytes} --concurrency ${f.concurrency} --batch ${f.batch} --in-flight ${f.in_flight}${keys}${dur}`;
+  }
+  if (f.scenario === 'latency') {
+    return `felixctl --namespace ${ns} bench latency ${target} --total ${f.total} --warmup ${f.warmup} --payload-bytes ${f.payload_bytes}`;
+  }
+  if (f.scenario === 'fanout') {
+    return `felixctl --namespace ${ns} bench fanout ${target} --fanout ${f.fanout} --total ${f.total} --warmup ${f.warmup} --payload-bytes ${f.payload_bytes}`;
+  }
+  return `felixctl --namespace ${ns} bench cache ${target} --concurrency ${f.concurrency} --total ${f.total} --warmup ${f.warmup} --payload-bytes ${f.payload_bytes}`;
+}
+
+function applyBenchPreset(name) {
+  const f = state.benchForm;
+  if (name === 'smoke') {
+    f.scenario = 'latency';
+    f.target = defaultBenchTarget('latency');
+    f.total = 1500;
+    f.warmup = 150;
+    f.payload_bytes = 256;
+  } else if (name === 'ingest') {
+    f.scenario = 'ingest';
+    f.target = defaultBenchTarget('ingest');
+    f.total = 50000;
+    f.payload_bytes = 256;
+    f.concurrency = 4;
+    f.batch = 64;
+    f.in_flight = 4;
+    f.keys = 16;
+    f.duration_secs = '3';
+  } else if (name === 'fanout') {
+    f.scenario = 'fanout';
+    f.target = defaultBenchTarget('fanout');
+    f.fanout = 10;
+    f.total = 1500;
+    f.warmup = 150;
+    f.payload_bytes = 256;
+  } else if (name === 'cache') {
+    f.scenario = 'cache';
+    f.target = defaultBenchTarget('cache');
+    f.concurrency = 8;
+    f.total = 3000;
+    f.warmup = 200;
+    f.payload_bytes = 256;
+  }
+  renderPage();
+}
+
+async function startBenchmarkRun() {
+  const f = state.benchForm;
+  const target = (f.target || defaultBenchTarget(f.scenario) || '').trim();
+  if (!target) {
+    state.benchNotice = { tone: 'bad', text: `Choose or type a ${f.scenario === 'cache' ? 'cache' : 'stream'} name first.` };
+    renderPage();
+    return;
+  }
+  const body = {
+    scenario: f.scenario,
+    namespace: state.namespace,
+    target,
+    total: Number(f.total) || 2000,
+    warmup: Number(f.warmup) || 0,
+    payload_bytes: Number(f.payload_bytes) || 256,
+    concurrency: Number(f.concurrency) || 4,
+    batch: Number(f.batch) || 64,
+    in_flight: Number(f.in_flight) || 0,
+    keys: Number(f.keys) || 0,
+    fanout: Number(f.fanout) || 10,
+  };
+  if (f.scenario === 'ingest' && String(f.duration_secs).trim() !== '') {
+    body.duration_secs = Number(f.duration_secs);
+  }
+  state.benchNotice = null;
+  try {
+    const run = await apiMutate('POST', '/api/bench/start', body);
+    state.benchActive = run;
+    updateTelemetryNavBadges();
+    updateBenchLiveRegions();
+  } catch (err) {
+    state.benchNotice = { tone: 'bad', text: err.message };
+    updateBenchLiveRegions();
+  }
+}
+
+async function cancelBenchmarkRun() {
+  try {
+    await apiMutate('POST', '/api/bench/cancel');
+  } catch (err) {
+    state.benchNotice = { tone: 'bad', text: err.message };
+    updateBenchLiveRegions();
+  }
+}
+
+function renderBenchmark(main) {
+  const f = state.benchForm;
+  const isCache = f.scenario === 'cache';
+  const targets = isCache
+    ? (state.overview?.caches || []).map((c) => c.cache)
+    : (state.overview?.streams || []).map((s) => s.stream);
+  if (!f.target && targets.length) {
+    f.target = targets[0];
+  } else if (f.target && targets.length && !targets.includes(f.target)) {
+    // Keep user-typed target if custom, otherwise switch smoothly when toggling stream/cache
+    const otherTargets = isCache
+      ? (state.overview?.streams || []).map((s) => s.stream)
+      : (state.overview?.caches || []).map((c) => c.cache);
+    if (otherTargets.includes(f.target)) {
+      f.target = targets[0];
+    }
+  }
+
+  main.appendChild(
+    pageHeader(
+      [{ label: 'Tools' }, { label: 'Benchmark' }],
+      'Interactive benchmark runner',
+      'Run felix-loadgen directly against this cluster and watch live throughput, tail latencies, and broker telemetry react.',
+      [
+        copyCliButton(benchFormCli(), 'Copy CLI'),
+        el('button', { type: 'button', class: 'btn', text: 'Live metrics', onClick: () => navigate('metrics') }),
+      ],
+    ),
+  );
+
+  const statusSlot = el('div', { id: 'bench-status-slot' });
+  fillBenchStatus(statusSlot);
+  main.appendChild(statusSlot);
+
+  // Left card: Workload configuration
+  const scenarioTabs = el('div', { class: 'seg', role: 'group', 'aria-label': 'Benchmark scenario' }, [
+    ['ingest', 'Ingest'],
+    ['latency', 'Latency'],
+    ['fanout', 'Fanout'],
+    ['cache', 'Cache'],
+  ].map(([key, label]) =>
+    el('button', {
+      type: 'button',
+      class: `btn sm ${f.scenario === key ? 'on' : ''}`.trim(),
+      text: label,
+      onClick: () => {
+        f.scenario = key;
+        f.target = defaultBenchTarget(key);
+        if (key === 'ingest') {
+          f.total = 20000;
+          f.warmup = 0;
+        } else {
+          f.total = 2000;
+          f.warmup = 200;
+        }
+        renderPage();
+      },
+    }),
+  ));
+
+  const presets = el('div', { class: 'preset-bar' }, [
+    el('button', { type: 'button', class: 'btn sm', text: 'Quick latency', onClick: () => applyBenchPreset('smoke') }),
+    el('button', { type: 'button', class: 'btn sm', text: '3s ingest burst', onClick: () => applyBenchPreset('ingest') }),
+    el('button', { type: 'button', class: 'btn sm', text: '10x fanout', onClick: () => applyBenchPreset('fanout') }),
+    el('button', { type: 'button', class: 'btn sm', text: 'Cache put/get', onClick: () => applyBenchPreset('cache') }),
+  ]);
+
+  const targetField = targets.length
+    ? el('select', {
+        class: 'input',
+        'aria-label': isCache ? 'Target cache' : 'Target stream',
+        onChange: (e) => { f.target = e.target.value; },
+      }, targets.map((name) => el('option', { value: name, text: name, selected: name === f.target })))
+    : el('input', {
+        class: 'input',
+        type: 'text',
+        value: f.target,
+        placeholder: isCache ? 'config' : 'orders',
+        onInput: (e) => { f.target = e.target.value; },
+      });
+  if (targets.length) targetField.value = f.target || targets[0];
+
+  const numField = (label, key, min, max, placeholder = '') =>
+    el('div', { class: 'setting' }, [
+      el('label', { text: label }),
+      el('input', {
+        class: 'input',
+        type: 'number',
+        min: String(min),
+        max: String(max),
+        value: String(f[key] ?? ''),
+        placeholder,
+        onInput: (e) => { f[key] = e.target.value; },
+      }),
+    ]);
+
+  const scenarioFields = [];
+  if (f.scenario === 'ingest') {
+    scenarioFields.push(
+      el('div', { class: 'field-row' }, [
+        numField('Publishers (concurrency)', 'concurrency', 1, 64),
+        numField('Batch size', 'batch', 1, 1024),
+      ]),
+      el('div', { class: 'field-row' }, [
+        numField('In-flight batches (0 = unacked)', 'in_flight', 0, 64),
+        numField('Payload bytes', 'payload_bytes', 16, 65536),
+      ]),
+      el('div', { class: 'field-row' }, [
+        numField('Duration seconds (optional)', 'duration_secs', 1, 120, 'e.g. 3'),
+        numField('Total records (if no duration)', 'total', 100, 2000000),
+      ]),
+      el('div', { class: 'field-row' }, [
+        numField('Routing keys (0 = unkeyed)', 'keys', 0, 4096),
+        el('div', { class: 'setting' }, [
+          el('label', { text: 'Namespace' }),
+          el('input', { class: 'input', type: 'text', value: state.namespace, disabled: true }),
+        ]),
+      ]),
+    );
+  } else if (f.scenario === 'latency') {
+    scenarioFields.push(
+      el('div', { class: 'field-row' }, [
+        numField('Measured messages', 'total', 100, 2000000),
+        numField('Warmup messages', 'warmup', 0, 50000),
+      ]),
+      el('div', { class: 'field-row' }, [
+        numField('Payload bytes', 'payload_bytes', 16, 65536),
+        el('div', { class: 'setting' }, [
+          el('label', { text: 'Namespace' }),
+          el('input', { class: 'input', type: 'text', value: state.namespace, disabled: true }),
+        ]),
+      ]),
+    );
+  } else if (f.scenario === 'fanout') {
+    scenarioFields.push(
+      el('div', { class: 'field-row' }, [
+        numField('Subscribers (fanout)', 'fanout', 1, 100),
+        numField('Payload bytes', 'payload_bytes', 16, 65536),
+      ]),
+      el('div', { class: 'field-row' }, [
+        numField('Measured messages', 'total', 100, 2000000),
+        numField('Warmup messages', 'warmup', 0, 50000),
+      ]),
+    );
+  } else {
+    scenarioFields.push(
+      el('div', { class: 'field-row' }, [
+        numField('Workers (concurrency)', 'concurrency', 1, 64),
+        numField('Payload bytes', 'payload_bytes', 16, 65536),
+      ]),
+      el('div', { class: 'field-row' }, [
+        numField('Measured ops (put + get)', 'total', 100, 2000000),
+        numField('Warmup ops', 'warmup', 0, 50000),
+      ]),
+    );
+  }
+
+  const configPanel = el('div', { class: 'panel' }, [
+    el('div', { class: 'panel-head' }, [
+      el('h2', { class: 'panel-title', text: 'Workload' }),
+      chip(isCache ? 'cache' : 'stream', 'cyan'),
+    ]),
+    el('div', { class: 'field-grid' }, [
+      scenarioTabs,
+      el('div', { class: 'setting' }, [
+        el('label', { text: 'Quick presets' }),
+        presets,
+      ]),
+      el('div', { class: 'setting' }, [
+        el('label', { text: isCache ? 'Target cache' : 'Target stream' }),
+        targetField,
+      ]),
+      ...scenarioFields,
+      el('div', { class: 'actions' }, [
+        el('button', {
+          type: 'button',
+          id: 'bench-run-btn',
+          class: 'btn primary',
+          disabled: Boolean(state.benchActive),
+          text: state.benchActive ? 'Benchmark running...' : 'Run benchmark',
+          onClick: () => startBenchmarkRun(),
+        }),
+        el('button', {
+          type: 'button',
+          class: 'btn',
+          text: 'Copy CLI',
+          onClick: async () => {
+            try { await navigator.clipboard?.writeText(benchFormCli()); } catch {}
+          },
+        }),
+      ]),
+      el('p', {
+        class: 'xs dim',
+        text: 'Runs the same felix-loadgen scenarios as felixctl bench. Local loopback numbers measure laptop behavior rather than multi-AZ network latency.',
+      }),
+    ]),
+  ]);
+
+  // Right column: Live cluster pulse chart + latest/selected run results
+  const pulseHost = el('div', { id: 'bench-live-pulse' });
+  fillBenchLivePulse(pulseHost);
+  const resultsHost = el('div', { id: 'bench-results-slot' });
+  fillBenchResults(resultsHost);
+
+  main.appendChild(
+    el('div', { class: 'bench-grid' }, [
+      configPanel,
+      el('div', { class: 'bench-stack' }, [pulseHost, resultsHost]),
+    ]),
+  );
+
+  // Bottom: Run comparison history
+  const historyHost = el('div', { id: 'bench-history-slot' });
+  fillBenchHistory(historyHost);
+  main.appendChild(historyHost);
+}
+
+function fillBenchLivePulse(host) {
+  clear(host);
+  const points = state.metrics?.points || [];
+  const latest = state.metrics?.latest;
+  host.appendChild(
+    buildTimeSeriesChart({
+      title: 'Live cluster throughput',
+      subtitle: latest && latest.brokers_up > 0
+        ? `${latest.brokers_up}/${latest.brokers_total} broker(s) · live 1 Hz`
+        : 'Start with --metrics-port / --broker-metrics to watch live broker surge',
+      points,
+      height: 155,
+      series: [
+        { label: 'Publish', cls: 's1', get: (p) => p.publish_msg_s, fmt: (v) => fmtRate(v) },
+        { label: 'Deliver', cls: 's2', get: (p) => p.deliver_msg_s, fmt: (v) => fmtRate(v) },
+      ],
+    }),
+  );
+}
+
+function fillBenchStatus(host) {
+  clear(host);
+  if (state.benchNotice) {
+    host.appendChild(
+      el('div', { class: `callout ${state.benchNotice.tone === 'bad' ? '' : 'ok'}`.trim(), text: state.benchNotice.text }),
+    );
+  }
+  const active = state.benchActive;
+  if (!active) return;
+  host.appendChild(
+    el('div', { class: 'bench-running-banner' }, [
+      el('div', { class: 'chip-wrap' }, [
+        el('span', { class: 'pulse-dot' }),
+        el('span', { class: 'strong', text: `Running #${active.id}: ${active.scenario}` }),
+        chip(`${active.namespace}/${active.target}`, 'cyan'),
+        el('span', { class: 'mono xs muted', text: `elapsed ${fmtDurationMs(active.duration_ms)}` }),
+      ]),
+      el('button', {
+        type: 'button',
+        class: 'btn danger sm',
+        text: 'Cancel run',
+        onClick: () => cancelBenchmarkRun(),
+      }),
+    ]),
+  );
+}
+
+function fillBenchResults(host) {
+  clear(host);
+  const run = state.benchHistory.find((r) => r.id === state.benchSelectedId) || state.benchHistory[0];
+  if (!run) {
+    host.appendChild(
+      el('div', { class: 'panel' }, [
+        el('div', { class: 'panel-head' }, [
+          el('h2', { class: 'panel-title', text: 'Results' }),
+          el('span', { class: 'panel-meta', text: 'Ready to run' }),
+        ]),
+        el('p', {
+          class: 'muted sm',
+          text: 'Pick a preset or configure a scenario on the left, then click Run benchmark to measure throughput and tail latency percentiles.',
+        }),
+      ]),
+    );
+    return;
+  }
+
+  const tone = run.status === 'completed' ? 'ok' : run.status === 'cancelled' ? 'warn' : 'danger';
+  const panel = el('div', { class: 'panel' }, [
+    el('div', { class: 'panel-head' }, [
+      el('h2', { class: 'panel-title', text: `Run #${run.id} · ${run.scenario} (${run.target})` }),
+      el('div', { class: 'chip-wrap' }, [
+        chip(run.status, tone),
+        el('span', { class: 'mono xs muted', text: fmtDurationMs(run.duration_ms) }),
+        copyCliButton(run.cli_command, 'Copy CLI'),
+      ]),
+    ]),
+  ]);
+
+  if (run.error) {
+    panel.appendChild(el('div', { class: 'callout', text: run.error }));
+  }
+
+  if (run.summary && run.summary.length) {
+    const primary = run.summary[0];
+    const latLine = run.summary.find((l) => l.p99_us != null) || primary;
+    panel.appendChild(
+      el('div', { class: 'bench-kpis' }, [
+        el('div', { class: 'kpi hero', dataset: { hero: 'primary' } }, [
+          el('span', { class: 'label', text: primary.label }),
+          el('div', { class: 'stat-value', text: fmtRate(primary.rate || 0, primary.unit) }),
+          el('span', {
+            class: 'kpi-sub',
+            text: primary.mb_s != null
+              ? `${primary.mb_s.toFixed(2)} MB/s · ${run.params.payload_bytes} B payload`
+              : `${run.params.payload_bytes} B payload`,
+          }),
+        ]),
+        el('div', { class: 'kpi hero', dataset: { hero: 'secondary' } }, [
+          el('span', { class: 'label', text: latLine.p99_us != null ? `${latLine.label} p99` : 'Elapsed' }),
+          el('div', {
+            class: 'stat-value',
+            text: latLine.p99_us != null ? fmtMicros(latLine.p99_us) : fmtDurationMs(run.duration_ms),
+          }),
+          el('span', {
+            class: 'kpi-sub',
+            text: latLine.p50_us != null
+              ? `p50 ${fmtMicros(latLine.p50_us)} · p99.9 ${fmtMicros(latLine.p999_us)} · max ${fmtMicros(latLine.max_us)}`
+              : 'Unacknowledged fire-and-forget mode',
+          }),
+        ]),
+      ]),
+    );
+
+    const barsWrap = el('div', { class: 'field-grid' });
+    for (const line of run.summary) {
+      const chart = buildLatencyBars(line.label, line);
+      if (chart) barsWrap.appendChild(chart);
+    }
+    if (barsWrap.childNodes.length) {
+      panel.appendChild(barsWrap);
+    }
+  }
+
+  if (run.raw) {
+    panel.appendChild(
+      el('details', { class: 'details-box' }, [
+        el('summary', { text: 'Raw felix-loadgen JSON' }),
+        el('pre', { class: 'code', text: JSON.stringify(run.raw, null, 2) }),
+      ]),
+    );
+  }
+
+  host.appendChild(panel);
+}
+
+function fillBenchHistory(host) {
+  clear(host);
+  const runs = state.benchHistory;
+  const panel = el('div', { class: 'panel flush' }, [
+    el('div', { class: 'panel-head' }, [
+      el('h2', { class: 'panel-title', text: 'Run comparison history' }),
+      el('span', { class: 'panel-meta', text: `${runs.length} run(s) this session · click a row to inspect` }),
+    ]),
+  ]);
+
+  if (!runs.length) {
+    panel.appendChild(el('div', { class: 'panel-body muted sm', text: 'Completed runs appear here so you can compare throughput and latency across payloads, batch sizes, and fanout.' }));
+    host.appendChild(panel);
+    return;
+  }
+
+  const tbody = el('tbody');
+  for (const r of runs) {
+    const primary = r.summary?.[0];
+    const latLine = r.summary?.find((l) => l.p99_us != null);
+    const tone = r.status === 'completed' ? 'ok' : r.status === 'cancelled' ? 'warn' : 'danger';
+    const cfgSummary = r.scenario === 'ingest'
+      ? `c=${r.params.concurrency} b=${r.params.batch} ${r.params.payload_bytes}B`
+      : r.scenario === 'fanout'
+        ? `fanout=${r.params.fanout} n=${r.params.total} ${r.params.payload_bytes}B`
+        : r.scenario === 'cache'
+          ? `c=${r.params.concurrency} n=${r.params.total} ${r.params.payload_bytes}B`
+          : `n=${r.params.total} ${r.params.payload_bytes}B`;
+
+    tbody.appendChild(
+      el('tr', {
+        class: `click ${r.id === state.benchSelectedId ? 'sel' : ''}`.trim(),
+        onClick: () => {
+          state.benchSelectedId = r.id;
+          updateBenchLiveRegions();
+        },
+      }, [
+        el('td', { class: 'num', text: `#${r.id}` }),
+        el('td', {}, [chip(r.scenario, 'accent')]),
+        el('td', { class: 'mono', text: r.target }),
+        el('td', { class: 'mono xs muted', text: cfgSummary }),
+        el('td', { class: 'num strong', text: primary?.rate != null ? fmtRate(primary.rate, primary.unit) : '-' }),
+        el('td', { class: 'num', text: fmtMicros(latLine?.p50_us) }),
+        el('td', { class: 'num', text: fmtMicros(latLine?.p99_us) }),
+        el('td', { class: 'num', text: fmtMicros(latLine?.p999_us) }),
+        el('td', { class: 'num', text: fmtDurationMs(r.duration_ms) }),
+        el('td', {}, [chip(r.status, tone)]),
+      ]),
+    );
+  }
+
+  panel.appendChild(
+    el('div', { class: 'scroll' }, [
+      el('table', { class: 'table dense sticky' }, [
+        el('thead', {}, [
+          el('tr', {}, [
+            el('th', { class: 'num', text: 'Run' }),
+            el('th', { text: 'Scenario' }),
+            el('th', { text: 'Target' }),
+            el('th', { text: 'Config' }),
+            el('th', { class: 'num', text: 'Headline rate' }),
+            el('th', { class: 'num', text: 'p50' }),
+            el('th', { class: 'num', text: 'p99' }),
+            el('th', { class: 'num', text: 'p99.9' }),
+            el('th', { class: 'num', text: 'Duration' }),
+            el('th', { text: 'Status' }),
+          ]),
+        ]),
+        tbody,
+      ]),
+    ]),
+  );
+  host.appendChild(panel);
 }
 
 async function boot() {
@@ -3533,7 +5050,12 @@ async function boot() {
   } catch {
     // refreshAll reports the error cleanly
   }
-  await Promise.all([refreshAll(), refreshActivity().catch(() => {})]);
+  await Promise.all([
+    refreshAll(),
+    refreshActivity().catch(() => {}),
+    loadBenchState().catch(() => {}),
+  ]);
+  startMetricsStream();
   state.pollTimer = window.setInterval(() => {
     if (!document.hidden && (state.page === 'overview' || state.page === 'nodes' || state.page === 'shards')) {
       refreshAll();

@@ -755,14 +755,19 @@ passed. It enforces a strict Content Security Policy with no inline scripts or
 styles, checks the `Host` header against DNS rebinding, and requires the
 console's request header on every mutating endpoint.
 
-The interface covers cluster overview, brokers with leader-share balance and
-confirmed drain, shards with multi-broker Raft inspection, placement plans and
-pause or resume controls, dry-run-first shard moves, live subscription queues,
-stream live tail and publish, bounded history reads with `offset_for_time`,
-versioned cache reads and compare-and-set writes, retained cache watches,
-counters, consumer groups and dead-letter redrive or discard, tenant RBAC
-policies and groupings, and the control-plane audit log. Every view offers a
-Copy CLI button with the matching `felixctl` command.
+The interface covers cluster overview with live 1 Hz telemetry sparklines,
+built-in live Prometheus metrics and SVG charts scraped directly from each
+broker (`--metrics-port` / `--broker-metrics`), an interactive `felix-loadgen`
+benchmark runner with latency percentile bars and comparison history, brokers
+with leader-share balance and confirmed drain, shards with multi-broker Raft
+inspection, placement plans and pause or resume controls, dry-run-first shard
+moves, live subscription queues, stream live tail and publish, bounded history
+reads with `offset_for_time`, versioned cache reads and compare-and-set writes,
+retained cache watches, counters, consumer groups and dead-letter redrive or
+discard, tenant RBAC policies and groupings, and the control-plane audit log.
+Every view offers a Copy CLI button with the matching `felixctl` command. See
+[Mission Control UI](/getting-started/mission-control/) for a walkthrough with
+screenshots.
 
 ## Output and exit status
 

@@ -201,6 +201,8 @@ pub(super) async fn session(State(state): State<Arc<AppState>>) -> Response {
         "controlplane_error": controlplane_error,
         "bind": state.bind_addr.to_string(),
         "allow_remote": state.allow_remote,
+        "metrics_port": state.metrics_port,
+        "broker_metrics_overrides": state.broker_metrics_overrides,
     }))
     .into_response()
 }
@@ -1394,6 +1396,84 @@ pub(super) async fn rbac(State(state): State<Arc<AppState>>) -> Response {
         }))
         .into_response(),
         (Err(err), _) | (_, Err(err)) => err_response(&err),
+    }
+}
+
+/// `GET /api/metrics/snapshot`: current scraped cluster metrics and ring buffer.
+pub(super) async fn metrics_snapshot(State(state): State<Arc<AppState>>) -> Response {
+    if !state.metrics.has_samples() {
+        state
+            .metrics
+            .scrape_once(&state.settings, state.controlplane_opt())
+            .await;
+    }
+    Json(state.metrics.snapshot()).into_response()
+}
+
+/// `GET /api/bench`: active benchmark status and recent run comparison history.
+pub(super) async fn bench_state(State(state): State<Arc<AppState>>) -> Response {
+    Json(state.bench.snapshot()).into_response()
+}
+
+/// `POST /api/bench/start`: validate and start a `felix-loadgen` benchmark run.
+pub(super) async fn bench_start(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<super::bench::StartBenchRequest>,
+) -> Response {
+    let state_for_cb = Arc::clone(&state);
+    let on_done = Arc::new(move |run: &super::bench::BenchRun| {
+        let target = format!("{}:{}/{}", run.scenario, run.namespace, run.target);
+        if run.status == "completed" {
+            let headline = run
+                .summary
+                .first()
+                .and_then(|l| l.rate.map(|r| format!("{r:.0} {}", l.unit)))
+                .unwrap_or_else(|| format!("{} ms", run.duration_ms));
+            state_for_cb.record_activity("bench.finish", &target, "ok", &headline);
+        } else {
+            let err = run.error.as_deref().unwrap_or("failed");
+            state_for_cb.record_activity("bench.finish", &target, "error", err);
+        }
+    });
+
+    match state.bench.start(body, state.settings.clone(), on_done) {
+        Ok(run) => {
+            let target = format!("{}:{}/{}", run.scenario, run.namespace, run.target);
+            state.record_activity(
+                "bench.start",
+                &target,
+                "ok",
+                &format!("run #{} ({} B payload)", run.id, run.params.payload_bytes),
+            );
+            (StatusCode::ACCEPTED, Json(run)).into_response()
+        }
+        Err(super::bench::StartError::BadRequest(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+        Err(super::bench::StartError::Conflict(msg)) => {
+            (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+/// `POST /api/bench/cancel`: abort an in-progress benchmark run.
+pub(super) async fn bench_cancel(State(state): State<Arc<AppState>>) -> Response {
+    match state.bench.cancel() {
+        Some(run) => {
+            let target = format!("{}:{}/{}", run.scenario, run.namespace, run.target);
+            state.record_activity(
+                "bench.cancel",
+                &target,
+                "ok",
+                &format!("cancelled run #{} after {} ms", run.id, run.duration_ms),
+            );
+            Json(run).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no benchmark is currently running" })),
+        )
+            .into_response(),
     }
 }
 
