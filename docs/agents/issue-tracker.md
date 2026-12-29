@@ -14,7 +14,7 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 
 Pass `-R GetFelix/felix` on every `gh` write. Several worktrees and companion repos share this machine, so the inferred repo can be the wrong one.
 
-Every new issue gets a milestone: `v0.8.0` only for release gates, security, blockers and safety; everything else `v0.9.0`.
+Every new issue gets a milestone: `v0.9.0` only for 1.0-freeze prerequisites (wire, storage, client API, config/metrics/CLI contracts), encryption-at-rest and storage-quota completion, release gates, security, blockers, and correctness/safety bugs; additive features go to `v0.10.0`, and post-1.0 or non-blocking follow-ups go to `Later`.
 
 ## Pull requests as a triage surface
 
