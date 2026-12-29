@@ -34,6 +34,24 @@ pub(super) async fn run(
 ) -> anyhow::Result<()> {
     let filter = filter(args, settings)?;
     let cursor = args.cursor.as_deref().map(decode_cursor).transpose()?;
+    let pages = collect_pages(filter, args.node.as_deref(), args.limit, cursor, settings).await?;
+    if out.json {
+        for page in &pages {
+            out.json_value(&page_json(page))?;
+        }
+    } else {
+        out.text(&render(&pages))?;
+    }
+    Ok(())
+}
+
+pub(super) async fn collect_pages(
+    filter: SubscriptionFilter,
+    node: Option<&str>,
+    limit: u32,
+    cursor: Option<SubscriptionCursor>,
+    settings: &Settings,
+) -> anyhow::Result<Vec<NodePage>> {
     let broker = Broker::connect(settings).await?;
     let client = broker.cluster.client().await;
     let dialled = broker
@@ -49,8 +67,8 @@ pub(super) async fn run(
         .into_iter()
         .map(|endpoint| (endpoint.node_id, endpoint.addr))
         .collect();
-    let nodes: Vec<String> = match &args.node {
-        Some(node) => vec![node.clone()],
+    let nodes: Vec<String> = match node {
+        Some(node) => vec![node.to_string()],
         None => addresses.keys().cloned().collect(),
     };
 
@@ -59,7 +77,7 @@ pub(super) async fn run(
     if nodes.is_empty() {
         // A broker outside a cluster advertises no others: it is the only one.
         let page = client
-            .list_subscriptions(filter, Some(args.limit), cursor)
+            .list_subscriptions(filter, Some(limit), cursor)
             .await
             .mark(Exit::Server, format!("list subscriptions on {dialled}"))?;
         pages.push(NodePage::Answered(page));
@@ -73,7 +91,7 @@ pub(super) async fn run(
             let answer = match peers.client(&node).await {
                 Ok(client) => {
                     client
-                        .list_subscriptions(filter.clone(), Some(args.limit), cursor.clone())
+                        .list_subscriptions(filter.clone(), Some(limit), cursor.clone())
                         .await
                 }
                 Err(err) => Err(err),
@@ -95,14 +113,7 @@ pub(super) async fn run(
         node_id,
         error: format!("{err:#}"),
     }));
-    if out.json {
-        for page in &pages {
-            out.json_value(&page_json(page))?;
-        }
-    } else {
-        out.text(&render(&pages))?;
-    }
-    Ok(())
+    Ok(pages)
 }
 
 fn filter(args: &InspectSubsArgs, settings: &Settings) -> anyhow::Result<SubscriptionFilter> {

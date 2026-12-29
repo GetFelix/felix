@@ -27,6 +27,8 @@ mod root;
 mod stream;
 /// Tenant and namespace commands.
 mod tenancy;
+/// Local web console (`ui`).
+mod ui;
 
 pub(crate) use bench::*;
 pub(crate) use cache::*;
@@ -40,6 +42,7 @@ pub(crate) use reform::*;
 pub(crate) use root::*;
 pub(crate) use stream::*;
 pub(crate) use tenancy::*;
+pub(crate) use ui::*;
 
 #[cfg(test)]
 /// clap::{CommandFactory, Parser};

@@ -1435,6 +1435,7 @@ name = "felixctl"
 version = "0.9.0-preview.0"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.23.1",
  "bytes",
  "clap",
@@ -1443,6 +1444,7 @@ dependencies = [
  "felix-client",
  "felix-cluster",
  "felix-loadgen",
+ "futures-core",
  "quinn",
  "reqwest",
  "serde",

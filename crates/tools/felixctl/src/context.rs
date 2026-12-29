@@ -8,6 +8,8 @@
 
 mod resolve;
 
+#[cfg(test)]
+pub(crate) use resolve::Secret;
 pub(crate) use resolve::{Settings, read_file_message, resolve};
 
 use std::collections::BTreeMap;
