@@ -1633,18 +1633,21 @@ jobs:
       CARGO_TERM_COLOR: always
       # Twenty-one targets; keep the whole job inside a few minutes.
       FUZZ_SECONDS: "30"
+      # Pinned to a known-good nightly date: floating `nightly` broke third-party
+      # crate `asn1-rs 0.7.2` on 2026-12-29 with an E0308 deref-coercion error.
+      FUZZ_TOOLCHAIN: nightly-2026-12-28
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      # toolchain-exempt: cargo-fuzz needs nightly, so this job is the one
-      # place that deliberately does not use the pinned toolchain.
+      # toolchain-exempt: cargo-fuzz needs nightly, pinned to a known-good date
+      # so upstream nightly regressions do not break unrelated pull requests.
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: nightly
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
 
       - name: Rust Cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
