@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798567062961,
+  "lastUpdate": 1798568986401,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -115764,6 +115764,72 @@ window.BENCHMARK_DATA = {
             "range": "522.29",
             "unit": "us",
             "extra": "trials: 5\nmedian: 547.00\nmean: 757.60\nstdev: 522.29\ncv: 68.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "387c8937db3135e1067b936d422677d16bd0929c",
+          "message": "client: settle cancelled batches on producer close and enforce finish on retries (#4148, #4149) (#4189)\n\n* client: settle cancelled batches on producer close and enforce finish on retries\n\nFixes #4148\nFixes #4149\n\n- Check ensure_publishing inside publish_at_least_once's retry loop and before reconnecting so a call caught mid-way by finish never reconnects onto an unflushed connection.\n- Wrap failed replaced-connection flushes in AckLost and state that their outcome is unknown so felix_client::outcome_unknown returns true.\n- Settle any shard's leading unheard (cancelled) batches in doubt before the producer driver exits, and fail close()/close_within() if one still cannot be settled.\n- Use a typed ClientFinished error marked terminal and non-reconnecting so producer calls after client.finish() fail at once without leaving a sequence in doubt.\n- Update C# and Python producer doc comments to match csharp.md and python.md.\n- Fix a_dropped_shorter_resend_leaves_the_rest_to_their_caller to drop its Handed before the broker answers.\n\nSpec-Unaffected: client-side finish enforcement and producer driver close settlement are outside the TLA+ protocol models\n\n* docs: update publish/idempotent.rs line citations\n\nUpdate three shifted line citations in docs/tenant-storage-quotas-design.md for applied_nothing (1254) and refused_unapplied (1265) after the felix-client changes.\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-29T17:52:15Z",
+          "tree_id": "b95a9ecf02714fa3227c6c349335e09e7617f002",
+          "url": "https://github.com/GetFelix/felix/commit/387c8937db3135e1067b936d422677d16bd0929c"
+        },
+        "date": 1798568962000,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 147,
+            "range": "4.16",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 147.00\nmean: 148.60\nstdev: 4.16\ncv: 2.80%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 203,
+            "range": "396.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 203.00\nmean: 377.40\nstdev: 396.70\ncv: 105.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 273,
+            "range": "517.38",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 273.00\nmean: 553.40\nstdev: 517.38\ncv: 93.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 187,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 187.00\nmean: 186.80\nstdev: 1.30\ncv: 0.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 373,
+            "range": "6.38",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 373.00\nmean: 375.80\nstdev: 6.38\ncv: 1.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 535,
+            "range": "648.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 535.00\nmean: 820.80\nstdev: 648.59\ncv: 79.02%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
