@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798660113251,
+  "lastUpdate": 1798662630948,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92300,6 +92300,58 @@ window.BENCHMARK_DATA = {
             "range": "83735.25",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1615544.87\nmean: 1567246.86\nstdev: 83735.25\ncv: 5.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f2b2a1a9ec1ecf29608bb06a4565533a04b67c3a",
+          "message": "perf(broker): take Await::All up front for leader-held group polls (#4219)\n\nLeader-held consumer groups keep claim state in leader memory and write\nno claim entry on a first delivery, so poll_once always returns empty\nwhen poll_below enters with Await::Own on a current tracker and then\nretakes the slot lock and calls current_with a second time with\nAwait::All.\n\nInspect the leading shard's group setting up front in\nRaftGroups::initial_poll_wait so leader-held groups enter poll_once with\nAwait::All on the first pass, while durable groups still use Await::Own\nand the existing Read::Skipped guard inside poll_once remains as a\nfallback for concurrent setting changes.\n\nFixes #3665\n\nSpec-Unaffected: only avoids a redundant first pass before taking the\nsame Read::Index path on leader-held group polls; durable group polls\nand Raft state transitions are unchanged.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T20:21:23Z",
+          "tree_id": "f27b983fe0e9278fc206e64e15b01086c261ae6f",
+          "url": "https://github.com/GetFelix/felix/commit/f2b2a1a9ec1ecf29608bb06a4565533a04b67c3a"
+        },
+        "date": 1798662630163,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 462045.47,
+            "range": "25569.82",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 462045.47\nmean: 472801.94\nstdev: 25569.82\ncv: 5.41%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 462045.47,
+            "range": "25569.82",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 462045.47\nmean: 472801.94\nstdev: 25569.82\ncv: 5.41%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 111941.72,
+            "range": "2900.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 111941.72\nmean: 112850.87\nstdev: 2900.70\ncv: 2.57%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1119417.17,
+            "range": "29006.99",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1119417.17\nmean: 1128508.71\nstdev: 29006.99\ncv: 2.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
