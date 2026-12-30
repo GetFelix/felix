@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798614745952,
+  "lastUpdate": 1798615796160,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -116226,6 +116226,72 @@ window.BENCHMARK_DATA = {
             "range": "1178.97",
             "unit": "us",
             "extra": "trials: 5\nmedian: 504.00\nmean: 1294.60\nstdev: 1178.97\ncv: 91.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c477c4c5c0a214a48316915c86600ac22d77e8e5",
+          "message": "broker: answer idempotent header refusals in idempotent encoding and cover all publish paths (#4199)\n\nFixes #2968.\n\n- Derive AckEncoding from batch.producer before post-decode refusals in handle_acked_binary_publish_batch_control so idempotent publishes rejected for reserved felix. headers (or auth/authz) answer as PublishError rather than binary PublishAck.\n- Add broker handler tests covering single, batch, idempotent, unacked control, and unacked uni publishes carrying reserved felix. headers and non-reserved look-alikes.\n\nSpec-Unaffected: record header validation and ack framing are transport-layer checks not modeled in the TLA+ specs.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T07:11:47Z",
+          "tree_id": "b6ae6b9bf64a154a0e5b176aa2785684fbbcdf5c",
+          "url": "https://github.com/GetFelix/felix/commit/c477c4c5c0a214a48316915c86600ac22d77e8e5"
+        },
+        "date": 1798615759557,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 66,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 66.00\nmean: 66.20\nstdev: 0.84\ncv: 1.26%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 115,
+            "range": "1.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 115.20\nstdev: 1.79\ncv: 1.55%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 140,
+            "range": "275.73",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 140.00\nmean: 261.80\nstdev: 275.73\ncv: 105.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "1.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 81.00\nstdev: 1.00\ncv: 1.23%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 183,
+            "range": "30.95",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 183.00\nmean: 192.20\nstdev: 30.95\ncv: 16.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 280,
+            "range": "596.74",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 280.00\nmean: 713.60\nstdev: 596.74\ncv: 83.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
