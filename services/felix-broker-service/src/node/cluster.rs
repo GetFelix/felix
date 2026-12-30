@@ -40,7 +40,11 @@ pub(super) fn shard_state(config: &BrokerConfig) -> Option<ShardState> {
                 membership.region_bridges.iter().cloned(),
             ),
         ));
-        let ingress = Arc::new(shard_routing::IngressRouter::new(Arc::clone(&router)));
+        let ingress = Arc::new(if config.controlplane_url.is_some() {
+            shard_routing::IngressRouter::new_awaiting_feed(Arc::clone(&router))
+        } else {
+            shard_routing::IngressRouter::new(Arc::clone(&router))
+        });
         let ownership = Arc::new(tokio::sync::RwLock::new(
             shard_watch::ShardOwnership::default(),
         ));

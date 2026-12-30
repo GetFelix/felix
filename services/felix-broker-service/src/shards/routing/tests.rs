@@ -1340,3 +1340,36 @@ fn taking_in_memory_shards_leaves_cache_shards_in_the_feed() {
     assert_eq!(taken.keys().collect::<Vec<_>>(), vec![&stream.key]);
     assert_eq!(fed.keys().collect::<Vec<_>>(), vec![&cache.key]);
 }
+
+/// **Before the routing feed publishes its first snapshot, an unknown shard is
+/// `not_ready`, not `not_assigned` (#4135).** A client waits out `not_ready`
+/// across a broker restart instead of giving up after a few `not_assigned`
+/// attempts. Once the first publish lands, a truly unassigned shard answers
+/// `not_assigned`.
+#[test]
+fn a_router_awaiting_its_first_publish_answers_not_ready_not_not_assigned() {
+    let router = Arc::new(felix_router::ShardRouter::new(
+        "broker-a",
+        "us-west-2",
+        felix_router::RegionRouter::new("us-west-2".to_string()),
+    ));
+    let ingress = IngressRouter::new_awaiting_feed(router);
+    assert!(!ingress.routes_published());
+    assert_eq!(
+        ingress.dispatch(&key(0)),
+        Dispatch::Unavailable(Reason::NotReady)
+    );
+    assert_eq!(
+        ingress.dispatch_write(&key(0)),
+        Dispatch::Unavailable(Reason::NotReady)
+    );
+
+    // First publish lands with an empty table: genuinely unassigned shards now
+    // answer `not_assigned`.
+    ingress.publish(felix_router::RoutingTable::default(), &HashMap::default());
+    assert!(ingress.routes_published());
+    assert_eq!(
+        ingress.dispatch(&key(0)),
+        Dispatch::Unavailable(Reason::NotAssigned)
+    );
+}

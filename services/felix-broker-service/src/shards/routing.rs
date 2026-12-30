@@ -167,12 +167,28 @@ type PublishHook = Box<dyn FnMut(&IngressRouter) + Send>;
 /// The routes last published, behind one pointer.
 struct View {
     routes: Arc<felix_router::Routes>,
+    /// False on a cluster broker between startup and the routing feed's first
+    /// `publish`. While false, an unknown shard is reported `NotReady` rather
+    /// than `NotAssigned` so clients wait out startup instead of giving up.
+    published: bool,
 }
 
 impl IngressRouter {
     pub fn new(router: Arc<ShardRouter>) -> Self {
+        Self::with_published(router, true)
+    }
+
+    /// A router whose routing feed has not published yet. Until the first
+    /// [`Self::publish`], unknown shards answer [`Reason::NotReady`] rather
+    /// than [`Reason::NotAssigned`].
+    pub fn new_awaiting_feed(router: Arc<ShardRouter>) -> Self {
+        Self::with_published(router, false)
+    }
+
+    fn with_published(router: Arc<ShardRouter>, published: bool) -> Self {
         let view = ArcSwap::from_pointee(View {
             routes: router.routes(),
+            published,
         });
         Self {
             router,
@@ -182,6 +198,11 @@ impl IngressRouter {
             #[cfg(test)]
             before_publish: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Whether the routing feed has published at least one routing snapshot.
+    pub(crate) fn routes_published(&self) -> bool {
+        self.view.load().published
     }
 
     /// Gate every write on `lease`. Called once, at startup, before any shard
@@ -329,7 +350,10 @@ impl IngressRouter {
         if let Some(hook) = self.before_publish.lock().unwrap().as_mut() {
             hook(self);
         }
-        self.store(View { routes });
+        self.store(View {
+            routes,
+            published: true,
+        });
     }
 
     /// The generation this broker currently leads `key` at, if it does.
@@ -500,7 +524,11 @@ impl IngressRouter {
                 Dispatch::Unavailable(Reason::Stale { have, wanted })
             }
             Resolution::Unavailable(Unavailable::NoAssignment) => {
-                Dispatch::Unavailable(Reason::NotAssigned)
+                if !view.published {
+                    Dispatch::Unavailable(Reason::NotReady)
+                } else {
+                    Dispatch::Unavailable(Reason::NotAssigned)
+                }
             }
             Resolution::Unavailable(Unavailable::RegionNotRoutable { region }) => {
                 Dispatch::Unavailable(Reason::RegionNotRoutable { region })
