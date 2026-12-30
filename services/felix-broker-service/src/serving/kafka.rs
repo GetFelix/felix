@@ -214,16 +214,32 @@ impl Cluster for BrokerCluster {
             .replication
             .serving()
             .and_then(|ingress| ingress.route(&key));
-        let replicas = route
-            .as_ref()
-            .map(|route| {
-                route
+        let engine_placed = self
+            .replication
+            .serving()
+            .and_then(|ingress| ingress.engine_placement(&key));
+        let replicas_for = |leader: &str| -> Vec<String> {
+            if let Some(route) = &route {
+                return route
                     .replicas
                     .iter()
                     .map(|replica| replica.node_id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .collect();
+            }
+            let Some(placed) = &engine_placed else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for node in std::iter::once(&placed.leader).chain(&placed.replicas) {
+                if !node.is_empty()
+                    && node != leader
+                    && !out.iter().any(|existing| existing == node)
+                {
+                    out.push(node.clone());
+                }
+            }
+            out
+        };
         let dispatched = dispatch(
             self.replication.serving().map(|ingress| &**ingress),
             &self.replication,
@@ -240,23 +256,40 @@ impl Cluster for BrokerCluster {
                 .serving()
                 .and_then(|ingress| ingress.engine_elected_leader(&key))
         {
+            let replicas = replicas_for(&leader);
             return Placement::Remote { leader, replicas };
         }
         match dispatched {
-            Dispatch::Local { .. } => Placement::Local { replicas },
-            Dispatch::Forward { node_id, .. } => Placement::Remote {
-                leader: node_id,
-                replicas,
+            Dispatch::Local { .. } => Placement::Local {
+                replicas: replicas_for(&self.local.node_id),
             },
+            Dispatch::Forward { node_id, .. } => {
+                let replicas = replicas_for(&node_id);
+                Placement::Remote {
+                    leader: node_id,
+                    replicas,
+                }
+            }
             // This broker will not forward across regions, but a Kafka client
             // connects to the leader itself.
-            Dispatch::Unavailable(Reason::RegionNotRoutable { .. }) => match route {
-                Some(route) => Placement::Remote {
-                    leader: route.leader.node_id,
-                    replicas,
-                },
-                None => Placement::Unavailable,
-            },
+            Dispatch::Unavailable(Reason::RegionNotRoutable { .. }) => {
+                let leader = route
+                    .as_ref()
+                    .map(|route| route.leader.node_id.clone())
+                    .or_else(|| {
+                        engine_placed
+                            .as_ref()
+                            .filter(|placed| !placed.leader.is_empty())
+                            .map(|placed| placed.leader.clone())
+                    });
+                match leader {
+                    Some(leader) => {
+                        let replicas = replicas_for(&leader);
+                        Placement::Remote { leader, replicas }
+                    }
+                    None => Placement::Unavailable,
+                }
+            }
             Dispatch::Unavailable(_) => Placement::Unavailable,
         }
     }

@@ -23,6 +23,7 @@ fn placed(leader: &str, voters: &[&str]) -> Placed {
         leader: leader.to_string(),
         voters: voters.iter().map(|broker| broker.to_string()).collect(),
         incarnation: INCARNATION,
+        ..Placed::default()
     }
 }
 

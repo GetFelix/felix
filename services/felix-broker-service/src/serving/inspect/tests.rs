@@ -246,3 +246,59 @@ async fn a_raft_leader_reports_its_tail() {
     assert!(view.tail.is_some_and(|tail| tail > at), "{:?}", view.tail);
     EngineShards::shutdown(&*shards).await;
 }
+
+/// **A Raft shard reports its placement `assignment` in `shard_inspect` (#4004).**
+/// Durable shards are taken out of the routing table, so `ingress.route` is
+/// `None`; `inspect` reads the retained engine placement instead.
+#[tokio::test]
+async fn a_raft_shard_reports_its_placement_assignment() {
+    use std::sync::Arc;
+
+    use crate::config::BrokerConfig;
+    use crate::serving::quic::ClusterContext;
+    use crate::serving::quic::handlers::publish::build_publish_context;
+    use crate::shards::raft::tests as fixture;
+    use crate::shards::routing::EngineShards;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = fixture::broker(root.path()).await;
+    let shards = fixture::shards(&broker);
+    let orders = fixture::key("orders", 0);
+    let mut assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
+    assigned.generation = 7;
+    assigned.replicas = vec!["broker-b".to_string(), "broker-c".to_string()];
+    assigned.state = "draining".to_string();
+    assigned.successor = Some("broker-d".to_string());
+    let mut fed = felix_common::random::HashMap::default();
+    fed.insert(orders.clone(), assigned);
+    let taken = shards.take(&mut fed).await;
+    assert_eq!(taken.len(), 1);
+
+    let ingress = fixture::ingress(&shards);
+    assert!(ingress.route(&orders).is_none());
+    assert!(ingress.replicated(&orders));
+
+    let engine = crate::shards::routing::StreamEngine::new(Some(ingress));
+    engine.set_raft(Arc::clone(&shards));
+    let publish_ctx = build_publish_context(
+        Arc::clone(&broker),
+        &BrokerConfig::default(),
+        ClusterContext {
+            engine: Arc::new(engine),
+            ..ClusterContext::default()
+        },
+    );
+
+    let view = inspect(&broker, &publish_ctx, &orders).await;
+    assert_eq!(
+        view.assignment,
+        Some(felix_wire::InspectedAssignment {
+            generation: 7,
+            leader: "broker-a".to_string(),
+            replicas: vec!["broker-b".to_string(), "broker-c".to_string()],
+            draining: true,
+            successor: Some("broker-d".to_string()),
+        })
+    );
+    EngineShards::shutdown(&*shards).await;
+}

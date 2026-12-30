@@ -1373,3 +1373,121 @@ fn a_router_awaiting_its_first_publish_answers_not_ready_not_not_assigned() {
         Dispatch::Unavailable(Reason::NotAssigned)
     );
 }
+
+/// **Kafka `Metadata` and `replicated()` read Raft engine placement (#4004).**
+/// A broker with no member of a Raft shard still names placement's leader when
+/// that leader sits in an unbridged region, reports the shard's replica set,
+/// and reports `replicated() == true` when placement has replicas besides the
+/// leader.
+#[test]
+fn kafka_metadata_and_replicated_read_raft_engine_placement() {
+    struct PlacedWithReplicas {
+        placement: EnginePlacement,
+        elected: Option<&'static str>,
+    }
+
+    impl EngineShards for PlacedWithReplicas {
+        fn take<'a>(
+            &'a self,
+            _assignments: &'a mut HashMap<ShardKey, ShardAssignment>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Taken> + Send + 'a>> {
+            Box::pin(async { Taken::new() })
+        }
+
+        fn dispatch(
+            &self,
+            _key: &ShardKey,
+            nodes: &dyn Fn(&str) -> Option<NodeAt>,
+        ) -> Option<Dispatch> {
+            let target = self.elected.unwrap_or(self.placement.leader.as_str());
+            Some(match nodes(target) {
+                Some(node) => Dispatch::Forward {
+                    node_id: target.to_string(),
+                    advertise_addr: node.addr,
+                    generation: self.placement.generation,
+                    incarnation: 0,
+                },
+                None => Dispatch::Unavailable(Reason::OwnerUnavailable(target.to_string())),
+            })
+        }
+
+        fn placement(&self, _key: &ShardKey) -> Option<EnginePlacement> {
+            Some(self.placement.clone())
+        }
+
+        fn elected_leader(&self, _key: &ShardKey) -> Option<String> {
+            self.elected.map(str::to_string)
+        }
+    }
+
+    // No local member, placement leader in an unbridged region: dispatch says
+    // RegionNotRoutable, yet Kafka Metadata still names the leader and replicas.
+    let unbridged = engine_ingress(
+        PlacedWithReplicas {
+            placement: EnginePlacement {
+                generation: 4,
+                leader: "broker-b".to_string(),
+                replicas: vec!["broker-c".to_string(), "broker-d".to_string()],
+                draining: false,
+                successor: None,
+            },
+            elected: None,
+        },
+        "eu-west-1",
+        true,
+    );
+    assert!(unbridged.route(&key(0)).is_none());
+    assert!(unbridged.replicated(&key(0)));
+    assert!(matches!(
+        unbridged.dispatch(&key(0)),
+        Dispatch::Unavailable(Reason::RegionNotRoutable { .. })
+    ));
+    assert_eq!(
+        kafka_placement(unbridged),
+        felix_kafka::Placement::Remote {
+            leader: "broker-b".to_string(),
+            replicas: vec!["broker-c".to_string(), "broker-d".to_string()],
+        }
+    );
+
+    // When Raft elects a broker other than placement's leader, replicas still
+    // carry placement's leader and omit the elected leader.
+    let failover = engine_ingress(
+        PlacedWithReplicas {
+            placement: EnginePlacement {
+                generation: 4,
+                leader: "broker-a".to_string(),
+                replicas: vec!["broker-b".to_string(), "broker-c".to_string()],
+                draining: false,
+                successor: None,
+            },
+            elected: Some("broker-b"),
+        },
+        "us-west-2",
+        true,
+    );
+    assert_eq!(
+        kafka_placement(failover),
+        felix_kafka::Placement::Remote {
+            leader: "broker-b".to_string(),
+            replicas: vec!["broker-a".to_string(), "broker-c".to_string()],
+        }
+    );
+
+    // Single-replica Raft shard is not reported as replicated.
+    let rf1 = engine_ingress(
+        PlacedWithReplicas {
+            placement: EnginePlacement {
+                generation: 1,
+                leader: "broker-b".to_string(),
+                replicas: Vec::new(),
+                draining: false,
+                successor: None,
+            },
+            elected: None,
+        },
+        "us-west-2",
+        true,
+    );
+    assert!(!rf1.replicated(&key(0)));
+}

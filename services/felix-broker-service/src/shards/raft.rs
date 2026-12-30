@@ -1725,7 +1725,7 @@ enum Followed {
 
 /// Where requests for a Raft shard go while no member here knows its
 /// leader.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Placed {
     /// The broker placement names leader.
     pub(crate) leader: String,
@@ -1735,6 +1735,12 @@ pub(crate) struct Placed {
     /// The incarnation of the stream or cache this placement is for, which a
     /// forward routed by it names.
     pub(crate) incarnation: u64,
+    /// Assignment metadata kept for Kafka metadata, `AckDurability`, and
+    /// `shard_inspect`.
+    pub(crate) generation: u64,
+    pub(crate) replicas: Vec<String>,
+    pub(crate) draining: bool,
+    pub(crate) successor: Option<String>,
 }
 
 impl Placed {
@@ -1743,10 +1749,28 @@ impl Placed {
             .reported_voters()
             .map(|voters| voters.members.keys().cloned().collect())
             .unwrap_or_default();
+        let replicas = assignment.pending_set.as_ref().map_or_else(
+            || assignment.replicas.clone(),
+            |pending| pending.replicas.clone(),
+        );
         Self {
             leader: assignment.leader.clone(),
             voters,
             incarnation: assignment.incarnation,
+            generation: assignment.generation,
+            replicas,
+            draining: assignment.is_draining(),
+            successor: assignment.successor.clone(),
+        }
+    }
+
+    fn engine_placement(&self) -> super::routing::EnginePlacement {
+        super::routing::EnginePlacement {
+            generation: self.generation,
+            leader: self.leader.clone(),
+            replicas: self.replicas.clone(),
+            draining: self.draining,
+            successor: self.successor.clone(),
         }
     }
 
@@ -2446,6 +2470,10 @@ impl EngineShards for RaftShards {
             }
             dispatch => dispatch,
         })
+    }
+
+    fn placement(&self, key: &ShardKey) -> Option<super::routing::EnginePlacement> {
+        self.placed.lock().get(key).map(Placed::engine_placement)
     }
 
     fn elected_leader(&self, key: &ShardKey) -> Option<String> {
