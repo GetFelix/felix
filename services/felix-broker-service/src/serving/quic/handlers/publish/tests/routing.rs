@@ -160,15 +160,10 @@ async fn a_forwarded_publish_is_stamped_with_the_shard_it_was_routed_for() {
     }
 }
 
-pub(super) fn ingress_with_routing(
+pub(super) fn table_with_routing(
     shards: u32,
     routing: felix_wire::routing::ShardRouting,
-) -> crate::shards::routing::IngressRouter {
-    let router = Arc::new(felix_router::ShardRouter::new(
-        "broker-a",
-        "us-west-2",
-        felix_router::RegionRouter::new("us-west-2".to_string()),
-    ));
+) -> felix_router::RoutingTable {
     let assignments: HashMap<_, _> = (0..shards)
         .map(|shard| {
             let key = crate::shards::ShardKey {
@@ -203,10 +198,20 @@ pub(super) fn ingress_with_routing(
         })
         .collect();
     let nodes = HashMap::default();
-    router.publish(
-        crate::shards::routing::routing_table_from(&assignments, &nodes),
-        &nodes,
-    );
+    crate::shards::routing::routing_table_from(&assignments, &nodes)
+}
+
+pub(super) fn ingress_with_routing(
+    shards: u32,
+    routing: felix_wire::routing::ShardRouting,
+) -> crate::shards::routing::IngressRouter {
+    let router = Arc::new(felix_router::ShardRouter::new(
+        "broker-a",
+        "us-west-2",
+        felix_router::RegionRouter::new("us-west-2".to_string()),
+    ));
+    let nodes = HashMap::default();
+    router.publish(table_with_routing(shards, routing), &nodes);
     crate::test_support::served_engine::serving_every_stream(router)
 }
 

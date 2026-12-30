@@ -444,7 +444,10 @@ pub(crate) fn resolve_declared_shard(
     };
     // A stream the snapshot does not know is left to the route, which
     // answers `not_found` for one that is gone. A broker with no cluster has
-    // one shard per stream, which no width can split.
+    // one shard per stream, which no width can split. Return shard 0 from this
+    // same snapshot load rather than re-reading the routing view: a newer
+    // snapshot could know the stream and return a non-zero shard without
+    // having checked `declared` against it.
     let Some(placement) = publish_ctx.ingress.as_ref().and_then(|ingress| {
         ingress.placement_for(
             crate::shards::ShardKind::Stream,
@@ -453,13 +456,7 @@ pub(crate) fn resolve_declared_shard(
             stream,
         )
     }) else {
-        return Ok(resolve_shard(
-            publish_ctx,
-            tenant_id,
-            namespace,
-            stream,
-            key,
-        ));
+        return Ok(UNKEYED_SHARD);
     };
     let (shards, routing) = (placement.shards, placement.routing);
     // Every mapping puts every key of a one-shard stream on shard 0, so there
