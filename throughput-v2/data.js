@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798635258084,
+  "lastUpdate": 1798642595407,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91988,6 +91988,58 @@ window.BENCHMARK_DATA = {
             "range": "26204.90",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1168688.71\nmean: 1170532.87\nstdev: 26204.90\ncv: 2.24%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e0b7f1da9372756e216bb51bf8033860894ec8fb",
+          "message": "fix: fence in-memory stream deletes and check incarnation on local writes (#4021) (#4216)\n\n* Fence in-memory stream deletes and check incarnation on local writes\n\nFixes #4021.\n\nPrevents writes right after a delete and re-create from reaching the\ndeleted stream or cache before catalog sync catches up:\n\n- Fence in-memory stream deletes at metadata level 69 so deleting an\n  in-memory stream (or its namespace or tenant) waits for its placed\n  owner to report stopped and holds the name until the fence clears.\n- Track in-memory delete watermarks on Broker, hold delete fences in\n  RaftShards::stopped_under while a memory group is open or a diskless\n  broker has not applied the delete, and wake catalog sync immediately\n  on unstopped fences, heartbeat fences, and unregistered or newer\n  incarnation shard assignments.\n- Notify the shard routing feed via Broker::catalog_updated whenever\n  catalog metadata changes so newly synced streams and caches open\n  immediately without waiting for the next polling interval.\n- Enforce expected incarnation on local write paths: in-memory stream\n  publishes (Engine::write_in_memory), durable Raft stream writes and\n  trims (RaftShard::check_term_and_incarnation), and local cache\n  operations (apply_cache_local_at / control/cache.rs), refusing\n  mismatches as retryable without masking StreamHandleInactive.\n\nSpec-Unaffected: broker catalog/routing sync wakeups, local incarnation\nchecks, and control-plane delete fencing are outside the modelled Raft\nlog replication state machine.\n\n* Preserve StaleRoute refusal for forwarded publishes naming an incarnation\n\nSpec-Unaffected: forwarded publish error mapping is outside the modelled\nRaft log replication state machine.\n\n* Expect MEMORY_STREAM_FENCE_LEVEL in flagged delete Raft test\n\nSpec-Unaffected: unit test expectation update for metadata version 69.\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T14:47:51Z",
+          "tree_id": "9475b688776435c8e4d8cb094a2fd2befb096268",
+          "url": "https://github.com/GetFelix/felix/commit/e0b7f1da9372756e216bb51bf8033860894ec8fb"
+        },
+        "date": 1798642594833,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 553894.99,
+            "range": "27172.05",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 553894.99\nmean: 565322.97\nstdev: 27172.05\ncv: 4.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 553894.99,
+            "range": "27172.05",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 553894.99\nmean: 565322.97\nstdev: 27172.05\ncv: 4.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 130173.99,
+            "range": "3391.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 130173.99\nmean: 129047.64\nstdev: 3391.15\ncv: 2.63%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1301739.87,
+            "range": "33911.57",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1301739.87\nmean: 1290476.44\nstdev: 33911.57\ncv: 2.63%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
