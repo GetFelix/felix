@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798666791426,
+  "lastUpdate": 1798667654129,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -117348,6 +117348,72 @@ window.BENCHMARK_DATA = {
             "range": "788.80",
             "unit": "us",
             "extra": "trials: 5\nmedian: 370.00\nmean: 849.80\nstdev: 788.80\ncv: 92.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4642d422ca0f531dbfe6dd4be50ddb7f7f83ec24",
+          "message": "raft: restore graceful catch-up, max_shards cap, follower handoff, and felixctl views (#4212)\n\n* raft: restore graceful catch-up, max_shards cap, follower handoff, and felixctl views\n\nRestore the five smaller v0.7.3 behaviours tracked for Raft shards:\n- Graceful stop waits for each led Raft shard's tail to reach at least one\n  voting follower before shutting down peer transport, bounded by the\n  shutdown drain budget, and updates graceful-shutdown docs.\n- Raft replacement and top-up placement (`newcomer_beside`) enforce\n  `node.spec.capacity.max_shards` before picking a newcomer.\n- Closing a live Raft stream copy after a local storage error or reopen\n  passes a `ShardHandoff` (pointing at the known leader when available)\n  so attached subscribers receive `ShardMoved` instead of a clean EOF.\n- `GET /v1/shard-moves` (`felixctl shard moves`) lists in-progress Raft\n  drains, balance moves, replacements, top-ups, and leadership handovers.\n- `felixctl inspect shard` populates `committed` from the Raft engine's\n  committed read bound.\n\nFixes #4013\nSpec-Unaffected: changes broker shutdown, placement capacity filtering,\nsubscriber handoff on local close, and operator inspection APIs without\naltering TLA+-modelled replication or consensus transitions.\n\n* test(cluster): wait for Raft shard move listing to settle after undo\n\nIn operator_moves::cancelling_a_staged_move_leaves_the_shard_where_it_was, wait for GET /v1/shard-moves to empty once the Raft target shrinks back to the owner, matching an_operator_moves_a_shard_and_the_move_completes, because /v1/shard-moves now reports in-progress Raft voter removal until the leader reports the settled voter set.\n\nSpec-Unaffected: cluster routing test synchronization only\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T21:45:19Z",
+          "tree_id": "a01386a775d7dd6f4a77507e738f3c9eed52cf2c",
+          "url": "https://github.com/GetFelix/felix/commit/4642d422ca0f531dbfe6dd4be50ddb7f7f83ec24"
+        },
+        "date": 1798667605398,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 96,
+            "range": "2.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 96.00\nmean: 94.60\nstdev: 2.51\ncv: 2.65%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 143,
+            "range": "10.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 144.00\nstdev: 10.22\ncv: 7.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 169,
+            "range": "346.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 169.00\nmean: 330.80\nstdev: 346.15\ncv: 104.64%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 117,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 117.00\nmean: 117.40\nstdev: 0.89\ncv: 0.76%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 257,
+            "range": "20.32",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 257.00\nmean: 265.60\nstdev: 20.32\ncv: 7.65%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 379,
+            "range": "460.06",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 379.00\nmean: 595.40\nstdev: 460.06\ncv: 77.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
