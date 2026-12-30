@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798627770076,
+  "lastUpdate": 1798635258084,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91936,6 +91936,58 @@ window.BENCHMARK_DATA = {
             "range": "15330.30",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1265000.96\nmean: 1264304.80\nstdev: 15330.30\ncv: 1.21%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9ec2c5e31938e33ce742cce7f0fb319aeb2c1fd7",
+          "message": "fix(storage): compact applied head trim entries to bound memory and head snapshots (#4214)\n\nHead.entries previously retained every trim record above the log base for the lifetime of the shard, growing linearly with trim frequency (over 500k entries per month when trimming every 5s) in memory, in the persisted head snapshot, and during startup verification.\n\nCollapse applied entries in Head::compact_applied down to the single winning setter (or one zero-floor entry when all applied trims have floor 0 so holds_trims stays true) while keeping unapplied entries untouched and shrinking over-allocated Vec capacity. Stream and compact trims on FrameStore open as well, and compact on observe and rollover snapshot so write-only streams stay bounded too.\n\nTrack compaction watermarks (compacted_below and dropped_after) so cold history queries (floor_as_of) and rewinds (truncate, restore_to, hold_retention_at_commit, or pruning past the setter) fall back to scanning or rebuilding from the underlying log segments on disk.\n\nFixes #4032\nSpec-Unaffected: in-memory compaction of already-applied trim entries preserves exact floor, setter, delete_bound, and historical floor_as_of semantics\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T12:45:14Z",
+          "tree_id": "b1685cbcd5a2f9a163fecd7f12997bc3ea806872",
+          "url": "https://github.com/GetFelix/felix/commit/9ec2c5e31938e33ce742cce7f0fb319aeb2c1fd7"
+        },
+        "date": 1798635257313,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 518813.12,
+            "range": "41431.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 518813.12\nmean: 512721.73\nstdev: 41431.63\ncv: 8.08%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 518813.12,
+            "range": "41431.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 518813.12\nmean: 512721.73\nstdev: 41431.63\ncv: 8.08%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 116868.87,
+            "range": "2620.49",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 116868.87\nmean: 117053.29\nstdev: 2620.49\ncv: 2.24%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1168688.71,
+            "range": "26204.90",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1168688.71\nmean: 1170532.87\nstdev: 26204.90\ncv: 2.24%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
