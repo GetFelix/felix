@@ -2106,7 +2106,7 @@ fn open_sealed(
     let header = *reader.header();
     if !config.verify_all
         && header.first_index == first
-        && let Some(index) = FrameIndex::load(&index_path(dir, first), &header, end)
+        && let Some((index, true)) = FrameIndex::load_checked(&index_path(dir, first), &header, end)
         && let Some(tail) = reader.check_tail(&index, end)?
     {
         let segment = Sealed::new(indexes, header, &index, end, tail.last.index.next());

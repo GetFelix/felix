@@ -1627,8 +1627,6 @@ impl Inner {
                 Err(ReadError::Failed(err)) => return Err(err),
                 Err(ReadError::Cold(cold)) => cold,
             };
-            #[cfg(test)]
-            self.gates.park(SealStep::IndexCold);
             match self.load_index(&cold, share) {
                 Ok(index) => warm.hold(&cold, index),
                 Err(err) => {
@@ -1648,6 +1646,8 @@ impl Inner {
 
     /// Load the index of `cold`, and put it on disk if it had to be rebuilt.
     fn load_index(&self, cold: &ColdSegment, share: bool) -> Result<Arc<FrameIndex>> {
+        #[cfg(test)]
+        self.gates.park(SealStep::IndexCold);
         let loaded = cold.load(share)?;
         if loaded.rebuilt {
             self.rewrite_index(cold, &loaded.index);

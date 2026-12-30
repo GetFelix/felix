@@ -101,11 +101,25 @@ impl FrameIndex {
             return None;
         }
         let bytes = file.metadata().ok()?.len().checked_sub(INDEX_HEADER_LEN)?;
+        if !bytes.is_multiple_of(FRAME_INDEX_ENTRY_LEN) {
+            return None;
+        }
+        let header_len = segment.encoded_len();
         let entry_at = |at: u64| {
             let mut entry = [0; FRAME_INDEX_ENTRY_LEN as usize];
             let position = INDEX_HEADER_LEN + at * FRAME_INDEX_ENTRY_LEN;
             let read = crate::io::read_at(&file, &mut entry, position).ok()?;
-            (read == entry.len()).then(|| FrameIndexEntry::decode(&entry))
+            if read != entry.len() {
+                return None;
+            }
+            let decoded = FrameIndexEntry::decode(&entry);
+            // A zeroed or out-of-range entry (e.g. from power loss on an
+            // unsynced index file) breaks binary search order; treat the file
+            // as unusable so the caller schedules a repair.
+            (decoded.position >= header_len
+                && decoded.index >= segment.first_index
+                && decoded.base_offset >= segment.base_offset)
+                .then_some(decoded)
         };
         let (mut below, mut above) = (0, bytes / FRAME_INDEX_ENTRY_LEN);
         let last = match above.checked_sub(1) {
@@ -132,6 +146,18 @@ impl FrameIndex {
     /// or past `valid_end` are dropped. The rest may still be rotted, so the
     /// reader checks the frame at an entry before it starts there.
     pub fn load(path: &Path, segment: &FrameSegmentHeader, valid_end: u64) -> Option<Self> {
+        Self::load_checked(path, segment, valid_end).map(|(index, _)| index)
+    }
+
+    /// Like [`Self::load`], and also reports whether every byte past the header
+    /// formed a valid, in-order entry below `valid_end`. `false` means the file
+    /// had zeroed, out-of-order, past-end, or torn entries and should be
+    /// rebuilt.
+    pub(crate) fn load_checked(
+        path: &Path,
+        segment: &FrameSegmentHeader,
+        valid_end: u64,
+    ) -> Option<(Self, bool)> {
         let mut buf = Vec::new();
         File::open(path).ok()?.read_to_end(&mut buf).ok()?;
         if (buf.len() as u64) < INDEX_HEADER_LEN || buf[0..24] != Self::file_header(segment) {
@@ -139,7 +165,7 @@ impl FrameIndex {
         }
         let mut index = Self::new(segment);
         // A torn last entry is what a crash leaves; stop at the last whole one.
-        let (entries, _) =
+        let (entries, remainder) =
             buf[INDEX_HEADER_LEN as usize..].as_chunks::<{ FRAME_INDEX_ENTRY_LEN as usize }>();
         index.entries.reserve_exact(entries.len());
         for entry in entries {
@@ -148,7 +174,8 @@ impl FrameIndex {
                 index.push(entry);
             }
         }
-        Some(index)
+        let exact = remainder.is_empty() && index.entries.len() == entries.len();
+        Some((index, exact))
     }
 
     /// The index file's header: the record index's layout, with
