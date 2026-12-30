@@ -66,31 +66,33 @@ when the directory or shard is not there.
 This tool takes no key. For a sealed file it checks the checksums over the
 stored bytes, where the file has them, and says the contents were not checked.
 
-`records` does not read the log of a Raft shard, which is every durable shard
-this version writes, and exits 1 for one. For a log an older release wrote, it
-decodes the records around one offset of one shard, so you can look at what a
-position `segments` named actually holds. It seeks with the sparse
-index and decodes up to --around records (default 10, at most 1000, or 100
-with --payload) on each side of --offset. --damage reads the shard from its
-start instead and centres the window on the first record that fails. Each row
-shows the offset, the time the record carries, its kind, its payload size and
-where it sits on disk. Payload bytes are shown only with --payload, and each is
-cut at 64 KiB. --json prints one line per record.
+`records` decodes the records around one offset of one shard (both Raft
+`.frames` logs and older `.log` segments), so you can look at what a position
+`segments` named actually holds. It seeks with the sparse index and decodes up
+to --around records (default 10, at most 1000, or 100 with --payload) on each
+side of --offset. --damage reads the shard from its start instead and centres
+the window on the first record that fails. Each row shows the offset, the time
+the record carries, its kind, its payload size and where it sits on disk.
+Payload bytes are shown only with --payload, and each is cut at 64 KiB. --json
+prints one line per record. For sealed `.frames` segments read without the key,
+frame headers and ciphertext checksums are verified, each sealed row is marked
+as sealed, and the sealed offset range is noted on stderr (exiting 1 unless
+damage is found).
 
 A record that fails to verify ends the read and is shown as the last row; the
 rows before it are kept. Whether that is a torn tail or damage is startup's
 verdict for the three settings above, the same as `segments` gives. Segments
 startup would remove, such as a rollover's leftovers, are not read.
 
-It exits 0 when it read the offset, 7 when a record in the range is damaged
-or an offset inside the log has no record, 6 when the read ended at a torn
-tail startup would cut, 5 when the offset is below the oldest segment or past
-the end of the log or the shard is not there, 2 for bad arguments and 1 for an
-I/O error. The status describes the range; a note says when startup would
-refuse or repair the shard elsewhere. It is strictly read-only and does not trust an index:
-a missing or stale one only makes the read slower. Next to a running broker
-the active segment's last record may be an append in flight, which shows as a
-torn tail.";
+It exits 0 when it read the offset cleanly, 7 when a record in the range is
+damaged or an offset inside the log has no record, 6 when the read ended at a
+torn tail startup would cut, 5 when the offset is below the oldest segment or
+past the end of the log or the shard is not there, 2 for bad arguments and 1
+for an I/O error or sealed records whose contents require the key. The status
+describes the range; a note says when startup would refuse or repair the shard
+elsewhere. It is strictly read-only and does not trust an index: a missing or
+stale one only makes the read slower. Next to a running broker the active
+segment's last record may be an append in flight, which shows as a torn tail.";
 
 /// What `inspect segments` was asked.
 #[derive(Debug, Default, PartialEq, Eq)]

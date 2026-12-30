@@ -35,10 +35,10 @@ placement pass would do with each shard and why it is waiting.
 `felixctl data inspect segments` reads a broker's data directory from disk,
 without starting a broker: every shard's segments, whether their records and indexes
 verify, and what startup would do with each shard. It is the tool for a broker
-that will not start. For a log an older release wrote,
-`felixctl data inspect records` then decodes the records
-around one offset of one shard, so you can see what sits at the position
-`inspect segments` named. Both are read-only.
+that will not start. `felixctl data inspect records` then decodes the records
+around one offset of one shard (for both Raft `.frames` logs and older `.log`
+segments), so you can see what sits at the position `inspect segments` named.
+Both are read-only.
 
 More `felixctl inspect` commands are coming
 ([#1077](https://github.com/GetFelix/felix/issues/1077)): `inspect conns` for
@@ -690,15 +690,16 @@ damage, not a torn tail, unless `FELIX_DURABLE_REPAIR_CHECKSUM_TAIL` is `true`.
 The header verified, so the record is complete and may have been acknowledged.
 That setting is defensible with `FsyncMode::None` and not with `OnCommit`.
 
-**Looking at the records around the damage, on a log from an older release.**
-`felixctl data inspect records` reads the `.log` segments that releases before
-0.8 wrote. It does not read a Raft shard's `.frames`: it exits 1 for one and
-says so. `inspect segments` says where a
-segment stops verifying, as a segment and a byte. `felixctl data inspect records`
-decodes the records near an offset of one shard, so you can see which records
-are readable, what they hold, and where the first bad one sits. Reach the data
-directory the same ways as above, and give it the directory, the shard as
-`TENANT/NAMESPACE/NAME/SHARD`, and either an offset to look at or `--damage`,
+**Looking at the records around the damage.**
+`felixctl data inspect records` reads both Raft `.frames` segments and older
+`.log` segments. `inspect segments` says where a segment stops verifying, as a
+segment and a byte. `felixctl data inspect records` decodes the records near an
+offset of one shard, so you can see which records are readable, what they hold,
+and where the first bad one sits (for sealed `.frames` segments without the
+tenant key, it verifies frame headers and ciphertext checksums and marks the
+sealed offsets explicitly). Reach the data directory the same ways as above, and
+give it the directory, the shard as `TENANT/NAMESPACE/NAME/SHARD`, and either an
+offset to look at or `--damage`,
 which reads the shard from its start and centres the window on the first record
 that fails:
 
