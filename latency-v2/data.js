@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798626878264,
+  "lastUpdate": 1798627765496,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -116688,6 +116688,72 @@ window.BENCHMARK_DATA = {
             "range": "48.54",
             "unit": "us",
             "extra": "trials: 5\nmedian: 328.00\nmean: 307.40\nstdev: 48.54\ncv: 15.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2f770683a4ce5f977037d3a7ab164fdc4402444b",
+          "message": "feat(storage): bound active segment size under small retention_bytes (#4211)\n\nAdd LogConfig::effective_segment_size_bytes so streams configured with a\nretention_bytes smaller than segment_size_bytes roll smaller segments\n(retention_bytes / 2, floored at 1024.min(configured)) on both DiskLog and\nRaft FrameStore, updating live when retention bounds change.\n\nTighten size-based retention cuts in FrameStore::retention_cut and\nDiskLog's RetentionPlan::choose so a cut only drops a sealed segment when\nremaining non-empty segments still hold at least retention_bytes, excluding\nempty active segment headers so cutting at a fresh boundary never hides\nrecords just written.\n\nAdd unit and Raft retention integration tests covering small retention_bytes\nrollover and newest-record retention bounds.\n\nFixes #4007\n\nSpec-Unaffected: bounding segment rollover size and retaining at least\nretention_bytes on size cuts does not change Raft protocol transitions\nmodelled in TLA+.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T10:41:49Z",
+          "tree_id": "0570c2d60969c0d546431379f5e1f65f0c7c8784",
+          "url": "https://github.com/GetFelix/felix/commit/2f770683a4ce5f977037d3a7ab164fdc4402444b"
+        },
+        "date": 1798627722814,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 90,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 90.00\nmean: 90.40\nstdev: 0.55\ncv: 0.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 129,
+            "range": "3.35",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 129.00\nmean: 129.20\nstdev: 3.35\ncv: 2.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 175,
+            "range": "6.54",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 175.00\nmean: 177.60\nstdev: 6.54\ncv: 3.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 125,
+            "range": "12.19",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 125.00\nmean: 130.20\nstdev: 12.19\ncv: 9.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 256,
+            "range": "273.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 256.00\nmean: 377.60\nstdev: 273.70\ncv: 72.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 870,
+            "range": "513.90",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 870.00\nmean: 814.00\nstdev: 513.90\ncv: 63.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
