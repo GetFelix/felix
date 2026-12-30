@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798666795728,
+  "lastUpdate": 1798667658508,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92404,6 +92404,58 @@ window.BENCHMARK_DATA = {
             "range": "35712.32",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1249771.00\nmean: 1236777.46\nstdev: 35712.32\ncv: 2.89%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4642d422ca0f531dbfe6dd4be50ddb7f7f83ec24",
+          "message": "raft: restore graceful catch-up, max_shards cap, follower handoff, and felixctl views (#4212)\n\n* raft: restore graceful catch-up, max_shards cap, follower handoff, and felixctl views\n\nRestore the five smaller v0.7.3 behaviours tracked for Raft shards:\n- Graceful stop waits for each led Raft shard's tail to reach at least one\n  voting follower before shutting down peer transport, bounded by the\n  shutdown drain budget, and updates graceful-shutdown docs.\n- Raft replacement and top-up placement (`newcomer_beside`) enforce\n  `node.spec.capacity.max_shards` before picking a newcomer.\n- Closing a live Raft stream copy after a local storage error or reopen\n  passes a `ShardHandoff` (pointing at the known leader when available)\n  so attached subscribers receive `ShardMoved` instead of a clean EOF.\n- `GET /v1/shard-moves` (`felixctl shard moves`) lists in-progress Raft\n  drains, balance moves, replacements, top-ups, and leadership handovers.\n- `felixctl inspect shard` populates `committed` from the Raft engine's\n  committed read bound.\n\nFixes #4013\nSpec-Unaffected: changes broker shutdown, placement capacity filtering,\nsubscriber handoff on local close, and operator inspection APIs without\naltering TLA+-modelled replication or consensus transitions.\n\n* test(cluster): wait for Raft shard move listing to settle after undo\n\nIn operator_moves::cancelling_a_staged_move_leaves_the_shard_where_it_was, wait for GET /v1/shard-moves to empty once the Raft target shrinks back to the owner, matching an_operator_moves_a_shard_and_the_move_completes, because /v1/shard-moves now reports in-progress Raft voter removal until the leader reports the settled voter set.\n\nSpec-Unaffected: cluster routing test synchronization only\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T21:45:19Z",
+          "tree_id": "a01386a775d7dd6f4a77507e738f3c9eed52cf2c",
+          "url": "https://github.com/GetFelix/felix/commit/4642d422ca0f531dbfe6dd4be50ddb7f7f83ec24"
+        },
+        "date": 1798667657470,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 422262.82,
+            "range": "12606.57",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 422262.82\nmean: 424359.22\nstdev: 12606.57\ncv: 2.97%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 422262.82,
+            "range": "12606.57",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 422262.82\nmean: 424359.22\nstdev: 12606.57\ncv: 2.97%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 101824.74,
+            "range": "824.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 101824.74\nmean: 101653.58\nstdev: 824.06\ncv: 0.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1018247.39,
+            "range": "8240.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1018247.39\nmean: 1016535.80\nstdev: 8240.58\ncv: 0.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
