@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798619393990,
+  "lastUpdate": 1798622223140,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91780,6 +91780,58 @@ window.BENCHMARK_DATA = {
             "range": "3496.98",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1326026.65\nmean: 1326984.77\nstdev: 3496.98\ncv: 0.26%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1623af7429cb54b21a961bcbcbb691df0b78dc11",
+          "message": "felixctl: add embedded Mission Control web console (felixctl ui) (#4188)\n\n* felixctl: add embedded Mission Control web console (felixctl ui)\n\n* felixctl ui: add live metrics charts, benchmark runner, and docs guide (#4192)\n\n* felixctl ui: match Prometheus _bucket/_sum/_count by suffix\n\nStrip Prometheus-synthesized _bucket, _sum, and _count suffixes in ui/metrics.rs instead of embedding synthetic felix_*_bucket / _sum / _count string literals, so check_metrics_reference.py sees only registered metric names while still guarding ui/metrics.rs against stale metric references.\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T09:08:25Z",
+          "tree_id": "7c61bf92119369993950afbc7b341872d8d4ea26",
+          "url": "https://github.com/GetFelix/felix/commit/1623af7429cb54b21a961bcbcbb691df0b78dc11"
+        },
+        "date": 1798622222666,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 522350.29,
+            "range": "31203.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 522350.29\nmean: 531227.85\nstdev: 31203.68\ncv: 5.87%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 522350.29,
+            "range": "31203.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 522350.29\nmean: 531227.85\nstdev: 31203.68\ncv: 5.87%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 130427.63,
+            "range": "1338.71",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 130427.63\nmean: 130484.55\nstdev: 1338.71\ncv: 1.03%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1304276.27,
+            "range": "13387.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1304276.27\nmean: 1304845.44\nstdev: 13387.15\ncv: 1.03%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
