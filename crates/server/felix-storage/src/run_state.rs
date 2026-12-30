@@ -105,10 +105,104 @@ static BEGAN_IN: Mutex<Vec<(PathBuf, Option<BootId>)>> = Mutex::new(Vec::new());
 /// rotates the storage id. See [`rotates_on_crash`].
 static RELAXED_RUNS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Held across a read and rewrite of the record of a run under way, so
-/// [`forget_boot`] or [`mark_clean`] is never undone by a boot written from
-/// an older read. Also keeps writers of the shared temporary file apart.
+/// Held across a read, decision, and rewrite of the run-state record so
+/// [`forget_boot`], [`name_boot`], [`mark_clean`], and [`begin_with`] never
+/// interleave or overwrite each other's updates, and writers of the shared
+/// temporary file stay apart.
+///
+/// Global lock order across this module is strictly:
+/// `REWRITE` -> `ID_RECORDS` -> `DURABLE_CHANGES` -> leaf locks
+/// (`STOPPED_DIRS`, `WATCHED`, `BEGAN_IN`, `RELAXED_RUNS`).
+/// Any durable sync failure while `REWRITE` or `ID_RECORDS` is held on the
+/// current thread defers [`forget_watched`] until the outermost guard drops.
 static REWRITE: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Nesting depth of `REWRITE` and `ID_RECORDS` guards on the current
+    /// thread. While non-zero, [`durable_change`] queues failed-sync
+    /// directories here instead of calling [`forget_watched`] inline.
+    static DEFER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DEFERRED_STOPS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct StopDeferral;
+
+impl StopDeferral {
+    fn enter() -> Self {
+        DEFER_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+
+    fn defer(dir: &Path) -> bool {
+        DEFER_DEPTH.with(|depth| {
+            if depth.get() == 0 {
+                return false;
+            }
+            DEFERRED_STOPS.with(|stops| stops.borrow_mut().push(dir.to_path_buf()));
+            true
+        })
+    }
+
+    fn leave(self) {
+        std::mem::forget(self);
+        Self::finish();
+    }
+
+    fn finish() {
+        let drain = DEFER_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            next == 0
+        });
+        if drain {
+            let dirs: Vec<PathBuf> =
+                DEFERRED_STOPS.with(|stops| std::mem::take(&mut *stops.borrow_mut()));
+            for dir in dirs {
+                crate::disk_log::note_lost_durability(&dir);
+                forget_watched(&dir);
+            }
+        }
+    }
+}
+
+impl Drop for StopDeferral {
+    fn drop(&mut self) {
+        Self::finish();
+    }
+}
+
+pub(crate) struct DeferredLockGuard {
+    guard: Option<parking_lot::MutexGuard<'static, ()>>,
+    deferral: Option<StopDeferral>,
+}
+
+impl Drop for DeferredLockGuard {
+    fn drop(&mut self) {
+        // Release the mutex before running any deferred `forget_watched`,
+        // which re-acquires `REWRITE`.
+        drop(self.guard.take());
+        if let Some(deferral) = self.deferral.take() {
+            deferral.leave();
+        }
+    }
+}
+
+fn lock_rewrite() -> DeferredLockGuard {
+    let guard = REWRITE.lock();
+    DeferredLockGuard {
+        guard: Some(guard),
+        deferral: Some(StopDeferral::enter()),
+    }
+}
+
+pub(crate) fn lock_id_records() -> DeferredLockGuard {
+    let guard = ID_RECORDS.lock();
+    DeferredLockGuard {
+        guard: Some(guard),
+        deferral: Some(StopDeferral::enter()),
+    }
+}
 
 /// What the record says about the run before this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +347,11 @@ pub fn begin_with(
     repair_pending: impl FnOnce() -> bool,
     mut fresh: impl FnMut() -> [u8; 16],
 ) -> Result<Begun> {
+    // Hold `REWRITE` across the read, rotation decision, and write of
+    // `run-state` so a detached `forget_boot` or `name_boot` from an earlier
+    // run in this process cannot land between reading the last run's record
+    // and writing the new one (#3672).
+    let _rewrite = lock_rewrite();
     // A restore that stopped part way may have put older data back under
     // the id it had, with no evidence yet; a start would hand out its
     // offsets again.
@@ -299,6 +398,8 @@ pub fn begin_with(
         },
         last_run => last_run,
     };
+    #[cfg(test)]
+    tests::begin_read(root);
     let recorded = read_registration(root)?;
     let restored = origin == Origin::Loaded && recorded.behind(registered);
     // A new id already tells peers to start over. `||` order matters: the
@@ -375,11 +476,9 @@ pub fn begin_with(
         (true, None) => encode(RUNNING, RELAXED, id).to_vec(),
         (false, _) => encode(RUNNING, 0, id).to_vec(),
     };
-    // Under `REWRITE`, taken inside the durable change as `mark_clean` does: a
-    // detached `name_boot` or `forget_boot` of an earlier run shares the
-    // temporary file, and its rename would find it gone.
+    // `REWRITE` is already held from the start of `begin_with`, keeping any
+    // detached `name_boot` or `forget_boot` off the shared temporary file.
     durable_change(root, FILE_NAME, || {
-        let _rewrite = REWRITE.lock();
         replace_file(root, FILE_NAME, &record, true)
     })?;
     {
@@ -533,7 +632,7 @@ fn name_boot(root: &Path) -> Result<()> {
     let Some(Some(boot)) = began else {
         return Ok(());
     };
-    let _rewrite = REWRITE.lock();
+    let _rewrite = lock_rewrite();
     let bytes = match crate::fs::read(path_in(root)) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -975,7 +1074,7 @@ pub struct Mint {
 /// Held across a registration's rebinding and a rotation, so a rebinding that
 /// read the mint record before a rotation removed it cannot write it back
 /// under the old id a crash may keep.
-pub(crate) static ID_RECORDS: Mutex<()> = Mutex::new(());
+static ID_RECORDS: Mutex<()> = Mutex::new(());
 
 pub(crate) fn record_mint(root: &Path, mint: Mint) -> Result<()> {
     let body = format!(
@@ -1019,7 +1118,7 @@ pub fn forget_mint(root: &Path) -> Result<()> {
 /// record leaves the directory reading as older than its registration, which
 /// rotates it again.
 pub fn record_dated_registration(root: &Path, registration: Binding) -> Result<()> {
-    let _rotation = ID_RECORDS.lock();
+    let _rotation = lock_id_records();
     let current = storage_identity::load(root)?;
     let follows = |bound: Binding| {
         bound.registered_at_millis == registration.registered_at_millis
@@ -1192,10 +1291,11 @@ pub(crate) fn decode_registration(bytes: &[u8]) -> Option<u64> {
 /// Record that the run under `id` stopped with everything it acknowledged
 /// synced. Only once nothing will write to the directory again.
 pub fn mark_clean(root: &Path, id: StorageId) -> Result<()> {
-    // A detached vouch may still be naming the boot of this run. The lock is
-    // let go before a failed sync runs `forget_watched`, which takes it too.
+    // Take `REWRITE` before `DURABLE_CHANGES` to match `begin_with`; a failed
+    // sync inside `durable_change` defers `forget_watched` until `_rewrite`
+    // drops.
+    let _rewrite = lock_rewrite();
     durable_change(root, FILE_NAME, || {
-        let _rewrite = REWRITE.lock();
         replace_file(root, FILE_NAME, &encode(STOPPED, 0, id), true)
     })
 }
@@ -1218,7 +1318,7 @@ pub fn mark_clean(root: &Path, id: StorageId) -> Result<()> {
 /// too. That needs no new file, and on ext4 or XFS no free block, so it
 /// still works on a full disk.
 pub fn forget_boot(root: &Path) -> Result<()> {
-    let _rewrite = REWRITE.lock();
+    let _rewrite = lock_rewrite();
     let bytes = match crate::fs::read(path_in(root)) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1295,7 +1395,8 @@ pub(crate) fn forget_watched(poisoned: &Path) {
         crate::disk_log::durable_mark::canonical_dir(poisoned),
         watched_canonical(),
     );
-    for root in WATCHED.lock().iter() {
+    let roots = WATCHED.lock().clone();
+    for root in &roots {
         // A simulation runs many brokers in one process, one per root.
         #[cfg(feature = "sim")]
         if crate::fs::root_of(root) != broker {
@@ -1556,7 +1657,7 @@ pub(crate) fn durable_change<T>(
         };
         (result, stopped)
     };
-    if stopped {
+    if stopped && !StopDeferral::defer(dir) {
         // What this broker vouched for may now be lost like a poisoned log's
         // acknowledged records, so it is treated as one.
         crate::disk_log::note_lost_durability(dir);
