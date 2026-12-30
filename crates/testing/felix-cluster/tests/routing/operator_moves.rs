@@ -152,6 +152,14 @@ async fn cancelling_a_staged_move_leaves_the_shard_where_it_was() {
     )
     .await
     .expect("the set to return to the owner");
+    felix_cluster::wait::until(Duration::from_secs(30), "the move to end", || async {
+        cluster
+            .shard_moves()
+            .await
+            .is_ok_and(|moves| moves["items"] == serde_json::json!([]))
+    })
+    .await
+    .expect("the moves listing to empty");
     assert_eq!(
         cluster.shard_moves().await.expect("list moves")["items"],
         serde_json::json!([])
