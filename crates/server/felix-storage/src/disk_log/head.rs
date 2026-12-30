@@ -52,8 +52,13 @@ impl HeadEntry {
     }
 }
 
-/// Every trim record a log holds at or above its base, and which of them
-/// apply.
+/// The active trim records a log holds at or above its base, and which of
+/// them apply.
+///
+/// Once applied, earlier and dominated trim entries are collapsed by
+/// [`Head::compact_applied`] so memory and the `head` snapshot stay O(1) in
+/// the number of applied trims instead of growing without bound over a log's
+/// lifetime.
 #[derive(Debug, Default, Clone)]
 pub(super) struct Head {
     /// Ascending by offset.
@@ -66,6 +71,16 @@ pub(super) struct Head {
     /// A floor kept without its trim record (`raft_log::floor`): a Raft
     /// member that installed a stream snapshot skipped that record.
     carried: Option<HeadEntry>,
+    /// Compaction dropped at least one positive-floor applied entry strictly
+    /// below this offset (or `head` was loaded from a compacted `head` file
+    /// as of this offset). Queries at or above this offset are answered
+    /// exactly from `entries`; queries below it must consult the log.
+    compacted_below: Offset,
+    /// Highest offset of a positive-floor applied entry dropped after the
+    /// retained setter (or `as_of - 1` when loaded from a compacted `head`
+    /// file). Only matters if pruning deletes the retained setter while this
+    /// offset is still at or above the new base.
+    dropped_after: Offset,
 }
 
 impl Head {
@@ -76,6 +91,8 @@ impl Head {
             applied: 0,
             setter: None,
             carried: None,
+            compacted_below: 0,
+            dropped_after: 0,
         }
     }
 
@@ -124,6 +141,62 @@ impl Head {
         &self.entries
     }
 
+    /// Whether `entries` plus `carried` can answer [`Self::floor_as_of`] at
+    /// `offset` without consulting the log on disk.
+    pub(super) fn covers_history_at(&self, offset: Offset) -> bool {
+        offset >= self.compacted_below
+    }
+
+    /// The floor from in-memory `entries` and `carried` at or below `offset`.
+    /// Exact whenever [`Self::covers_history_at`] is true.
+    pub(super) fn floor_as_of(&self, offset: Offset) -> Offset {
+        self.entries
+            .iter()
+            .chain(self.carried.iter())
+            .filter(|entry| entry.offset <= offset)
+            .map(|entry| entry.floor)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The carried floor if its trim offset is at or below `offset`, else 0.
+    pub(super) fn carried_floor_as_of(&self, offset: Offset) -> Offset {
+        self.carried
+            .as_ref()
+            .filter(|entry| entry.offset <= offset)
+            .map_or(0, |entry| entry.floor)
+    }
+
+    /// Whether lowering the apply bound to `bound` could withdraw the
+    /// retained setter while earlier applied trims were compacted away.
+    pub(super) fn needs_rebuild_for_bound(&self, bound: Offset) -> bool {
+        self.compacted_below > 0 && bound <= self.compacted_below
+    }
+
+    /// Whether pruning the log to `base` could remove the retained setter
+    /// while a later positive-floor trim compacted away is still at or above
+    /// `base`.
+    pub(super) fn needs_rebuild_for_prune(&self, base: Offset) -> bool {
+        self.dropped_after >= base && self.entries.first().is_none_or(|entry| entry.offset < base)
+    }
+
+    /// Whether keeping only `base..tail` (after a truncation, reset, or
+    /// purge) could expose a trim that [`Self::compact_applied`] dropped.
+    pub(super) fn needs_rebuild_after_keep(&self, base: Offset, tail: Offset) -> bool {
+        if base >= tail {
+            return false;
+        }
+        let cut_into_compacted = self.compacted_below > 0 && tail <= self.compacted_below;
+        cut_into_compacted || self.needs_rebuild_for_prune(base)
+    }
+
+    /// Mark that entries loaded from a `head` file as of `as_of` may already
+    /// have had superseded trims below `as_of` compacted out.
+    fn mark_loaded_compacted(&mut self, as_of: Offset) {
+        self.compacted_below = self.compacted_below.max(as_of);
+        self.dropped_after = self.dropped_after.max(as_of.saturating_sub(1));
+    }
+
     /// Whether an entry waits for the apply bound to pass it.
     pub(super) fn has_pending(&self) -> bool {
         self.applied < self.entries.len()
@@ -168,16 +241,58 @@ impl Head {
         }
     }
 
+    /// Collapse applied entries `0..self.applied` down to the single winning
+    /// `setter` (or `entries[0]` when all applied trims had `floor == 0`, so
+    /// a log holding trims stays non-empty). Unapplied entries are kept
+    /// untouched.
+    pub(super) fn compact_applied(&mut self) {
+        if self.applied <= 1 {
+            return;
+        }
+        let kept_idx = self.setter.unwrap_or(0);
+        let kept_offset = self.entries[kept_idx].offset;
+        if self.entries[..kept_idx].iter().any(|entry| entry.floor > 0) {
+            self.compacted_below = self.compacted_below.max(kept_offset);
+        }
+        if let Some(last_dropped) = self.entries[kept_idx + 1..self.applied]
+            .iter()
+            .rev()
+            .find(|entry| entry.floor > 0)
+        {
+            self.dropped_after = self.dropped_after.max(last_dropped.offset);
+        }
+        self.entries.swap(0, kept_idx);
+        self.entries.drain(1..self.applied);
+        self.applied = 1;
+        if self.setter.is_some() {
+            self.setter = Some(0);
+        }
+        self.shrink_entries();
+    }
+
     /// Forget the entries at or after `offset`, for a truncation.
     pub(super) fn truncate_from(&mut self, offset: Offset) {
+        if offset == 0 {
+            self.compacted_below = 0;
+            self.dropped_after = 0;
+        } else {
+            self.dropped_after = self.dropped_after.min(offset.saturating_sub(1));
+        }
         let keep = self.entries.partition_point(|entry| entry.offset < offset);
         self.entries.truncate(keep);
         self.applied = self.applied.min(keep);
         self.recompute();
+        self.shrink_entries();
     }
 
     /// Forget the entries below `base`, whose records were deleted.
     pub(super) fn prune_below(&mut self, base: Offset) {
+        if base >= self.compacted_below {
+            self.compacted_below = 0;
+        }
+        if base > self.dropped_after {
+            self.dropped_after = 0;
+        }
         let gone = self.entries.partition_point(|entry| entry.offset < base);
         if gone == 0 {
             return;
@@ -185,6 +300,15 @@ impl Head {
         self.entries.drain(..gone);
         self.applied = self.applied.saturating_sub(gone);
         self.recompute();
+        self.shrink_entries();
+    }
+
+    fn shrink_entries(&mut self) {
+        let cap = self.entries.capacity();
+        let len = self.entries.len();
+        if cap > 64 && len.saturating_mul(4) < cap {
+            self.entries.shrink_to(len.saturating_mul(2).max(16));
+        }
     }
 
     fn recompute(&mut self) {
@@ -224,15 +348,16 @@ pub(super) fn rebuild(
             && entries.iter().all(|entry| entry.offset < *as_of)
             && verified(segments, entries, base)
     });
-    let (mut entries, from) = match saved {
-        Some((as_of, entries)) => (
-            entries
+    let (mut entries, from, saved_as_of) = match saved {
+        Some((as_of, entries)) => {
+            let kept: Vec<_> = entries
                 .into_iter()
                 .filter(|entry| entry.offset >= base)
-                .collect::<Vec<_>>(),
-            as_of.max(base),
-        ),
-        None => (Vec::new(), base),
+                .collect();
+            let saved_as_of = (!kept.is_empty()).then_some(as_of);
+            (kept, as_of.max(base), saved_as_of)
+        }
+        None => (Vec::new(), base, None),
     };
     let to = if active_has_trims { tail } else { active_base };
     let read_sealed = from < active_base;
@@ -244,7 +369,13 @@ pub(super) fn rebuild(
                 .filter_map(HeadEntry::of),
         );
     }
-    Ok((Head::new(entries), read_sealed))
+    let mut head = Head::new(entries);
+    if let Some(as_of) = saved_as_of
+        && as_of > base
+    {
+        head.mark_loaded_compacted(as_of);
+    }
+    Ok((head, read_sealed))
 }
 
 /// Whether every saved entry at or above `base` is the trim record the log

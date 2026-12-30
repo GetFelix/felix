@@ -27,23 +27,11 @@ pub(crate) struct FrameHead {
 }
 
 impl FrameHead {
-    /// The head of the log in `dir`, from its trim records in order, each
-    /// with its entry's index, and its carried floor, opened under `keys`.
-    pub(crate) fn rebuild<'a>(
-        dir: &Path,
-        keys: Option<SegmentKeys>,
-        trims: impl IntoIterator<Item = &'a (Index, LogRecord)>,
-    ) -> Result<Self> {
-        let entries = trims
-            .into_iter()
-            .filter_map(|(index, record)| {
-                HeadEntry::of(record).map(|entry| HeadEntry {
-                    offset: index.get(),
-                    ..entry
-                })
-            })
-            .collect();
-        let mut head = Head::new(entries);
+    /// Start an empty head for `dir`, loading its carried floor if any.
+    /// Callers scanning a log incrementally feed trims via [`Self::observe_record`]
+    /// and compact applied trims as they go with [`Self::apply`].
+    pub(crate) fn open(dir: &Path, keys: Option<SegmentKeys>) -> Result<Self> {
+        let mut head = Head::new(Vec::new());
         let held = keys.as_ref().map(crate::encryption::SegmentKeys::current);
         let keyring = held.as_deref();
         if let Some(carried) = carried_floor::load(dir, keyring).map_err(StorageError::Io)? {
@@ -54,6 +42,16 @@ impl FrameHead {
             keys,
             head,
         })
+    }
+
+    /// Note a single trim record read during open or rebuild at entry `index`.
+    pub(crate) fn observe_record(&mut self, index: Index, record: &LogRecord) {
+        if let Some(entry) = HeadEntry::of(record) {
+            self.head.observe(std::iter::once(HeadEntry {
+                offset: index.get(),
+                ..entry
+            }));
+        }
     }
 
     /// Note the trims among `records`, one per entry, just written from
@@ -79,9 +77,17 @@ impl FrameHead {
         self.head.prune_below(base.get());
     }
 
-    /// Apply every trim below `bound`. True while one waits for it to rise.
+    /// Whether keeping only `base..tail` requires rebuilding from disk because
+    /// superseded trims were compacted away.
+    pub(crate) fn needs_rebuild_after_keep(&self, base: Index, tail: Index) -> bool {
+        self.head.needs_rebuild_after_keep(base.get(), tail.get())
+    }
+
+    /// Apply every trim below `bound`, compacting superseded applied trims.
+    /// True while one waits for it to rise.
     pub(crate) fn apply(&mut self, bound: Index) -> bool {
         self.head.apply(bound.get());
+        self.head.compact_applied();
         self.head.has_pending()
     }
 
@@ -101,17 +107,26 @@ impl FrameHead {
         self.head.pending_floor()
     }
 
-    /// The floor the trims at or below entry `index` set.
+    #[cfg(test)]
+    pub(crate) fn retained_entries(&self) -> usize {
+        self.head.entries().len()
+    }
+
+    /// Whether in-memory entries plus `carried` can answer [`Self::floor_as_of`]
+    /// at `index` without scanning the log on disk.
+    pub(crate) fn covers_history_at(&self, index: Index) -> bool {
+        self.head.covers_history_at(index.get())
+    }
+
+    /// The floor the trims in memory at or below entry `index` set. Exact
+    /// whenever [`Self::covers_history_at`] is true.
     pub(crate) fn floor_as_of(&self, index: Index) -> Offset {
-        let index = index.get();
-        self.head
-            .entries()
-            .iter()
-            .chain(self.head.carried())
-            .filter(|entry| entry.offset <= index)
-            .map(|entry| entry.floor)
-            .max()
-            .unwrap_or(0)
+        self.head.floor_as_of(index.get())
+    }
+
+    /// The carried floor if its trim index is at or below `index`, else 0.
+    pub(crate) fn carried_floor_as_of(&self, index: Index) -> Offset {
+        self.head.carried_floor_as_of(index.get())
     }
 
     pub(crate) fn carried(&self) -> Option<CarriedFloor> {
