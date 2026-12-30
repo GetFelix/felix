@@ -228,14 +228,14 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
             return Err(anyhow!("malformed acked publish prefix"));
         }
     };
-    let reply_error = |error: ClientError| async move {
+    let reply_error = |encoding: AckEncoding, error: ClientError| async move {
         handle_ack_enqueue_result(
             send_outgoing_critical(
                 out_ack_tx,
                 out_ack_depth,
                 "felix_broker_out_ack_depth",
                 ack_throttle_tx,
-                AckEncoding::Binary.error(request_id, error),
+                encoding.error(request_id, error),
             )
             .await,
             ack_timeout_state,
@@ -258,7 +258,11 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
             }
             log_decode_error("acked_binary_publish_batch", &anyhow!(err), frame);
             count_publish("error");
-            reply_error(ClientError::invalid("malformed publish batch")).await?;
+            reply_error(
+                AckEncoding::Binary,
+                ClientError::invalid("malformed publish batch"),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -269,19 +273,24 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
     }
 
     let producer = batch.producer;
+    let encoding = if producer.is_some() {
+        AckEncoding::Idempotent
+    } else {
+        AckEncoding::Binary
+    };
     let batch = batch.batch;
     let Some(auth_ctx) = auth_ctx else {
-        reply_error(ClientError::unauthenticated("auth required")).await?;
+        reply_error(encoding, ClientError::unauthenticated("auth required")).await?;
         return Ok(());
     };
     if auth_ctx.tenant_id() != batch.tenant_id {
         count_publish("error");
-        reply_error(ClientError::forbidden("tenant mismatch")).await?;
+        reply_error(encoding, ClientError::forbidden("tenant mismatch")).await?;
         return Ok(());
     }
     if !auth_ctx.allows_stream(Action::StreamPublish, &batch.namespace, &batch.stream) {
         count_publish("error");
-        reply_error(ClientError::forbidden("forbidden")).await?;
+        reply_error(encoding, ClientError::forbidden("forbidden")).await?;
         return Ok(());
     }
 
@@ -289,7 +298,7 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
         Ok(headers) => headers,
         Err(err) => {
             count_publish("error");
-            reply_error(err).await?;
+            reply_error(encoding, err).await?;
             return Ok(());
         }
     };
@@ -303,11 +312,7 @@ pub(crate) async fn handle_acked_binary_publish_batch_control(
         ack_on_commit,
         // Answered like `publish_idempotent`, so a refusal stays typed. The
         // client reads JSON and binary acks off the same stream.
-        if producer.is_some() {
-            AckEncoding::Idempotent
-        } else {
-            AckEncoding::Binary
-        },
+        encoding,
         out_ack_tx,
         out_ack_depth,
         ack_throttle_tx,
