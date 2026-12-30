@@ -55,6 +55,24 @@ impl Broker {
             .stream_incarnation(tenant_id, namespace, stream)
     }
 
+    /// Highest stream incarnation this process has applied a delete through,
+    /// regardless of whether durable storage is present.
+    pub fn stream_deleted_in_memory_through(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+    ) -> Option<u64> {
+        let key = StreamKey::new(tenant_id, namespace, stream);
+        self.deleted_streams_in_memory.lock().get(&key).copied()
+    }
+
+    fn record_stream_deleted_in_memory(&self, key: &StreamKey, through: u64) {
+        let mut deleted = self.deleted_streams_in_memory.lock();
+        let entry = deleted.entry(key.clone()).or_insert(through);
+        *entry = (*entry).max(through);
+    }
+
     /// How far this broker has durably recorded the control plane's delete
     /// of a stream's incarnations: a registration of one at or below it is
     /// refused from then on, across restarts. `None` when none is recorded.
@@ -179,6 +197,7 @@ impl Broker {
             ),
         };
         self.write_marker(&pending).await?;
+        self.record_stream_deleted_in_memory(&key, through);
         if let Some(incarnation) = covered {
             self.drop_stream(&key).await;
             // Nothing opens the stream from here on, so nothing recreates
@@ -199,6 +218,7 @@ impl Broker {
         for &tombstone in tombstones {
             let (tenant_id, namespace, stream, through) = tombstone;
             let key = StreamKey::new(tenant_id, namespace, stream);
+            self.record_stream_deleted_in_memory(&key, through);
             match self.tombstone_work(&key, through).await? {
                 TombstoneWork::Done => {}
                 TombstoneWork::Floor => floors.push(tombstone),

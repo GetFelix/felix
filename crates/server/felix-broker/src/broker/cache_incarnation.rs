@@ -129,6 +129,24 @@ impl Broker {
         Ok(())
     }
 
+    /// Highest cache incarnation this process has applied a delete through,
+    /// regardless of whether a log-backed cache store is present.
+    pub fn cache_deleted_in_memory_through(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        cache: &str,
+    ) -> Option<u64> {
+        let key = CacheKey::new(tenant_id, namespace, cache);
+        self.deleted_caches_in_memory.lock().get(&key).copied()
+    }
+
+    fn record_cache_deleted_in_memory(&self, key: &CacheKey, through: u64) {
+        let mut deleted = self.deleted_caches_in_memory.lock();
+        let entry = deleted.entry(key.clone()).or_insert(through);
+        *entry = (*entry).max(through);
+    }
+
     /// [`Broker::stream_deleted_through`] for a cache: how far its marker or
     /// floor records the control plane's delete, which refuses a
     /// registration of an incarnation at or below it.
@@ -212,6 +230,7 @@ impl Broker {
             ),
         };
         self.write_cache_marker(&pending).await?;
+        self.record_cache_deleted_in_memory(&key, through);
         if let Some(incarnation) = covered {
             self.drop_cache(&key).await;
             self.set_cache_incarnation(tenant_id, namespace, cache, None);
@@ -231,6 +250,7 @@ impl Broker {
         let mut floors = Vec::new();
         for &(tenant_id, namespace, cache, through) in tombstones {
             let key = CacheKey::new(tenant_id, namespace, cache);
+            self.record_cache_deleted_in_memory(&key, through);
             match self.cache_tombstone_work(&key, through).await? {
                 Work::Done => {}
                 Work::Floor => floors.push((key.tenant_id, key.namespace, key.cache, through)),

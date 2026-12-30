@@ -215,7 +215,7 @@ async fn write_scratch(broker: &Broker, engine: &StreamEngine, payloads: &[&'sta
         .map(|p| bytes::Bytes::from_static(p))
         .collect();
     engine
-        .write_in_memory(shard.as_ref(), generation, &payloads, None)
+        .write_in_memory(shard.as_ref(), generation, None, &payloads, None)
         .await
         .is_ok()
 }
@@ -589,6 +589,7 @@ async fn a_write_routed_before_a_recreate_is_refused_after_it() {
         .write_in_memory(
             Some(&scratch),
             stale,
+            None,
             &[bytes::Bytes::from_static(b"stale")],
             None,
         )
@@ -765,4 +766,157 @@ async fn a_standalone_quorum_stream_is_acknowledged() {
         stop.cancel();
         EngineShards::shutdown(&*shards).await;
     }
+}
+
+/// **A local in-memory publish refuses an older memory group incarnation (#4021).**
+/// When the broker's catalog already holds the recreated stream (incarnation 2)
+/// while the memory group is still serving incarnation 1, a local publish
+/// (direct or via `write_in_memory`) is refused as retryable and writes nothing
+/// to the old group or to the new stream's subscribers.
+#[tokio::test]
+async fn a_local_in_memory_publish_refuses_an_older_memory_group_incarnation() {
+    use crate::serving::quic::handlers::publish::direct::{
+        DirectPublishError, LocalTarget, publish_direct,
+    };
+
+    let (broker, shards, engine) = alone_in_memory(1).await;
+    assert!(shards.feed_memory_alone().await);
+    let scratch = key("scratch", 0);
+    let Some(Dispatch::Local { generation }) = engine.standalone_dispatch(&scratch) else {
+        panic!("scratch is served at incarnation 1");
+    };
+    assert_eq!(engine.memory_incarnation(&scratch), Some(1));
+
+    // Simulate catalog already holding incarnation 2 while the memory group
+    // remains open at incarnation 1 (e.g., before the routing feed closes 1).
+    let broker_v2 = Arc::new(Broker::new(felix_storage::EphemeralCache::new().into()));
+    broker_v2.register_tenant("t1").await.expect("tenant");
+    broker_v2.register_namespace("t1", "ns").await.expect("ns");
+    register_scratch(&broker_v2, 2).await;
+    assert_eq!(
+        engine.memory_incarnation(&scratch),
+        Some(1),
+        "memory group is still at incarnation 1"
+    );
+
+    let handle = broker_v2
+        .resolve_stream_handle("t1", "ns", "scratch", 0)
+        .await
+        .expect("new handle at incarnation 2");
+    assert_eq!(handle.incarnation(), 2);
+
+    let mut sub = broker_v2
+        .subscribe_from(
+            "t1",
+            "ns",
+            "scratch",
+            0,
+            felix_broker::StartPosition::Latest,
+        )
+        .await
+        .expect("subscribe new stream")
+        .subscription;
+
+    let refused = publish_direct(
+        &broker_v2,
+        None,
+        &engine,
+        LocalTarget {
+            handle,
+            shard: Some(scratch.clone()),
+            generation,
+        },
+        &[bytes::Bytes::from_static(b"must-not-land")],
+        None,
+        Duration::from_secs(5),
+    )
+    .await;
+    match refused {
+        Err(DirectPublishError::NotWritten(err)) => {
+            let ce = crate::serving::quic::client_error::ClientError::from_anyhow(&err);
+            assert_eq!(ce.retry(), felix_wire::RetryClass::Retry, "{err}");
+        }
+        other => panic!("expected retryable NotWritten refusal, got {other:?}"),
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), sub.recv())
+            .await
+            .is_err(),
+        "a refused publish was delivered to the new stream's subscriber"
+    );
+    assert!(
+        scratch_ring(&broker_v2).await.is_empty(),
+        "a refused publish landed in the new stream's ring"
+    );
+    assert!(
+        scratch_ring(&broker).await.is_empty(),
+        "a refused publish landed in the old stream's ring"
+    );
+    EngineShards::shutdown(&*shards).await;
+}
+
+/// **A local cache operation refuses an older open group incarnation (#4021).**
+/// When the catalog holds incarnation 2 while the open durable cache group is
+/// still at incarnation 1, `apply_cache_local_at` refuses as retryable and
+/// writes nothing to the old group.
+#[tokio::test]
+async fn a_local_cache_op_refuses_an_older_group_incarnation() {
+    use crate::serving::cache_routing::{apply_cache_local_at, put_request};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = cache_broker(root.path(), "sessions").await;
+    let (shards, engine) = members(&broker, Arc::new(fleet_of_one()));
+    begin(&shards);
+    let cache = ShardKey {
+        kind: ShardKind::Cache,
+        ..key("sessions", 0)
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let term = loop {
+        let mut placed = shards.standalone_assignments().await;
+        shards.take(&mut placed).await;
+        shards.answered(Some(tokio::time::Instant::now()), None);
+        if let Some(term) = shards.leading(&cache) {
+            break term;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let err = apply_cache_local_at(
+        (&engine, Duration::from_secs(5)),
+        "t1",
+        "ns",
+        "sessions",
+        "k",
+        put_request(bytes::Bytes::from_static(b"stale-inc"), None),
+        None,
+        0,
+        term,
+        Some(INCARNATION + 1),
+    )
+    .await
+    .expect_err("mismatched incarnation must be refused");
+    let ce = crate::serving::quic::client_error::ClientError::from_anyhow(&err);
+    assert_eq!(ce.retry(), felix_wire::RetryClass::Retry, "{err}");
+
+    let old = apply_cache_local_at(
+        (&engine, Duration::from_secs(5)),
+        "t1",
+        "ns",
+        "sessions",
+        "k",
+        crate::serving::forward::CacheRequest::Get,
+        None,
+        0,
+        term,
+        Some(INCARNATION),
+    )
+    .await
+    .expect("read old incarnation");
+    assert_eq!(
+        old.value, None,
+        "refused put must not have written old group"
+    );
+    EngineShards::shutdown(&*shards).await;
 }

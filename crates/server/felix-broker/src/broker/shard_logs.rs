@@ -92,9 +92,17 @@ impl Broker {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Notified after every change to a registered stream's or cache's
+    /// metadata so the shard routing feed re-evaluates held assignments
+    /// without waiting for its next polling tick.
+    pub fn catalog_updated(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.catalog_updated)
+    }
+
     pub(super) fn catalog_changed(&self) {
         self.catalog_changes
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.catalog_updated.notify_one();
     }
 
     /// Whether a stream's logs open only once it is registered.

@@ -617,6 +617,7 @@ fn commands() -> Vec<MetaCommand> {
             take_shards: true,
             incarnations: true,
             fence: true,
+            fence_memory: true,
         },
         MetaCommand::CreateNamespace {
             namespace: namespace(),
@@ -628,6 +629,7 @@ fn commands() -> Vec<MetaCommand> {
             take_shards: true,
             incarnations: true,
             fence: true,
+            fence_memory: true,
         },
         MetaCommand::CreateStream {
             needs_identity: true,
@@ -647,6 +649,7 @@ fn commands() -> Vec<MetaCommand> {
             take_reports: true,
             incarnations: true,
             fence: true,
+            fence_memory: true,
         },
         MetaCommand::CreateCache {
             needs_identity: true,

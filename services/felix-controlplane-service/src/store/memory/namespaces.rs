@@ -57,6 +57,7 @@ pub(super) async fn delete_namespace(
     cleanup: ShardCleanup,
     decide: super::Decide,
     fence: bool,
+    fence_memory: bool,
 ) -> StoreResult<()> {
     if !store.tenant_exists(&key.tenant_id).await? {
         return Err(StoreError::NotFound("tenant".into()));
@@ -100,12 +101,13 @@ pub(super) async fn delete_namespace(
                 decide,
             )
             .await;
-            if fence && stream.durable {
+            if (stream.durable && fence) || (!stream.durable && fence_memory) {
                 super::delete_fences::record(
                     store,
                     ShardKind::Stream,
                     stream_key,
                     stream.incarnation,
+                    !stream.durable,
                 )
                 .await;
             }
@@ -158,8 +160,14 @@ pub(super) async fn delete_namespace(
             .await;
             if fence {
                 let fenced = super::delete_fences::cache_key(cache_key);
-                super::delete_fences::record(store, ShardKind::Cache, &fenced, cache.incarnation)
-                    .await;
+                super::delete_fences::record(
+                    store,
+                    ShardKind::Cache,
+                    &fenced,
+                    cache.incarnation,
+                    false,
+                )
+                .await;
             }
             store.cache_changes.write().await.record(|seq| CacheChange {
                 seq,

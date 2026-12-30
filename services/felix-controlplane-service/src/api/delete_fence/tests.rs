@@ -447,3 +447,99 @@ async fn a_voters_node_record_goes_only_once_it_is_declared_dead() {
         .await
         .expect("delete the node");
 }
+
+#[tokio::test]
+async fn an_in_memory_stream_delete_waits_for_its_placed_owner_and_holds_recreate() {
+    let (store, token) = placed().await;
+    let body = serde_json::json!({
+        "stream": "scratch",
+        "kind": "Stream",
+        "shards": 1,
+        "durable": false,
+        "retention": { "max_age_seconds": null, "max_size_bytes": null },
+        "consistency": "Leader",
+        "delivery": "AtMostOnce",
+    });
+    let (status, created) = send(
+        Arc::clone(&store),
+        "POST",
+        STREAM,
+        &token,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let incarnation = created["incarnation"].as_u64().expect("incarnation");
+    assert_ne!(incarnation, 0);
+
+    // Place the in-memory shard on broker-x with no Raft target.
+    let mut assignment = crate::store::reform::tests::shard();
+    assignment.key = crate::model::ShardKey {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "scratch".to_string(),
+        shard: 0,
+        kind: ShardKind::Stream,
+    };
+    assignment.incarnation = incarnation;
+    assignment.leader = "broker-x".to_string();
+    assignment.replicas.clear();
+    assignment.raft.set_target(None);
+    assignment.raft.set_voters(None);
+    assignment.raft.set_formed(None);
+    assignment.raft.set_bases(None);
+    assignment.raft.set_seed(None);
+    store
+        .put_shard_assignment(assignment)
+        .await
+        .expect("assignment");
+
+    let delete = tokio::spawn(send(
+        Arc::clone(&store),
+        "DELETE",
+        format!("{STREAM}/scratch"),
+        token.clone(),
+        None,
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !delete.is_finished(),
+        "in-memory stream delete answered before its owner reported stopped"
+    );
+
+    // Recreate is refused while the old owner has not reported stopped.
+    let (recreate_status, recreate_body) = send(
+        Arc::clone(&store),
+        "POST",
+        STREAM,
+        &token,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(
+        recreate_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{recreate_body}"
+    );
+    assert_eq!(recreate_body["code"], "deleting", "{recreate_body}");
+
+    // Once broker-x reports stopped, the delete completes and recreate succeeds.
+    let scratch_key = StreamKey {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "scratch".to_string(),
+    };
+    store
+        .record_stream_stopped("broker-x", ShardKind::Stream, &scratch_key, incarnation)
+        .await
+        .expect("record stopped");
+    let (status, answer) = delete.await.expect("join delete");
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+
+    let (status, recreated) = send(Arc::clone(&store), "POST", STREAM, &token, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{recreated}");
+    assert!(
+        recreated["incarnation"].as_u64().unwrap() > incarnation,
+        "{recreated}"
+    );
+}

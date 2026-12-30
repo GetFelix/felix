@@ -125,6 +125,7 @@ async fn admits(served: &EngineServed) -> bool {
         .write_in_memory(
             Some(&ticks()),
             generation,
+            None,
             &[bytes::Bytes::from_static(b"tick")],
             None,
         )
@@ -246,6 +247,7 @@ async fn a_write_unanswered_at_the_close_is_refused_at_its_answer() {
             .write_in_memory(
                 Some(&ticks()),
                 generation,
+                None,
                 &[bytes::Bytes::from_static(b"tick")],
                 None,
             )

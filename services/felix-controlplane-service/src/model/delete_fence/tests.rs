@@ -7,9 +7,14 @@ fn of<'a>(
     incarnation: u64,
     assignments: impl IntoIterator<Item = &'a ShardAssignment>,
 ) -> Option<StreamDeleteFence> {
-    StreamDeleteFence::of(ShardKind::Stream, &key(), incarnation, assignments, |_| {
-        Vec::new()
-    })
+    StreamDeleteFence::of(
+        ShardKind::Stream,
+        &key(),
+        incarnation,
+        false,
+        assignments,
+        |_| Vec::new(),
+    )
 }
 
 fn none() -> BTreeSet<String> {
@@ -124,6 +129,7 @@ fn a_target_replaced_before_the_group_reached_it_is_still_fenced() {
         ShardKind::Stream,
         &key(),
         assignment.incarnation,
+        false,
         [&assignment],
         |_| issued.clone(),
     )
@@ -160,9 +166,33 @@ fn a_shard_whose_group_never_formed_has_nothing_to_stop() {
             ShardKind::Stream,
             &key(),
             assignment.incarnation,
+            false,
             [&assignment],
             |_| vec![set.clone()],
         )
         .is_some()
     );
+}
+
+#[test]
+fn an_in_memory_stream_fences_its_placed_leader_without_a_raft_target() {
+    let mut assignment = shard();
+    assignment.replicas.clear();
+    assignment.raft.set_target(None);
+    assignment.raft.set_voters(None);
+    assignment.raft.set_formed(None);
+    assignment.raft.set_bases(None);
+    assignment.raft.set_seed(None);
+    let fence = StreamDeleteFence::of(
+        ShardKind::Stream,
+        &key(),
+        assignment.incarnation,
+        true,
+        [&assignment],
+        |_| Vec::new(),
+    )
+    .expect("in-memory stream has a placed leader to stop");
+    assert!(!fence.complete(&none()));
+    assert!(fence.names("a"));
+    assert!(stopped(fence, &["a"]).complete(&none()));
 }

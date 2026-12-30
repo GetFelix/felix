@@ -115,6 +115,25 @@ impl EngineMemory {
         self.served.lock().contains_key(key)
     }
 
+    /// Whether any shard of `kind` named `stream` at incarnation `through` or
+    /// earlier is still served here in memory.
+    pub(super) fn holds_through(
+        &self,
+        kind: ShardKind,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        through: u64,
+    ) -> bool {
+        self.served.lock().iter().any(|(key, served)| {
+            key.kind == kind
+                && key.tenant_id == tenant_id
+                && key.namespace == namespace
+                && key.stream == stream
+                && served.incarnation <= through
+        })
+    }
+
     /// The incarnation of the stream or cache `key` is served for here. A
     /// close forgets it before it closes the group, so once a write has its
     /// turn in a group this never names an older one.
@@ -171,10 +190,12 @@ impl EngineMemory {
         for key in keys {
             let assignment = &assignments[key];
             let current = self.served.lock().get(key).copied();
-            let serves = assignment.leader == self.local
-                && !assignment.is_draining()
-                && self.in_memory_at(key, assignment.incarnation).await;
-            if !serves {
+            let owned = assignment.leader == self.local && !assignment.is_draining();
+            let registered = owned && self.in_memory_at(key, assignment.incarnation).await;
+            if owned && !registered {
+                self.broker.request_catalog_refresh();
+            }
+            if !registered {
                 if let Some(served) = current {
                     closes.push((key.clone(), served, handoff(assignment, &self.local)));
                 }

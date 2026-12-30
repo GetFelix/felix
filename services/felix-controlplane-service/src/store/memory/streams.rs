@@ -170,6 +170,7 @@ pub(super) async fn delete_stream(
     cleanup: ShardCleanup,
     decide: Decide,
     fence: bool,
+    fence_memory: bool,
 ) -> StoreResult<()> {
     let mut streams = store.streams.write().await;
     let Some(removed) = streams.remove(key) else {
@@ -177,8 +178,15 @@ pub(super) async fn delete_stream(
     };
     let nodes = store.nodes.read().await;
     let deleted_through = record_tombstone(store, &nodes, key, removed.incarnation, decide).await;
-    if fence && removed.durable {
-        super::delete_fences::record(store, ShardKind::Stream, key, removed.incarnation).await;
+    if (removed.durable && fence) || (!removed.durable && fence_memory) {
+        super::delete_fences::record(
+            store,
+            ShardKind::Stream,
+            key,
+            removed.incarnation,
+            !removed.durable,
+        )
+        .await;
     }
     store
         .drop_shard_assignments_for(

@@ -611,6 +611,10 @@ where
         restore_checked,
     } = membership::Gates::new(view.is_some(), &seeded);
     let root_sequence = crate::cluster::membership::RootSequenceSlot::default();
+    {
+        let broker = Arc::clone(&broker);
+        root_sequence.set_wake_catalog(Arc::new(move || broker.request_catalog_refresh()));
+    }
     if let Some(ingress) = &ingress_router {
         let ingress = Arc::clone(ingress);
         root_sequence.set_released(Arc::new(move || {

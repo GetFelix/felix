@@ -44,6 +44,7 @@ async fn a_released_memory_group_stops_admitting_before_it_reports() {
         .write_in_memory(
             Some(&ticks()),
             5,
+            None,
             &[bytes::Bytes::from_static(b"tick")],
             None,
         )
@@ -205,6 +206,7 @@ async fn a_write_between_unserving_and_the_close_is_refused() {
         .write_in_memory(
             Some(&ticks()),
             5,
+            None,
             &[bytes::Bytes::from_static(b"tick")],
             None,
         )

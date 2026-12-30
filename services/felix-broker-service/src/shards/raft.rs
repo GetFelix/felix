@@ -565,6 +565,7 @@ impl RaftShards {
         fences: Vec<crate::cluster::membership::Fence>,
     ) -> Vec<crate::cluster::membership::Fence> {
         use crate::cluster::membership::Fence;
+        let requested = fences.len();
         let mut stopped = Vec::new();
         for fence in fences {
             let (kind, tenant, namespace, name, incarnation) = match &fence {
@@ -583,19 +584,35 @@ impl RaftShards {
                     f.incarnation,
                 ),
             };
-            let held = open.iter().any(|(key, member)| {
+            let held_durable = open.iter().any(|(key, member)| {
                 key.kind == kind
                     && &key.tenant_id == tenant
                     && &key.namespace == namespace
                     && &key.stream == name
                     && member.incarnation <= incarnation
             });
-            if held {
+            if held_durable
+                || self
+                    .memory
+                    .holds_through(kind, tenant, namespace, name, incarnation)
+            {
                 continue;
             }
             let recorded = match kind {
                 ShardKind::Cache if self.broker.cache().as_log_cache().is_none() => {
-                    stopped.push(fence);
+                    let catalog_holds = self
+                        .broker
+                        .cache_metadata(tenant, namespace, name)
+                        .await
+                        .is_some_and(|meta| meta.incarnation <= incarnation);
+                    if !catalog_holds
+                        && self
+                            .broker
+                            .cache_deleted_in_memory_through(tenant, namespace, name)
+                            .is_some_and(|through| through >= incarnation)
+                    {
+                        stopped.push(fence);
+                    }
                     continue;
                 }
                 ShardKind::Cache => {
@@ -604,7 +621,19 @@ impl RaftShards {
                         .await
                 }
                 _ if self.broker.durable_storage().is_none() => {
-                    stopped.push(fence);
+                    let catalog_holds = self
+                        .broker
+                        .stream_metadata(tenant, namespace, name)
+                        .await
+                        .is_some_and(|meta| meta.incarnation <= incarnation);
+                    if !catalog_holds
+                        && self
+                            .broker
+                            .stream_deleted_in_memory_through(tenant, namespace, name)
+                            .is_some_and(|through| through >= incarnation)
+                    {
+                        stopped.push(fence);
+                    }
                     continue;
                 }
                 _ => {
@@ -620,6 +649,9 @@ impl RaftShards {
                     tracing::debug!(name = %name, error = %err, "could not read whether this broker recorded a delete");
                 }
             }
+        }
+        if stopped.len() < requested {
+            self.broker.request_catalog_refresh();
         }
         stopped
     }
@@ -1820,6 +1852,7 @@ impl EngineShards for RaftShards {
                     // opened now would sit beside the member's later.
                     None => {
                         tracing::debug!(shard = ?key, "assigned stream is not registered yet");
+                        self.broker.request_catalog_refresh();
                         assignments.remove(&key);
                         continue;
                     }
@@ -1827,6 +1860,23 @@ impl EngineShards for RaftShards {
                 let Some(assignment) = assignments.remove(&key) else {
                     continue;
                 };
+                if assignment.incarnation != 0 {
+                    let catalog_incarnation = match key.kind {
+                        ShardKind::Cache => self
+                            .broker
+                            .cache_metadata(&key.tenant_id, &key.namespace, &key.stream)
+                            .await
+                            .map(|meta| meta.incarnation),
+                        ShardKind::Stream => self
+                            .broker
+                            .stream_metadata(&key.tenant_id, &key.namespace, &key.stream)
+                            .await
+                            .map(|meta| meta.incarnation),
+                    };
+                    if catalog_incarnation.is_none_or(|inc| inc < assignment.incarnation) {
+                        self.broker.request_catalog_refresh();
+                    }
+                }
                 taken.push((key.clone(), assignment.routing));
                 placed.insert(key.clone(), Placed::of(&assignment));
                 // Over the count is an RF 1 shard mid-move: its group already

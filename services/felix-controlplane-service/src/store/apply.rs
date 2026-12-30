@@ -145,12 +145,14 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             unassign,
             names,
             fence,
+            fence_memory,
         } => store
             .apply_delete_tenant(
                 &tenant_id,
                 cleanup(take_shards, unassign),
                 hooks.decide(incarnations, names),
                 fence,
+                fence_memory,
             )
             .await
             .map(|()| MetaResponse::Unit)
@@ -167,12 +169,14 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             unassign,
             names,
             fence,
+            fence_memory,
         } => store
             .apply_delete_namespace(
                 &key,
                 cleanup(take_shards, unassign),
                 hooks.decide(incarnations, names),
                 fence,
+                fence_memory,
             )
             .await
             .map(|()| MetaResponse::Unit)
@@ -202,12 +206,14 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             unassign,
             names,
             fence,
+            fence_memory,
         } => store
             .apply_delete_stream(
                 &key,
                 cleanup(take_reports, unassign),
                 hooks.decide(incarnations, names),
                 fence,
+                fence_memory,
             )
             .await
             .map(|()| MetaResponse::Unit)

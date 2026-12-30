@@ -2203,3 +2203,6 @@
 68 snapshot.state.tenant_encryption_keys[][].retired[].created_at_secs
 68 snapshot.state.tenant_encryption_keys[][].retired[].kid
 68 snapshot.state.tenant_encryption_keys[][].retired[].retired_at_secs
+69 delete_namespace.fence_memory
+69 delete_stream.fence_memory
+69 delete_tenant.fence_memory
