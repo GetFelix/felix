@@ -80,6 +80,35 @@ async fn a_named_shard_skips_the_declared_width() {
     assert_eq!(*refusal.code(), felix_wire::ErrorCode::InvalidRequest);
 }
 
+#[tokio::test]
+async fn a_named_shard_before_first_routing_publish_answers_not_ready() {
+    let router = Arc::new(felix_router::ShardRouter::new(
+        "broker-a",
+        "us-west-2",
+        felix_router::RegionRouter::new("us-west-2".to_string()),
+    ));
+    let ingress = Arc::new(crate::shards::routing::IngressRouter::new_awaiting_feed(
+        router,
+    ));
+    let (mut context, _rx, _tx) = make_publish_context(1);
+    context.ingress = Some(Arc::clone(&ingress));
+
+    let err = named_shard(&context, "t1", "ns", "orders", 2)
+        .expect_err("shard 2 before first routing publish");
+    assert_eq!(
+        err.detail().and_then(|d| d.reason.as_deref()),
+        Some(felix_wire::shard_unavailable_reason::NOT_READY)
+    );
+
+    ingress.publish(felix_router::RoutingTable::default(), &HashMap::default());
+    let err = named_shard(&context, "t1", "ns", "orders", 2)
+        .expect_err("shard 2 after empty routing publish");
+    assert_eq!(
+        err.detail().and_then(|d| d.reason.as_deref()),
+        Some(felix_wire::shard_unavailable_reason::NOT_ASSIGNED)
+    );
+}
+
 /// An acknowledged publish to a shard the stream does not have is answered
 /// with `invalid_request`, and nothing is queued.
 #[tokio::test]

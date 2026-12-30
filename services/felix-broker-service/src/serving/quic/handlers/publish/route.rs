@@ -376,7 +376,11 @@ fn named_shard_at(
             None if shard == 0 => return Ok(0),
             None => {
                 count_publish("unroutable");
-                let reason = crate::shards::routing::Reason::NotAssigned;
+                let reason = if ingress.routes_published() {
+                    crate::shards::routing::Reason::NotAssigned
+                } else {
+                    crate::shards::routing::Reason::NotReady
+                };
                 return Err(ClientError::unavailable(
                     &reason,
                     format!("shard {shard} of {stream} is not routed here yet"),

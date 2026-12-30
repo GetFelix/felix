@@ -64,7 +64,7 @@ stream, `durable_rf` reads the stream's registration and answers `Durable::No`
 for one that is not durable (`shards/raft.rs:1094` `durable_rf`,
 `shards/raft.rs:1113` `Durable`), and `take` skips it
 (`shards/raft.rs:1806` `Durable`). The in-memory path then takes every stream
-shard left (`shards/routing.rs:966` `in_memory`), and anything left after
+shard left (`shards/routing.rs:994` `in_memory`), and anything left after
 that goes to the old shard lifecycle.
 
 `MemoryShards` (`shards/memory.rs`, since deleted; its rules now live in
@@ -117,7 +117,7 @@ owner's `EngineMemory` closes its group and lists it in the heartbeat's
 `released_shards`, and `place_released` names the successor on that beat.
 
 Every write path that reaches the fence is refused once the lease has lapsed
-(`shards/routing.rs:208` `require_lease`). The lease is bound to the
+(`shards/routing.rs:229` `require_lease`). The lease is bound to the
 ingress router at startup (`felix-broker-service/src/node.rs:292` `bind_lease`),
 not to the fence, which only checks the generation. On a
 lapse, `watch_leadership` ends the readers of every shard the lifecycle holds

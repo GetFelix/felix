@@ -388,11 +388,12 @@ async fn state_get_on_raft(
     term: u64,
     key: &str,
 ) -> Result<StateRead, ClientError> {
-    // No group here yet: nothing was read, so the client retries as for a
-    // shard still opening.
+    // No group here yet: a standalone broker routes every stream to itself,
+    // missing ones included, so check whether the stream exists before telling
+    // the client to wait on a shard that is not open. A stream parked for its
+    // tenant's key has metadata and stays `not_ready`.
     let Some(confirmed) = publish_ctx.engine.confirm_raft_read(shard, term).await else {
-        let reason = Reason::NotReady;
-        return Err(ClientError::unavailable(&reason, reason.to_string()));
+        return Err(missing_or_not_ready(broker, shard).await);
     };
     confirmed.map_err(|err| ClientError::from_anyhow(&err.into()))?;
     let handle = broker
@@ -412,6 +413,29 @@ async fn state_get_on_raft(
         .state_get(&handle, key)
         .await
         .map_err(|err| ClientError::from_broker(&err, "state read not served"))
+}
+
+async fn missing_or_not_ready(broker: &Broker, shard: &ShardKey) -> ClientError {
+    let registered = broker
+        .stream_metadata(&shard.tenant_id, &shard.namespace, &shard.stream)
+        .await;
+    if registered.is_none()
+        && let Err(err) = broker
+            .resolve_stream_handle(
+                &shard.tenant_id,
+                &shard.namespace,
+                &shard.stream,
+                shard.shard,
+            )
+            .await
+    {
+        let refusal = ClientError::from_broker(&err, err.to_string());
+        if *refusal.code() == felix_wire::ErrorCode::NotFound {
+            return refusal;
+        }
+    }
+    let reason = Reason::NotReady;
+    ClientError::unavailable(&reason, reason.to_string())
 }
 
 fn shard_key(

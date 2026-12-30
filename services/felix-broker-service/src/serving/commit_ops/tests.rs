@@ -197,13 +197,8 @@ async fn a_parked_stream_refuses_commits_trims_and_state_reads_as_not_ready() {
         );
         assert_eq!(refused.retry(), felix_wire::RetryClass::Retry, "the {what}");
     }
-    // Routing refuses a state read before the stream is looked up, so only
-    // the writes tell a stream that does not exist.
-    let missing = offset_bearing(&leader, &publish_ctx, "missing", 0).await;
-    for (what, refused) in missing
-        .into_iter()
-        .filter(|(what, _)| *what != "state read")
-    {
+    // A missing stream returns `not_found` for writes and state reads alike.
+    for (what, refused) in offset_bearing(&leader, &publish_ctx, "missing", 0).await {
         let refused = refused.expect_err(what);
         assert_eq!(
             refused.code(),
