@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798667654129,
+  "lastUpdate": 1798673847919,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -117414,6 +117414,72 @@ window.BENCHMARK_DATA = {
             "range": "460.06",
             "unit": "us",
             "extra": "trials: 5\nmedian: 379.00\nmean: 595.40\nstdev: 460.06\ncv: 77.27%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5ee66df29398f4820b876bc49b9ea42e786aa550",
+          "message": "fix(replication): confirm a majority before membership step transfers (#4221)\n\nPlacement transfers already confirm a majority with heard_by_majority\nbefore closing the leader's term, whereas Step::Transfer in the\nmembership driver closed the term without checking. A leader cut off\nfrom its majority could therefore start a step transfer whose hand-over\nflush failed, causing avoidable redeliveries and stalls.\n\nShare placed::POLL and Placing::unheard_cap with Driver, check\nheard_by_majority before Step::Transfer with the same exponential\nbackoff, hold unopened terms without counting them stuck, and reset the\nbackoff when a majority answers, a step writes, or a new term starts.\n\nFixes #3868\n\nSpec-Unaffected: only gates membership step leader-transfer requests\nbehind the existing read-index majority check before closing the term;\nRaft log and membership state transitions are unchanged.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T23:28:44Z",
+          "tree_id": "6b546f36af9be22eb4693847a62646155c585baa",
+          "url": "https://github.com/GetFelix/felix/commit/5ee66df29398f4820b876bc49b9ea42e786aa550"
+        },
+        "date": 1798673809812,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "1.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 65.00\nstdev: 1.00\ncv: 1.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 115,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 115.20\nstdev: 0.84\ncv: 0.73%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 144,
+            "range": "4.58",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 144.00\nmean: 143.00\nstdev: 4.58\ncv: 3.20%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 80,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 80.00\nmean: 80.60\nstdev: 1.52\ncv: 1.88%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 176,
+            "range": "47.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 176.00\nmean: 195.20\nstdev: 47.55\ncv: 24.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 283,
+            "range": "538.91",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 283.00\nmean: 526.40\nstdev: 538.91\ncv: 102.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
