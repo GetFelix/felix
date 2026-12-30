@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798658375642,
+  "lastUpdate": 1798659233656,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92196,6 +92196,58 @@ window.BENCHMARK_DATA = {
             "range": "59919.67",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1659299.42\nmean: 1639709.83\nstdev: 59919.67\ncv: 3.65%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1b6652fb5bffdbffd168b6228d515efec257a404",
+          "message": "raft: read Raft placement for Kafka metadata, AckDurability, and shard_inspect (#4207)\n\nDurable Raft shards are taken out of the routing table by RaftShards::take,\nso callers that consulted IngressRouter::route or IngressRouter::replicated\nsaw empty placement for Raft shards. That caused four gaps:\n- Kafka Metadata answered unavailable when a broker with no local member\n  saw a Raft leader in an unbridged region (RegionNotRoutable).\n- Kafka Metadata returned an empty replica list for durable Raft shards.\n- AckDurability.copies reported leader instead of quorum for replicated\n  Quorum Raft streams.\n- shard_inspect.assignment was always None for Raft shards.\n\nRetain the assignment metadata (generation, leader, replicas, draining,\nsuccessor) on RaftShards' Placed map, expose it via EngineShards::placement\nand IngressRouter::engine_placement, and consult it in\nIngressRouter::replicated, Kafka BrokerCluster::placement, and\nserving::inspect. Add unit tests covering all four behaviors on Raft shards\nand remove the resolved 0.8.0 caveats from docs and docs-site.\n\nFixes #4004\n\nSpec-Unaffected: broker metadata, inspection, and routing views only; no modelled protocol or state machine changes\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T19:25:29Z",
+          "tree_id": "fa3a44cab28f550822c522d5661dbe10a8e278cb",
+          "url": "https://github.com/GetFelix/felix/commit/1b6652fb5bffdbffd168b6228d515efec257a404"
+        },
+        "date": 1798659232409,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 424636.97,
+            "range": "13160.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 424636.97\nmean: 428212.99\nstdev: 13160.45\ncv: 3.07%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 424636.97,
+            "range": "13160.45",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 424636.97\nmean: 428212.99\nstdev: 13160.45\ncv: 3.07%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 105183.01,
+            "range": "421.10",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 105183.01\nmean: 105329.80\nstdev: 421.10\ncv: 0.40%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1051830.06,
+            "range": "4211.03",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1051830.06\nmean: 1053297.94\nstdev: 4211.03\ncv: 0.40%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
