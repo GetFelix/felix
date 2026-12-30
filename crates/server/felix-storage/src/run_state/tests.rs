@@ -1528,3 +1528,110 @@ fn a_start_waits_for_a_detached_rewrite_of_the_record() {
         "the start's record was overwritten by a detached rewrite"
     );
 }
+
+/// Lets a test hold [`begin_with`] between reading the last run's record and
+/// writing the new run's record (#3672).
+static BEGIN_PAUSE: Mutex<Option<(PathBuf, std::sync::mpsc::SyncSender<()>)>> = Mutex::new(None);
+
+pub(super) fn begin_read(root: &Path) {
+    let paused = BEGIN_PAUSE.lock().take_if(|(dir, _)| dir == root);
+    if let Some((_, read)) = paused {
+        read.send(()).expect("test waits");
+        // Long enough for an unlocked `forget_boot` to land in between.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
+/// **A detached `forget_boot` cannot land between `begin_with`'s read and its
+/// write (#3672).** Holding `REWRITE` across the whole read, decision, and
+/// write ensures `forget_boot` either runs before `begin_with` (so `begin_with`
+/// rotates) or runs after `begin_with` finishes (demoting the new record rather
+/// than having its demotion overwritten).
+#[test]
+fn a_late_forget_boot_cannot_land_between_begins_read_and_write() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let mut fresh = counter(0);
+    let first = begin_on(&root, PERIODIC, &mut fresh);
+    assert_eq!(read(&root, first.id).expect("read"), relaxed_crash(BOOT));
+
+    let (paused, reached) = std::sync::mpsc::sync_channel(1);
+    *BEGIN_PAUSE.lock() = Some((root.clone(), paused));
+    let start = {
+        let root = root.clone();
+        std::thread::spawn(move || {
+            let mut fresh = counter(10);
+            begin_on(&root, PERIODIC, &mut fresh)
+        })
+    };
+    reached.recv().expect("begin_with read the record");
+    // Spawned while `begin_with` is paused between read and write: with
+    // `REWRITE` held across `begin_with`, this waits until `begin_with` has
+    // written its record and then demotes it instead of getting overwritten.
+    forget_boot(&root).expect("forget boot");
+    let second = start.join().expect("start");
+    assert_eq!(second.id, first.id);
+    assert_eq!(
+        read(&root, second.id).expect("read after forget"),
+        relaxed_crash(None),
+        "begin_with overwrote forget_boot's demotion"
+    );
+
+    // Because the demotion survived, the next start in the same boot rotates.
+    let third = begin_on(&root, PERIODIC, &mut fresh);
+    assert!(third.rotated);
+    assert_ne!(third.id, second.id);
+}
+
+/// **A failed sync inside `durable_change` while `REWRITE` or `ID_RECORDS` is
+/// held does not deadlock (#3672)** and still runs `forget_watched` to demote
+/// the watched root's run-state once the outer lock drops.
+#[test]
+fn a_failed_sync_under_rewrite_or_id_records_does_not_deadlock() {
+    let dir_a = tempfile::tempdir().expect("tempdir a");
+    let root_a = dir_a.path().to_path_buf();
+    let mut fresh = counter(0);
+    let first_a = begin_on(&root_a, PERIODIC, &mut fresh);
+    watch_poison(&root_a);
+    assert_eq!(
+        read(&root_a, first_a.id).expect("read a"),
+        relaxed_crash(BOOT)
+    );
+
+    // Nested `REWRITE` -> `ID_RECORDS` -> `durable_change` sync failure
+    // (the lock path inside `begin_with` -> `rotate_storage_id`).
+    {
+        let _rewrite = lock_rewrite();
+        let _id = lock_id_records();
+        let err = durable_change(&root_a, "test-record", || {
+            Err::<(), _>(StorageError::SyncFailed("injected sync failure".into()))
+        })
+        .expect_err("sync failed");
+        assert!(err.is_sync_failure(), "{err}");
+    }
+    assert_eq!(
+        read(&root_a, first_a.id).expect("demoted a"),
+        relaxed_crash(None),
+        "deferred forget_watched must demote run-state after REWRITE drops"
+    );
+
+    // `ID_RECORDS` -> `durable_change` sync failure (the lock path inside
+    // `record_dated_registration`).
+    let dir_b = tempfile::tempdir().expect("tempdir b");
+    let root_b = dir_b.path().to_path_buf();
+    let first_b = begin_on(&root_b, PERIODIC, &mut fresh);
+    watch_poison(&root_b);
+    {
+        let _id = lock_id_records();
+        let err = durable_change(&root_b, "test-record-b", || {
+            Err::<(), _>(StorageError::SyncFailed("injected sync failure".into()))
+        })
+        .expect_err("sync failed b");
+        assert!(err.is_sync_failure(), "{err}");
+    }
+    assert_eq!(
+        read(&root_b, first_b.id).expect("demoted b"),
+        relaxed_crash(None),
+        "deferred forget_watched must demote run-state after ID_RECORDS drops"
+    );
+}

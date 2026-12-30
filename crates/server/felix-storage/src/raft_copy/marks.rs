@@ -1324,14 +1324,14 @@ fn is_noop(live: &HashMap<Arc<str>, ShardMarks>, queued: &Queued) -> bool {
 /// write that replaces the file lands wholly before the removal or is
 /// refused.
 fn under_id(root: &Path, id: StorageId, write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    let _rotation = crate::run_state::ID_RECORDS.lock();
+    let _rotation = crate::run_state::lock_id_records();
     check_id(root, id)?;
     write()
 }
 
 /// Fails once the root's storage id is no longer `id` ([`under_id`]).
 fn still_under(root: &Path, id: StorageId) -> io::Result<()> {
-    let _rotation = crate::run_state::ID_RECORDS.lock();
+    let _rotation = crate::run_state::lock_id_records();
     check_id(root, id)
 }
 

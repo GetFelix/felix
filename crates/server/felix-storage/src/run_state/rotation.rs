@@ -30,7 +30,7 @@ pub(crate) fn rotate_storage_id_keeping_marks(root: &Path, fresh: [u8; 16]) -> R
 }
 
 fn rotate(root: &Path, fresh: [u8; 16], keep_marks: bool) -> Result<StorageId> {
-    let _registration = super::ID_RECORDS.lock();
+    let _registration = super::lock_id_records();
     match storage_identity::load(root)? {
         Some(from) if keep_marks => set_raft_marks_aside(root, from)?,
         _ => forget_raft_marks(root)?,
