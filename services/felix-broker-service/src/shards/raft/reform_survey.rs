@@ -259,21 +259,8 @@ impl RaftShards {
                 return read_report(&self.broker, &dir, survey, true);
             }
             let member = open.remove(key)?;
-            self.close_member(key, member).await;
-            if key.kind == ShardKind::Stream
-                && let Err(err) = self
-                    .broker
-                    .close_stream_shard(
-                        &key.tenant_id,
-                        &key.namespace,
-                        &key.stream,
-                        key.shard,
-                        None,
-                    )
-                    .await
-            {
-                tracing::warn!(shard = ?key, error = %err, "could not close a stopped Raft shard's stream");
-            }
+            let handoff = self.handoff_for(key, None);
+            self.close_with_stream(key, member, Some(handoff)).await;
         }
         let spacing = self.broker.durable_storage()?.config().index_spacing_bytes;
         let stopped = {

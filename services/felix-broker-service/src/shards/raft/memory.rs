@@ -477,7 +477,7 @@ impl EngineMemory {
         }
     }
 
-    fn readers(&self) -> &ShardReaders {
+    pub(super) fn readers(&self) -> &ShardReaders {
         self.readers
             .get_or_init(|| ShardReaders::new(Arc::clone(&self.broker)))
     }

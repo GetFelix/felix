@@ -1693,6 +1693,46 @@ impl Group {
         self.raft.metrics().borrow_watched().state == ServerState::Leader
     }
 
+    /// Wait until at least one other voter holds every entry in this leader's
+    /// log, or until this member stops leading or has no other voter.
+    pub(crate) async fn wait_follower_caught_up(&self) {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let caught_up = |metrics: &openraft::RaftMetrics<ShardTypes>| -> bool {
+            if metrics.state != ServerState::Leader {
+                return true;
+            }
+            let Some(tail) = metrics.last_log_index else {
+                return true;
+            };
+            let other_voters: Vec<MemberId> = metrics
+                .membership_config
+                .membership()
+                .voter_ids()
+                .filter(|voter| *voter != self.member)
+                .collect();
+            if other_voters.is_empty() {
+                return true;
+            }
+            metrics.replication.as_ref().is_some_and(|replication| {
+                other_voters.iter().any(|voter| {
+                    replication
+                        .get(voter)
+                        .and_then(|matched| matched.as_ref())
+                        .is_some_and(|id| id.index >= tail)
+                })
+            })
+        };
+        let mut watch = self.raft.metrics();
+        if caught_up(&watch.borrow_watched()) {
+            return;
+        }
+        while watch.changed().await.is_ok() {
+            if caught_up(&watch.borrow_watched()) {
+                return;
+            }
+        }
+    }
+
     /// When a timer check could next find something to do.
     pub(crate) fn due_at(&self) -> u64 {
         self.pace.due.load(Ordering::Relaxed)

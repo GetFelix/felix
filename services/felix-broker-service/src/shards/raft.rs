@@ -1449,18 +1449,53 @@ impl RaftShards {
         }
     }
 
+    /// Where a stream reader of `key` resumes when this broker closes its
+    /// local copy while the shard still lives in the cluster.
+    ///
+    /// Read before [`Self::close_member`], which drops the member's runtime
+    /// status.
+    fn handoff_for(
+        &self,
+        key: &ShardKey,
+        assignment: Option<&ShardAssignment>,
+    ) -> felix_broker::ShardHandoff {
+        let node_id = self
+            .runtime
+            .status(key)
+            .and_then(|status| status.leader)
+            .filter(|leader| *leader.broker != *self.local)
+            .map(|leader| leader.broker.to_string())
+            .or_else(|| {
+                let assignment = assignment?;
+                if assignment.leader != self.local {
+                    Some(assignment.leader.clone())
+                } else {
+                    assignment.successor.clone()
+                }
+            });
+        felix_broker::ShardHandoff {
+            node_id,
+            addr: None,
+            generation: assignment.map_or(0, |a| a.generation),
+        }
+    }
+
     /// [`Self::close_member`], and for a stream shard its stream too, which
     /// ends its readers; a later open starts from the log again.
-    async fn close_with_stream(&self, key: &ShardKey, member: Member) {
+    ///
+    /// When `handoff` is `Some`, stream readers learn the shard moved rather
+    /// than seeing a clean end of stream.
+    async fn close_with_stream(
+        &self,
+        key: &ShardKey,
+        member: Member,
+        handoff: Option<felix_broker::ShardHandoff>,
+    ) {
         self.close_member(key, member).await;
         if key.kind == ShardKind::Cache {
             return;
         }
-        if let Err(err) = self
-            .broker
-            .close_stream_shard(&key.tenant_id, &key.namespace, &key.stream, key.shard, None)
-            .await
-        {
+        if let Err(err) = self.memory.readers().close(key, handoff).await {
             tracing::warn!(shard = ?key, error = %err, "could not close a Raft shard's stream");
         }
     }
@@ -1953,7 +1988,7 @@ impl EngineShards for RaftShards {
                 let Some(member) = open.remove(&key) else {
                     continue;
                 };
-                self.close_with_stream(&key, member).await;
+                self.close_with_stream(&key, member, None).await;
             }
             // openraft never restarts a core that stopped on a storage
             // error, and the member answers nothing until it is opened
@@ -1971,10 +2006,11 @@ impl EngineShards for RaftShards {
                 self.restarts.lock().stopped(&key);
                 // Read before the close, which forgets the member's status.
                 let term = self.runtime.status(&key).map_or(0, |status| status.term);
+                let handoff = self.handoff_for(&key, fed.get(&key).map(|(a, _)| a));
                 self.stopped_copies
                     .lock()
                     .insert(key.clone(), StoppedCopy { term, error: why });
-                self.close_with_stream(&key, member).await;
+                self.close_with_stream(&key, member, Some(handoff)).await;
             }
             // A blank copy of an abandoned epoch opens before its report
             // seeds the epoch, and a start needs it closed. It is opened
@@ -2024,7 +2060,8 @@ impl EngineShards for RaftShards {
             }
             for key in abandoned {
                 if let Some(member) = open.remove(&key) {
-                    self.close_with_stream(&key, member).await;
+                    let handoff = self.handoff_for(&key, fed.get(&key).map(|(a, _)| a));
+                    self.close_with_stream(&key, member, Some(handoff)).await;
                 }
             }
             // A member open in an epoch the record has left, as on a broker
@@ -2051,7 +2088,8 @@ impl EngineShards for RaftShards {
             for key in left {
                 if let Some(member) = open.remove(&key) {
                     tracing::warn!(shard = ?key, "closing a Raft member of a group epoch the shard's record has left");
-                    self.close_with_stream(&key, member).await;
+                    let handoff = self.handoff_for(&key, fed.get(&key).map(|(a, _)| a));
+                    self.close_with_stream(&key, member, Some(handoff)).await;
                 }
             }
             // A held group of one whose re-form could not be decided at its
@@ -2084,7 +2122,8 @@ impl EngineShards for RaftShards {
                     continue;
                 };
                 tracing::info!(shard = ?key, "re-forming a held one-replica shard: what kept it from re-forming at its open has cleared");
-                self.close_with_stream(&key, member).await;
+                let handoff = self.handoff_for(&key, fed.get(&key).map(|(a, _)| a));
+                self.close_with_stream(&key, member, Some(handoff)).await;
             }
             // A learner adopts a staged re-formed base, or drops a held one
             // it cannot use, only as it opens, so it is closed here and
@@ -2102,7 +2141,8 @@ impl EngineShards for RaftShards {
                     continue;
                 };
                 tracing::info!(shard = ?key, "a Raft learner's re-formed base changed; it opens again to adopt or drop it");
-                self.close_with_stream(&key, member).await;
+                let handoff = self.handoff_for(&key, fed.get(&key).map(|(a, _)| a));
+                self.close_with_stream(&key, member, Some(handoff)).await;
             }
             self.restarts.lock().retain(|key| fed.contains_key(key));
             self.runtime.retain_admitted(|key| fed.contains_key(key));
@@ -2649,6 +2689,12 @@ impl EngineShards for RaftShards {
                 self.told.lock().push((key, target, term));
             }
         }
+    }
+
+    fn wait_followers_caught_up(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.runtime.wait_followers_caught_up().await;
+        })
     }
 
     fn shutdown(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {

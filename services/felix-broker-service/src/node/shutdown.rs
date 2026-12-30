@@ -221,6 +221,19 @@ impl Running {
         connections.close();
         budget.drain("quic_connections", connections.wait()).await;
 
+        // Client writes have drained. Give any replicated Raft shard still led
+        // here a chance to ship its tail to a voting follower before peer links
+        // close, so acknowledged Leader-consistency records are not left only
+        // on the stopping broker.
+        if let Some(engine_shards) = &storage.engine_shards {
+            budget
+                .drain(
+                    "raft_follower_catchup",
+                    engine_shards.wait_followers_caught_up(),
+                )
+                .await;
+        }
+
         // Peers stop being served only after client work has drained, so a forwarded
         // publish this broker is still applying is not cut off by its own shutdown.
         // Cancelling closes the connections, which tells every peer immediately

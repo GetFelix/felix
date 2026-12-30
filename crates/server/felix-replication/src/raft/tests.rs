@@ -4366,3 +4366,84 @@ async fn a_leader_reports_its_replication_to_each_member() {
     down(&cluster, gone, false);
     cluster.stop().await;
 }
+
+/// **Graceful stop waits for a leader's tail to reach a voting follower.**
+/// When every follower is unreachable after a write enters the leader's log,
+/// `wait_followers_caught_up` waits until a follower reconnects and catches up
+/// to that tail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_followers_caught_up_waits_for_a_lagging_follower_to_receive_the_tail() {
+    let mut cluster = Cluster::new(true);
+    cluster.form(0).await;
+    let leader = cluster.elected(0).await;
+    let first = cluster.write(0, b"before").await;
+    cluster.committed_everywhere(0, first).await;
+
+    let key = shard(0);
+    let leading = cluster.runtime(&leader.broker);
+    let others: Vec<&str> = BROKERS
+        .into_iter()
+        .filter(|broker| *broker != &*leader.broker)
+        .collect();
+    assert_eq!(others.len(), 2);
+
+    // Already caught up: returns immediately.
+    tokio::time::timeout(Duration::from_secs(2), leading.wait_followers_caught_up())
+        .await
+        .expect("caught-up followers should not block");
+
+    // Cut both followers off and append a record to the leader's log so the
+    // leader's tail is ahead of every follower.
+    for broker in &others {
+        down(&cluster, broker, true);
+    }
+    let write_runtime = leading.clone();
+    let write_key = key.clone();
+    let write_task = tokio::spawn(async move {
+        write_runtime
+            .write_unchecked(&write_key, vec![(Bytes::from_static(b"tail"), None)])
+            .await
+    });
+    let expected_tail = eventually(|| {
+        let last = leading.status(&key)?.last_index?;
+        (last > first).then_some(last)
+    })
+    .await;
+
+    // While both followers remain unreachable, wait_followers_caught_up must
+    // stay pending instead of returning early.
+    let wait_runtime = leading.clone();
+    let mut wait_task = tokio::spawn(async move {
+        wait_runtime.wait_followers_caught_up().await;
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut wait_task)
+            .await
+            .is_err(),
+        "wait_followers_caught_up returned while no follower had the leader's tail"
+    );
+
+    // Reconnect one follower: replication ships the tail and the wait completes.
+    down(&cluster, others[0], false);
+    tokio::time::timeout(Duration::from_secs(10), wait_task)
+        .await
+        .expect("wait_followers_caught_up timed out after healing a follower")
+        .expect("wait task panicked");
+    let written = tokio::time::timeout(Duration::from_secs(10), write_task)
+        .await
+        .expect("write timed out after healing a follower")
+        .expect("write task panicked")
+        .expect("write failed");
+    assert_eq!(written.len(), 1);
+    assert!(
+        cluster
+            .runtime(others[0])
+            .status(&key)
+            .and_then(|s| s.last_index)
+            .is_some_and(|last| last >= expected_tail),
+        "healed follower did not hold the leader's tail"
+    );
+
+    down(&cluster, others[1], false);
+    cluster.stop().await;
+}

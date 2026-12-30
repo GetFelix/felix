@@ -342,6 +342,66 @@ async fn a_rotated_follower_is_reported_until_it_hears_the_leader() {
     stop(&members).await;
 }
 
+/// **A follower's storage error ends attached stream subscribers as moved**,
+/// not as a clean end of stream, so clients resume from the leader instead of
+/// assuming the stream ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_storage_error_ends_subscribers_as_moved() {
+    let (_net, members, leader) = trio().await;
+    let orders = key("orders", 0);
+    let term = members[leader].shards.leading(&orders).expect("term");
+    let leader_id = members[leader].shards.local.clone();
+    let follower = &members[(leader + 1) % 3];
+
+    let (mut rx, _guard) = follower
+        .broker
+        .subscribe("t1", "ns", "orders", 0)
+        .await
+        .expect("subscribe on follower")
+        .into_parts();
+    members[leader].publish(term, b"first").await;
+    let got = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("timed out waiting for first record")
+        .expect("subscription ended before first record");
+    assert_eq!(got.payloads()[0].as_ref(), b"first");
+
+    follower
+        .shards
+        .log_of(&orders)
+        .await
+        .expect("follower log")
+        .fail_next_flush();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while follower.shards.runtime.storage_failure(&orders).is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the follower never stopped"
+        );
+        members[leader].publish(term, b"trigger").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    follower.shards.take(&mut assignments([replicated()])).await;
+
+    // Drain any buffered records until the subscription closes, then verify
+    // it ended with ShardMoved pointing to the leader rather than clean EOF.
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = close_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(_) => panic!("subscription did not close after follower storage failure"),
+        }
+    }
+    let moved = rx
+        .moved()
+        .expect("follower storage error must end subscribers as moved, not clean EOF");
+    assert!(moved.resume_from.is_some(), "{moved:?}");
+    assert_eq!(moved.to.node_id.as_deref(), Some(leader_id.as_str()));
+    stop(&members).await;
+}
+
 /// Publish one record to `key` at `term`, answered or not.
 async fn write_or_refuse(
     broker: &Arc<Broker>,

@@ -951,6 +951,12 @@ fn newcomer_beside<'a>(
 ) -> Option<&'a str> {
     eligible
         .iter()
+        .filter(|node| {
+            node.spec
+                .capacity
+                .max_shards
+                .is_none_or(|max| load.get(node.node_id.as_str()).copied().unwrap_or(0) < max)
+        })
         .map(|node| node.node_id.as_str())
         .filter(|id| !taken(id))
         .min_by_key(|id| {

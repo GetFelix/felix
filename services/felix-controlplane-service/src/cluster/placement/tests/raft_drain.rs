@@ -771,3 +771,91 @@ fn a_short_drain_holds_on_a_voter_report_from_before_the_grow() {
     assert!(matches!(step, MoveStep::RaftLeader { .. }), "{step:?}");
     assert_eq!(renamed.leader, "broker-b");
 }
+
+/// **Replacement and top-up both respect `max_shards`.** A candidate already at
+/// its `max_shards` cap is skipped in favor of a broker with room, and when no
+/// candidate has room placement waits rather than overflowing the cap.
+#[test]
+fn a_raft_replacement_and_top_up_respect_max_shards() {
+    let streams = vec![
+        replicated_stream("orders", 1, 3),
+        replicated_stream("payments", 1, 1),
+    ];
+    // broker-d holds payments/0 and is capped at 1 shard, so it cannot take
+    // orders/0; broker-e has room.
+    let mut nodes = a_is(
+        NodeLifecycle::Draining,
+        &["broker-a", "broker-b", "broker-c", "broker-d", "broker-e"],
+    );
+    nodes[3].spec.capacity.max_shards = Some(1);
+    let mut payments = shard_on(0, "broker-d", &[], &["broker-d"]);
+    payments.key.stream = "payments".to_string();
+    let orders = shard_on(
+        0,
+        "broker-b",
+        &["broker-a", "broker-c"],
+        &["broker-a", "broker-b", "broker-c"],
+    );
+
+    let plan = plan_with(
+        &streams,
+        &[],
+        &nodes,
+        &[orders.clone(), payments.clone()],
+        &NothingCaughtUp,
+        raft(),
+    );
+    let (step, swapped) = the_move(&plan);
+    assert_eq!(
+        step,
+        MoveStep::RaftReplace {
+            from: "broker-a".to_string(),
+            to: "broker-e".to_string(),
+        }
+    );
+    assert!(!swapped.nodes().any(|n| n == "broker-d"), "{swapped:?}");
+
+    // Without broker-e, only capped broker-d is free, so replacement waits.
+    let capped_nodes = &nodes[..4];
+    let plan = plan_with(
+        &streams,
+        &[],
+        capped_nodes,
+        &[orders, payments.clone()],
+        &NothingCaughtUp,
+        raft(),
+    );
+    assert_eq!(plan.moves().count(), 0, "{plan:?}");
+
+    // Top-up of a short RF 3 shard also skips capped broker-d and picks
+    // broker-e, and waits when only capped broker-d is available.
+    let mut active_nodes = live(&["broker-a", "broker-b", "broker-d", "broker-e"]);
+    active_nodes[2].spec.capacity.max_shards = Some(1);
+    let short = shard_on(0, "broker-a", &["broker-b"], &["broker-a", "broker-b"]);
+    let plan = plan_with(
+        &streams,
+        &[],
+        &active_nodes,
+        &[short.clone(), payments.clone()],
+        &NothingCaughtUp,
+        raft(),
+    );
+    let (step, topped_up) = the_move(&plan);
+    assert_eq!(
+        step,
+        MoveStep::RaftTopUp {
+            to: "broker-e".to_string(),
+        }
+    );
+    assert!(!topped_up.nodes().any(|n| n == "broker-d"), "{topped_up:?}");
+
+    let plan = plan_with(
+        &streams,
+        &[],
+        &active_nodes[..3],
+        &[short, payments],
+        &NothingCaughtUp,
+        raft(),
+    );
+    assert_eq!(plan.moves().count(), 0, "{plan:?}");
+}

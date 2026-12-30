@@ -1686,6 +1686,25 @@ impl GroupRuntime {
         self.inner.placed_budget.peak()
     }
 
+    /// Wait until every replicated group this broker leads has replicated its
+    /// current tail to at least one voting follower. Called on graceful stop
+    /// after client writes drain and before peer links close, bounded by the
+    /// shutdown drain deadline.
+    pub async fn wait_followers_caught_up(&self) {
+        let groups: Vec<Arc<Group>> = {
+            let slots = self.inner.registry.slots.read();
+            slots
+                .by_shard
+                .values()
+                .filter_map(|slot| match slot {
+                    Slot::Open(group) => Some(Arc::clone(group)),
+                    Slot::Opening | Slot::Closing(_) | Slot::Memory(_) => None,
+                })
+                .collect()
+        };
+        futures::future::join_all(groups.iter().map(|group| group.wait_follower_caught_up())).await;
+    }
+
     /// Stop the ticker and every group, then write the batched log marks
     /// once more. Later opens are refused.
     pub async fn shutdown(&self) {

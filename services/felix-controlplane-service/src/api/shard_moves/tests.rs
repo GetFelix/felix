@@ -342,3 +342,168 @@ fn a_store_conflict_is_a_conflict() {
     ));
     assert_eq!(unexpected.status, StatusCode::INTERNAL_SERVER_ERROR);
 }
+
+/// **Raft drains, balance moves, replacements, top-ups, and leadership handovers
+/// appear in `GET /v1/shard-moves`.** Steady-state Raft shards are not listed.
+#[tokio::test]
+async fn raft_drains_balance_replacements_top_ups_and_handovers_are_listed() {
+    use std::collections::BTreeMap;
+
+    use crate::model::{NodeLifecycle, RaftFloorReport};
+    use crate::store::AssignmentWrite;
+    use crate::test_support::one_shard_cluster_on;
+
+    let (store, keys) = one_shard_cluster_on("raft").await;
+    let state = app_state_ready(Arc::clone(&store) as _);
+    let fx = Fixture {
+        app: build_router(state),
+        store,
+        viewer: token(&keys, &["node.view:cluster:*"]),
+        operator: token(&keys, &["node.view:cluster:*", "node.manage:cluster:*"]),
+    };
+    let mut broker_z = fx
+        .store
+        .get_node("broker-y")
+        .await
+        .expect("broker-y")
+        .clone();
+    broker_z.node_id = "broker-z".to_string();
+    broker_z.spec.advertise_addr = "10.0.0.5:7101".to_string();
+    fx.store.register_node(broker_z).await.expect("register z");
+
+    // Assign shard zero on Raft with RF 2 (broker-x and broker-y) and report
+    // both copy ids so the initial target is settled.
+    let mut assigned = fx.assign(ShardState::Active, None).await;
+    assigned.replicas = vec!["broker-y".to_string()];
+    let assigned = fx
+        .store
+        .put_shard_assignment(assigned)
+        .await
+        .expect("assign rf2");
+    let incarnation = assigned.incarnation;
+    for (node, copy_id) in [("broker-x", 1), ("broker-y", 2)] {
+        fx.store
+            .record_raft_copy_id(
+                &shard_zero(),
+                node,
+                1,
+                0,
+                copy_id,
+                Some(incarnation),
+                Some(0),
+            )
+            .await
+            .expect("copy id");
+    }
+    let report = |from: &str, index: u64, term: u64, members: &[&str]| {
+        let store = Arc::clone(&fx.store);
+        let from = from.to_string();
+        let voters: BTreeMap<String, u64> = members
+            .iter()
+            .enumerate()
+            .map(|(i, n)| ((*n).to_string(), i as u64 + 1))
+            .collect();
+        async move {
+            let moved = store
+                .record_raft_floors(
+                    &from,
+                    vec![RaftFloorReport {
+                        key: shard_zero(),
+                        incarnation,
+                        epoch: 0,
+                        index,
+                        term,
+                        next_offset: Some(index + 1),
+                        voters: Some(voters),
+                    }],
+                )
+                .await
+                .expect("record floor");
+            assert_eq!(moved, 1, "floor report was not recorded");
+        }
+    };
+    let place = |leader: &str, replicas: &[&str]| {
+        let store = Arc::clone(&fx.store);
+        let leader = leader.to_string();
+        let replicas: Vec<String> = replicas.iter().map(|r| (*r).to_string()).collect();
+        async move {
+            let token = store.placement_token().await.expect("token");
+            let current = store
+                .get_shard_assignment(&shard_zero())
+                .await
+                .expect("get");
+            let expected = current.generation;
+            let next = ShardAssignment {
+                leader,
+                replicas,
+                ..current.renamed()
+            };
+            let written = store
+                .put_shard_assignment_if(next, Some(expected), token)
+                .await
+                .expect("put_if");
+            assert!(
+                matches!(written, AssignmentWrite::Written(_)),
+                "{written:?}"
+            );
+        }
+    };
+
+    // 1. Raft RF 2 top-up (broker-y placed, only broker-x voting so far):
+    //    step restoring.
+    report("broker-x", 10, 2, &["broker-x"]).await;
+    let (status, listed) = fx.operator("GET", "/v1/shard-moves", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["items"][0]["step"], "restoring");
+    assert_eq!(listed["items"][0]["destination"], "broker-y");
+    assert_eq!(listed["items"][0]["reason"], "restore");
+
+    // 2. Once broker-y votes, voters match placement and reported leader
+    //    matches assigned leader -> steady state, no move listed.
+    report("broker-x", 11, 2, &["broker-x", "broker-y"]).await;
+    let (status, listed) = fx.operator("GET", "/v1/shard-moves", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(
+        listed["items"],
+        json!([]),
+        "steady state should not be listed"
+    );
+
+    // 3. Raft leadership handover during drain: voters match placement, but
+    //    reported leader (draining broker-x) has not handed over to broker-y yet.
+    fx.store
+        .set_node_lifecycle("broker-x", NodeLifecycle::Draining)
+        .await
+        .expect("drain x");
+    place("broker-y", &["broker-x"]).await;
+    let (status, listed) = fx.operator("GET", "/v1/shard-moves", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"][0]["step"], "leading");
+    assert_eq!(listed["items"][0]["leader"], "broker-x");
+    assert_eq!(listed["items"][0]["destination"], "broker-y");
+    assert_eq!(listed["items"][0]["reason"], "drain");
+
+    // 4. Raft drain replacement: broker-y now leads and broker-z replaces
+    //    draining broker-x.
+    report("broker-y", 12, 3, &["broker-x", "broker-y"]).await;
+    place("broker-y", &["broker-z"]).await;
+    let (status, listed) = fx.operator("GET", "/v1/shard-moves", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"][0]["step"], "replacing");
+    assert_eq!(listed["items"][0]["destination"], "broker-z");
+    assert_eq!(listed["items"][0]["replacing"], "broker-x");
+    assert_eq!(listed["items"][0]["reason"], "replace");
+
+    // 5. Same replacement while broker-x is live -> reason is balance.
+    fx.store
+        .set_node_lifecycle("broker-x", NodeLifecycle::Live)
+        .await
+        .expect("activate x");
+    let (status, listed) = fx.operator("GET", "/v1/shard-moves", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"][0]["step"], "replacing");
+    assert_eq!(listed["items"][0]["destination"], "broker-z");
+    assert_eq!(listed["items"][0]["replacing"], "broker-x");
+    assert_eq!(listed["items"][0]["reason"], "balance");
+}
