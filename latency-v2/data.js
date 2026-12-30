@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798618934286,
+  "lastUpdate": 1798619390186,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -116490,6 +116490,72 @@ window.BENCHMARK_DATA = {
             "range": "63.45",
             "unit": "us",
             "extra": "trials: 5\nmedian: 310.00\nmean: 316.40\nstdev: 63.45\ncv: 20.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "64171f31b348a0d712e70f0402600218ebd359e4",
+          "message": "fix(storage): read consistent (base, tail) log bounds in raft_log writer (#4209)\n\nAdd RaftStore::index_bounds to read (base_index, tail_index) from a single\nconsistent log move (via Positions::bounds on FrameStore and a single\nsegments read lock via DiskLog::bounds_now on DiskLog).\n\nSwitch RaftLog::is_blank, RaftLog::append_entries, RaftLog::purge_entries,\nand FrameStore::next_offset_after from separate base_index and tail_index_now\nloads to a single consistent bounds read so concurrent background segment\nremovals cannot pair base and tail from different moves.\n\nFixes #3731\n\nSpec-Unaffected: consistent lock/snapshot reads of in-memory log bounds do\nnot change Raft protocol state transitions modelled in TLA+.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T08:16:39Z",
+          "tree_id": "0dc67c51b255ff1e6360bfae8e3e1401113ad484",
+          "url": "https://github.com/GetFelix/felix/commit/64171f31b348a0d712e70f0402600218ebd359e4"
+        },
+        "date": 1798619371103,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 64,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 64.00\nmean: 64.00\nstdev: 0.71\ncv: 1.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 111,
+            "range": "1.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 111.00\nmean: 111.20\nstdev: 1.79\ncv: 1.61%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 136,
+            "range": "6.19",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 136.00\nmean: 136.60\nstdev: 6.19\ncv: 4.53%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 80,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 80.00\nmean: 80.00\nstdev: 0.71\ncv: 0.88%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 172,
+            "range": "13.16",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 172.00\nmean: 176.60\nstdev: 13.16\ncv: 7.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 250,
+            "range": "215.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 250.00\nmean: 383.40\nstdev: 215.48\ncv: 56.20%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
