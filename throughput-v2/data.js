@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798659233656,
+  "lastUpdate": 1798660113251,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92248,6 +92248,58 @@ window.BENCHMARK_DATA = {
             "range": "4211.03",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1051830.06\nmean: 1053297.94\nstdev: 4211.03\ncv: 0.40%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "50a2db8a062cfce5f2896aa195424ffa1803b04a",
+          "message": "fix(controlplane): carry leadership_transfer_from on VoteRequest and wire transfer-leader RPC (#4218)\n\nwire::VoteRequest previously omitted openraft's leadership_transfer_from\nfield and the /vote handler rebuilt VoteRequest via VoteRequest::new,\ndropping the authorizing leader vote on the wire. HttpNetwork also used\nRaftNetworkV2's default transfer_leader stub, so trigger().transfer_leader\ncould not deliver TransferLeaderRequest to peers over peer HTTP.\n\nAdd an optional leadership_transfer_from field to wire::VoteRequest with\nserde default and skip_serializing_if = Option::is_none so ordinary vote\nframes remain byte-for-byte identical across old and new peers, forward it\nin HttpNetwork::vote and http::vote, and wire the POST transfer-leader\npeer route and HttpNetwork::transfer_leader with peer identity, floor, and\nmay_vote checks.\n\nFixes #2887\n\nSpec-Unaffected: only preserves openraft's existing leadership-transfer\nwire fields and RPC over the control-plane peer HTTP transport; broker\nshard Raft protocol transitions are unchanged.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T19:42:18Z",
+          "tree_id": "3ae04b9aa52ceca13d3e0b0b0cfb37004074a826",
+          "url": "https://github.com/GetFelix/felix/commit/50a2db8a062cfce5f2896aa195424ffa1803b04a"
+        },
+        "date": 1798660112449,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 657381.66,
+            "range": "78873.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 657381.66\nmean: 669665.38\nstdev: 78873.32\ncv: 11.78%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 657381.66,
+            "range": "78873.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 657381.66\nmean: 669665.38\nstdev: 78873.32\ncv: 11.78%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 161554.49,
+            "range": "8373.52",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 161554.49\nmean: 156724.69\nstdev: 8373.52\ncv: 5.34%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1615544.87,
+            "range": "83735.25",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1615544.87\nmean: 1567246.86\nstdev: 83735.25\ncv: 5.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
