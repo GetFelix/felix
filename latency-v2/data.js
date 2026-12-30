@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798642592046,
+  "lastUpdate": 1798643101275,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -116886,6 +116886,72 @@ window.BENCHMARK_DATA = {
             "range": "294.94",
             "unit": "us",
             "extra": "trials: 5\nmedian: 329.00\nmean: 471.80\nstdev: 294.94\ncv: 62.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "16dfb3c606928ea5764c9c883b69c5ac6e62ef41",
+          "message": "feat(storage): seal idle active segment once past retention_age (#4210)\n\nWhen age-based retention drops all sealed segments and the active segment\nholds unhidden data records whose newest entry has expired past retention_age,\nseal and settle the active segment inside FrameStore::retention_cut so the\nleader's retention pass trims and purges it without waiting for new publishes.\n\nGuard against sealing empty segments, segments with a pending seal, segments\nwhose tail advanced concurrently, or already-trimmed idle segments that hold\nonly non-data entries such as a previous retention trim.\n\nAdd storage unit test retention_seals_an_idle_active_segment_past_age and\nbroker Raft retention test retention_seals_and_trims_an_idle_active_segment_past_age.\n\nFixes #4006\n\nSpec-Unaffected: rolling an idle active frame segment at its current tail does\nnot alter Raft indices, offsets, or protocol state transitions modelled in TLA+.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T14:51:01Z",
+          "tree_id": "d55f79531c93313e8f13306fb8f45310878c52dc",
+          "url": "https://github.com/GetFelix/felix/commit/16dfb3c606928ea5764c9c883b69c5ac6e62ef41"
+        },
+        "date": 1798643076065,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 147,
+            "range": "1.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 147.00\nmean: 147.80\nstdev: 1.64\ncv: 1.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 204,
+            "range": "14.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 204.00\nmean: 209.80\nstdev: 14.70\ncv: 7.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 270,
+            "range": "1083.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 270.00\nmean: 820.20\nstdev: 1083.48\ncv: 132.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 188,
+            "range": "4.56",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 188.00\nmean: 188.60\nstdev: 4.56\ncv: 2.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 387,
+            "range": "92.16",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 387.00\nmean: 425.00\nstdev: 92.16\ncv: 21.69%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 1458,
+            "range": "926.44",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1458.00\nmean: 1558.20\nstdev: 926.44\ncv: 59.46%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
