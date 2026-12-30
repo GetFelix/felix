@@ -18,6 +18,7 @@ use super::rbac::RbacCommand;
 use super::reform::BackupPointArgs;
 use super::stream::StreamCommand;
 use super::tenancy::{NamespaceCommand, TenantCommand};
+use super::ui::UiArgs;
 
 /// Printed by `felixctl` with no arguments.
 pub(crate) const OVERVIEW: &str = "\
@@ -35,7 +36,7 @@ Commands:
   Control plane  tenant, namespace, stream, cache ls|info|create|set|rm,
                  node, shard, placement, features, rbac
   Operators      inspect shard|subs, backup-point, data
-  Tools          context, bench, completions
+  Tools          context, ui, bench, completions
 
 Run `felixctl help <command>` or `felixctl <command> --help` for details.
 ";
@@ -453,6 +454,22 @@ pub(crate) enum Command {
   felixctl data restore-point --point nightly.backup-point.json --node broker-1"
     )]
     Data(DataCommand),
+
+    /// Run the local web console for the active context
+    #[command(
+        long_about = "Start a local web console for the active context: inspect nodes, \
+                      shards, live streams, caches, counters, consumer groups and the \
+                      control-plane audit log in a browser.\n\n\
+                      Credentials stay in the felixctl process and are never sent to the \
+                      browser. Every request goes through the context's broker and \
+                      control-plane tokens under the same RBAC grants as the CLI. \
+                      Listens on loopback only unless --allow-remote is passed.",
+        after_long_help = "Examples:
+  felixctl ui
+  felixctl ui --bind 127.0.0.1:9000 --open
+  felixctl ui --context prod --bind 127.0.0.1:8090"
+    )]
+    Ui(UiArgs),
 
     /// Run a load test against the cluster
     #[command(

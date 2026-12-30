@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Felix Mission Control</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/assets/tokens.css">
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <a class="skip btn primary" href="#main">Skip to content</a>
+
+  <div class="console" id="console" data-tree="closed">
+    <div class="scrim" id="scrim" aria-hidden="true"></div>
+
+    <header class="top">
+      <button type="button" class="btn tree-toggle" id="tree-toggle" aria-label="Toggle navigation">Menu</button>
+      <button type="button" class="brand" id="brand-home" aria-label="Felix Mission Control home">
+        <img class="logo logo-dark" src="/assets/logo-dark.svg" alt="Felix Mission Control">
+        <img class="logo logo-light" src="/assets/logo-light.svg" alt="Felix Mission Control">
+      </button>
+
+      <div class="scope">
+        <span class="chip mono" id="tenant-chip" title="Active tenant">-</span>
+        <label class="select-chip">
+          <span class="sr">Namespace</span>
+          <select id="ns-select" aria-label="Namespace"></select>
+        </label>
+      </div>
+
+      <label class="search">
+        <span class="sr">Search cluster</span>
+        <input id="global-search" type="search" placeholder="Filter nodes, streams, caches, shards..." autocomplete="off">
+        <kbd>/</kbd>
+      </label>
+
+      <div class="top-end">
+        <button type="button" class="chip danger hidden" id="needs-chip" title="Items needing attention"></button>
+        <button type="button" class="pos" id="refresh-btn" title="Refresh cluster state (r)">
+          <span class="live-dot" id="live-dot"></span>
+          <span id="live-label">LIVE</span>
+          <span class="dim" id="live-time">--:--:--</span>
+        </button>
+        <button type="button" class="icon-btn" id="theme-toggle" title="Switch dark / light theme" aria-label="Switch theme">
+          <span id="theme-icon" aria-hidden="true">D</span>
+        </button>
+      </div>
+    </header>
+
+    <aside class="tree" aria-label="Navigation and resources">
+      <div class="drawer-head">
+        <span class="label">Navigation</span>
+        <button type="button" class="btn sm" id="tree-close">Close</button>
+      </div>
+
+      <nav class="nav" aria-label="Primary">
+        <button type="button" class="nav-btn on" data-page="overview">
+          <span>Overview</span>
+        </button>
+      </nav>
+      <nav class="nav" aria-label="Cluster">
+        <button type="button" class="nav-btn" data-page="nodes">
+          <span>Nodes</span>
+          <span class="nav-count" id="nav-nodes-count">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-page="shards">
+          <span>Shards</span>
+          <span class="nav-count" id="nav-shards-count">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-page="metrics">
+          <span>Metrics</span>
+          <span class="nav-count" id="nav-metrics-rate">-</span>
+        </button>
+      </nav>
+      <nav class="nav" aria-label="Data plane">
+        <button type="button" class="nav-btn" data-page="streams">
+          <span>Streams</span>
+          <span class="nav-count" id="nav-streams-count">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-page="caches">
+          <span>Caches</span>
+          <span class="nav-count" id="nav-caches-count">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-page="queues">
+          <span>Queues</span>
+        </button>
+      </nav>
+      <nav class="nav" aria-label="Tools">
+        <button type="button" class="nav-btn" data-page="benchmark">
+          <span>Benchmark</span>
+          <span class="nav-count" id="nav-bench-badge">0</span>
+        </button>
+      </nav>
+      <nav class="nav" aria-label="Governance">
+        <button type="button" class="nav-btn" data-page="access">
+          <span>Access</span>
+        </button>
+        <button type="button" class="nav-btn" data-page="audit">
+          <span>Audit</span>
+        </button>
+      </nav>
+
+      <div class="seg tree-by" role="group" aria-label="Group resource tree">
+        <button type="button" class="btn on" data-tree-by="kind">Kind</button>
+        <button type="button" class="btn" data-tree-by="broker">Broker</button>
+        <button type="button" class="btn" data-tree-by="state">State</button>
+      </div>
+
+      <div class="scroll" id="resource-tree" tabindex="0" aria-label="Cluster resources"></div>
+    </aside>
+
+    <main class="page" id="main" tabindex="-1"></main>
+
+    <section class="reqs" id="activity-strip" data-collapsed="true" aria-label="Console activity">
+      <div class="reqs-head">
+        <span class="label">Activity</span>
+        <span class="reqs-sum" id="activity-summary">No writes yet in this session</span>
+        <div class="reqs-end">
+          <button type="button" class="btn sm" id="activity-toggle">Expand</button>
+        </div>
+      </div>
+      <div class="reqs-body" id="activity-body"></div>
+    </section>
+  </div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

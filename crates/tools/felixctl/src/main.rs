@@ -24,6 +24,7 @@
 //! - `inspect`: operators' read-only views of what the brokers hold.
 //! - `delegate`: `data`, which runs the broker binary's own tools.
 //! - `bench`: the load-test front end.
+//! - `ui`: the local web console over the active context.
 //! - `reference`: the Markdown command reference rendered from `cli`.
 //! - `output`, `error`, `help`: printing, exit statuses, completions and man
 //!   pages.
@@ -53,6 +54,7 @@ mod reform;
 mod subscribe;
 mod topology;
 mod trim;
+mod ui;
 
 use std::process::ExitCode;
 
@@ -127,6 +129,7 @@ async fn run(cli: Cli, out: &Output) -> anyhow::Result<()> {
         Command::BackupPoint(args) => backup_point::run(args, &settings, out).await,
         Command::Rbac(command) => rbac::run(command, &settings, out).await,
         Command::Inspect(command) => inspect::run(command, &settings, out).await,
+        Command::Ui(args) => ui::run(args, &settings, out).await,
         Command::Bench(command) => bench::run(command, &settings, out).await,
         Command::Context(_)
         | Command::Completions(_)

@@ -79,6 +79,7 @@ export default defineConfig({
             { label: 'See failover on your laptop', slug: 'getting-started/failover-on-your-laptop' },
             { label: 'Installation', slug: 'getting-started/installation' },
             { label: 'felixctl', slug: 'getting-started/felixctl' },
+            { label: 'Mission Control UI', slug: 'getting-started/mission-control' },
             { label: 'Docker or Podman', slug: 'getting-started/containers' },
           ],
         },

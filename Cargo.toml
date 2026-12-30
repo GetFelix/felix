@@ -169,6 +169,7 @@ crc = "3"
 crc32fast = "1.5"
 dashmap = "6"
 ed25519-dalek = { version = "3", features = ["alloc", "pkcs8"] }
+futures-core = { version = "0.3", default-features = false }
 hashbrown = { version = "0.17", features = ["equivalent"] }
 # The Kafka wire codecs. Default features off: compression codecs are added by
 # whoever needs to decode a producer's batches.

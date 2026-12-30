@@ -733,6 +733,42 @@ byte payloads. The stream or cache must exist. `--json` includes the full
 a `felix-loadgen` one can be compared field by field. Run benchmarks only
 against a cluster you are allowed to load.
 
+## Web console
+
+`felixctl ui` starts a local web console backed by your current context:
+
+```bash
+felixctl ui                             # http://127.0.0.1:8090
+felixctl ui --open                      # open it in the default browser
+felixctl ui --bind 127.0.0.1:9090       # pick another local port
+felixctl ui --bind 0.0.0.0:8090 --allow-remote
+```
+
+The console runs in the same `felixctl` process and connects with your context's
+broker and control-plane credentials. Tokens stay in the process and are never
+sent to the browser. Every action runs through the same broker and control-plane
+RBAC checks as the CLI, so a read-only token cannot publish, mutate caches, or
+manage consumer groups.
+
+The server binds to loopback (`127.0.0.1` or `::1`) unless `--allow-remote` is
+passed. It enforces a strict Content Security Policy with no inline scripts or
+styles, checks the `Host` header against DNS rebinding, and requires the
+console's request header on every mutating endpoint.
+
+The interface covers cluster overview with live 1 Hz telemetry sparklines,
+built-in live Prometheus metrics and SVG charts scraped directly from each
+broker (`--metrics-port` / `--broker-metrics`), an interactive `felix-loadgen`
+benchmark runner with latency percentile bars and comparison history, brokers
+with leader-share balance and confirmed drain, shards with multi-broker Raft
+inspection, placement plans and pause or resume controls, dry-run-first shard
+moves, live subscription queues, stream live tail and publish, bounded history
+reads with `offset_for_time`, versioned cache reads and compare-and-set writes,
+retained cache watches, counters, consumer groups and dead-letter redrive or
+discard, tenant RBAC policies and groupings, and the control-plane audit log.
+Every view offers a Copy CLI button with the matching `felixctl` command. See
+[Mission Control UI](/getting-started/mission-control/) for a walkthrough with
+screenshots.
+
 ## Output and exit status
 
 Text is for reading and `--json` is for scripts. With `--json`, single results

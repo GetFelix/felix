@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 216 40" role="img" aria-label="Felix Mission Control">
+  <defs>
+    <clipPath id="yarn-clip-d">
+      <circle cx="18" cy="19" r="13.5"/>
+    </clipPath>
+    <linearGradient id="yarn-bg-d" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d4a5e"/>
+      <stop offset="100%" stop-color="#072836"/>
+    </linearGradient>
+    <linearGradient id="yarn-hi-d" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8ae4fa"/>
+      <stop offset="100%" stop-color="#22b5d8"/>
+    </linearGradient>
+    <linearGradient id="yarn-mid-d" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1ca2c4"/>
+      <stop offset="100%" stop-color="#5fd3ef"/>
+    </linearGradient>
+  </defs>
+  <!-- Felix ball-of-yarn mark -->
+  <g>
+    <!-- Trailing yarn strand unwinding from the bottom of the ball -->
+    <path d="M25.5 30.2 C29.5 33.4, 34.5 33.8, 39.2 31.4" fill="none" stroke="#5fd3ef" stroke-width="2.1" stroke-linecap="round"/>
+    <!-- Base yarn sphere -->
+    <circle cx="18" cy="19" r="13.5" fill="url(#yarn-bg-d)"/>
+    <!-- Wound yarn strands clipped to the sphere -->
+    <g clip-path="url(#yarn-clip-d)" fill="none" stroke-linecap="round">
+      <!-- Back-layer cross wraps (bottom-left to upper-right) -->
+      <path d="M2 23 C10 21, 18 15, 27 5" stroke="#147996" stroke-width="2.4"/>
+      <path d="M4 28.5 C13 26, 22 20, 31 10" stroke="#1b8ead" stroke-width="2.4"/>
+      <path d="M9 33 C18 30, 26 24.5, 34 15.5" stroke="#147996" stroke-width="2.4"/>
+      <!-- Mid-layer diagonal wraps (upper-left to bottom-right) -->
+      <path d="M4 11.5 C13 13, 21.5 19, 29.5 29.5" stroke="url(#yarn-mid-d)" stroke-width="2.5"/>
+      <path d="M2 16.8 C11 18.2, 19 24, 26 33.5" stroke="url(#yarn-mid-d)" stroke-width="2.5"/>
+      <path d="M1 22 C8.5 23.5, 15 28.5, 20.5 35" stroke="#1a96b8" stroke-width="2.3"/>
+      <!-- Foreground crown wraps (top-left sweeping over top-right) -->
+      <path d="M9.5 4.5 C17.5 6.8, 25 11.8, 32 19.5" stroke="url(#yarn-hi-d)" stroke-width="2.5"/>
+      <path d="M5.5 7.6 C14.2 9.5, 22.8 14.8, 30.5 24" stroke="url(#yarn-hi-d)" stroke-width="2.5"/>
+      <path d="M15 3.5 C21.5 5.2, 27.5 9.2, 33 14.8" stroke="#8ae4fa" stroke-width="2.2"/>
+    </g>
+    <!-- Crisp sphere rim -->
+    <circle cx="18" cy="19" r="13.5" fill="none" stroke="#5fd3ef" stroke-opacity="0.55" stroke-width="1.1"/>
+  </g>
+  <!-- Wordmark -->
+  <text x="45" y="24" fill="#eef0fa" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="18.5" font-weight="600" letter-spacing="-0.03em">felix</text>
+  <text x="90" y="24" fill="#a3a8c7" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="13" font-weight="500" letter-spacing="0.01em">mission control</text>
+</svg>

@@ -51,6 +51,7 @@ fn help_works_both_ways_for_every_command() {
         "features",
         "backup-point",
         "data",
+        "ui",
         "bench",
         "completions",
     ] {
