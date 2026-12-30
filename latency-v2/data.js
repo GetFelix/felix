@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798613339061,
+  "lastUpdate": 1798613847769,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -116094,6 +116094,72 @@ window.BENCHMARK_DATA = {
             "range": "171.70",
             "unit": "us",
             "extra": "trials: 5\nmedian: 355.00\nmean: 473.20\nstdev: 171.70\ncv: 36.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2bbf6fac6dd3317913330978019cc074ba62c930",
+          "message": "groups: refuse group_ack for lapsed or superseded claims with stale_claim (#2207) (#4204)\n\nAdd optional attempts field to Message::GroupAck (default 0, omitted on wire\nwhen 0 for backwards compatibility), mirroring Message::GroupNack.\n\nThread attempts through QUIC control handling, group_ops::Settle::Ack,\nQueuedAck, and RaftGroups::ack_claim so ack_refusal verifies\ntracker.claim_stands(offset, attempts, now) when attempts is set. A late ack\nafter a claim lapses or is redelivered to another holder is refused with\nGroupClaimLapsed (stale_claim, fatal) and proposes nothing, leaving the next\nholder's claim intact.\n\nAdd Connection::group_ack_record and ClusterClient::group_ack_record while\nkeeping group_ack(offset) backwards-compatible, and wire ShardedGroup::ack\nto send record.attempts automatically. Update docs/protocol.md and affected\ndesign doc line citations.\n\nSpec-Unaffected: claim leases and attempt counts are abstracted out of FelixRaftGroups.tla\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-29T22:39:13-08:00",
+          "tree_id": "448d99802f08f08df7c6c19ae24eef597643017b",
+          "url": "https://github.com/GetFelix/felix/commit/2bbf6fac6dd3317913330978019cc074ba62c930"
+        },
+        "date": 1798613796925,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 143,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 143.20\nstdev: 0.84\ncv: 0.58%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 195,
+            "range": "7.40",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 195.00\nmean: 197.20\nstdev: 7.40\ncv: 3.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 270,
+            "range": "282.90",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 270.00\nmean: 412.80\nstdev: 282.90\ncv: 68.53%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 186,
+            "range": "13.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 186.00\nmean: 191.40\nstdev: 13.24\ncv: 6.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 376,
+            "range": "206.65",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 376.00\nmean: 465.60\nstdev: 206.65\ncv: 44.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 580,
+            "range": "924.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 580.00\nmean: 985.40\nstdev: 924.22\ncv: 93.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
