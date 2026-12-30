@@ -620,6 +620,100 @@ fn parts_without_meta_are_unchanged() {
 }
 
 #[test]
+fn shared_event_batch_parts_match_bytes_across_all_meta_combinations() {
+    let payloads = [
+        Bytes::from_static(b""),
+        Bytes::from_static(b"alpha"),
+        Bytes::from_static(b""),
+        Bytes::from_static(b"beta-payload-bytes"),
+    ];
+    let timestamps = [10, 20, 30, 40];
+    let header_block = block();
+    let headers = [
+        None,
+        Some(header_block.clone()),
+        None,
+        Some(header_block.clone()),
+    ];
+    let publisher = b"svc-orders";
+
+    for base_offset in [None, Some(0), Some(99)] {
+        for (skipped_before, skip_reason) in [
+            (0, SkipReason::Removed),
+            (5, SkipReason::Removed),
+            (2, SkipReason::LostInReform),
+            (3, SkipReason::SkippedByReform),
+        ] {
+            for pub_opt in [None, Some(&publisher[..])] {
+                for ts_opt in [None, Some(&timestamps[..])] {
+                    for hdr_opt in [None, Some(&headers[..])] {
+                        let meta = EventBatchMeta {
+                            base_offset,
+                            skipped_before,
+                            skip_reason,
+                            publisher: pub_opt,
+                            timestamps: ts_opt,
+                            record_headers: hdr_opt,
+                        };
+                        let expected =
+                            binary::encode_shared_event_batch_bytes_with_meta(&payloads, meta)
+                                .expect("bytes");
+                        let parts =
+                            binary::encode_shared_event_batch_parts_with_meta(&payloads, meta)
+                                .expect("parts");
+                        let flat: Vec<u8> = parts
+                            .segments()
+                            .iter()
+                            .flat_map(|s| s.as_ref())
+                            .copied()
+                            .collect();
+                        assert_eq!(flat, expected.as_ref());
+                        assert_eq!(parts.frame_len(), expected.len());
+                        // Non-empty payloads and header blocks are referenced zero-copy.
+                        assert!(
+                            parts
+                                .segments()
+                                .iter()
+                                .any(|s| s.as_ptr() == payloads[1].as_ptr())
+                        );
+                        assert!(
+                            parts
+                                .segments()
+                                .iter()
+                                .any(|s| s.as_ptr() == payloads[3].as_ptr())
+                        );
+                        if hdr_opt.is_some() {
+                            assert!(
+                                parts
+                                    .segments()
+                                    .iter()
+                                    .any(|s| s.as_ptr() == header_block.as_ptr())
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Empty batch also matches byte-for-byte.
+    let empty_bytes =
+        binary::encode_shared_event_batch_bytes_with_meta(&[], EventBatchMeta::default())
+            .expect("empty bytes");
+    let empty_parts =
+        binary::encode_shared_event_batch_parts_with_meta(&[], EventBatchMeta::default())
+            .expect("empty parts");
+    let flat: Vec<u8> = empty_parts
+        .segments()
+        .iter()
+        .flat_map(|s| s.as_ref())
+        .copied()
+        .collect();
+    assert_eq!(flat, empty_bytes.as_ref());
+    assert_eq!(empty_parts.frame_len(), empty_bytes.len());
+}
+
+#[test]
 fn a_shared_event_batch_with_headers_is_these_bytes() {
     let payloads = [Bytes::from_static(b"e")];
     let headers = [Some(block())];

@@ -11,11 +11,11 @@ use crate::observability::timings;
 use crate::serving::quic::handlers::publish::IdentityLimits;
 use crate::serving::quic::handlers::subscribe::config::EventWriterConfig;
 use crate::serving::quic::handlers::subscribe::egress::EgressBytes;
-use crate::serving::quic::handlers::subscribe::lane::{LaneCommand, WriterLaneManager};
+use crate::serving::quic::handlers::subscribe::lane::{LaneCommand, WireFrame, WriterLaneManager};
 use crate::serving::quic::telemetry::{t_histogram, t_now_if, t_should_sample};
 
 /// A batch this feeder assembled itself, in the frame shape the subscriber
-/// negotiated.
+/// negotiated, referencing payload and record-header [`Bytes`] zero-copy (#3440).
 fn encode_batch(
     config: &EventWriterConfig,
     batch: &[Bytes],
@@ -24,7 +24,7 @@ fn encode_batch(
     publisher: Option<&Bytes>,
     timestamps: Option<&[u64]>,
     headers: Option<&[Option<Bytes>]>,
-) -> felix_wire::Result<Bytes> {
+) -> felix_wire::Result<WireFrame> {
     let meta = felix_wire::binary::EventBatchMeta {
         base_offset,
         skipped_before,
@@ -35,7 +35,7 @@ fn encode_batch(
         timestamps: timestamps.filter(|_| config.timestamps_enabled),
         record_headers: headers.filter(|_| config.headers_enabled),
     };
-    felix_wire::binary::encode_shared_event_batch_bytes_with_meta(batch, meta)
+    encode_batch_inner(batch, meta)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -151,7 +151,7 @@ pub(super) async fn run_lane_feeder(
                     &manager,
                     lane_idx,
                     config.subscription_id,
-                    frame,
+                    WireFrame::Single(frame),
                     payloads.len(),
                     envelope.base_offset(),
                     first_enqueued_at,
@@ -350,7 +350,9 @@ pub(super) async fn run_lane_feeder(
         // A lone record goes out in the frame its other subscribers share,
         // encoded once for all of them rather than once each.
         let encoded = if batch.len() == 1 {
-            envelope.shared_event_frame_as(config.shape())
+            envelope
+                .shared_event_frame_as(config.shape())
+                .map(WireFrame::Single)
         } else {
             encode_batch(
                 &config,
@@ -461,12 +463,36 @@ fn frame_len(envelope: &DeliveryEnvelope, index: usize, headers: bool) -> usize 
     envelope.payloads()[index].len() + block
 }
 
+/// Average payload + header size per record above which zero-copy `Parts`
+/// encoding beats contiguous buffer encoding (measured crossover in release
+/// mode is ~1.5 KiB/record: 1.25x faster at 2 KiB, 2.4x at 4 KiB, 12x at
+/// 16 KiB, while tiny records avoid per-chunk atomic refcount overhead).
+const ZERO_COPY_PARTS_MIN_AVG_BYTES: usize = 1536;
+
+fn encode_batch_inner(
+    batch: &[Bytes],
+    meta: felix_wire::binary::EventBatchMeta<'_>,
+) -> felix_wire::Result<WireFrame> {
+    let payload_bytes: usize = batch.iter().map(Bytes::len).sum();
+    let header_bytes: usize = meta
+        .record_headers
+        .map_or(0, |blocks| blocks.iter().flatten().map(Bytes::len).sum());
+    let total = payload_bytes.saturating_add(header_bytes);
+    if total >= batch.len().saturating_mul(ZERO_COPY_PARTS_MIN_AVG_BYTES) {
+        felix_wire::binary::encode_shared_event_batch_parts_with_meta(batch, meta)
+            .map(WireFrame::Parts)
+    } else {
+        felix_wire::binary::encode_shared_event_batch_bytes_with_meta(batch, meta)
+            .map(WireFrame::Single)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn enqueue_lane_frame(
     manager: &WriterLaneManager,
     lane_idx: usize,
     subscriber_id: u64,
-    frame: Bytes,
+    frame: WireFrame,
     item_count: usize,
     base_offset: Option<u64>,
     first_enqueued_at: Instant,

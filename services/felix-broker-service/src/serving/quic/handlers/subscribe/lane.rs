@@ -28,6 +28,58 @@ pub(super) struct LaneSubscriber {
     pub(super) _unsubscribe_guard: felix_broker::SubscriptionGuard,
 }
 
+/// A framed delivery ready for a QUIC send stream: either a single pre-encoded
+/// buffer (such as a shared frame or control message) or zero-copy frame parts
+/// whose payloads and record header blocks are referenced directly (#3440).
+#[derive(Debug, Clone)]
+pub(crate) enum WireFrame {
+    Single(Bytes),
+    Parts(felix_wire::binary::EncodedEventBatchParts),
+}
+
+impl WireFrame {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Single(bytes) => bytes.len(),
+            Self::Parts(parts) => parts.frame_len(),
+        }
+    }
+
+    pub(crate) fn chunk_count(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Parts(parts) => parts.segments().len(),
+        }
+    }
+
+    pub(crate) fn push_chunks(self, out: &mut Vec<Bytes>) {
+        match self {
+            Self::Single(bytes) => out.push(bytes),
+            Self::Parts(parts) => out.extend(parts.into_segments()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_bytes(&self) -> Bytes {
+        match self {
+            Self::Single(bytes) => bytes.clone(),
+            Self::Parts(parts) => {
+                let mut buf = bytes::BytesMut::with_capacity(parts.frame_len());
+                for segment in parts.segments() {
+                    buf.extend_from_slice(segment);
+                }
+                buf.freeze()
+            }
+        }
+    }
+}
+
+impl From<Bytes> for WireFrame {
+    fn from(bytes: Bytes) -> Self {
+        Self::Single(bytes)
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum ConnectionCommand {
     Register {
@@ -39,7 +91,7 @@ pub(super) enum ConnectionCommand {
     },
     Delivery {
         subscriber_id: u64,
-        frame: Bytes,
+        frame: WireFrame,
         item_count: usize,
         /// Offset of the frame's first record, for drop accounting.
         base_offset: Option<u64>,
@@ -67,7 +119,7 @@ pub(crate) enum LaneCommand {
     },
     Delivery {
         subscriber_id: u64,
-        frame: Bytes,
+        frame: WireFrame,
         item_count: usize,
         /// Offset of the frame's first record, for drop accounting.
         base_offset: Option<u64>,
@@ -125,7 +177,7 @@ pub(super) struct LaneRuntimeConfig {
 #[derive(Debug)]
 pub(super) struct LaneDelivery {
     pub(super) subscriber_id: u64,
-    pub(super) frame: Bytes,
+    pub(super) frame: WireFrame,
     pub(super) item_count: usize,
     pub(super) first_enqueued_at: Instant,
     pub(super) enqueue_at: Instant,

@@ -190,37 +190,69 @@ pub fn encode_event_batch_parts(
 
 /// [`encode_event_batch_bytes_with_meta`] as segments. Each payload and each
 /// record headers block is its own segment, so a writer can send the [`Bytes`]
-/// it already holds.
+/// it already holds without copying them.
 pub fn encode_event_batch_parts_with_meta(
     subscription_id: u64,
     payloads: &[Bytes],
     meta: EventBatchMeta<'_>,
 ) -> Result<EncodedEventBatchParts> {
-    let plan = plan_batch(Some(subscription_id), payloads, meta)?;
-    // Segment 0 is the frame header and the fixed prefix. The rest are each
-    // entry's small fields, its block when it has one, and the payload.
-    let mut prefix = BytesMut::with_capacity(plan.prefix_len(Some(subscription_id), meta));
-    plan.put_prefix(&mut prefix, Some(subscription_id), payloads.len(), meta);
-    let mut segments = Vec::with_capacity(1 + (payloads.len() * 2));
-    segments.push(prefix.freeze());
+    encode_parts_inner(Some(subscription_id), payloads, meta)
+}
+
+/// [`encode_shared_event_batch_bytes_with_meta`] as segments. Framing bytes
+/// live in one pre-sized slab while payloads and record header blocks are
+/// referenced zero-copy as [`Bytes`] clones for vectored QUIC writes (#3440).
+pub fn encode_shared_event_batch_parts_with_meta(
+    payloads: &[Bytes],
+    meta: EventBatchMeta<'_>,
+) -> Result<EncodedEventBatchParts> {
+    encode_parts_inner(None, payloads, meta)
+}
+
+fn encode_parts_inner(
+    subscription_id: Option<u64>,
+    payloads: &[Bytes],
+    meta: EventBatchMeta<'_>,
+) -> Result<EncodedEventBatchParts> {
+    let plan = plan_batch(subscription_id, payloads, meta)?;
+    let per_record =
+        usize::from(meta.timestamps.is_some()) * 8 + usize::from(plan.blocks.is_some()) * 4 + 4;
+    let slab_len = plan.prefix_len(subscription_id, meta) + payloads.len() * per_record;
+    // One contiguous slab for the frame header, batch prefix, and every
+    // record's length/timestamp fields; `split().freeze()` hands out zero-copy
+    // sub-slices around each referenced payload and header block.
+    let mut slab = BytesMut::with_capacity(slab_len);
+    plan.put_prefix(&mut slab, subscription_id, payloads.len(), meta);
+
+    let extra_blocks = plan
+        .blocks
+        .map_or(0, |blocks| blocks.iter().filter(|b| b.is_some()).count());
+    let mut segments = Vec::with_capacity(1 + payloads.len() * 2 + extra_blocks * 2);
+
     for (index, payload) in payloads.iter().enumerate() {
-        let mut head = BytesMut::with_capacity(8 + 4 + 4);
         if let Some(timestamps) = meta.timestamps {
-            head.put_u64(timestamps[index]);
+            slab.put_u64(timestamps[index]);
         }
         if let Some(blocks) = plan.blocks {
             match &blocks[index] {
                 Some(block) => {
-                    head.put_u32(block.len() as u32);
-                    segments.push(head.split().freeze());
-                    segments.push(block.clone());
+                    slab.put_u32(block.len() as u32);
+                    if !block.is_empty() {
+                        segments.push(slab.split().freeze());
+                        segments.push(block.clone());
+                    }
                 }
-                None => head.put_u32(0),
+                None => slab.put_u32(0),
             }
         }
-        head.put_u32(payload.len() as u32);
-        segments.push(head.freeze());
-        segments.push(payload.clone());
+        slab.put_u32(payload.len() as u32);
+        if !payload.is_empty() {
+            segments.push(slab.split().freeze());
+            segments.push(payload.clone());
+        }
+    }
+    if !slab.is_empty() {
+        segments.push(slab.freeze());
     }
 
     Ok(EncodedEventBatchParts {
