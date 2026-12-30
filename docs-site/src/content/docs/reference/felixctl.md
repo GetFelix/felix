@@ -32,7 +32,7 @@ felixctl stream ls --json
 | [`felixctl tenant`](#felixctl-tenant) | Create, list, inspect and delete tenants (control plane) |
 | [`felixctl namespace`](#felixctl-namespace) | Create, list, inspect and delete namespaces (control plane) |
 | [`felixctl stream`](#felixctl-stream) | Create, change, list, inspect and delete streams (control plane) |
-| [`felixctl node`](#felixctl-node) | List, inspect, drain and deregister brokers (control plane) |
+| [`felixctl node`](#felixctl-node) | List, inspect, drain, undrain and deregister brokers (control plane) |
 | [`felixctl shard`](#felixctl-shard) | List shard assignments and move shards (control plane) |
 | [`felixctl placement`](#felixctl-placement) | See what placement will do, and pause or resume its moves (control plane) |
 | [`felixctl raft`](#felixctl-raft) | Plan re-forming Raft groups that lost their majority (control plane) |
@@ -276,7 +276,7 @@ felixctl cache ls
 
 ### `felixctl cache get`
 
-Print a key's value as stored. Exits with status 5 when the key is not set.
+Print a key's value as stored. Exits with status 5 when the key is not set. With --with-version, prints `VERSION<TAB>VALUE`; --json always includes `version`.
 
 ```text
 felixctl cache get [OPTIONS] <CACHE> <KEY>
@@ -287,16 +287,21 @@ felixctl cache get [OPTIONS] <CACHE> <KEY>
 | `CACHE` | yes | Cache name |
 | `KEY` | yes | Key to read |
 
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--with-version` | - | - | Prefix plain output with the key's version and a tab |
+
 Examples:
 
 ```bash
 felixctl cache get sessions user-1
+felixctl cache get sessions user-1 --with-version
 felixctl cache get sessions user-1 --json
 ```
 
 ### `felixctl cache put`
 
-Set a key to VALUE, to the contents of --file, or to all of stdin.
+Set a key to VALUE, to the contents of --file, or to all of stdin. Use --if-absent or --if-version for compare-and-swap.
 
 ```text
 felixctl cache put [OPTIONS] <CACHE> <KEY> [VALUE]
@@ -312,18 +317,22 @@ felixctl cache put [OPTIONS] <CACHE> <KEY> [VALUE]
 | --- | --- | --- | --- |
 | `--file` | `<PATH>` | - | Use this file's contents as the value |
 | `--ttl-ms` | `<MS>` | - | Expire the key after this many milliseconds [default: never] |
+| `--if-absent` | - | - | Only write when the key has no live value |
+| `--if-version` | `<VERSION>` | - | Only write when the key's current version matches VERSION |
 
 Examples:
 
 ```bash
 felixctl cache put sessions user-1 'logged-in'
 felixctl cache put sessions user-1 'logged-in' --ttl-ms 60000
+felixctl cache put sessions user-1 'logged-in' --if-absent
+felixctl cache put sessions user-1 'renewed' --if-version 7
 felixctl cache put config app --file app.json
 ```
 
 ### `felixctl cache del`
 
-Delete a key. Deleting a key that is not set succeeds.
+Delete a key. Deleting a key that is not set succeeds unless --if-version is given.
 
 ```text
 felixctl cache del [OPTIONS] <CACHE> <KEY>
@@ -334,15 +343,20 @@ felixctl cache del [OPTIONS] <CACHE> <KEY>
 | `CACHE` | yes | Cache name |
 | `KEY` | yes | Key to delete |
 
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--if-version` | `<VERSION>` | - | Only delete when the key's current version matches VERSION |
+
 Examples:
 
 ```bash
 felixctl cache del sessions user-1
+felixctl cache del sessions user-1 --if-version 7
 ```
 
 ### `felixctl cache watch`
 
-Print changes to one key (--key) or to every key under a prefix (--prefix, default every key) as they happen. A prefix watch covers every shard of the cache. With --retained, the current values are printed first.
+Print changes to one key (--key) or to every key under a prefix (--prefix, default every key) as they happen. A prefix watch covers every shard of the cache. With --retained, the current values are printed first. Plain output starts with each change's resume token (`OFFSET` for --key, `SHARD:OFFSET` for a prefix watch).
 
 ```text
 felixctl cache watch [OPTIONS] <CACHE>
@@ -357,7 +371,7 @@ felixctl cache watch [OPTIONS] <CACHE>
 | `--key` | `<KEY>` | - | Watch only this key |
 | `--prefix` | `<PREFIX>` | - | Watch keys starting with this prefix [default: every key] |
 | `--retained` | - | - | Print each matching key's current value before live changes |
-| `--from` | `<OFFSET>` | - | Resume a key watch at this cache-log offset |
+| `--from` | `<POSITION>` | - | Resume at OFFSET (for --key) or SHARD:OFFSET[,...] (for a prefix watch) |
 | `--count` | `<N>` | - | Stop after this many changes |
 
 Examples:
@@ -365,6 +379,8 @@ Examples:
 ```bash
 felixctl cache watch sessions
 felixctl cache watch sessions --key user-1
+felixctl cache watch sessions --key user-1 --from 12
+felixctl cache watch sessions --prefix user- --from 0:12,1:5
 felixctl cache watch sessions --prefix user- --retained --count 100
 ```
 
@@ -1259,7 +1275,7 @@ felixctl stream rm orders --yes
 
 ## `felixctl node`
 
-List and inspect the brokers registered with the control plane, with their lifecycle and whether placement may use them, and drain or deregister one.
+List and inspect the brokers registered with the control plane, with their lifecycle and whether placement may use them, and drain, undrain or deregister one.
 
 ```text
 felixctl node [OPTIONS] <COMMAND>
@@ -1271,6 +1287,7 @@ Examples:
 felixctl node ls
 felixctl node info broker-1 --json
 felixctl node drain broker-2
+felixctl node undrain broker-2
 felixctl node deregister broker-2 --yes
 ```
 
@@ -1328,6 +1345,24 @@ Examples:
 ```bash
 felixctl node drain broker-2
 felixctl node drain broker-2 --yes
+```
+
+### `felixctl node undrain`
+
+Mark a draining broker live again so placement may assign new shards to it. Cancels a drain.
+
+```text
+felixctl node undrain [OPTIONS] <NODE>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `NODE` | yes | Node id |
+
+Examples:
+
+```bash
+felixctl node undrain broker-2
 ```
 
 ### `felixctl node deregister`

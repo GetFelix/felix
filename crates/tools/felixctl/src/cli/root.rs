@@ -288,16 +288,17 @@ pub(crate) enum Command {
     )]
     Stream(StreamCommand),
 
-    /// List, inspect, drain and deregister brokers (control plane)
+    /// List, inspect, drain, undrain and deregister brokers (control plane)
     #[command(
         subcommand,
         long_about = "List and inspect the brokers registered with the control plane, \
-                      with their lifecycle and whether placement may use them, and drain or \
-                      deregister one.",
+                      with their lifecycle and whether placement may use them, and drain, \
+                      undrain or deregister one.",
         after_long_help = "Examples:
   felixctl node ls
   felixctl node info broker-1 --json
   felixctl node drain broker-2
+  felixctl node undrain broker-2
   felixctl node deregister broker-2 --yes"
     )]
     Node(NodeCommand),

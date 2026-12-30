@@ -5,9 +5,11 @@
 //! Gets, puts and deletes go through the cluster client, which sends each to
 //! the owner of the key's shard when it knows it.
 
-use felix_client::{CacheChange, CacheWatchFilter, CacheWatchItem, ShardedCacheWatchItem};
+use felix_client::{
+    CacheChange, CacheCondition, CacheWatchFilter, CacheWatchItem, ShardedCacheWatchItem,
+};
 
-use crate::cli::CacheCommand;
+use crate::cli::{CacheCommand, WatchFromArg};
 use crate::connect::Broker;
 use crate::context::Settings;
 use crate::controlplane::{self, Api};
@@ -46,17 +48,32 @@ pub(crate) async fn run(
     let client = &broker.cluster;
     let (tenant, namespace) = (broker.tenant.as_str(), broker.namespace.as_str());
     match command {
-        CacheCommand::Get { cache, key } => {
-            let Some(value) = client.cache_get(tenant, namespace, cache, key).await? else {
+        CacheCommand::Get {
+            cache,
+            key,
+            with_version,
+        } => {
+            let Some(found) = client
+                .cache_get_versioned(tenant, namespace, cache, key)
+                .await?
+            else {
                 return Err(fail(Exit::NotFound, format!("{cache}/{key} is not set")));
             };
             if out.json {
-                let (field, payload) = payload_field(&value);
-                let mut object = serde_json::json!({ "cache": cache, "key": key });
+                let (field, payload) = payload_field(&found.value);
+                let mut object = serde_json::json!({
+                    "cache": cache,
+                    "key": key,
+                    "version": found.version,
+                });
                 object[field.replace("payload", "value")] = payload;
                 out.json_value(&object)
+            } else if *with_version {
+                let mut line = format!("{}\t", found.version).into_bytes();
+                line.extend_from_slice(&found.value);
+                out.raw_line(&line)
             } else {
-                out.raw_line(&value)
+                out.raw_line(&found.value)
             }
         }
         CacheCommand::Put {
@@ -65,6 +82,8 @@ pub(crate) async fn run(
             value,
             file,
             ttl_ms,
+            if_absent,
+            if_version,
         } => {
             let value = match (value, file) {
                 (Some(value), _) => value.as_bytes().to_vec(),
@@ -79,15 +98,70 @@ pub(crate) async fn run(
                 }
             };
             let len = value.len();
-            client
-                .cache_put(tenant, namespace, cache, key, value.into(), *ttl_ms)
-                .await?;
-            out.done(
-                &format!("set {cache}/{key} ({len} bytes)"),
-                serde_json::json!({ "cache": cache, "key": key, "bytes": len, "ttl_ms": ttl_ms }),
-            )
+            let condition = if *if_absent {
+                Some(CacheCondition::Absent)
+            } else {
+                if_version.map(CacheCondition::Version)
+            };
+            if let Some(condition) = condition {
+                let res = client
+                    .cache_put_if(
+                        tenant,
+                        namespace,
+                        cache,
+                        key,
+                        value.into(),
+                        *ttl_ms,
+                        condition,
+                    )
+                    .await?;
+                if !res.applied {
+                    return Err(condition_not_met(cache, key, res.version));
+                }
+                let version = res.version.unwrap_or(0);
+                out.done(
+                    &format!("set {cache}/{key} ({len} bytes, version {version})"),
+                    serde_json::json!({
+                        "cache": cache,
+                        "key": key,
+                        "bytes": len,
+                        "ttl_ms": ttl_ms,
+                        "applied": true,
+                        "version": res.version,
+                    }),
+                )
+            } else {
+                client
+                    .cache_put(tenant, namespace, cache, key, value.into(), *ttl_ms)
+                    .await?;
+                out.done(
+                    &format!("set {cache}/{key} ({len} bytes)"),
+                    serde_json::json!({ "cache": cache, "key": key, "bytes": len, "ttl_ms": ttl_ms }),
+                )
+            }
         }
-        CacheCommand::Del { cache, key } => {
+        CacheCommand::Del {
+            cache,
+            key,
+            if_version,
+        } => {
+            if let Some(expected) = *if_version {
+                let res = client
+                    .cache_delete_if(tenant, namespace, cache, key, expected)
+                    .await?;
+                if !res.applied {
+                    return Err(condition_not_met(cache, key, res.version));
+                }
+                return out.done(
+                    &format!("deleted {cache}/{key} (version {expected})"),
+                    serde_json::json!({
+                        "cache": cache,
+                        "key": key,
+                        "deleted": true,
+                        "version": expected,
+                    }),
+                );
+            }
             let previous = client.cache_delete(tenant, namespace, cache, key).await?;
             let text = if previous.is_some() {
                 format!("deleted {cache}/{key}")
@@ -108,7 +182,17 @@ pub(crate) async fn run(
             count,
         } => {
             let limit = count.unwrap_or(u64::MAX);
-            watch(&broker, out, cache, key, prefix, *retained, *from, limit).await
+            watch(
+                &broker,
+                out,
+                cache,
+                key,
+                prefix,
+                *retained,
+                from.as_ref(),
+                limit,
+            )
+            .await
         }
         CacheCommand::Ls
         | CacheCommand::Info { .. }
@@ -116,6 +200,14 @@ pub(crate) async fn run(
         | CacheCommand::Set { .. }
         | CacheCommand::Rm { .. } => unreachable!("handled above"),
     }
+}
+
+fn condition_not_met(cache: &str, key: &str, current: Option<u64>) -> anyhow::Error {
+    let reason = match current {
+        Some(version) => format!("{cache}/{key} condition not met (current version {version})"),
+        None => format!("{cache}/{key} condition not met (key is not set)"),
+    };
+    fail(Exit::Server, reason)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -126,7 +218,7 @@ async fn watch(
     key: &Option<String>,
     prefix: &Option<String>,
     retained: bool,
-    from: Option<u64>,
+    from: Option<&WatchFromArg>,
     limit: u64,
 ) -> anyhow::Result<()> {
     if limit == 0 {
@@ -135,6 +227,16 @@ async fn watch(
     let (tenant, namespace) = (broker.tenant.as_str(), broker.namespace.as_str());
     let mut seen = 0;
     if let Some(key) = key {
+        let from_offset = match from {
+            None => None,
+            Some(WatchFromArg::Single(offset)) => Some(*offset),
+            Some(WatchFromArg::Shards(_)) => {
+                return Err(fail(
+                    Exit::Usage,
+                    "--key watches one key; pass a single --from OFFSET",
+                ));
+            }
+        };
         let filter = CacheWatchFilter::Key(key.clone());
         let mut watch = if retained {
             broker
@@ -144,7 +246,7 @@ async fn watch(
         } else {
             broker
                 .cluster
-                .watch_cache(tenant, namespace, cache, filter, from)
+                .watch_cache(tenant, namespace, cache, filter, from_offset)
                 .await?
         };
         while let Some(item) = watch.recv().await {
@@ -173,6 +275,24 @@ async fn watch(
         return Ok(());
     }
 
+    let resume = match from {
+        None => None,
+        Some(from) => {
+            let shards = broker
+                .cluster
+                .client()
+                .await
+                .cache_shards(tenant, namespace, cache)
+                .await?;
+            if shards == 0 {
+                return Err(fail(
+                    Exit::NotFound,
+                    format!("the broker knows no cache {cache:?} in {tenant}/{namespace}"),
+                ));
+            }
+            Some(resolve_prefix_resume(cache, shards, from)?)
+        }
+    };
     let prefix = prefix.clone().unwrap_or_default();
     let mut watch = if retained {
         broker
@@ -182,7 +302,7 @@ async fn watch(
     } else {
         broker
             .cluster
-            .watch_cache_sharded(tenant, namespace, cache, &prefix, None)
+            .watch_cache_sharded(tenant, namespace, cache, &prefix, resume)
             .await?
     };
     while let Some(item) = watch.recv().await {
@@ -199,8 +319,10 @@ async fn watch(
                     eprintln!("current values done; watching for changes");
                 }
             }
-            ShardedCacheWatchItem::Lagged { shard, .. } => {
-                eprintln!("shard {shard} fell behind and its watch ended");
+            ShardedCacheWatchItem::Lagged { shard, resume_from } => {
+                eprintln!(
+                    "shard {shard} fell behind and its watch ended; resume from {shard}:{resume_from}"
+                );
             }
             ShardedCacheWatchItem::ShardMoved { shard, moved } => eprintln!(
                 "shard {shard} moved to {}",
@@ -215,6 +337,32 @@ async fn watch(
     Ok(())
 }
 
+pub(crate) fn resolve_prefix_resume(
+    cache: &str,
+    shards: u32,
+    from: &WatchFromArg,
+) -> anyhow::Result<felix_client::ShardOffsets> {
+    match from {
+        WatchFromArg::Single(0) => Ok((0..shards).map(|shard| (shard, 0)).collect()),
+        WatchFromArg::Single(offset) if shards == 1 => Ok([(0, *offset)].into_iter().collect()),
+        WatchFromArg::Single(offset) => Err(fail(
+            Exit::Usage,
+            format!(
+                "cache {cache} has {shards} shards; pass per-shard offsets such as --from 0:{offset}"
+            ),
+        )),
+        WatchFromArg::Shards(offsets) => {
+            if let Some(&shard) = offsets.keys().find(|&&shard| shard >= shards) {
+                return Err(fail(
+                    Exit::Usage,
+                    format!("cache {cache} has {shards} shard(s); shard {shard} is out of range"),
+                ));
+            }
+            Ok(offsets.clone())
+        }
+    }
+}
+
 fn print_change(
     out: &Output,
     cache: &str,
@@ -224,8 +372,9 @@ fn print_change(
     out.raw_line(&change_line(out.json, cache, shard, change))
 }
 
-/// One change as printed: `key<TAB>value`, `key<TAB>(deleted)`, or a JSON
-/// object.
+/// One change as printed: `OFFSET<TAB>key<TAB>value` (or
+/// `SHARD:OFFSET<TAB>key<TAB>value` for a prefix watch), `(deleted)` when
+/// removed, or a JSON object.
 pub(crate) fn change_line(
     json: bool,
     cache: &str,
@@ -246,7 +395,11 @@ pub(crate) fn change_line(
         }
         return object.to_string().into_bytes();
     }
-    let mut line = format!("{}\t", change.key).into_bytes();
+    let token = match shard {
+        Some(shard) => format!("{shard}:{}", change.offset),
+        None => change.offset.to_string(),
+    };
+    let mut line = format!("{token}\t{}\t", change.key).into_bytes();
     match &change.value {
         Some(value) => line.extend_from_slice(value),
         None => line.extend_from_slice(b"(deleted)"),
