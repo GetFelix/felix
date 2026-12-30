@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798635254473,
+  "lastUpdate": 1798642592046,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -116820,6 +116820,72 @@ window.BENCHMARK_DATA = {
             "range": "370.85",
             "unit": "us",
             "extra": "trials: 5\nmedian: 415.00\nmean: 558.40\nstdev: 370.85\ncv: 66.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e0b7f1da9372756e216bb51bf8033860894ec8fb",
+          "message": "fix: fence in-memory stream deletes and check incarnation on local writes (#4021) (#4216)\n\n* Fence in-memory stream deletes and check incarnation on local writes\n\nFixes #4021.\n\nPrevents writes right after a delete and re-create from reaching the\ndeleted stream or cache before catalog sync catches up:\n\n- Fence in-memory stream deletes at metadata level 69 so deleting an\n  in-memory stream (or its namespace or tenant) waits for its placed\n  owner to report stopped and holds the name until the fence clears.\n- Track in-memory delete watermarks on Broker, hold delete fences in\n  RaftShards::stopped_under while a memory group is open or a diskless\n  broker has not applied the delete, and wake catalog sync immediately\n  on unstopped fences, heartbeat fences, and unregistered or newer\n  incarnation shard assignments.\n- Notify the shard routing feed via Broker::catalog_updated whenever\n  catalog metadata changes so newly synced streams and caches open\n  immediately without waiting for the next polling interval.\n- Enforce expected incarnation on local write paths: in-memory stream\n  publishes (Engine::write_in_memory), durable Raft stream writes and\n  trims (RaftShard::check_term_and_incarnation), and local cache\n  operations (apply_cache_local_at / control/cache.rs), refusing\n  mismatches as retryable without masking StreamHandleInactive.\n\nSpec-Unaffected: broker catalog/routing sync wakeups, local incarnation\nchecks, and control-plane delete fencing are outside the modelled Raft\nlog replication state machine.\n\n* Preserve StaleRoute refusal for forwarded publishes naming an incarnation\n\nSpec-Unaffected: forwarded publish error mapping is outside the modelled\nRaft log replication state machine.\n\n* Expect MEMORY_STREAM_FENCE_LEVEL in flagged delete Raft test\n\nSpec-Unaffected: unit test expectation update for metadata version 69.\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T14:47:51Z",
+          "tree_id": "9475b688776435c8e4d8cb094a2fd2befb096268",
+          "url": "https://github.com/GetFelix/felix/commit/e0b7f1da9372756e216bb51bf8033860894ec8fb"
+        },
+        "date": 1798642555167,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 64,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 64.00\nmean: 64.20\nstdev: 0.45\ncv: 0.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 113,
+            "range": "2.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 113.00\nmean: 113.60\nstdev: 2.70\ncv: 2.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 138,
+            "range": "5.87",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 138.00\nmean: 140.00\nstdev: 5.87\ncv: 4.20%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 80.80\nstdev: 0.84\ncv: 1.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 172,
+            "range": "21.56",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 172.00\nmean: 180.80\nstdev: 21.56\ncv: 11.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 329,
+            "range": "294.94",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 329.00\nmean: 471.80\nstdev: 294.94\ncv: 62.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
