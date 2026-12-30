@@ -780,3 +780,67 @@ async fn a_publish_waits_for_a_stream_that_waits_for_its_key() {
     result.expect("written once the stream opened");
     assert_eq!(stored(&broker).await.len(), 1);
 }
+
+/// **An MQTT write on a local Raft leader answers through its callback before
+/// fanout and releases an idle hold inline on the same task without spawning.**
+#[tokio::test]
+async fn an_mqtt_raft_write_answers_via_callback_and_releases_inline_when_idle() {
+    use crate::shards::raft::tests as fixture;
+    use crate::shards::routing::EngineShards;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = fixture::broker(root.path()).await;
+    broker.record_headers_when(|| true);
+    broker.allow_raft_record_headers_when(|| true);
+    let shards = fixture::batched_shards(&broker);
+    let key = fixture::key("orders", 0);
+    let assigned = fixture::assigned(key.clone(), fixture::INCARNATION);
+    fixture::take_formed(&shards, assigned).await;
+    fixture::until("the term is served", || shards.leading(&key).is_some()).await;
+
+    let (_, ingress) = fixture::routes(&shards);
+    let engine = Arc::new(crate::shards::routing::StreamEngine::new(Some(ingress)));
+    engine.set_raft(Arc::clone(&shards));
+    let writes = BrokerWrites::new(Arc::clone(&broker), engine, Duration::from_secs(10));
+
+    let sub = Arc::new(parking_lot::Mutex::new(
+        broker
+            .subscribe("t1", "ns", "orders", 0)
+            .await
+            .expect("subscribe"),
+    ));
+    let sub_in_callback = Arc::clone(&sub);
+    let outcome = Arc::new(parking_lot::Mutex::new(None));
+    let outcome_in_callback = Arc::clone(&outcome);
+    let fanout_ran_after_answer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fanout_flag = Arc::clone(&fanout_ran_after_answer);
+
+    let mut message = batch(0, writes.new_producer_id(), &["orders/inline"]);
+    message.tenant_id = "t1".into();
+    message.target.stream = "orders".into();
+
+    writes
+        .write_then(
+            message,
+            WriteAnswer::new(move |result| {
+                fanout_flag.store(
+                    sub_in_callback.lock().try_recv().is_err(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                *outcome_in_callback.lock() = Some(result);
+            }),
+        )
+        .await;
+
+    assert!(
+        fanout_ran_after_answer.load(std::sync::atomic::Ordering::SeqCst),
+        "answer callback should fire before fanout delivers"
+    );
+    assert_eq!(outcome.lock().take(), Some(Ok(())));
+    let delivered = sub
+        .lock()
+        .try_recv()
+        .expect("delivered inline on the same task without spawning");
+    assert_eq!(delivered, Bytes::from_static(b"payload of orders/inline"));
+    EngineShards::shutdown(&*shards).await;
+}

@@ -776,6 +776,27 @@ impl IdempotentPublish {
             answer => answered(Self(answer).complete().await),
         }
     }
+
+    /// [`Self::complete_then`] with an async answer callback.
+    pub async fn complete_then_async<F, Fut>(self, answered: F)
+    where
+        F: FnOnce(Result<IdempotentOutcome, CommitError>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        match self.0 {
+            Answer::Proposed(proposed) => {
+                proposed
+                    .complete_then_async(|outcome| {
+                        answered(outcome.map(|outcome| IdempotentOutcome {
+                            outcome,
+                            duplicate: false,
+                        }))
+                    })
+                    .await;
+            }
+            answer => answered(Self(answer).complete().await).await,
+        }
+    }
 }
 
 /// A batch handed to the group, as [`settled`] follows it.

@@ -95,6 +95,21 @@ pub enum Unwritten {
     OutcomeUnknown(&'static str),
 }
 
+/// Callback handed to [`Writes::write_then`] so the broker can deliver the
+/// write's outcome as soon as durability holds and then finish post-commit
+/// fanout release inline on the caller's task.
+pub struct WriteAnswer(Box<dyn FnOnce(Result<(), WriteError>) + Send>);
+
+impl WriteAnswer {
+    pub fn new(answer: impl FnOnce(Result<(), WriteError>) + Send + 'static) -> Self {
+        Self(Box::new(answer))
+    }
+
+    pub fn send(self, result: Result<(), WriteError>) {
+        (self.0)(result);
+    }
+}
+
 /// The broker's side of a PUBLISH.
 #[async_trait]
 pub trait Writes: Send + Sync {
@@ -136,6 +151,13 @@ pub trait Writes: Send + Sync {
     /// the fsync policy, and on a `Quorum` stream a majority as well. Never
     /// earlier, because the caller sends `PUBACK` when this returns.
     async fn write(&self, batch: WriteBatch) -> Result<(), WriteError>;
+
+    /// [`Self::write`], reporting the outcome through `answer` as soon as it
+    /// is known and then running any remaining fanout release work inline on
+    /// this task instead of spawning a release task.
+    async fn write_then(&self, batch: WriteBatch, answer: WriteAnswer) {
+        answer.send(self.write(batch).await);
+    }
 }
 
 /// Writes nothing: every batch is refused as owned elsewhere.

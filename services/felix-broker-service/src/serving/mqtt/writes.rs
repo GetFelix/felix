@@ -26,7 +26,7 @@ use bytes::Bytes;
 use felix_broker::{
     Attribution, Broker, BrokerError, PublishOutcome, SequenceReuse, StorageLimit, StreamHandle,
 };
-use felix_mqtt::{Refusal, Unwritten, WriteBatch, WriteError, Writes};
+use felix_mqtt::{Refusal, Unwritten, WriteAnswer, WriteBatch, WriteError, Writes};
 use felix_replication::engine::CommitError;
 use felix_replication::peer::{PeerPool, PeerRequester};
 use felix_wire::internal::{AckMode, ErrorCode, ForwardProducer};
@@ -183,10 +183,28 @@ impl<P: PeerRequester + Send + Sync + 'static> Writes for BrokerWrites<P> {
     }
 
     async fn write(&self, batch: WriteBatch) -> Result<(), WriteError> {
+        self.write_with(batch, None).await
+    }
+
+    async fn write_then(&self, batch: WriteBatch, answer: WriteAnswer) {
+        let _ = self.write_with(batch, Some(answer)).await;
+    }
+}
+
+impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
+    async fn write_with(
+        &self,
+        batch: WriteBatch,
+        mut answer: Option<WriteAnswer>,
+    ) -> Result<(), WriteError> {
         // Every MQTT message carries headers, so a broker that does not
         // accept them takes none; checked first so nothing else is spent.
         if !self.broker.records_headers() {
-            return Err(WriteError::Refused(Refusal::HeadersDisabled));
+            let err = Err(WriteError::Refused(Refusal::HeadersDisabled));
+            if let Some(answer) = answer.take() {
+                answer.send(err);
+            }
+            return err;
         }
         let target = &batch.target;
         let key = ShardKey {
@@ -199,26 +217,34 @@ impl<P: PeerRequester + Send + Sync + 'static> Writes for BrokerWrites<P> {
         // Not the local handle: only a broker that holds a copy has one, and
         // any broker forwards. A stream that waits here for its tenant's
         // encryption key is listed too, and may be open at its owner.
-        let registered = self
+        let Some(registered) = self
             .broker
             .listed_stream(&batch.tenant_id, &target.namespace, &target.stream)
             .await
             .filter(|stream| stream.durable && target.shard < stream.shards.max(1))
-            .ok_or(WriteError::Refused(Refusal::StreamUnavailable))?;
+        else {
+            let err = Err(WriteError::Refused(Refusal::StreamUnavailable));
+            if let Some(answer) = answer.take() {
+                answer.send(err);
+            }
+            return err;
+        };
         let stream = Pinned {
             incarnation: registered.incarnation,
         };
 
-        if self.engine.runs_raft() {
-            self.write_records(&batch, &key, stream).await
+        let result = if self.engine.runs_raft() {
+            self.write_records(&batch, &key, stream, &mut answer).await
         } else {
             let deadline = self.forwarding.as_ref().map(|f| Instant::now() + f.budget);
             self.write_batch(&batch, &key, stream, None, deadline).await
+        };
+        if let Some(answer) = answer.take() {
+            answer.send(result);
         }
+        result
     }
-}
 
-impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
     /// Write each record of `batch` as a one-record batch at its own
     /// sequence, from `batch.sequence` on.
     ///
@@ -234,6 +260,7 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         batch: &WriteBatch,
         key: &ShardKey,
         stream: Pinned,
+        answer: &mut Option<WriteAnswer>,
     ) -> Result<(), WriteError> {
         let deadline = self.forwarding.as_ref().map(|f| Instant::now() + f.budget);
         let mut lost = None;
@@ -245,19 +272,30 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
                 .propose(batch, key, &handle, term, false, deadline)
                 .await
             {
-                Ok(proposed) => match committed(proposed).await {
-                    Sent::Written => return Ok(()),
-                    Sent::Unknown(reason) => return Err(WriteError::OutcomeUnknown(reason)),
-                    Sent::Unanswered(reason) => lost = Some(reason),
-                    Sent::Refused(refusal) if out_of_storage(refusal) => {
-                        return Err(WriteError::Refused(refusal));
+                Ok(proposed) => {
+                    let sent = committed_answering(proposed, answer, |sent| match *sent {
+                        Sent::Written => Some(Ok(())),
+                        Sent::Unknown(reason) => Some(Err(WriteError::OutcomeUnknown(reason))),
+                        Sent::Refused(refusal) if out_of_storage(refusal) => {
+                            Some(Err(WriteError::Refused(refusal)))
+                        }
+                        Sent::Unanswered(_) | Sent::Refused(_) | Sent::Leaderless => None,
+                    })
+                    .await;
+                    match sent {
+                        Sent::Written => return Ok(()),
+                        Sent::Unknown(reason) => return Err(WriteError::OutcomeUnknown(reason)),
+                        Sent::Unanswered(reason) => lost = Some(reason),
+                        Sent::Refused(refusal) if out_of_storage(refusal) => {
+                            return Err(WriteError::Refused(refusal));
+                        }
+                        // The group checks the batch only at the producer's turn,
+                        // so it can still refuse one it was handed, with nothing
+                        // written. Sent one by one, each record gets its own
+                        // answer.
+                        Sent::Refused(_) | Sent::Leaderless => {}
                     }
-                    // The group checks the batch only at the producer's turn,
-                    // so it can still refuse one it was handed, with nothing
-                    // written. Sent one by one, each record gets its own
-                    // answer.
-                    Sent::Refused(_) | Sent::Leaderless => {}
-                },
+                }
                 Err(Sent::Refused(refusal)) if out_of_storage(refusal) => {
                     return Err(WriteError::Refused(refusal));
                 }
@@ -740,9 +778,46 @@ fn partly(at: usize, err: WriteError) -> WriteError {
 }
 
 /// How a batch proposed to a Raft group ended. Answered at its commit,
-/// whatever the stream's level.
+/// whatever the stream's level, running an idle fanout release inline on this
+/// task instead of spawning a release task.
 async fn committed(proposed: Proposed) -> Sent {
-    match proposed.complete().await {
+    let mut sent = None;
+    proposed
+        .complete_then(|outcome| {
+            sent = Some(raft_sent(outcome));
+        })
+        .await;
+    sent.expect("complete_then always invokes its callback")
+}
+
+/// [`committed`], reporting a terminal batch outcome through `answer` as soon
+/// as the commit finishes and before the inline fanout release runs.
+async fn committed_answering(
+    proposed: Proposed,
+    answer_slot: &mut Option<WriteAnswer>,
+    terminal: impl FnOnce(&Sent) -> Option<Result<(), WriteError>> + Send,
+) -> Sent {
+    let mut sent = None;
+    let mut answer = answer_slot.take();
+    proposed
+        .complete_then(|outcome| {
+            let outcome = raft_sent(outcome);
+            if let Some(reply) = terminal(&outcome)
+                && let Some(sink) = answer.take()
+            {
+                sink.send(reply);
+            }
+            sent = Some(outcome);
+        })
+        .await;
+    if let Some(unused) = answer {
+        *answer_slot = Some(unused);
+    }
+    sent.expect("complete_then always invokes its callback")
+}
+
+fn raft_sent(outcome: Result<crate::shards::write::Written, WriteFailure>) -> Sent {
+    match outcome {
         Ok(_) => Sent::Written,
         Err(failed) => raft_failure(failed),
     }

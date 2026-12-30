@@ -35,7 +35,7 @@ pub use order::Turn;
 #[cfg(any(debug_assertions, test, feature = "fault-injection"))]
 pub(crate) use partition::PartitionInjector;
 pub use pool::{ControlEndpoint, PeerError, PeerPool, PeerRequester, RaftOffer};
-pub use server::{PeerRequestHandler, PeerServer, RaftHandler, UnavailableHandler};
+pub use server::{PeerAnswer, PeerRequestHandler, PeerServer, RaftHandler, UnavailableHandler};
 
 /// The second byte of a Raft body for an append that carries entries (see
 /// `raft/wire.rs`). The pool sends one on a replication stream, so a

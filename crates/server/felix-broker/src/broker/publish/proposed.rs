@@ -593,15 +593,44 @@ impl<E: Send + 'static> ProposedPublish<E> {
         answered: impl FnOnce(std::result::Result<PublishOutcome, E>),
     ) {
         let bounded = self.answer_within.is_some();
-        answered(self.answer().await);
-        // A caller that bounded its wait is not held past it by a commit
-        // still to come: `Drop` finishes the batch on a task.
-        if bounded && self.finishing.is_some() {
+        let outcome = self.answer().await;
+        let stop_on_err = bounded && outcome.is_err();
+        answered(outcome);
+        // A caller that bounded its wait is not held past a timeout or refusal
+        // by a commit still to come: `Drop` finishes the batch on a task.
+        if stop_on_err && self.finishing.is_some() {
             return;
         }
         // Each is left in place while it runs: dropped part way, `Drop`
         // hands it to a task, since a release cut short ends the stream's
         // delivery.
+        if let Some(finishing) = self.finishing.as_mut() {
+            let finished = finishing.await;
+            self.finishing = None;
+            self.releasing = finished.release.map(releasing);
+        }
+        if let Some(releasing) = self.releasing.as_mut() {
+            releasing.await;
+            self.releasing = None;
+        }
+    }
+
+    /// [`Self::complete_then`] with an async answer callback, so callers whose
+    /// reply is written asynchronously (such as a peer QUIC stream) can write
+    /// the acknowledgement before running the fanout release inline on this
+    /// task.
+    pub async fn complete_then_async<F, Fut>(mut self, answered: F)
+    where
+        F: FnOnce(std::result::Result<PublishOutcome, E>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let bounded = self.answer_within.is_some();
+        let outcome = self.answer().await;
+        let stop_on_err = bounded && outcome.is_err();
+        answered(outcome).await;
+        if stop_on_err && self.finishing.is_some() {
+            return;
+        }
         if let Some(finishing) = self.finishing.as_mut() {
             let finished = finishing.await;
             self.finishing = None;
