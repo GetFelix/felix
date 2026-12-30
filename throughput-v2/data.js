@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798642595407,
+  "lastUpdate": 1798643106475,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92040,6 +92040,58 @@ window.BENCHMARK_DATA = {
             "range": "33911.57",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1301739.87\nmean: 1290476.44\nstdev: 33911.57\ncv: 2.63%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "16dfb3c606928ea5764c9c883b69c5ac6e62ef41",
+          "message": "feat(storage): seal idle active segment once past retention_age (#4210)\n\nWhen age-based retention drops all sealed segments and the active segment\nholds unhidden data records whose newest entry has expired past retention_age,\nseal and settle the active segment inside FrameStore::retention_cut so the\nleader's retention pass trims and purges it without waiting for new publishes.\n\nGuard against sealing empty segments, segments with a pending seal, segments\nwhose tail advanced concurrently, or already-trimmed idle segments that hold\nonly non-data entries such as a previous retention trim.\n\nAdd storage unit test retention_seals_an_idle_active_segment_past_age and\nbroker Raft retention test retention_seals_and_trims_an_idle_active_segment_past_age.\n\nFixes #4006\n\nSpec-Unaffected: rolling an idle active frame segment at its current tail does\nnot alter Raft indices, offsets, or protocol state transitions modelled in TLA+.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T14:51:01Z",
+          "tree_id": "d55f79531c93313e8f13306fb8f45310878c52dc",
+          "url": "https://github.com/GetFelix/felix/commit/16dfb3c606928ea5764c9c883b69c5ac6e62ef41"
+        },
+        "date": 1798643105587,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 377623.92,
+            "range": "10645.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 377623.92\nmean: 375520.46\nstdev: 10645.73\ncv: 2.83%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 377623.92,
+            "range": "10645.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 377623.92\nmean: 375520.46\nstdev: 10645.73\ncv: 2.83%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 82700.28,
+            "range": "3787.84",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 82700.28\nmean: 81768.02\nstdev: 3787.84\ncv: 4.63%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 827002.75,
+            "range": "37878.39",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 827002.75\nmean: 817680.14\nstdev: 37878.39\ncv: 4.63%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
