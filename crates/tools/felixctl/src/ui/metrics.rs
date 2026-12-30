@@ -1019,7 +1019,11 @@ fn split_prom_suffix(name: &str) -> Option<(&str, &'static str)> {
     }
 }
 
-fn parse_controlplane_metrics(url: &str, scrape_ms: u64, text: &str) -> ControlPlaneMetrics {
+pub(super) fn parse_controlplane_metrics(
+    url: &str,
+    scrape_ms: u64,
+    text: &str,
+) -> ControlPlaneMetrics {
     let mut cp = ControlPlaneMetrics {
         url: url.to_string(),
         ok: true,

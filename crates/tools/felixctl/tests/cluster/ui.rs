@@ -37,16 +37,18 @@ async fn spawn_ui(
         flags[pos + 1] = cp.to_string();
     }
     args.extend(flags);
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_felixctl"))
-        .args(&args)
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_felixctl"));
+    cmd.args(&args)
         .env_clear()
         .env("HOME", env.dir.path())
         .env("FELIX_CLI_CONFIG", env.config())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn felixctl ui");
+        .kill_on_drop(true);
+    if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let mut child = cmd.spawn().expect("spawn felixctl ui");
 
     let stdout = child.stdout.take().expect("piped stdout");
     let mut lines = BufReader::new(stdout).lines();
@@ -59,6 +61,23 @@ async fn spawn_ui(
         serde_json::from_str(&startup_line).expect("startup output is JSON");
     let base = startup["url"].as_str().expect("url field").to_string();
     (child, base)
+}
+
+async fn stop_ui(mut child: tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 #[tokio::test]
@@ -77,7 +96,7 @@ async fn mission_control_ui_end_to_end_against_real_cluster() {
 
     // Part A: Client token (stream publish/subscribe + cache read/write).
     let client_token = cluster.client_token();
-    let (mut client_ui, base) = spawn_ui(&env, &cluster, &client_token, None).await;
+    let (client_ui, base) = spawn_ui(&env, &cluster, &client_token, None).await;
 
     // 1. Session metadata is present and never leaks broker or admin tokens.
     let session_text = http
@@ -410,7 +429,7 @@ async fn mission_control_ui_end_to_end_against_real_cluster() {
     assert!(summary[0]["p50_us"].is_u64(), "{finished_run}");
     assert!(summary[1]["p99_us"].is_u64(), "{finished_run}");
     // Part B: Group operator token manages consumer groups; client token describes them.
-    let (mut group_ui, group_base) =
+    let (group_ui, group_base) =
         spawn_ui(&env, &cluster, &cluster.group_operator_token(), None).await;
     let create_grp = http
         .post(format!(
@@ -458,11 +477,46 @@ async fn mission_control_ui_end_to_end_against_real_cluster() {
         .unwrap();
     assert_eq!(pause_refused.status(), reqwest::StatusCode::FORBIDDEN);
 
-    let _ = client_ui.kill().await;
-    let _ = group_ui.kill().await;
+    // Additional read/delete endpoints for full route coverage.
+    let counter_val: serde_json::Value = http
+        .get(format!(
+            "{base}/api/caches/{}/config/counter?key=requests",
+            cluster.namespace
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(counter_val["value"], 7, "{counter_val}");
+
+    let del_res = http
+        .delete(format!(
+            "{base}/api/caches/{}/config/key?key=feature/dark",
+            cluster.namespace
+        ))
+        .header("X-Felix-UI", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), reqwest::StatusCode::OK);
+
+    let oft_res = http
+        .get(format!(
+            "{base}/api/streams/{}/orders/offset-for-time?shard=0&at_ms=0",
+            cluster.namespace
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oft_res.status(), reqwest::StatusCode::OK);
+
+    stop_ui(client_ui).await;
+    stop_ui(group_ui).await;
 
     // Part C: Inspector token reads multi-broker Raft shard state and live subscriptions.
-    let (mut inspect_ui, inspect_base) =
+    let (inspect_ui, inspect_base) =
         spawn_ui(&env, &cluster, &cluster.inspector_token(), None).await;
     let shard_res = http
         .get(format!(
@@ -496,12 +550,12 @@ async fn mission_control_ui_end_to_end_against_real_cluster() {
         .await
         .unwrap();
     assert_eq!(subs_res.status(), reqwest::StatusCode::OK);
-    let _ = inspect_ui.kill().await;
+    stop_ui(inspect_ui).await;
 
     // Part D: Operator token views placement, toggles pause/resume, previews a shard move,
     // and drains a broker.
     let op_token = cluster.operator_token();
-    let (mut op_ui, op_base) = spawn_ui(&env, &cluster, &client_token, Some(&op_token)).await;
+    let (op_ui, op_base) = spawn_ui(&env, &cluster, &client_token, Some(&op_token)).await;
 
     let pl: serde_json::Value = http
         .get(format!("{op_base}/api/placement"))
@@ -578,11 +632,22 @@ async fn mission_control_ui_end_to_end_against_real_cluster() {
     assert_eq!(drain_res.status(), reqwest::StatusCode::OK);
     let drain_json: serde_json::Value = drain_res.json().await.unwrap();
     assert_eq!(drain_json["lifecycle"], "draining", "{drain_json}");
-    let _ = op_ui.kill().await;
+
+    for path in ["/api/nodes", "/api/shards", "/api/activity"] {
+        let res = http.get(format!("{op_base}{path}")).send().await.unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK, "{path}");
+    }
+    let audit_res = http
+        .get(format!("{op_base}/api/audit?limit=10"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(audit_res.status(), reqwest::StatusCode::FORBIDDEN);
+    stop_ui(op_ui).await;
 
     // Part E: RBAC admin token reads tenant policies and groupings.
     let rbac_token = cluster.credentials().rbac_admin_token();
-    let (mut rbac_ui, rbac_base) = spawn_ui(&env, &cluster, &client_token, Some(&rbac_token)).await;
+    let (rbac_ui, rbac_base) = spawn_ui(&env, &cluster, &client_token, Some(&rbac_token)).await;
     let rbac_res = http
         .get(format!("{rbac_base}/api/rbac"))
         .send()
@@ -593,5 +658,5 @@ async fn mission_control_ui_end_to_end_against_real_cluster() {
     assert_eq!(rbac_json["tenant"], cluster.tenant_id, "{rbac_json}");
     assert!(rbac_json["policies"].is_array(), "{rbac_json}");
     assert!(rbac_json["groupings"].is_array(), "{rbac_json}");
-    let _ = rbac_ui.kill().await;
+    stop_ui(rbac_ui).await;
 }
