@@ -105,7 +105,7 @@ Casbin is used with domains for tenant scoping.
 - **Domain**: tenant id
 - **Role link**: `g = user, role, domain`
 - **Policy rule**: `p = role, domain, object, action`
-- **Matcher**: `keyMatch2` for object pattern matching
+- **Matcher**: permission checks match objects with `felix_authz::wildcard_match`, where `*` is the only wildcard (`model.conf` declares `keyMatch2`, though nothing calls Casbin's `enforce()`)
 
 Objects:
 - Tenant: `tenant:{tenant_id}`
@@ -1285,7 +1285,7 @@ Bootstrap tokens **never** authorize normal admin endpoints.
    - `aud = felix-broker`
    - `exp/nbf`
    - `tid` matches connection tenant
-4) Broker parses `perms` once at connect time and enforces per operation using keyMatch2.
+4) Broker parses `perms` once at connect time and enforces per operation using `wildcard_match` (where `*` is the only wildcard).
    A cache request is also checked against its key, or a prefix watch against
    its prefix, so a key-scoped grant covers only the keys it names.
 

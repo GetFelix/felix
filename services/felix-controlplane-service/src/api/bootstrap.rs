@@ -5,7 +5,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use casbin::function_map::key_match2;
+use felix_authz::wildcard_match;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -118,7 +118,7 @@ pub async fn initialize(
     if !policies.iter().any(|policy| {
         policy.subject == "role:tenant-admin"
             && policy.action == "tenant.manage"
-            && key_match2(&policy.object, &required)
+            && wildcard_match(&policy.object, &required)
     }) {
         policies.push(PolicyRule {
             subject: "role:tenant-admin".to_string(),
@@ -132,7 +132,7 @@ pub async fn initialize(
         if !policies.iter().any(|policy| {
             policy.subject == "role:tenant-admin"
                 && policy.action == action
-                && key_match2(&policy.object, &required)
+                && wildcard_match(&policy.object, &required)
         }) {
             policies.push(PolicyRule {
                 subject: "role:tenant-admin".to_string(),
@@ -142,14 +142,15 @@ pub async fn initialize(
         }
     }
     // Keep namespace management explicit for tenant-admin bootstrap parity.
+    let required_ns = format!("namespace:{tenant_id}/*");
     if !policies.iter().any(|policy| {
         policy.subject == "role:tenant-admin"
             && policy.action == "ns.manage"
-            && key_match2(&policy.object, &format!("namespace:{tenant_id}/*"))
+            && wildcard_match(&policy.object, &required_ns)
     }) {
         policies.push(PolicyRule {
             subject: "role:tenant-admin".to_string(),
-            object: format!("namespace:{tenant_id}/*"),
+            object: required_ns,
             action: "ns.manage".to_string(),
         });
     }
