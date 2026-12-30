@@ -647,8 +647,23 @@ pub(crate) fn decode_record_after(
     buf: &[u8],
 ) -> DecodeResult<(DecodedRecord, u64)> {
     let (tag, body) = checked_record(&header, buf)?;
-    let record = record_from_parts(header, tag, body)?;
+    let record = record_from_parts_bytes(header, tag, Bytes::copy_from_slice(body))?;
     Ok((record, header.encoded_len()))
+}
+
+/// [`decode_record_after`] backed by a [`Bytes`] buffer so the decoded
+/// payload, headers, and publisher are zero-copy slices of `buf`.
+pub(crate) fn decode_record_after_bytes(
+    header: RecordHeader,
+    buf: Bytes,
+) -> DecodeResult<(DecodedRecord, u64)> {
+    let total = header.encoded_len();
+    let payload_start = header.payload_start();
+    let (tag, _) = checked_record(&header, &buf)?;
+    let mark = record_mark(header.kind, tag);
+    let body = buf.slice(payload_start..total as usize);
+    let record = record_from_body_bytes(header, mark, body)?;
+    Ok((record, total))
 }
 
 /// [`decode_record_after`] for a record of a sealed segment, at byte
@@ -665,7 +680,7 @@ pub fn decode_sealed_record_after(
     let mut body = sealed.to_vec();
     let len = key.open(position, &aad[..], &mut body)?.len();
     body.truncate(len);
-    let record = record_from_parts(header, tag, &body)?;
+    let record = record_from_parts_bytes(header, tag, Bytes::from(body))?;
     Ok((record, header.encoded_len()))
 }
 
@@ -787,45 +802,8 @@ pub fn seal_record(
     Ok((out.len() - start) as u64)
 }
 
-/// The record a verified header, tag and plaintext body make.
-fn record_from_parts(header: RecordHeader, tag: &[u8], body: &[u8]) -> DecodeResult<DecodedRecord> {
-    let (payload, publisher) = if header.has_publisher {
-        // The checksum held, so a length that does not fit is not a torn
-        // write: the record was written wrong.
-        let misfit = || {
-            Corruption::new(CorruptionKind::RecordPublisher {
-                body_len: header.payload_len,
-            })
-        };
-        let (&len, rest) = body.split_last().ok_or_else(misfit)?;
-        let split = rest
-            .len()
-            .checked_sub(usize::from(len))
-            .ok_or_else(misfit)?;
-        let (payload, publisher) = rest.split_at(split);
-        (payload, Some(Bytes::copy_from_slice(publisher)))
-    } else {
-        (body, None)
-    };
-    let (payload, headers) = if header.has_headers {
-        let misfit = || {
-            Corruption::new(CorruptionKind::RecordHeaders {
-                body_len: header.payload_len,
-            })
-        };
-        let (len, rest) = payload
-            .split_first_chunk::<HEADERS_LEN_BYTES>()
-            .ok_or_else(misfit)?;
-        let len = u32::from_be_bytes(*len) as usize;
-        if len > rest.len() {
-            return Err(misfit());
-        }
-        let (headers, payload) = rest.split_at(len);
-        (payload, Some(Bytes::copy_from_slice(headers)))
-    } else {
-        (payload, None)
-    };
-    let mark = match header.kind {
+fn record_mark(kind: RecordKind, tag: &[u8]) -> RecordMark {
+    match kind {
         RecordKind::Plain => RecordMark::None,
         RecordKind::Opens => RecordMark::Opens(ProducerBatch {
             producer_id: read_u64(tag, 0),
@@ -842,10 +820,63 @@ fn record_from_parts(header: RecordHeader, tag: &[u8], body: &[u8]) -> DecodeRes
         RecordKind::CounterDelta => RecordMark::CounterDelta,
         RecordKind::CounterCheckpoint => RecordMark::CounterCheckpoint,
         RecordKind::Group => RecordMark::Group,
+    }
+}
+
+/// The record a verified header, tag and plaintext body make.
+fn record_from_parts_bytes(
+    header: RecordHeader,
+    tag: &[u8],
+    body: Bytes,
+) -> DecodeResult<DecodedRecord> {
+    let mark = record_mark(header.kind, tag);
+    record_from_body_bytes(header, mark, body)
+}
+
+fn record_from_body_bytes(
+    header: RecordHeader,
+    mark: RecordMark,
+    body: Bytes,
+) -> DecodeResult<DecodedRecord> {
+    let (payload, publisher) = if header.has_publisher {
+        // The checksum held, so a length that does not fit is not a torn
+        // write: the record was written wrong.
+        let misfit = || {
+            Corruption::new(CorruptionKind::RecordPublisher {
+                body_len: header.payload_len,
+            })
+        };
+        let &len = body.last().ok_or_else(misfit)?;
+        let rest_len = body.len() - 1;
+        let split = rest_len.checked_sub(usize::from(len)).ok_or_else(misfit)?;
+        let publisher = body.slice(split..rest_len);
+        let payload = body.slice(..split);
+        (payload, Some(publisher))
+    } else {
+        (body, None)
+    };
+    let (payload, headers) = if header.has_headers {
+        let misfit = || {
+            Corruption::new(CorruptionKind::RecordHeaders {
+                body_len: header.payload_len,
+            })
+        };
+        let (len, rest) = payload
+            .split_first_chunk::<HEADERS_LEN_BYTES>()
+            .ok_or_else(misfit)?;
+        let len = u32::from_be_bytes(*len) as usize;
+        if len > rest.len() {
+            return Err(misfit());
+        }
+        let headers = payload.slice(HEADERS_LEN_BYTES..HEADERS_LEN_BYTES + len);
+        let payload = payload.slice(HEADERS_LEN_BYTES + len..);
+        (payload, Some(headers))
+    } else {
+        (payload, None)
     };
     Ok(DecodedRecord {
         header,
-        payload: Bytes::copy_from_slice(payload),
+        payload,
         publisher,
         headers,
         mark,

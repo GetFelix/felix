@@ -13,7 +13,7 @@ use crate::log::{Offset, RecordMark, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::format::{
     IndexEntry, RECORD_HEADER_LEN, RecordHeader, SEALED_SEGMENT_HEADER_LEN, SegmentHeader,
-    check_offset_continuity, decode_record_after, decode_sealed_record_after,
+    check_offset_continuity, decode_record_after_bytes, decode_sealed_record_after,
 };
 use crate::segment::index::SparseIndex;
 use crate::{Corruption, CorruptionKind, Result, StorageError};
@@ -332,24 +332,38 @@ pub(crate) fn scan_segment_upto(
         };
         let total_len = record_header.encoded_len();
 
-        let record_slice = cursor.slice_at(position, total_len as usize)?;
-        if (record_slice.len() as u64) < total_len {
-            let available = record_slice.len() as u64;
-            return Ok(state.torn(
-                file_len,
-                CorruptionKind::Truncated {
-                    needed: total_len,
-                    available,
-                },
-            ));
-        }
-
-        // A sealed record's checksum is checked before it is opened, so a
-        // torn write reads as one; one that verifies and will not open was
-        // changed, not torn, and is fatal unless it lies past the durable mark.
         let decoded = match &key {
-            Some(key) => decode_sealed_record_after(record_header, record_slice, position, key),
-            None => decode_record_after(record_header, record_slice),
+            Some(key) => {
+                let record_slice = cursor.slice_at(position, total_len as usize)?;
+                if (record_slice.len() as u64) < total_len {
+                    let available = record_slice.len() as u64;
+                    return Ok(state.torn(
+                        file_len,
+                        CorruptionKind::Truncated {
+                            needed: total_len,
+                            available,
+                        },
+                    ));
+                }
+                // A sealed record's checksum is checked before it is opened, so a
+                // torn write reads as one; one that verifies and will not open was
+                // changed, not torn, and is fatal unless it lies past the durable mark.
+                decode_sealed_record_after(record_header, record_slice, position, key)
+            }
+            None => {
+                let record_bytes = cursor.bytes_at(position, total_len as usize)?;
+                if (record_bytes.len() as u64) < total_len {
+                    let available = record_bytes.len() as u64;
+                    return Ok(state.torn(
+                        file_len,
+                        CorruptionKind::Truncated {
+                            needed: total_len,
+                            available,
+                        },
+                    ));
+                }
+                decode_record_after_bytes(record_header, record_bytes)
+            }
         };
         let decoded = match decoded {
             Ok((decoded, _)) => decoded,

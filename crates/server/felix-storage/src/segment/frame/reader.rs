@@ -14,8 +14,8 @@ use crate::log::{Index, Offset, SegmentId};
 use crate::segment::cursor::SegmentCursor;
 use crate::segment::frame::index::{FrameIndex, FrameIndexEntry};
 use crate::segment::frame::{
-    Frame, FrameHeader, FrameSegmentHeader, SEALED_FRAME_SEGMENT_HEADER_LEN, decode_frame_after,
-    decode_frame_header, decode_sealed_frame_after, verify_sealed_frame,
+    Frame, FrameHeader, FrameSegmentHeader, SEALED_FRAME_SEGMENT_HEADER_LEN,
+    decode_frame_after_bytes, decode_frame_header, decode_sealed_frame_after, verify_sealed_frame,
 };
 use crate::{Corruption, CorruptionKind, Result, StorageError};
 
@@ -444,10 +444,15 @@ impl FrameReader {
             });
             return Err(corrupt(refused, &self.label, self.segment_id, position));
         }
-        let bytes = cursor.slice_at(position, header.total_len as usize)?;
         match &self.key {
-            Some(key) => decode_sealed_frame_after(header, bytes, position, key),
-            None => decode_frame_after(header, bytes),
+            Some(key) => {
+                let bytes = cursor.slice_at(position, header.total_len as usize)?;
+                decode_sealed_frame_after(header, bytes, position, key)
+            }
+            None => {
+                let bytes = cursor.bytes_at(position, header.total_len as usize)?;
+                decode_frame_after_bytes(header, bytes)
+            }
         }
         .map_err(|err| corrupt(err, &self.label, self.segment_id, position))
     }

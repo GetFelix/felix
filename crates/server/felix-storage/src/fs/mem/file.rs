@@ -90,6 +90,25 @@ impl MemFile {
         Ok(read_from(&self.node.data.lock().current, buf, at))
     }
 
+    /// Read at `at` into uninitialized bytes without moving the cursor.
+    pub(crate) fn read_at_uninit(
+        &self,
+        buf: &mut [std::mem::MaybeUninit<u8>],
+        at: u64,
+    ) -> io::Result<usize> {
+        self.readable()?;
+        let guard = self.node.data.lock();
+        let Some(rest) = usize::try_from(at)
+            .ok()
+            .and_then(|at| guard.current.get(at..))
+        else {
+            return Ok(0);
+        };
+        let n = rest.len().min(buf.len());
+        buf[..n].write_copy_of_slice(&rest[..n]);
+        Ok(n)
+    }
+
     /// Write all of `buf` at `at` without moving the cursor.
     pub(crate) fn write_at(&self, buf: &[u8], at: u64) -> io::Result<()> {
         self.writable()?;

@@ -1207,6 +1207,14 @@ pub fn decode_frame_after(header: FrameHeader, buf: &[u8]) -> DecodeResult<Frame
     frame_from_body(header, Bytes::copy_from_slice(body))
 }
 
+/// [`decode_frame_after`] backed by a [`Bytes`] buffer so the decoded frame
+/// body is a zero-copy slice of `buf`.
+pub(crate) fn decode_frame_after_bytes(header: FrameHeader, buf: Bytes) -> DecodeResult<Frame> {
+    let _ = checked_body(&header, &buf)?;
+    let body_start = header.header_len() as usize;
+    frame_from_body(header, buf.slice(body_start..header.total_len as usize))
+}
+
 /// The body of the frame `header` describes at the front of `buf`, once the
 /// frame's checksum holds over it.
 fn checked_body<'a>(header: &FrameHeader, buf: &'a [u8]) -> DecodeResult<&'a [u8]> {
