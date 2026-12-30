@@ -271,3 +271,75 @@ async fn a_reset_flow_stays_dead_while_its_client_keeps_sending() {
         assert!(!round_trip(&socket, link.addr(), b"after", idle / 3).await);
     }
 }
+
+#[tokio::test]
+async fn a_swept_reset_flow_stays_dead_until_a_new_initial() {
+    let idle = Duration::from_millis(80);
+    let link = Interposer::start_with_idle(server_with_scid(b"srv-cid").await, idle)
+        .await
+        .expect("start");
+    let socket = client().await;
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+
+    socket
+        .send_to(&initial(b"old-cid"), link.addr())
+        .await
+        .expect("send initial");
+    tokio::time::timeout(QUICK, socket.recv_from(&mut buf))
+        .await
+        .expect("initial reply")
+        .expect("recv");
+
+    // Reset the flow, then let it go idle long enough to be swept.
+    link.inject(LinkFault::Reset, Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    for dead in [
+        b"short".as_slice(),
+        &initial(b"old-cid"),
+        &initial(b"srv-cid"),
+    ] {
+        socket.send_to(dead, link.addr()).await.expect("send dead");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), socket.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "swept reset flow was revived by {dead:?}"
+        );
+    }
+
+    // A brand-new Initial on the same source port opens a fresh flow.
+    socket
+        .send_to(&initial(b"fresh-cid"), link.addr())
+        .await
+        .expect("send fresh");
+    tokio::time::timeout(QUICK, socket.recv_from(&mut buf))
+        .await
+        .expect("fresh reply")
+        .expect("recv");
+}
+
+#[tokio::test]
+async fn a_stalled_datagram_is_not_sent_after_its_flow_is_dropped() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind upstream");
+    let upstream_addr = upstream.local_addr().expect("upstream addr");
+    let idle = Duration::from_millis(80);
+    let link = Interposer::start_with_idle(upstream_addr, idle)
+        .await
+        .expect("start");
+    let socket = client().await;
+
+    link.inject(LinkFault::Stall, Duration::from_millis(300));
+    socket
+        .send_to(b"delayed", link.addr())
+        .await
+        .expect("send stalled");
+
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+    let received =
+        tokio::time::timeout(Duration::from_millis(450), upstream.recv_from(&mut buf)).await;
+    assert!(
+        received.is_err(),
+        "stalled datagram escaped after its flow was swept"
+    );
+}
