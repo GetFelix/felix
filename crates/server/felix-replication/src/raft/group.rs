@@ -114,6 +114,12 @@ pub(crate) struct Group {
     /// One past the newest term given up by a failed write stepping down or
     /// by a planned transfer, so a term is handed on once.
     stepped_down: AtomicU64,
+    /// Shared cold-frame corruption state between the Raft log reader and the
+    /// replication network clients (#4019).
+    cold_damage: Arc<super::network::ColdDamage>,
+    /// One past the newest term in which this leader attempted a leadership
+    /// transfer after hitting a damaged cold frame.
+    cold_transfer_term: AtomicU64,
     /// What the log holds written and flushed, as the adapter reports it.
     positions: tokio::sync::watch::Receiver<LogPositions>,
     /// Waits on `positions.written` and `positions.flushed`, woken only
@@ -940,6 +946,13 @@ impl Group {
         let reports = Arc::new(Reports::new());
         let refusals = Arc::new(Refusals::new(id.clone()));
         let reading = Arc::new(Reading::default());
+        log.tolerate_replication_corruption();
+        let cold_damage = {
+            let log = log.clone();
+            Arc::new(super::network::ColdDamage::new(move |index| {
+                log.replication_damage_at(index)
+            }))
+        };
         let network = Network {
             router: Router::new(
                 Arc::clone(&transport),
@@ -955,6 +968,7 @@ impl Group {
             .reading(Arc::clone(&reading)),
             group: id.clone(),
             commit_hold: timers.commit_hold,
+            cold_damage: Arc::clone(&cold_damage),
         };
         let lag_threshold = config.replication_lag_threshold;
         let started = Raft::new(member.clone(), config, network, log.clone(), machine);
@@ -1022,6 +1036,8 @@ impl Group {
             root,
             refusals,
             stepped_down: AtomicU64::new(0),
+            cold_damage,
+            cold_transfer_term: AtomicU64::new(0),
             positions,
             written_waiters,
             flushed_waiters,
@@ -1104,6 +1120,82 @@ impl Group {
             self.preferred.subscribe(),
             self.stop.clone(),
         ));
+        let group = Arc::clone(self);
+        let mut damage = self.log.watch_replication_damage();
+        let stop = self.stop.clone();
+        self.runtime.spawn(async move {
+            loop {
+                let current = damage.borrow_and_update().clone();
+                if let Some(hit) = current {
+                    group.on_cold_read_damage(&hit).await;
+                }
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => break,
+                    changed = damage.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Log cold-frame corruption seen during replication catch-up and, when
+    /// another healthy voting member exists past the damaged index, hand
+    /// leadership to it so catch-up can proceed from an undamaged copy. With
+    /// no other healthy voter (e.g. a 1-copy shard), the leader keeps serving
+    /// what it can instead of stopping (#4019).
+    async fn on_cold_read_damage(&self, damage: &felix_storage::raft_log::ReplicationDamage) {
+        tracing::error!(
+            shard = ?self.id.shard,
+            member = %self.member,
+            index = %damage.index,
+            error = %damage.error,
+            "a damaged cold frame blocked replica catch-up; keeping leader alive on healthy tail"
+        );
+        let term = {
+            use openraft::async_runtime::watch::WatchReceiver;
+            let metrics = self.raft.metrics();
+            let metrics = metrics.borrow_watched();
+            if metrics.state != ServerState::Leader {
+                return;
+            }
+            metrics.current_term
+        };
+        let log = self.replication();
+        let candidate = self
+            .voters()
+            .into_iter()
+            .filter(|voter| {
+                *voter != self.member
+                    && self.cold_damage.blocked_for(voter).is_none()
+                    && log
+                        .matched
+                        .get(voter)
+                        .is_some_and(|&matched| matched >= damage.index.get())
+            })
+            .max_by_key(|voter| (log.live.contains(voter), log.matched.get(voter).copied()));
+        let Some(to) = candidate else {
+            return;
+        };
+        if self
+            .cold_transfer_term
+            .fetch_max(term + 1, Ordering::AcqRel)
+            > term
+        {
+            return;
+        }
+        tracing::warn!(
+            shard = ?self.id.shard,
+            member = %self.member,
+            %to,
+            term,
+            index = %damage.index,
+            "transferring leadership to a healthy voter after hitting a damaged cold frame"
+        );
+        let _ = self.raft.trigger().transfer_leader(to).await;
     }
 
     /// Placement names `broker` as this group's leader, `by_operator` when
@@ -3645,6 +3737,12 @@ impl Group {
         Some((term, furthest))
     }
 
+    /// Cold-frame corruption encountered while reading sealed entries for
+    /// replica catch-up, if still at or above the log's purged base (#4019).
+    pub(crate) fn cold_read_damage(&self) -> Option<felix_storage::raft_log::ReplicationDamage> {
+        self.log.replication_damage()
+    }
+
     /// Replication to every other member, while this member leads. Read
     /// from openraft's metrics, so a member it is not replicating to yet
     /// is absent.
@@ -3667,6 +3765,7 @@ impl Group {
                 voter: voters.contains(member),
                 matched: matched.as_ref().map(|id| id.index),
                 live: live.contains(member),
+                halted: self.cold_damage.blocked_for(member).map(|d| d.error),
             })
             .collect();
         Some(followers)

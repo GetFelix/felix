@@ -76,7 +76,22 @@ pub(super) struct Target {
     pub(super) commits: Router,
     pub(super) to: MemberId,
     pub(super) group: GroupId,
+    pub(super) cold_damage: Arc<super::ColdDamage>,
 }
+
+/// Error returned to openraft's replication task for a single target when the
+/// leader's log reader encountered a damaged cold frame instead of killing
+/// `RaftCore`.
+#[derive(Debug)]
+struct ColdFrameReadError(String);
+
+impl std::fmt::Display for ColdFrameReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "damaged cold frame blocked catch-up: {}", self.0)
+    }
+}
+
+impl std::error::Error for ColdFrameReadError {}
 
 /// Sends one append and waits for its answer. Callers run several at once.
 /// `commit` marks an append with no entries that carries a commit, not a
@@ -91,14 +106,22 @@ trait Appender: Send + Sync + 'static {
 }
 
 impl Appender for Target {
-    fn append(
-        &self,
-        rpc: Append,
-        option: RPCOption,
-        commit: bool,
-    ) -> impl Future<Output = Answer> + Send {
+    async fn append(&self, rpc: Append, option: RPCOption, commit: bool) -> Answer {
+        if commit && rpc.entries.is_empty() {
+            let next = felix_storage::log::Index::new(
+                rpc.prev_log_id.map_or(0, |id| id.index.saturating_add(1)),
+            );
+            if let Some(damage) = self.cold_damage.damage_at(next) {
+                self.cold_damage
+                    .mark_blocked(self.to.clone(), damage.clone());
+                return Err(RPCError::Network(openraft::error::NetworkError::new(
+                    &ColdFrameReadError(damage.error),
+                )));
+            }
+        }
+        self.cold_damage.clear_blocked(&self.to);
         let router = if commit { &self.commits } else { &self.router };
-        GroupRouter::append_entries(router, self.to.clone(), self.group.clone(), rpc, option)
+        GroupRouter::append_entries(router, self.to.clone(), self.group.clone(), rpc, option).await
     }
 }
 

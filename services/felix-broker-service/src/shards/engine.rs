@@ -161,15 +161,15 @@ impl StreamEngine {
                         next_offset: None,
                         lag: None,
                         fence: None,
-                        // A member that has not answered this leader yet
-                        // is stalled, as on the hybrid.
-                        state: if follower.live && follower.matched.is_some() {
+                        state: if follower.halted.is_some() {
+                            "halted"
+                        } else if follower.live && follower.matched.is_some() {
                             "shipping"
                         } else {
                             "stalled"
                         }
                         .to_string(),
-                        halted: None,
+                        halted: follower.halted,
                     })
                     .collect(),
             )

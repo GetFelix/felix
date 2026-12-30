@@ -31,6 +31,7 @@ mod beats;
 mod cache;
 mod callback_panic;
 mod change;
+mod cold_damage;
 mod commit;
 mod core_stall;
 mod deliver;

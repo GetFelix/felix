@@ -246,6 +246,88 @@ struct Shared<K, S: RaftStore = DiskLog> {
     /// Set by [`RaftLog::stop_retrying`]: a write the disk refuses fails at
     /// once instead of waiting for the disk.
     stopping: tokio::sync::watch::Sender<bool>,
+    /// Cold-frame corruption seen during replication reads when tolerated so a
+    /// damaged sealed segment fails only the replica reading it instead of
+    /// stopping the leader's core (#4019).
+    replication_damage: ReplicationDamageState,
+}
+
+/// A damaged cold frame discovered while a leader was reading its log to
+/// replicate to a follower or learner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicationDamage {
+    /// First index of the replication read that hit the damaged frame.
+    pub index: Index,
+    /// Storage corruption detail.
+    pub error: String,
+}
+
+/// Cold-frame corruption recorded during replication reads.
+struct ReplicationDamageState {
+    tolerate: std::sync::atomic::AtomicBool,
+    by_start: parking_lot::Mutex<std::collections::BTreeMap<Index, String>>,
+    latest: tokio::sync::watch::Sender<Option<ReplicationDamage>>,
+}
+
+impl Default for ReplicationDamageState {
+    fn default() -> Self {
+        Self {
+            tolerate: std::sync::atomic::AtomicBool::new(false),
+            by_start: parking_lot::Mutex::default(),
+            latest: tokio::sync::watch::Sender::new(None),
+        }
+    }
+}
+
+impl ReplicationDamageState {
+    fn tolerated(&self) -> bool {
+        self.tolerate.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn enable(&self) {
+        self.tolerate
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn record(&self, index: Index, error: String) {
+        self.by_start.lock().insert(index, error.clone());
+        let damage = ReplicationDamage { index, error };
+        self.latest.send_if_modified(|current| {
+            if current.as_ref() == Some(&damage) {
+                false
+            } else {
+                *current = Some(damage);
+                true
+            }
+        });
+    }
+
+    fn at(&self, index: Index, first_index: Index) -> Option<ReplicationDamage> {
+        if index < first_index {
+            return None;
+        }
+        self.by_start
+            .lock()
+            .get(&index)
+            .cloned()
+            .map(|error| ReplicationDamage { index, error })
+    }
+
+    fn active(&self, first_index: Index) -> Option<ReplicationDamage> {
+        let mut by_start = self.by_start.lock();
+        by_start.retain(|index, _| *index >= first_index);
+        by_start
+            .iter()
+            .next()
+            .map(|(&index, error)| ReplicationDamage {
+                index,
+                error: error.clone(),
+            })
+    }
+
+    fn watch(&self) -> tokio::sync::watch::Receiver<Option<ReplicationDamage>> {
+        self.latest.subscribe()
+    }
 }
 
 /// Told when each vote save begins and how long it took, its wait for the
@@ -504,10 +586,41 @@ where
                     reserved: tokio::sync::Mutex::new(reserved),
                     vote_timer: std::sync::OnceLock::new(),
                     stopping: tokio::sync::watch::Sender::new(false),
+                    replication_damage: ReplicationDamageState::default(),
                 }
             }),
             types: std::marker::PhantomData,
         })
+    }
+
+    /// Record cold-frame `StorageError::Corruption` encountered during
+    /// replication reads (`limited_get_log_entries`) instead of returning a
+    /// fatal storage error that stops openraft's core (#4019).
+    pub fn tolerate_replication_corruption(&self) {
+        self.shared.replication_damage.enable();
+    }
+
+    /// Cold-frame corruption recorded at replication start `index`, if that
+    /// index is still held in the log (at or above `first_index`).
+    pub fn replication_damage_at(&self, index: Index) -> Option<ReplicationDamage> {
+        self.shared
+            .replication_damage
+            .at(index, self.shared.first_index())
+    }
+
+    /// Earliest active cold-frame corruption recorded during replication that
+    /// is still at or above `first_index`.
+    pub fn replication_damage(&self) -> Option<ReplicationDamage> {
+        self.shared
+            .replication_damage
+            .active(self.shared.first_index())
+    }
+
+    /// Watch for cold-frame corruption encountered during replication reads.
+    pub fn watch_replication_damage(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<ReplicationDamage>> {
+        self.shared.replication_damage.watch()
     }
 
     /// Keep this copy's marks at the data root from here on: the vote mark
