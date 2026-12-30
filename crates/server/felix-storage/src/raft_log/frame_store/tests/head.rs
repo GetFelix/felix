@@ -495,3 +495,68 @@ async fn committed_trims_stay_bounded_while_floor_as_of_and_restore_stay_exact()
     assert_eq!(store.readable_base(), tenth_floor);
     assert_eq!(store.head_trim().map(|t| t.offset), Some(tenth_idx));
 }
+
+/// **An idle active segment whose newest record is past `retention_age` is
+/// sealed and returned as the retention cut**, with nothing new written.
+/// A size-only bound or a fresh active segment does not seal, and an active
+/// segment holding only a trim entry is not sealed again.
+#[tokio::test]
+async fn retention_seals_an_idle_active_segment_past_age() {
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 10).await;
+    assert!(store.inner.log.read().sealed_sizes().0.is_empty());
+
+    // Size-only retention never seals the active segment.
+    assert_eq!(
+        store
+            .retention_cut(bounds(Some(1), None))
+            .await
+            .expect("cut"),
+        None
+    );
+    assert!(store.inner.log.read().sealed_sizes().0.is_empty());
+
+    // Age retention seals and settles the expired active segment.
+    let cut = store
+        .retention_cut(bounds(None, Some(Duration::from_secs(3600))))
+        .await
+        .expect("cut");
+    assert_eq!(cut, Some(10));
+    assert!(store.sealing().is_none(), "the seal settled");
+    assert_eq!(store.active_first(), Index::new(10));
+    assert_eq!(store.inner.log.read().sealed_sizes().0.len(), 1);
+
+    // A trim at the new boundary puts a non-data entry in the active segment;
+    // another age pass must not seal that trim-only segment in a loop.
+    trim(&store, 10, 10).await;
+    store
+        .save_committed(Index::new(10), 1)
+        .await
+        .expect("commit");
+    RaftStore::sync(&store).await.expect("sync");
+    assert_eq!(store.readable_base(), 10);
+    let again = store
+        .retention_cut(bounds(None, Some(Duration::from_secs(3600))))
+        .await
+        .expect("cut");
+    assert_eq!(again, Some(10));
+    assert_eq!(
+        store.inner.log.read().sealed_sizes().0.len(),
+        1,
+        "a trim-only active segment must not seal again"
+    );
+
+    // A fresh active segment is not sealed.
+    let fresh_dir = tempdir().expect("fresh dir");
+    let fresh = open_store_unrolled(fresh_dir.path(), FsyncMode::OnCommit);
+    put_now(&fresh, 0, 10).await;
+    assert_eq!(
+        fresh
+            .retention_cut(bounds(None, Some(Duration::from_secs(3600))))
+            .await
+            .expect("fresh cut"),
+        None
+    );
+    assert!(fresh.inner.log.read().sealed_sizes().0.is_empty());
+}

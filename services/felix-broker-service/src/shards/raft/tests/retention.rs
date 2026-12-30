@@ -503,3 +503,90 @@ async fn small_retention_bytes_bounds_raft_active_segment_and_keeps_newest_recor
 
     shards.runtime.shutdown().await;
 }
+
+/// **An idle active segment past `retention_age` is sealed, trimmed, and
+/// purged with nothing new published.** A subsequent pass on the still-idle
+/// shard writes no further trim.
+#[tokio::test]
+async fn retention_seals_and_trims_an_idle_active_segment_past_age() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let config = LogConfig {
+        fsync_mode: FsyncMode::None,
+        preallocate_segments: false,
+        segment_size_bytes: 1 << 20,
+        retention_check_interval: NO_TIMER,
+        ..LogConfig::default()
+    };
+    let broker = broker_with_config(
+        root.path(),
+        1,
+        INCARNATION,
+        ConsistencyLevel::Leader,
+        config,
+    )
+    .await;
+    broker.allow_raft_head_trims_when(|| true);
+    broker
+        .register_stream(
+            "t1",
+            "ns",
+            "orders",
+            StreamMetadata {
+                durable: true,
+                incarnation: INCARNATION,
+                replication_factor: Some(1),
+                consistency: ConsistencyLevel::Leader,
+                retention: Retention {
+                    bytes: None,
+                    age: Some(Duration::from_millis(50)),
+                },
+                ..StreamMetadata::default()
+            },
+        )
+        .await
+        .expect("register stream");
+    let shards = shards(&broker);
+    lead_orders(&shards).await;
+    let orders = key("orders", 0);
+    let term = shards.leading(&orders).expect("term");
+    let engine = Arc::new(engine(&shards));
+    let handle = broker
+        .resolve_stream_handle("t1", "ns", "orders", 0)
+        .await
+        .expect("handle");
+    let log = shards.log_of(&orders).await.expect("log");
+
+    for _ in 0..5 {
+        publish_one(&broker, &engine, &handle, term).await;
+    }
+    let tail_before = log.tail_offset().await.expect("tail");
+    assert!(
+        tail_before >= 5,
+        "expected published records: {tail_before}"
+    );
+
+    // Publish nothing new; let the active segment age past retention_age.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let pass = shards.enforce_retention(&orders, &log, &handle).await;
+    assert_eq!(pass, Pass::Trimmed(tail_before));
+    assert_eq!(log.readable_base(), tail_before);
+
+    let purged = shards.runtime.purge_below_floor(&orders).await;
+    assert!(purged.is_some(), "expected purge below floor");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while log.base_offset() < tail_before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sealed expired segment was unlinked");
+
+    // Still idle: the active segment now holds only the trim entry and must
+    // not seal or trim again.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let second = shards.enforce_retention(&orders, &log, &handle).await;
+    assert_eq!(second, Pass::Nothing);
+
+    shards.runtime.shutdown().await;
+}
