@@ -1592,7 +1592,6 @@ fn a_failed_sync_under_rewrite_or_id_records_does_not_deadlock() {
     let root_a = dir_a.path().to_path_buf();
     let mut fresh = counter(0);
     let first_a = begin_on(&root_a, PERIODIC, &mut fresh);
-    watch_poison(&root_a);
     assert_eq!(
         read(&root_a, first_a.id).expect("read a"),
         relaxed_crash(BOOT)
@@ -1600,15 +1599,23 @@ fn a_failed_sync_under_rewrite_or_id_records_does_not_deadlock() {
 
     // Nested `REWRITE` -> `ID_RECORDS` -> `durable_change` sync failure
     // (the lock path inside `begin_with` -> `rotate_storage_id`).
+    // Register directly in `WATCHED` under the held lock so an unrelated
+    // test's earlier poison in this binary cannot demote `root_a` up front.
     {
         let _rewrite = lock_rewrite();
         let _id = lock_id_records();
+        WATCHED.lock().push(root_a.clone());
         let err = durable_change(&root_a, "test-record", || {
             Err::<(), _>(StorageError::SyncFailed("injected sync failure".into()))
         })
         .expect_err("sync failed");
         assert!(err.is_sync_failure(), "{err}");
+        assert_eq!(
+            read(&root_a, first_a.id).expect("still intact while REWRITE held"),
+            relaxed_crash(BOOT)
+        );
     }
+    WATCHED.lock().retain(|p| p != &root_a);
     assert_eq!(
         read(&root_a, first_a.id).expect("demoted a"),
         relaxed_crash(None),
@@ -1620,15 +1627,20 @@ fn a_failed_sync_under_rewrite_or_id_records_does_not_deadlock() {
     let dir_b = tempfile::tempdir().expect("tempdir b");
     let root_b = dir_b.path().to_path_buf();
     let first_b = begin_on(&root_b, PERIODIC, &mut fresh);
-    watch_poison(&root_b);
+    assert_eq!(
+        read(&root_b, first_b.id).expect("read b"),
+        relaxed_crash(BOOT)
+    );
     {
         let _id = lock_id_records();
+        WATCHED.lock().push(root_b.clone());
         let err = durable_change(&root_b, "test-record-b", || {
             Err::<(), _>(StorageError::SyncFailed("injected sync failure".into()))
         })
         .expect_err("sync failed b");
         assert!(err.is_sync_failure(), "{err}");
     }
+    WATCHED.lock().retain(|p| p != &root_b);
     assert_eq!(
         read(&root_b, first_b.id).expect("demoted b"),
         relaxed_crash(None),
