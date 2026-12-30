@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798643101275,
+  "lastUpdate": 1798650026586,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -116952,6 +116952,72 @@ window.BENCHMARK_DATA = {
             "range": "926.44",
             "unit": "us",
             "extra": "trials: 5\nmedian: 1458.00\nmean: 1558.20\nstdev: 926.44\ncv: 59.46%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "edc884cde9722b535c3c6b2813295b6490c987e5",
+          "message": "raft: isolate cold-frame read corruption to replica catch-up (#4019) (#4215)\n\nA damaged sealed frame evicted from the tail cache caused openraft's replication reader (limited_get_log_entries) to return a fatal storage error and stop the leader every time a lagging replica tried to read it.\n\nIsolate replication-read corruption from RaftCore while keeping local log reads and startup checks strict:\n- Record cold-frame corruption during replication reads in RaftLog when tolerated, returning an empty batch so RaftCore stays running.\n- Refuse the matching empty non-heartbeat AppendEntries in the Raft network client for that target so openraft backs off and isolates the failure to the affected replica.\n- Surface the halted replica reason in inspect output and the felix_broker_raft_shards_cold_read_damaged gauge, log the damaged index, and transfer leadership once per term to a healthy voter with the frame when one exists (while keeping a one-copy leader serving live traffic).\n\nFixes #4019\n\nSpec-Unaffected: internal replication read error isolation and leadership transfer hint; Raft safety, log commitment, and membership transitions are unchanged.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T16:50:27Z",
+          "tree_id": "3a14a92613f96f0737a098c770d889a50a64786d",
+          "url": "https://github.com/GetFelix/felix/commit/edc884cde9722b535c3c6b2813295b6490c987e5"
+        },
+        "date": 1798650001360,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 146,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 146.00\nmean: 145.60\nstdev: 1.14\ncv: 0.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 214,
+            "range": "15.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 214.00\nmean: 221.20\nstdev: 15.45\ncv: 6.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 1884,
+            "range": "1021.65",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1884.00\nmean: 1564.20\nstdev: 1021.65\ncv: 65.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 187,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 187.00\nmean: 187.60\nstdev: 0.89\ncv: 0.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 380,
+            "range": "14.11",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 380.00\nmean: 382.80\nstdev: 14.11\ncv: 3.69%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 554,
+            "range": "433.60",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 554.00\nmean: 739.00\nstdev: 433.60\ncv: 58.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
