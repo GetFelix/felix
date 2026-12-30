@@ -333,7 +333,7 @@ impl<C: GroupConsensus> RaftGroups<C> {
                 key, log, &committed, max, now, consumer, visibility, new_claims, deadline, wait,
             )
         };
-        let polled = match poll(Await::Own).await {
+        let polled = match poll(self.initial_poll_wait(key)).await {
             // Only an applied entry bound to the term proves it. A poll that
             // wrote none, whatever it returned, needs the read index.
             Ok((_, read, wrote)) if needs_read_index(read, wrote) => poll(Await::All).await,
@@ -2148,6 +2148,25 @@ fn unsettled(err: BrokerError) -> BrokerError {
     BrokerError::WriteUnsettled {
         timed_out: matches!(err, BrokerError::ProposalsStalled { .. }),
         detail: err.to_string(),
+    }
+}
+
+impl<C: GroupConsensus> RaftGroups<C> {
+    /// Whether the first pass of [`Self::poll_below`] should take the read
+    /// index up front. A leader-held group writes no claim entry on a first
+    /// delivery, so skipping the read index with [`Await::Own`] would always
+    /// throw away that pass and retake the slot with [`Await::All`].
+    fn initial_poll_wait(&self, key: &GroupKey) -> Await {
+        let leader_held = self.consensus.leading(key).is_some_and(|leading| {
+            leading
+                .groups
+                .read()
+                .table()
+                .setting(&key.group)
+                .unwrap_or(DEFAULT_CLAIMS)
+                == ClaimsSetting::Leader
+        });
+        if leader_held { Await::All } else { Await::Own }
     }
 }
 

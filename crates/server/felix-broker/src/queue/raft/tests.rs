@@ -2510,6 +2510,49 @@ async fn a_leader_held_poll_takes_the_read_index() {
     );
 }
 
+/// A leader-held group poll goes straight to `Await::All` rather than paying
+/// for a wasted `Await::Own` pass that reads `leading`, takes the slot lock,
+/// and bails out before calling `current_with` a second time (#3665).
+#[tokio::test]
+async fn a_leader_held_poll_skips_the_wasted_first_pass() {
+    let fx = fixture(5);
+    publish(&fx.log, 3).await;
+    // Hydrate the leader-held tracker first.
+    assert_eq!(fx.poll(G, 1).await.expect("first poll"), vec![0]);
+    assert_eq!(fx.groups.initial_poll_wait(&key(G)), Await::All);
+
+    // Calling poll_once directly with initial_poll_wait claims on the very
+    // first pass with Read::Index (never returning empty with Read::Skipped).
+    let rounds = read_rounds(&fx);
+    let (claimed, read, _wrote) = fx
+        .groups
+        .poll_once(
+            &key(G),
+            &fx.log,
+            &|| Ok(u64::MAX),
+            1,
+            crate::queue::now(),
+            None,
+            None,
+            ClaimsSetting::Leader,
+            later(),
+            fx.groups.initial_poll_wait(&key(G)),
+        )
+        .await
+        .expect("single-pass leader-held poll");
+    assert_eq!(
+        claimed.iter().map(|c| c.offset).collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(read, Read::Index);
+    assert_eq!(read_rounds(&fx), rounds + 1);
+
+    // Switching to Durable switches initial_poll_wait back to Await::Own so
+    // durable groups still skip the read index on a current tracker.
+    fx.durable(G).await;
+    assert_eq!(fx.groups.initial_poll_wait(&key(G)), Await::Own);
+}
+
 /// A deposed leader whose tracker looks current hands nothing out of a
 /// leader-held group: the poll writes no entry, so the read index refuses it.
 #[tokio::test]
