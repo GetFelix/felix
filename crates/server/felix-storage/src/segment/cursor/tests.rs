@@ -28,12 +28,12 @@ fn read_ahead_stops_at_its_bound_but_a_wider_ask_reads_past_it() {
     let mut cursor = SegmentCursor::new(&file).reading_ahead_to(4);
 
     assert_eq!(cursor.slice_at(0, 2).expect("read"), b"01");
-    assert_eq!(cursor.buf_len, 4);
+    assert_eq!(cursor.buf.len(), 4);
     // A record spanning the bound is read whole.
     assert_eq!(cursor.slice_at(2, 6).expect("read"), b"234567");
     // Past the bound, a read is exactly what is asked for.
     assert_eq!(cursor.slice_at(8, 1).expect("read"), b"8");
-    assert_eq!(cursor.buf_len, 1);
+    assert_eq!(cursor.buf.len(), 1);
 }
 
 #[test]
@@ -51,7 +51,7 @@ fn a_reused_window_never_shows_another_files_bytes() {
     let file = File::open(&short).expect("open");
     let mut cursor = SegmentCursor::new(&file);
     assert!(
-        cursor.buf.capacity() >= READ_CHUNK_BYTES,
+        cursor.spare_capacity() >= READ_CHUNK_BYTES,
         "the window is reused"
     );
     assert_eq!(cursor.slice_at(0, 8).expect("read"), b"abc");
@@ -76,5 +76,36 @@ fn an_oversized_window_is_not_kept() {
         );
     }
     let cursor = SegmentCursor::new(&file);
-    assert!(cursor.buf.capacity() <= READ_CHUNK_BYTES);
+    assert!(cursor.spare_capacity() <= READ_CHUNK_BYTES);
+}
+
+#[test]
+fn bytes_at_slices_share_the_read_window_without_copying() {
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("f");
+    let data: Vec<u8> = (0..READ_CHUNK_BYTES * 2).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &data).expect("write");
+    let file = File::open(&path).expect("open");
+    let mut cursor = SegmentCursor::new(&file);
+
+    let first = cursor.bytes_at(0, 16).expect("first");
+    let second = cursor.bytes_at(16, 16).expect("second");
+    assert_eq!(&first[..], &data[0..16]);
+    assert_eq!(&second[..], &data[16..32]);
+    // Both slices point directly into the same frozen read window.
+    assert_eq!(
+        second.as_ptr() as usize - first.as_ptr() as usize,
+        16,
+        "adjacent bytes_at calls within one window share backing storage"
+    );
+
+    // Refilling past the window while `first` is still held must not clobber `first`.
+    let later = cursor
+        .bytes_at(READ_CHUNK_BYTES as u64 + 8, 32)
+        .expect("later");
+    assert_eq!(
+        &later[..],
+        &data[READ_CHUNK_BYTES + 8..READ_CHUNK_BYTES + 40]
+    );
+    assert_eq!(&first[..], &data[0..16]);
 }

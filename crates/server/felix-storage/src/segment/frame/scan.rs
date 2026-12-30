@@ -15,7 +15,7 @@ use crate::segment::cursor::SegmentCursor;
 use crate::segment::frame::index::{FrameIndex, FrameIndexEntry, Spacing};
 use crate::segment::frame::{
     FRAME_HEADER_LEN, FRAME_LEN_MASK, FrameHeader, FrameSegmentHeader,
-    SEALED_FRAME_SEGMENT_HEADER_LEN, decode_frame_after, decode_frame_header, header_len_of,
+    SEALED_FRAME_SEGMENT_HEADER_LEN, decode_frame_after_bytes, decode_frame_header, header_len_of,
     verify_sealed_frame,
 };
 use crate::segment::scan::{TailRepair, TornTail, is_zero_filled_tail};
@@ -153,15 +153,20 @@ pub fn scan_frames(
             }
         };
         let total = frame.total_len;
-        let bytes = cursor.slice_at(position, total as usize)?;
-        if (bytes.len() as u64) < total {
-            let available = bytes.len();
-            return Ok(scan.torn(file_len, truncated(total, available)));
-        }
         let verified = if sealed {
+            let bytes = cursor.slice_at(position, total as usize)?;
+            if (bytes.len() as u64) < total {
+                let available = bytes.len();
+                return Ok(scan.torn(file_len, truncated(total, available)));
+            }
             verify_sealed_frame(&frame, bytes).map(drop)
         } else {
-            decode_frame_after(frame, bytes).map(drop)
+            let bytes = cursor.bytes_at(position, total as usize)?;
+            if (bytes.len() as u64) < total {
+                let available = bytes.len();
+                return Ok(scan.torn(file_len, truncated(total, available)));
+            }
+            decode_frame_after_bytes(frame, bytes).map(drop)
         };
         if let Err(err) = verified {
             return damaged(err, Some(total), scan);

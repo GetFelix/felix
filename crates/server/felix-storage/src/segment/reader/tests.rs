@@ -335,3 +335,54 @@ fn a_headers_block_counts_against_the_byte_budget() {
         .expect("read");
     assert_eq!(out.len(), 1);
 }
+
+#[test]
+fn plaintext_range_reads_slice_records_from_one_window_without_copying() {
+    use crate::log::RecordMark;
+    use crate::segment::format::{SegmentHeader, encode_record};
+    let dir = tempdir().expect("dir");
+    let path = dir.path().join("00000000000000000000.seg");
+    let mut bytes = SegmentHeader::new(0, 1).encode().to_vec();
+    for offset in 0..4u64 {
+        let payload = format!("record-{offset:04}");
+        encode_record(
+            &mut bytes,
+            offset,
+            100 + offset,
+            payload.as_bytes(),
+            Some(b"hdr"),
+            Some(b"pub"),
+            &RecordMark::None,
+        );
+    }
+    std::fs::write(&path, &bytes).expect("write");
+    let outcome = scan_segment(&path, 0, "t/ns/s/0", 4096, ScanStart::Full, false).expect("scan");
+
+    let reader = SegmentReader::open(&path, 0, 0).expect("open");
+    let mut out = Vec::new();
+    reader
+        .read_from(
+            &outcome.index,
+            0,
+            outcome.valid_bytes,
+            &mut ReadBudget::new(usize::MAX, usize::MAX),
+            "t/ns/s/0",
+            &mut out,
+        )
+        .expect("read");
+    assert_eq!(out.len(), 4);
+    for (i, rec) in out.iter().enumerate() {
+        assert_eq!(rec.payload.as_ref(), format!("record-{i:04}").as_bytes());
+        assert_eq!(rec.headers.as_deref().map(AsRef::as_ref), Some(&b"hdr"[..]));
+        assert_eq!(rec.publisher.as_deref(), Some(&b"pub"[..]));
+    }
+    // Every record's payload, headers, and publisher came from the same 64 KiB
+    // frozen read window rather than independent per-record heap copies.
+    let first_ptr = out[0].payload.as_ptr() as usize;
+    let last_ptr = out[3].payload.as_ptr() as usize;
+    assert!(
+        last_ptr > first_ptr && last_ptr - first_ptr < 1024,
+        "expected records from one read window to be contiguous in memory (delta={})",
+        last_ptr.saturating_sub(first_ptr)
+    );
+}

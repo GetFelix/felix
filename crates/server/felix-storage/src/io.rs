@@ -750,6 +750,75 @@ fn injected_fault(site: IoSite) -> io::Result<()> {
     Ok(())
 }
 
+/// Read into uninitialized `buf` starting at `offset` without touching the file
+/// cursor or zero-filling the destination first.
+///
+/// Returns the number of bytes initialized at the start of `buf`, which is
+/// short only at end of file.
+pub(crate) fn read_at_uninit(
+    file: &File,
+    buf: &mut [std::mem::MaybeUninit<u8>],
+    offset: u64,
+) -> io::Result<usize> {
+    #[cfg(feature = "sim")]
+    if let Some(mem) = file.as_mem() {
+        return mem.read_at_uninit(buf, offset);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let fd = os(file).as_raw_fd();
+        let mut filled = 0;
+        while filled < buf.len() {
+            let Some(pos) = offset.checked_add(filled as u64) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "read offset overflow",
+                ));
+            };
+            let Ok(off) = libc::off_t::try_from(pos) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "read offset exceeds off_t",
+                ));
+            };
+            // SAFETY: `buf.as_mut_ptr().add(filled)` points to `buf.len() - filled`
+            // writable bytes inside `buf`; `pread` writes at most that many bytes
+            // and returns the count written or -1 on error.
+            let rc = unsafe {
+                libc::pread(
+                    fd,
+                    buf.as_mut_ptr().add(filled).cast::<libc::c_void>(),
+                    buf.len() - filled,
+                    off,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+            if rc > 0 {
+                filled += rc as usize;
+                continue;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        Ok(filled)
+    }
+    #[cfg(not(unix))]
+    {
+        buf.fill(std::mem::MaybeUninit::new(0));
+        // SAFETY: every element of `buf` was just initialized to 0.
+        let slice =
+            unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len()) };
+        read_at(file, slice, offset)
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Reservations made on this thread, so a test can tell an append's own
