@@ -23,6 +23,9 @@ pub(crate) struct Observed {
     pub(crate) node_id: Option<String>,
     pub(crate) shards: u32,
     pub(crate) route: Option<felix_router::Route>,
+    /// Placement metadata retained by an engine (Raft) that took the shard out
+    /// of the routing table.
+    pub(crate) engine_assignment: Option<InspectedAssignment>,
     pub(crate) lease: Option<Lease>,
     pub(crate) tail: Option<u64>,
     pub(crate) committed: Option<u64>,
@@ -54,6 +57,20 @@ pub(crate) async fn inspect(
                 .placed_shards_for(key.kind, &key.tenant_id, &key.namespace, &key.stream)
                 .unwrap_or(0);
             observed.route = ingress.route(key);
+            observed.engine_assignment =
+                ingress
+                    .engine_placement(key)
+                    .map(|placed| InspectedAssignment {
+                        generation: placed.generation,
+                        replicas: placed
+                            .replicas
+                            .into_iter()
+                            .filter(|replica| replica != &placed.leader)
+                            .collect(),
+                        leader: placed.leader,
+                        draining: placed.draining,
+                        successor: placed.successor,
+                    });
         }
         None => {
             let exists = match key.kind {
@@ -106,6 +123,7 @@ pub(crate) fn build(observed: Observed) -> ShardInspection {
         node_id,
         shards,
         route,
+        engine_assignment,
         lease,
         tail,
         committed,
@@ -155,18 +173,21 @@ pub(crate) fn build(observed: Observed) -> ShardInspection {
             _ => "none",
         },
     };
-    let assignment = route.as_ref().map(|route| InspectedAssignment {
-        generation: route.generation,
-        leader: route.leader.node_id.clone(),
-        replicas: route
-            .replicas
-            .iter()
-            .filter(|replica| replica.node_id != route.leader.node_id)
-            .map(|replica| replica.node_id.clone())
-            .collect(),
-        draining: route.draining,
-        successor: route.successor.clone(),
-    });
+    let assignment = route
+        .as_ref()
+        .map(|route| InspectedAssignment {
+            generation: route.generation,
+            leader: route.leader.node_id.clone(),
+            replicas: route
+                .replicas
+                .iter()
+                .filter(|replica| replica.node_id != route.leader.node_id)
+                .map(|replica| replica.node_id.clone())
+                .collect(),
+            draining: route.draining,
+            successor: route.successor.clone(),
+        })
+        .or(engine_assignment);
     let failed = open_failure.is_some();
     let (reason, detail) = if let Some(error) = open_failure {
         (Some("failed"), Some(error))

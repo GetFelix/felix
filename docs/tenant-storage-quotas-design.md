@@ -46,7 +46,7 @@ Four terms used below:
 - A tenant's publish *rate* can be capped per broker, from that broker's
   environment (`limits/tenant_rate.rs:61` `try_admit`). QUIC publishes over it
   are refused (`handlers/publish/ingress.rs:397`); Kafka and MQTT are slowed
-  (`serving/kafka.rs:363` `charge`, `mqtt/writes.rs:153` `charge`). It counts
+  (`serving/kafka.rs:396` `charge`, `mqtt/writes.rs:153` `charge`). It counts
   payload bytes only. The broker that takes the publish charges it, and the
   owner of a forwarded one does not. A conditional publish and an atomic
   commit are charged the same way (`serving/commit_ops.rs:193`

@@ -368,15 +368,27 @@ impl IngressRouter {
         }
     }
 
+    /// [`EngineShards::placement`] of the engine that took `key` out of the
+    /// routing table.
+    pub(crate) fn engine_placement(&self, key: &ShardKey) -> Option<EnginePlacement> {
+        self.engine_shards.get()?.placement(key)
+    }
+
     /// Whether `key` has a replica besides its leader. A shard with none has
     /// its majority in the leader alone, and nothing ships for it.
     pub fn replicated(&self, key: &ShardKey) -> bool {
-        self.view
+        if self
+            .view
             .load()
             .routes
             .table()
             .get(&to_router_key(key))
             .is_some_and(|route| !route.replicas.is_empty())
+        {
+            return true;
+        }
+        self.engine_placement(key)
+            .is_some_and(|placed| placed.is_replicated())
     }
 
     /// The route last published for `key`: its leader and replicas.
@@ -699,6 +711,28 @@ pub struct BackupMember {
     pub end_term: Option<u64>,
 }
 
+/// Placement metadata an engine retains for a shard it took out of the routing
+/// table, for Kafka metadata, `AckDurability`, and `shard_inspect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnginePlacement {
+    pub generation: u64,
+    pub leader: String,
+    /// Replica node ids as the control plane placed them (the pending set while
+    /// a change is pending, otherwise `assignment.replicas`).
+    pub replicas: Vec<String>,
+    pub draining: bool,
+    pub successor: Option<String>,
+}
+
+impl EnginePlacement {
+    /// Whether placement names at least one replica besides its leader.
+    pub fn is_replicated(&self) -> bool {
+        self.replicas
+            .iter()
+            .any(|replica| !replica.is_empty() && replica != &self.leader)
+    }
+}
+
 /// Shards the Raft engine runs on this broker.
 ///
 /// [`RaftShards`](crate::shards::raft::RaftShards) is the only engine; the
@@ -727,6 +761,13 @@ pub trait EngineShards: Send + Sync {
     /// for a shard this engine does not run.
     fn dispatch(&self, key: &ShardKey, nodes: &dyn Fn(&str) -> Option<NodeAt>) -> Option<Dispatch> {
         let _ = (key, nodes);
+        None
+    }
+
+    /// Placement metadata this engine retained for `key` after taking it out
+    /// of the routing table. `None` when this engine does not know `key`.
+    fn placement(&self, key: &ShardKey) -> Option<EnginePlacement> {
+        let _ = key;
         None
     }
 

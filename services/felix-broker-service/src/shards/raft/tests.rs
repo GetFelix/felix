@@ -3153,6 +3153,7 @@ async fn a_shard_placed_here_with_no_member_open_is_not_ready() {
             leader: "broker-a".to_string(),
             voters: Default::default(),
             incarnation: INCARNATION,
+            ..Placed::default()
         },
     );
 
@@ -3180,6 +3181,7 @@ async fn an_mqtt_reader_of_a_leaderless_raft_member_waits() {
             leader: "broker-a".to_string(),
             voters: Default::default(),
             incarnation: INCARNATION,
+            ..Placed::default()
         },
     );
     let reads = crate::serving::mqtt::BrokerReads::new(Arc::clone(&broker), Some(ingress(&shards)));
