@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798667658508,
+  "lastUpdate": 1798673851357,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92456,6 +92456,58 @@ window.BENCHMARK_DATA = {
             "range": "8240.58",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1018247.39\nmean: 1016535.80\nstdev: 8240.58\ncv: 0.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5ee66df29398f4820b876bc49b9ea42e786aa550",
+          "message": "fix(replication): confirm a majority before membership step transfers (#4221)\n\nPlacement transfers already confirm a majority with heard_by_majority\nbefore closing the leader's term, whereas Step::Transfer in the\nmembership driver closed the term without checking. A leader cut off\nfrom its majority could therefore start a step transfer whose hand-over\nflush failed, causing avoidable redeliveries and stalls.\n\nShare placed::POLL and Placing::unheard_cap with Driver, check\nheard_by_majority before Step::Transfer with the same exponential\nbackoff, hold unopened terms without counting them stuck, and reset the\nbackoff when a majority answers, a step writes, or a new term starts.\n\nFixes #3868\n\nSpec-Unaffected: only gates membership step leader-transfer requests\nbehind the existing read-index majority check before closing the term;\nRaft log and membership state transitions are unchanged.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T23:28:44Z",
+          "tree_id": "6b546f36af9be22eb4693847a62646155c585baa",
+          "url": "https://github.com/GetFelix/felix/commit/5ee66df29398f4820b876bc49b9ea42e786aa550"
+        },
+        "date": 1798673850489,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 537632.6,
+            "range": "15200.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 537632.60\nmean: 545286.75\nstdev: 15200.73\ncv: 2.79%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 537632.6,
+            "range": "15200.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 537632.60\nmean: 545286.75\nstdev: 15200.73\ncv: 2.79%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129195.89,
+            "range": "1049.07",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129195.89\nmean: 129564.25\nstdev: 1049.07\ncv: 0.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1291958.93,
+            "range": "10490.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1291958.93\nmean: 1295642.55\nstdev: 10490.69\ncv: 0.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
