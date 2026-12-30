@@ -368,14 +368,41 @@ impl DiskLog {
     /// The floor in force as of entry `index`: the highest floor a trim at
     /// or below `index` set, counting a carried one by its trim's offset.
     pub fn floor_as_of(&self, index: Offset) -> Offset {
-        let head = self.inner.head.lock();
-        head.entries()
-            .iter()
-            .chain(head.carried())
-            .filter(|entry| entry.offset <= index)
-            .map(|entry| entry.floor)
-            .max()
-            .unwrap_or(0)
+        let (carried, in_memory, needs_scan) = {
+            let head = self.inner.head.lock();
+            let in_memory = head.floor_as_of(index);
+            let carried = head.carried_floor_as_of(index);
+            let needs_scan = !head.covers_history_at(index);
+            (carried, in_memory, needs_scan)
+        };
+        if !needs_scan {
+            return in_memory;
+        }
+        let segments = self.inner.segments.read();
+        let base = segments.base_offset();
+        let until = index.saturating_add(1).min(segments.tail_offset());
+        let scanned = if base < until {
+            match segments.trim_records(base, until) {
+                Ok(records) => records
+                    .iter()
+                    .filter_map(head::HeadEntry::of)
+                    .map(|entry| entry.floor)
+                    .max()
+                    .unwrap_or(0),
+                Err(err) => {
+                    tracing::warn!(
+                        shard = %self.inner.label,
+                        index,
+                        error = %err,
+                        "could not scan trims for floor_as_of; using in-memory head entries",
+                    );
+                    return in_memory;
+                }
+            }
+        } else {
+            0
+        };
+        scanned.max(carried)
     }
 
     /// The floor this Raft log keeps without its trim record, if it ever
@@ -1190,10 +1217,25 @@ impl DiskLog {
         if self.inner.hold_at_commit.swap(hold, Ordering::AcqRel) == hold {
             return Ok(());
         }
-        // A floor applied before the hold is withdrawn, not kept.
-        {
+        // A floor applied before the hold is withdrawn, not kept. If applied
+        // trims below the new bound were already compacted away, rebuild from
+        // the log and drop the compacted head snapshot before persisting the
+        // hold so a restart rebuilds the same pre-commit trims.
+        let needs_rebuild = {
             let mut head = self.inner.head.lock();
-            self.inner.apply_head(&mut head);
+            if head.needs_rebuild_for_bound(self.inner.head_apply_bound()) {
+                true
+            } else {
+                self.inner.apply_head(&mut head);
+                false
+            }
+        };
+        if needs_rebuild {
+            head::discard(&self.inner.dir).map_err(StorageError::Io)?;
+            let segments = self.inner.segments.read();
+            let mut head = self.inner.head.lock();
+            self.inner
+                .rebuild_head_from_segments(&segments, &mut head)?;
         }
         self.persist_replica_state().await
     }
@@ -1518,8 +1560,17 @@ impl DiskLog {
             });
         }
         if read_sealed {
-            // So the next open need not read those segments again.
+            // Compact superseded applied trims strictly below `as_of` before
+            // writing the snapshot so the `head` file stays O(1) in size and
+            // startup verification does not re-read every historical trim.
             let as_of = segments.active().base_offset();
+            let open_apply_bound = if replica.hold_at_commit {
+                segments.tail_offset().min(replica.commit_offset)
+            } else {
+                segments.tail_offset()
+            };
+            head.apply(as_of.min(open_apply_bound));
+            head.compact_applied();
             let below: Vec<_> = head
                 .entries()
                 .iter()
@@ -2718,7 +2769,7 @@ impl LogInner {
         if !trims.is_empty() {
             let mut head = self.head.lock();
             head.observe(trims);
-            self.publish_head(&head);
+            self.apply_head(&mut head);
         }
     }
 
@@ -2748,7 +2799,37 @@ impl LogInner {
 
     fn apply_head(&self, head: &mut head::Head) {
         head.apply(self.head_apply_bound());
+        head.compact_applied();
         self.publish_head(head);
+    }
+
+    /// Rebuild `head` from the trim records currently held in `segments`,
+    /// preserving any carried floor. Called when a truncation, head removal,
+    /// or lowered apply bound reaches into trims previously compacted away.
+    pub(super) fn rebuild_head_from_segments(
+        &self,
+        segments: &SegmentSet,
+        head: &mut head::Head,
+    ) -> Result<()> {
+        let base = segments.base_offset();
+        let tail = segments.tail_offset();
+        let entries = if base < tail {
+            segments
+                .trim_records(base, tail)?
+                .iter()
+                .filter_map(head::HeadEntry::of)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let carried = head.carried().cloned();
+        let mut rebuilt = head::Head::new(entries);
+        if let Some(carried) = carried {
+            rebuilt.carry(carried);
+        }
+        *head = rebuilt;
+        self.apply_head(head);
+        Ok(())
     }
 
     /// Copy `head` out for reads. Called holding the `head` lock.
@@ -2836,7 +2917,9 @@ impl LogInner {
     /// nothing in them.
     fn snapshot(&self, segments: &SegmentSet) -> Snapshot {
         let producers = self.producers.lock().clone();
-        let head = self.head.lock().entries().to_vec();
+        let mut head = self.head.lock();
+        self.apply_head(&mut head);
+        let head = head.entries().to_vec();
         Snapshot {
             as_of: segments.tail_offset(),
             producers,
@@ -2897,9 +2980,15 @@ impl LogInner {
     fn reset_producers(&self, segments: &SegmentSet) -> Result<()> {
         {
             let mut head = self.head.lock();
-            head.truncate_from(segments.tail_offset());
-            head.prune_below(segments.base_offset());
-            self.publish_head(&head);
+            let base = segments.base_offset();
+            let tail = segments.tail_offset();
+            if head.needs_rebuild_after_keep(base, tail) {
+                self.rebuild_head_from_segments(segments, &mut head)?;
+            } else {
+                head.truncate_from(tail);
+                head.prune_below(base);
+                self.publish_head(&head);
+            }
         }
         let (state, saved) = producers::rebuild(&self.dir, segments, None, self.config.raft_log)?;
         self.batch_open

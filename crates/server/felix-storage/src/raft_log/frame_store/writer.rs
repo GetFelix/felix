@@ -788,8 +788,9 @@ impl Inner {
             .iter()
             .any(|record| matches!(record.mark, RecordMark::Trim { .. }));
         if holds_trim {
-            self.head.lock().observe(first, records);
-            self.head_pending.store(true, Ordering::Release);
+            let mut head = self.head.lock();
+            head.observe(first, records);
+            self.apply_head(&mut head);
         }
         self.moved(log);
         self.note_extensions(log);

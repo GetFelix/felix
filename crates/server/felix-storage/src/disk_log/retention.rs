@@ -421,8 +421,12 @@ impl LogInner {
         *producers = pruned;
         drop(producers);
         let mut head = self.head.lock();
-        head.prune_below(base);
-        self.publish_head(&head);
+        if head.needs_rebuild_for_prune(base) {
+            self.rebuild_head_from_segments(segments, &mut head)?;
+        } else {
+            head.prune_below(base);
+            self.publish_head(&head);
+        }
         Ok(removed)
     }
 

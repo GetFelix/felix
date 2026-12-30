@@ -625,3 +625,78 @@ async fn a_crash_while_raising_the_carried_floor_keeps_a_floor() {
         assert!(floor == 4 || floor == 6, "stop {stop_at}: floor {floor}");
     }
 }
+
+/// Repeated applied trims stay bounded to one retained entry in memory and in
+/// the saved `head` file, while `floor_as_of`, truncation, and enabling
+/// `hold_retention_at_commit` still recover exact earlier floors from disk.
+#[tokio::test]
+async fn applied_trims_are_compacted_in_memory_and_on_disk_while_history_stays_exact() {
+    let dir = tempdir().expect("dir");
+    let log = open(&dir, FsyncMode::OnCommit);
+    let mut next = 0u64;
+    let mut trim_offsets = Vec::new();
+    for step in 1..=25u64 {
+        fill(&log, next..next + 2).await;
+        next += 2;
+        log.append(&[trim(step, "t")]).await.expect("trim");
+        trim_offsets.push((next, step));
+        next += 1;
+    }
+    assert_eq!(log.readable_base(), 25);
+    assert_eq!(
+        log.inner.head.lock().entries().len(),
+        1,
+        "only the winning setter stays in memory"
+    );
+
+    // Every historical floor_as_of query remains exact via the disk fallback.
+    for &(offset, floor) in &trim_offsets {
+        assert_eq!(log.floor_as_of(offset), floor, "at trim offset {offset}");
+        assert_eq!(
+            log.floor_as_of(offset - 1),
+            floor - 1,
+            "just before trim offset {offset}"
+        );
+    }
+
+    // The saved head file holds only the compacted setter, not all 25 trims.
+    let head_bytes = std::fs::read(head_path(dir.path())).expect("head file");
+    let (_, saved_entries) = head::decode(&head_bytes).expect("decode head");
+    assert!(
+        saved_entries.len() <= 1,
+        "head file stayed compacted: {} entries",
+        saved_entries.len()
+    );
+
+    // Lowering the apply bound via hold_retention_at_commit rebuilds earlier
+    // trims from disk and restores the committed floor before and after reopen.
+    let (tenth_offset, tenth_floor) = trim_offsets[9];
+    log.advance_commit_offset(tenth_offset + 1)
+        .await
+        .expect("commit");
+    log.hold_retention_at_commit(true).await.expect("hold");
+    assert_eq!(log.readable_base(), tenth_floor);
+    assert_eq!(log.pending_trim_floor(), Some(25));
+    log.shutdown().await.expect("shutdown");
+    drop(log);
+
+    let log = open(&dir, FsyncMode::OnCommit);
+    assert_eq!(log.readable_base(), tenth_floor);
+    assert_eq!(log.pending_trim_floor(), Some(25));
+
+    // Releasing the hold and truncating into compacted trims above the commit
+    // offset restores the exact surviving floor from disk.
+    log.hold_retention_at_commit(false).await.expect("unhold");
+    assert_eq!(log.readable_base(), 25);
+    assert_eq!(log.inner.head.lock().entries().len(), 1);
+    let (twelfth_offset, twelfth_floor) = trim_offsets[11];
+    log.truncate(twelfth_offset + 1).await.expect("truncate");
+    assert_eq!(log.readable_base(), twelfth_floor);
+    assert_eq!(log.head_trim().map(|t| t.offset), Some(twelfth_offset));
+
+    // Restoring below the commit offset also rebuilds the earlier floor.
+    let (fifth_offset, fifth_floor) = trim_offsets[4];
+    log.restore_to(fifth_offset + 1).await.expect("restore");
+    assert_eq!(log.readable_base(), fifth_floor);
+    assert_eq!(log.head_trim().map(|t| t.offset), Some(fifth_offset));
+}

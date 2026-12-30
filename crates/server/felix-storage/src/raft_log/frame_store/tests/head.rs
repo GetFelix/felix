@@ -440,3 +440,58 @@ async fn small_retention_bytes_rolls_smaller_segments_and_keeps_at_least_bound()
         );
     }
 }
+
+/// **Repeated committed trims stay bounded to one retained entry in memory**,
+/// both live and after reopen, while `floor_as_of` and `restore_to` into
+/// compacted history still return exact earlier floors.
+#[tokio::test]
+async fn committed_trims_stay_bounded_while_floor_as_of_and_restore_stay_exact() {
+    let dir = tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    let mut next = 0u64;
+    let mut trims = Vec::new();
+    for step in 1..=30u64 {
+        put(&store, next, 2).await;
+        next += 2;
+        trim(&store, next, step).await;
+        trims.push((next, step));
+        store
+            .save_committed(Index::new(next), 1)
+            .await
+            .expect("commit");
+        RaftStore::sync(&store).await.expect("sync");
+        assert_eq!(store.readable_base(), step);
+        next += 1;
+    }
+    assert_eq!(
+        store.inner.head.lock().retained_entries(),
+        1,
+        "applied trims collapse to the winning setter"
+    );
+
+    // Every historical floor_as_of query remains exact via FrameLog fallback.
+    for &(idx, floor) in &trims {
+        assert_eq!(store.floor_as_of(Index::new(idx)), floor, "at index {idx}");
+        assert_eq!(
+            store.floor_as_of(Index::new(idx - 1)),
+            floor - 1,
+            "before index {idx}"
+        );
+    }
+
+    // Reopen streams trims and compacts applied entries to 1 as well.
+    store.close().await.expect("close");
+    let store = open_store(dir.path(), FsyncMode::OnCommit);
+    assert_eq!(store.readable_base(), 30);
+    assert_eq!(store.inner.head.lock().retained_entries(), 1);
+    assert_eq!(store.floor_as_of(Index::new(trims[9].0)), 10);
+
+    // Restoring back across compacted trims rebuilds the surviving setter.
+    let (tenth_idx, tenth_floor) = trims[9];
+    store
+        .restore_to(Index::new(tenth_idx + 1), None)
+        .await
+        .expect("restore");
+    assert_eq!(store.readable_base(), tenth_floor);
+    assert_eq!(store.head_trim().map(|t| t.offset), Some(tenth_idx));
+}

@@ -388,8 +388,8 @@ impl FrameStore {
         let committed = load_committed(dir, &log)?;
         // Every mark starts at or above the committed index.
         log.know_offsets_from(committed.0)?;
-        let (producers, head) = tables_of(dir, &log)?;
         let tail = log.next_index();
+        let (producers, head) = tables_of(dir, &log, tail.min(committed.0))?;
         let overshoot = log.overshoot_bytes();
         let fsync_mode = config.fsync_mode;
         let segment_bytes = config.frames.segment_bytes;
@@ -714,7 +714,31 @@ impl FrameStore {
     /// The floor the trims at or below the entry at `index` set, committed
     /// or not.
     pub fn floor_as_of(&self, index: Index) -> Offset {
-        self.inner.head.lock().floor_as_of(index)
+        let (carried, in_memory, needs_scan) = {
+            let head = self.inner.head.lock();
+            let in_memory = head.floor_as_of(index);
+            let carried = head.carried_floor_as_of(index);
+            let needs_scan = !head.covers_history_at(index);
+            (carried, in_memory, needs_scan)
+        };
+        if !needs_scan {
+            return in_memory;
+        }
+        // Release `head` before taking `log` to preserve the `log -> head`
+        // lock order used everywhere else.
+        let log = self.inner.log.read();
+        match trim_floor_through(&log, index) {
+            Ok(scanned) => scanned.max(carried),
+            Err(err) => {
+                tracing::warn!(
+                    log = self.inner.label,
+                    %index,
+                    %err,
+                    "could not scan trims for floor_as_of; using in-memory head entries",
+                );
+                in_memory
+            }
+        }
     }
 
     pub fn carried_floor(&self) -> Option<CarriedFloor> {
@@ -1774,10 +1798,16 @@ impl Inner {
     }
 
     /// Keep the trims of what `log` still holds.
-    fn keep_head(&self, log: &FrameLog) {
+    fn keep_head(&self, log: &FrameLog) -> Result<()> {
         let mut head = self.head.lock();
-        head.keep(log.oldest_index(), log.next_index());
+        let (base, tail) = (log.oldest_index(), log.next_index());
+        if head.needs_rebuild_after_keep(base, tail) {
+            *head = head_of(&self.dir, log, self.head_apply_bound())?;
+        } else {
+            head.keep(base, tail);
+        }
         self.apply_head(&mut head);
+        Ok(())
     }
 
     /// Where a trim's floor starts to apply: below the durable bound and
@@ -2154,7 +2184,7 @@ impl RaftStore for FrameStore {
             let kept = index.prev().filter(|_| index > log.first_index());
             inner.poison_on("a truncation", log.truncate_after(kept))?;
             inner.cut(&log);
-            inner.keep_head(&log);
+            inner.poison_on("a truncation", inner.keep_head(&log))?;
             let producers = inner.poison_on("a truncation", producers_of(&inner.dir, &log))?;
             *inner.producers.lock() = producers;
             Ok(())
@@ -2187,7 +2217,7 @@ impl RaftStore for FrameStore {
             inner.poison_on("a reset", log.restart_at(start, switched))?;
             inner.cut(&log);
             inner.poison_on("a reset", inner.producers.lock().reset_done())?;
-            inner.keep_head(&log);
+            inner.poison_on("a reset", inner.keep_head(&log))?;
             let producers = inner.poison_on("a reset", producers_of(&inner.dir, &log))?;
             *inner.producers.lock() = producers;
             // Nothing below the new start is held, so nothing is owed.
@@ -2266,7 +2296,7 @@ impl RaftStore for FrameStore {
                         let keys_before = log.segment_key_ids();
                         let dropped = inner.poison_on("a purge", log.drop_through(purged))?;
                         inner.moved(&log);
-                        inner.keep_head(&log);
+                        inner.poison_on("a purge", inner.keep_head(&log))?;
                         (dropped, !keys_before.is_subset(&log.segment_key_ids()))
                     };
                     // Unlinked and synced off the log's lock, so appends and
@@ -2667,9 +2697,15 @@ fn read_entries_into(
 }
 
 /// The producer table and the head of `log`, read from every record it
-/// holds in one pass.
-fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> {
-    let mut trims = Vec::new();
+/// holds in one pass. Applied trims below `apply_bound` are compacted as
+/// pages are scanned so memory stays bounded even when a log holds many
+/// historical trim records.
+fn tables_of(
+    dir: &Path,
+    log: &FrameLog,
+    apply_bound: Index,
+) -> Result<(FrameProducers, FrameHead)> {
+    let mut head = FrameHead::open(dir, log.keys().cloned())?;
     let mut from = log.oldest_index();
     let mut warm = Warm::default();
     let producers = FrameProducers::rebuild(
@@ -2688,15 +2724,65 @@ fn tables_of(dir: &Path, log: &FrameLog) -> Result<(FrameProducers, FrameHead)> 
             {
                 let index = frame.index;
                 let record = record_from_frame(frame.clone()).map_err(StorageError::Io)?;
-                trims.push((index, record));
+                head.observe_record(index, &record);
             }
+            head.apply(apply_bound);
             records_of(frames)
         },
     )?;
-    Ok((
-        producers,
-        FrameHead::rebuild(dir, log.keys().cloned(), &trims)?,
-    ))
+    Ok((producers, head))
+}
+
+/// Rebuild the head of `log` by scanning every trim frame it holds,
+/// compacting applied trims below `apply_bound` along the way.
+fn head_of(dir: &Path, log: &FrameLog, apply_bound: Index) -> Result<FrameHead> {
+    let mut head = FrameHead::open(dir, log.keys().cloned())?;
+    let mut from = log.oldest_index();
+    let mut warm = Warm::default();
+    loop {
+        let frames = warm.read(|warm| held_page(log, from, warm))?;
+        let Some(last) = frames.last() else {
+            break;
+        };
+        let next = last.index.next();
+        for frame in frames
+            .into_iter()
+            .filter(|frame| matches!(frame.kind, FrameKind::Trim { .. }))
+        {
+            let index = frame.index;
+            let record = record_from_frame(frame).map_err(StorageError::Io)?;
+            head.observe_record(index, &record);
+        }
+        head.apply(apply_bound);
+        from = next;
+    }
+    Ok(head)
+}
+
+/// The highest trim floor recorded by any held frame at or below `through`.
+fn trim_floor_through(log: &FrameLog, through: Index) -> Result<Offset> {
+    let mut floor = 0;
+    let mut from = log.oldest_index();
+    let mut warm = Warm::default();
+    while from <= through {
+        let frames = warm.read(|warm| held_page(log, from, warm))?;
+        let Some(last) = frames.last() else {
+            break;
+        };
+        for frame in &frames {
+            if frame.index > through {
+                return Ok(floor);
+            }
+            if let FrameKind::Trim { floor: trim_floor } = frame.kind {
+                floor = floor.max(trim_floor);
+            }
+        }
+        let Some(next) = last.index.checked_next() else {
+            break;
+        };
+        from = next;
+    }
+    Ok(floor)
 }
 
 /// The index of the entry holding `offset`, or the first one after it.
