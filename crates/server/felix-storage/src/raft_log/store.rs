@@ -78,6 +78,8 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     fn base_index(&self) -> Index;
     /// The index the next entry gets.
     fn tail_index_now(&self) -> Index;
+    /// The oldest and the next index, read together from one move.
+    fn index_bounds(&self) -> (Index, Index);
     fn tail_index(&self) -> impl Future<Output = Result<Index>> + Send;
     /// The offset after the entry at `index`, which the log holds and has
     /// not cut. Equal to `index + 1` while every entry takes one offset.
@@ -211,6 +213,11 @@ impl RaftStore for DiskLog {
 
     fn tail_index_now(&self) -> Index {
         one_per_entry::entry_at(DiskLog::tail_now(self))
+    }
+
+    fn index_bounds(&self) -> (Index, Index) {
+        let (base, tail) = DiskLog::bounds_now(self);
+        (one_per_entry::entry_at(base), one_per_entry::entry_at(tail))
     }
 
     async fn tail_index(&self) -> Result<Index> {
