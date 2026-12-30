@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798615799413,
+  "lastUpdate": 1798616385891,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91572,6 +91572,58 @@ window.BENCHMARK_DATA = {
             "range": "44989.73",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1279913.05\nmean: 1256592.13\nstdev: 44989.73\ncv: 3.58%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "313f0b6386f01b37bf2dbba8687626685d399c0e",
+          "message": "perf(subscribe): zero-copy parts encoding for coalesced and split event batches (#4202)\n\nFixes #3440.\n\n- Optimize felix-wire parts encoding to pack the frame header, batch prefix, and all per-record framing fields into one pre-sized BytesMut slab while referencing payload and record-header Bytes zero-copy, and expose encode_shared_event_batch_parts_with_meta.\n- Introduce WireFrame (Single | Parts) in the subscriber writer lanes so single pre-encoded shared frames keep their zero-overhead write_chunk path while coalesced and split batches above the measured 1536 B/record crossover use zero-copy Parts and vectored quinn::SendStream::write_all_chunks writes.\n- Release-mode A/B benchmark (encode_shared_event_batch_bytes_with_meta vs encode_shared_event_batch_parts_with_meta): 1.25x faster at 2 KiB/record, 2.46x faster at 4 KiB/record (64x4KiB: 9167 ns -> 3727 ns), and 12.0x faster at 16 KiB/record (16x16KiB: 13269 ns -> 1110 ns), while keeping <1536 B/record on the contiguous Single path to avoid per-chunk refcount overhead on tiny messages.\n- Add exhaustive 96-combination bit-exact wire parity and pointer-identity tests in felix-wire plus a coalesced feeder zero-copy pointer test in felix-broker-service.\n\nSpec-Unaffected: subscriber frame assembly and vectored QUIC sends are local transport optimizations not modeled in the TLA+ specs.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T07:19:21Z",
+          "tree_id": "68002094addf1b44c614663e1c08bc20ea155c09",
+          "url": "https://github.com/GetFelix/felix/commit/313f0b6386f01b37bf2dbba8687626685d399c0e"
+        },
+        "date": 1798616385261,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 646607.15,
+            "range": "80751.62",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 646607.15\nmean: 662601.33\nstdev: 80751.62\ncv: 12.19%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 646607.15,
+            "range": "80751.62",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 646607.15\nmean: 662601.33\nstdev: 80751.62\ncv: 12.19%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 161989.32,
+            "range": "2003.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 161989.32\nmean: 161927.48\nstdev: 2003.21\ncv: 1.24%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1619893.19,
+            "range": "20032.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1619893.19\nmean: 1619274.85\nstdev: 20032.06\ncv: 1.24%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
