@@ -363,7 +363,9 @@ pub(crate) async fn configure(
 /// What a consumer does with a record it was handed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Settle {
-    Ack,
+    /// Finish the record. With `attempts`, only while the claim that delivery
+    /// made still stands.
+    Ack { attempts: Option<u32> },
     /// Hand it back, owed again after `delay`. With `attempts`, only while
     /// the claim that delivery made still stands.
     Nack {

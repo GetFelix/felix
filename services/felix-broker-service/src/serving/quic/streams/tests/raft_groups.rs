@@ -235,7 +235,11 @@ async fn group_operations_on_a_raft_shard_are_answered_as_on_the_hybrid() -> Res
         other => panic!("not sought: {other:?}"),
     }
     assert_eq!(offsets(&run(poll(2)).await), [r0, r1]);
-    ok(&run(group!(GroupAck { offset: r0 })).await);
+    ok(&run(group!(GroupAck {
+        offset: r0,
+        attempts: 0
+    }))
+    .await);
     ok(&run(group!(GroupDeadLetter { offset: r1 })).await);
     match run(group!(GroupDeadLetters {})).await {
         Message::GroupDeadLetterList { offsets, .. } => assert_eq!(offsets, [r1]),
@@ -492,7 +496,17 @@ async fn a_raft_member_that_does_not_lead_refuses_group_operations() -> Result<(
     };
 
     refused(shard.answer(&auth, poll(1)).await);
-    refused(shard.answer(&auth, group!(GroupAck { offset: 0 })).await);
+    refused(
+        shard
+            .answer(
+                &auth,
+                group!(GroupAck {
+                    offset: 0,
+                    attempts: 0
+                }),
+            )
+            .await,
+    );
     refused(
         shard
             .answer(
@@ -517,7 +531,13 @@ async fn a_raft_member_that_does_not_lead_refuses_group_operations() -> Result<(
     let first = publish_records(&shard, &auth, 1).await;
     assert_eq!(offsets(&shard.answer(&auth, poll(1)).await), [first]);
     ok(&shard
-        .answer(&auth, group!(GroupAck { offset: first }))
+        .answer(
+            &auth,
+            group!(GroupAck {
+                offset: first,
+                attempts: 0
+            }),
+        )
         .await);
     match shard.answer(&auth, group!(GroupDescribe {})).await {
         Message::GroupInfo { dead_letters, .. } => assert_eq!(dead_letters, 0),
@@ -598,6 +618,83 @@ async fn a_nack_naming_a_lapsed_delivery_is_refused_on_raft() -> Result<()> {
     assert_eq!(claim(600_000).await, None, "the second claim was let go");
     ok(&nack(offset, 2, 0).await);
     assert_eq!(claim(600_000).await, Some((offset, 3)));
+    shard.stop().await;
+    Ok(())
+}
+
+/// **A late ack cannot settle a redelivery held by another consumer (#2207).**
+/// The first delivery's claim lapses and the record goes out again; an ack
+/// naming the first delivery is refused with `stale_claim`, the second claim
+/// stands, and an ack naming the second delivery finishes the record.
+#[tokio::test]
+async fn an_ack_naming_a_lapsed_delivery_is_refused_on_raft() -> Result<()> {
+    let auth = auth_fixture("t1", group_perms(false));
+    let shard = RaftShard::start().await?;
+    let tail = match shard.answer(&auth, publish_if(1, b"far", 1_000_000)).await {
+        Message::PublishRefused {
+            reason: felix_wire::PublishRefusalReason::OffsetMismatch { tail },
+            ..
+        } => tail,
+        other => panic!("not refused with the tail: {other:?}"),
+    };
+    ok(&shard.answer(&auth, publish_if(1, b"job", tail)).await);
+    let claim = async |visibility_ms: u64| {
+        let request = group!(GroupPoll {
+            max_records: 1,
+            wait_ms: 0,
+            consumer: None,
+            reclaim: false,
+            visibility_ms: visibility_ms,
+        });
+        match shard.answer(&auth, request).await {
+            Message::GroupRecords { records, .. } => records
+                .first()
+                .map(|record| (record.offset, record.attempts)),
+            other => panic!("not records: {other:?}"),
+        }
+    };
+    let ack = async |offset: u64, attempts: u32| {
+        let request = group!(GroupAck {
+            offset: offset,
+            attempts: attempts,
+        });
+        shard.answer(&auth, request).await
+    };
+
+    let (offset, attempts) = claim(1).await.expect("the first delivery");
+    assert_eq!(attempts, 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let second = loop {
+        if let Some(again) = claim(600_000).await {
+            break again;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the claim did not lapse"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(second, (offset, 2));
+
+    let stale = ack(offset, 1).await;
+    assert!(
+        matches!(
+            stale,
+            Message::Error {
+                code: Some(felix_wire::ErrorCode::StaleClaim),
+                retry: Some(felix_wire::RetryClass::Fatal),
+                ..
+            }
+        ),
+        "{stale:?}"
+    );
+    // Second delivery's claim is untouched and still settles the record.
+    assert_eq!(claim(600_000).await, None, "the second claim was disturbed");
+    ok(&ack(offset, 2).await);
+    match shard.answer(&auth, group!(GroupDescribe {})).await {
+        Message::GroupInfo { committed, .. } => assert_eq!(committed, Some(offset + 1)),
+        other => panic!("not described: {other:?}"),
+    }
     shard.stop().await;
     Ok(())
 }

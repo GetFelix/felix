@@ -257,7 +257,34 @@ impl Connection {
             shard,
             group,
             offset,
-            Settle::Ack,
+            Settle::Ack { attempts: 0 },
+        )
+        .await
+    }
+
+    /// Finish `record` only while the delivery `record.attempts` names still
+    /// stands. Refused with `stale_claim` once the claim has lapsed or the
+    /// record has been handed out again, so a late ack cannot settle someone
+    /// else's delivery.
+    pub async fn group_ack_record(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        shard: u32,
+        group: &str,
+        record: &felix_wire::GroupRecord,
+    ) -> Result<()> {
+        self.settle_group(
+            tenant_id,
+            namespace,
+            stream,
+            shard,
+            group,
+            record.offset,
+            Settle::Ack {
+                attempts: record.attempts,
+            },
         )
         .await
     }
@@ -804,7 +831,7 @@ impl Connection {
         let request_id = self.cache_request_counter.fetch_add(1, Ordering::Relaxed);
         let build =
             |tenant_id: String, namespace: String, stream: String, group: String| match action {
-                Settle::Ack => Message::GroupAck {
+                Settle::Ack { attempts } => Message::GroupAck {
                     tenant_id,
                     namespace,
                     stream,
@@ -812,6 +839,7 @@ impl Connection {
                     group,
                     offset,
                     request_id,
+                    attempts,
                 },
                 Settle::Nack { delay, attempts } => Message::GroupNack {
                     tenant_id,
@@ -916,7 +944,10 @@ impl Connection {
 /// What a consumer does with a record it was handed.
 #[derive(Debug, Clone, Copy)]
 enum Settle {
-    Ack,
+    /// `attempts` names the delivery being finished; `0` names none.
+    Ack {
+        attempts: u32,
+    },
     /// `attempts` names the delivery handed back; `0` names none.
     Nack {
         delay: std::time::Duration,

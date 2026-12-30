@@ -571,7 +571,7 @@ takes a claim or proposes anything. One poll can write a group's first advance,
 a dead letter, attempt counts and a durable claim, so refusing one of those
 entries would fail the poll halfway. A poll that has started, or is parked
 waiting for records, always finishes. A planned transfer writes what its leader
-holds in memory (`queue/raft.rs:1268` `flush_shard`), and is never refused. A
+holds in memory (`queue/raft.rs:1300` `flush_shard`), and is never refused. A
 refused poll answers the quota error below, the same as a refused publish.
 
 Without the allowance the accepted entries have no bound. A client can poll

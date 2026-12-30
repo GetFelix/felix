@@ -1035,6 +1035,14 @@ pub enum Message {
         group: String,
         offset: u64,
         request_id: u64,
+        /// The delivery being finished, as `attempts` names it on
+        /// `group_extend` and `group_nack`. When set, the ack is refused with
+        /// `stale_claim` once that claim has lapsed or the record has been
+        /// handed out again, so a late ack cannot settle someone else's
+        /// delivery. Omitted or `0` finishes whatever claim stands, for
+        /// backwards compatibility.
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        attempts: u32,
     },
     /// Hand one record back without finishing it, to be redelivered at once
     /// rather than after the visibility timeout.

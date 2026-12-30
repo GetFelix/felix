@@ -175,7 +175,7 @@ async fn an_ack_for_a_record_newer_than_the_tracker_is_stale_not_invalid() {
     let committed = raft.committed().await;
     let newer = raft.write(2, b"newer").await;
     for finish in [
-        Settle::Ack,
+        Settle::Ack { attempts: None },
         Settle::Nack {
             delay: Duration::ZERO,
             attempts: None,
@@ -249,7 +249,7 @@ async fn settle_each_twice(
                 0,
                 GROUP,
                 offset,
-                Settle::Ack,
+                Settle::Ack { attempts: None },
             )
             .await
             .unwrap_or_else(|err| panic!("{round} of {offset}: {err:?}"));
@@ -268,7 +268,7 @@ async fn assert_refused_as_never_handed_out(
     offset: u64,
 ) {
     for finish in [
-        Settle::Ack,
+        Settle::Ack { attempts: None },
         Settle::Nack {
             delay: Duration::ZERO,
             attempts: None,
@@ -357,7 +357,9 @@ async fn a_poll_at_the_cap_is_woken_by_an_ack() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiting.is_finished(), "handed out past the cap");
 
-    raft.settle(first, Settle::Ack).await.expect("ack");
+    raft.settle(first, Settle::Ack { attempts: None })
+        .await
+        .expect("ack");
     assert_eq!(answered(waiting, "an ack").await, vec![second]);
     raft.shutdown().await;
 }
@@ -725,7 +727,7 @@ async fn a_raft_settle_for_a_group_entry_is_refused() {
             0,
             GROUP,
             offset,
-            Settle::Ack,
+            Settle::Ack { attempts: None },
         )
         .await
         .expect("acked a record");
@@ -897,7 +899,7 @@ async fn a_raft_group_past_its_own_entries_is_not_above_the_tail() {
             0,
             GROUP,
             claimed[0].offset,
-            Settle::Ack,
+            Settle::Ack { attempts: None },
         )
         .await
         .expect("acked");
@@ -1070,8 +1072,18 @@ async fn a_group_on_a_missing_stream_is_not_found() {
         .await
         .expect_err("a missing stream served a group");
     assert_eq!(refused.code(), &felix_wire::ErrorCode::NotFound);
-    let refused = settle(broker, ctx, "t1", "ns", "ordres", 0, GROUP, 0, Settle::Ack)
-        .await
-        .expect_err("a missing stream settled a record");
+    let refused = settle(
+        broker,
+        ctx,
+        "t1",
+        "ns",
+        "ordres",
+        0,
+        GROUP,
+        0,
+        Settle::Ack { attempts: None },
+    )
+    .await
+    .expect_err("a missing stream settled a record");
     assert_eq!(refused.code(), &felix_wire::ErrorCode::NotFound);
 }

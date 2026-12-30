@@ -349,9 +349,9 @@ impl Served {
             super::refuse_non_record(log, offset, claimed).await?;
         }
         let settled = match action {
-            Settle::Ack => self
+            Settle::Ack { attempts } => self
                 .groups
-                .ack(&self.key, offset, deadline)
+                .ack_claim(&self.key, offset, attempts, Instant::now(), deadline)
                 .await
                 .map_err(retryable_unsettled),
             Settle::Nack { delay, attempts } => {

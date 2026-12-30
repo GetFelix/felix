@@ -102,19 +102,21 @@ impl ShardedGroup {
         Ok(Vec::new())
     }
 
-    /// Finish a record, on the shard it was claimed from.
+    /// Finish a record, on the shard it was claimed from. Names the delivery
+    /// by `record.record.attempts`, so a late ack after the claim lapsed is
+    /// refused with `stale_claim`.
     pub async fn ack(&self, record: &ShardedGroupRecord) -> Result<()> {
         let shard = self.shard_of(record)?;
-        let offset = record.record.offset;
+        let record = &record.record;
         self.on_shard(shard, |client| async move {
             client
-                .group_ack(
+                .group_ack_record(
                     &self.tenant_id,
                     &self.namespace,
                     &self.stream,
                     shard,
                     &self.group,
-                    offset,
+                    record,
                 )
                 .await
         })

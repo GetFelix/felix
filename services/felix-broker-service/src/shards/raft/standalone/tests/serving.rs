@@ -168,7 +168,7 @@ async fn a_consumer_group_claims_and_acknowledges() {
             0,
             "workers",
             offset,
-            Settle::Ack,
+            Settle::Ack { attempts: None },
         )
         .await
         .expect("ack");
@@ -341,7 +341,7 @@ async fn a_group_write_before_the_member_opens_is_refused() {
         0,
         "workers",
         0,
-        Settle::Ack,
+        Settle::Ack { attempts: None },
     )
     .await
     .expect_err("an ack was served before the member opened");
