@@ -794,12 +794,79 @@ impl GroupRouter<ShardTypes, GroupId> for Router {
     }
 }
 
+/// Shared cold-frame damage state between a group's `RaftLog` and its
+/// replication network clients.
+///
+/// When `LogReader::limited_get_log_entries` hits a damaged cold frame and
+/// returns an empty page instead of killing `RaftCore`, the replication client
+/// checks this state before sending the empty append and fails only that
+/// replica's catch-up with a network error so openraft backs off cleanly.
+pub(crate) struct ColdDamage {
+    lookup: Box<
+        dyn Fn(felix_storage::log::Index) -> Option<felix_storage::raft_log::ReplicationDamage>
+            + Send
+            + Sync,
+    >,
+    blocked: parking_lot::Mutex<
+        std::collections::HashMap<MemberId, felix_storage::raft_log::ReplicationDamage>,
+    >,
+}
+
+impl ColdDamage {
+    pub(crate) fn new(
+        lookup: impl Fn(felix_storage::log::Index) -> Option<felix_storage::raft_log::ReplicationDamage>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            lookup: Box::new(lookup),
+            blocked: parking_lot::Mutex::default(),
+        }
+    }
+
+    pub(crate) fn damage_at(
+        &self,
+        index: felix_storage::log::Index,
+    ) -> Option<felix_storage::raft_log::ReplicationDamage> {
+        (self.lookup)(index)
+    }
+
+    pub(crate) fn mark_blocked(
+        &self,
+        member: MemberId,
+        damage: felix_storage::raft_log::ReplicationDamage,
+    ) {
+        self.blocked.lock().insert(member, damage);
+    }
+
+    pub(crate) fn clear_blocked(&self, member: &MemberId) {
+        self.blocked.lock().remove(member);
+    }
+
+    pub(crate) fn blocked_for(
+        &self,
+        member: &MemberId,
+    ) -> Option<felix_storage::raft_log::ReplicationDamage> {
+        let recorded = self.blocked.lock().get(member).cloned()?;
+        // Confirm the index has not been purged away since it was recorded.
+        if (self.lookup)(recorded.index).is_some() {
+            Some(recorded)
+        } else {
+            self.blocked.lock().remove(member);
+            None
+        }
+    }
+}
+
 /// One group's side of the router.
 pub(crate) struct Network {
     pub(crate) router: Router,
     pub(crate) group: GroupId,
     /// [`super::RuntimeConfig::commit_hold`].
     pub(crate) commit_hold: Duration,
+    /// Cold-frame corruption reported by this group's `RaftLog`.
+    pub(crate) cold_damage: Arc<ColdDamage>,
 }
 
 impl RaftNetworkFactory<ShardTypes> for Network {
@@ -826,6 +893,7 @@ impl Network {
                 router,
                 to: target,
                 group: self.group.clone(),
+                cold_damage: Arc::clone(&self.cold_damage),
             }),
             hold: self.commit_hold,
             heartbeats,

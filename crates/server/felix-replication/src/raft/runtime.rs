@@ -574,6 +574,9 @@ pub struct FollowerProgress {
     pub matched: Option<u64>,
     /// The member answered lately, by the leader's own heartbeat window.
     pub live: bool,
+    /// Set when replication to this member is halted by a damaged cold frame
+    /// in the leader's log.
+    pub halted: Option<String>,
 }
 
 enum Slot {
@@ -1525,6 +1528,16 @@ impl GroupRuntime {
     /// See `docs/per-shard-raft.md`, "A member that stops on a storage error".
     pub fn storage_failure(&self, shard: &ShardKey) -> Option<String> {
         self.inner.registry.get(shard)?.storage_failure()
+    }
+
+    /// Cold-frame corruption encountered while this broker's member of `shard`
+    /// was reading sealed entries for replica catch-up, if still above the
+    /// log's purged base (#4019).
+    pub fn cold_read_damage(
+        &self,
+        shard: &ShardKey,
+    ) -> Option<felix_storage::raft_log::ReplicationDamage> {
+        self.inner.registry.get(shard)?.cold_read_damage()
     }
 
     /// True when this broker's member of `shard`, a learner of a re-formed

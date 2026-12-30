@@ -85,6 +85,10 @@ pub(crate) const STOPPED_ON_STORAGE_ERROR: &str =
 /// Raft shards whose copy here could not be opened on the last pass.
 pub(crate) const OPEN_FAILED: &str = "felix_broker_raft_shards_open_failed";
 
+/// Open Raft shards here whose leader met a damaged cold frame during replica
+/// catch-up.
+pub(crate) const COLD_READ_DAMAGED: &str = "felix_broker_raft_shards_cold_read_damaged";
+
 /// This broker's Raft members of stream shards.
 pub(crate) struct RaftShards {
     me: Weak<Self>,
@@ -2294,6 +2298,11 @@ impl EngineShards for RaftShards {
                 Some(brokers_of(assignment).contains(self.local.as_str()))
             });
             metrics::gauge!(OPEN_FAILED).set(failed as f64);
+            let cold_damaged = open
+                .keys()
+                .filter(|key| self.runtime.cold_read_damage(key).is_some())
+                .count();
+            metrics::gauge!(COLD_READ_DAMAGED).set(cold_damaged as f64);
             // Kept only for the incarnation the member runs: a version counts
             // within one stream incarnation.
             let targets = fed

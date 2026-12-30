@@ -63,7 +63,7 @@ where
     /// A re-formed voter's purged id sits at the gap's end with the base
     /// still on disk below it, which it serves to a learner that pulls it.
     pub async fn base_page(&self, start: Index, end: Index) -> io::Result<Vec<C::Entry>> {
-        self.entries(start, end, false, true).await
+        self.entries(start, end, false, true, false).await
     }
 
     /// Every entry the log holds in `start..end`, or, with `whole` false,
@@ -81,6 +81,7 @@ where
         end: Index,
         whole: bool,
         below_purged: bool,
+        replication: bool,
     ) -> io::Result<Vec<C::Entry>> {
         let log = &self.shared.log;
         'read: loop {
@@ -140,7 +141,22 @@ where
                 if log.cuts() != cuts || self.shared.first_index() != shown {
                     continue 'read;
                 }
-                let page = page.map_err(io::Error::other)?;
+                let page = match page {
+                    Ok(page) => page,
+                    Err(crate::StorageError::Corruption(detail))
+                        if replication && self.shared.replication_damage.tolerated() =>
+                    {
+                        // A damaged cold frame must not kill the leader's
+                        // openraft core: record it for the replication client
+                        // and group watcher, and return what was read so far
+                        // (empty when the first page failed).
+                        self.shared
+                            .replication_damage
+                            .record(start, detail.to_string());
+                        return Ok(entries);
+                    }
+                    Err(err) => return Err(io::Error::other(err)),
+                };
                 if page.is_empty() {
                     break;
                 }
@@ -197,7 +213,7 @@ where
         range: RB,
     ) -> Result<Vec<C::Entry>, io::Error> {
         let (start, end) = bounds(&range);
-        self.entries(Index::new(start), Index::new(end), true, false)
+        self.entries(Index::new(start), Index::new(end), true, false, false)
             .await
     }
 
@@ -206,7 +222,7 @@ where
         start: u64,
         end: u64,
     ) -> Result<Vec<C::Entry>, io::Error> {
-        self.entries(Index::new(start), Index::new(end), false, false)
+        self.entries(Index::new(start), Index::new(end), false, false, true)
             .await
     }
 
