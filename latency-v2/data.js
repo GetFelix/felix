@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798659224383,
+  "lastUpdate": 1798660109283,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -117150,6 +117150,72 @@ window.BENCHMARK_DATA = {
             "range": "162.75",
             "unit": "us",
             "extra": "trials: 5\nmedian: 394.00\nmean: 481.00\nstdev: 162.75\ncv: 33.84%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "50a2db8a062cfce5f2896aa195424ffa1803b04a",
+          "message": "fix(controlplane): carry leadership_transfer_from on VoteRequest and wire transfer-leader RPC (#4218)\n\nwire::VoteRequest previously omitted openraft's leadership_transfer_from\nfield and the /vote handler rebuilt VoteRequest via VoteRequest::new,\ndropping the authorizing leader vote on the wire. HttpNetwork also used\nRaftNetworkV2's default transfer_leader stub, so trigger().transfer_leader\ncould not deliver TransferLeaderRequest to peers over peer HTTP.\n\nAdd an optional leadership_transfer_from field to wire::VoteRequest with\nserde default and skip_serializing_if = Option::is_none so ordinary vote\nframes remain byte-for-byte identical across old and new peers, forward it\nin HttpNetwork::vote and http::vote, and wire the POST transfer-leader\npeer route and HttpNetwork::transfer_leader with peer identity, floor, and\nmay_vote checks.\n\nFixes #2887\n\nSpec-Unaffected: only preserves openraft's existing leadership-transfer\nwire fields and RPC over the control-plane peer HTTP transport; broker\nshard Raft protocol transitions are unchanged.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T19:42:18Z",
+          "tree_id": "3ae04b9aa52ceca13d3e0b0b0cfb37004074a826",
+          "url": "https://github.com/GetFelix/felix/commit/50a2db8a062cfce5f2896aa195424ffa1803b04a"
+        },
+        "date": 1798660076044,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 66,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 66.00\nmean: 66.20\nstdev: 0.84\ncv: 1.26%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 106,
+            "range": "302.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 106.00\nmean: 237.80\nstdev: 302.10\ncv: 127.04%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 121,
+            "range": "857.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 121.00\nmean: 514.80\nstdev: 857.92\ncv: 166.65%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 85,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 85.00\nmean: 84.80\nstdev: 0.45\ncv: 0.53%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 189,
+            "range": "3.81",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 189.00\nmean: 189.00\nstdev: 3.81\ncv: 2.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 298,
+            "range": "417.43",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 298.00\nmean: 504.60\nstdev: 417.43\ncv: 82.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
