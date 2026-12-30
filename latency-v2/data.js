@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798658370954,
+  "lastUpdate": 1798659224383,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -117084,6 +117084,72 @@ window.BENCHMARK_DATA = {
             "range": "521.13",
             "unit": "us",
             "extra": "trials: 5\nmedian: 1027.00\nmean: 1035.80\nstdev: 521.13\ncv: 50.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1b6652fb5bffdbffd168b6228d515efec257a404",
+          "message": "raft: read Raft placement for Kafka metadata, AckDurability, and shard_inspect (#4207)\n\nDurable Raft shards are taken out of the routing table by RaftShards::take,\nso callers that consulted IngressRouter::route or IngressRouter::replicated\nsaw empty placement for Raft shards. That caused four gaps:\n- Kafka Metadata answered unavailable when a broker with no local member\n  saw a Raft leader in an unbridged region (RegionNotRoutable).\n- Kafka Metadata returned an empty replica list for durable Raft shards.\n- AckDurability.copies reported leader instead of quorum for replicated\n  Quorum Raft streams.\n- shard_inspect.assignment was always None for Raft shards.\n\nRetain the assignment metadata (generation, leader, replicas, draining,\nsuccessor) on RaftShards' Placed map, expose it via EngineShards::placement\nand IngressRouter::engine_placement, and consult it in\nIngressRouter::replicated, Kafka BrokerCluster::placement, and\nserving::inspect. Add unit tests covering all four behaviors on Raft shards\nand remove the resolved 0.8.0 caveats from docs and docs-site.\n\nFixes #4004\n\nSpec-Unaffected: broker metadata, inspection, and routing views only; no modelled protocol or state machine changes\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T19:25:29Z",
+          "tree_id": "fa3a44cab28f550822c522d5661dbe10a8e278cb",
+          "url": "https://github.com/GetFelix/felix/commit/1b6652fb5bffdbffd168b6228d515efec257a404"
+        },
+        "date": 1798659176312,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 105,
+            "range": "4.49",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 105.00\nmean: 102.80\nstdev: 4.49\ncv: 4.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 159,
+            "range": "74.80",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 159.00\nmean: 190.40\nstdev: 74.80\ncv: 39.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 200,
+            "range": "97.97",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 200.00\nmean: 244.00\nstdev: 97.97\ncv: 40.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 115,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 114.40\nstdev: 0.89\ncv: 0.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 249,
+            "range": "15.58",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 249.00\nmean: 254.80\nstdev: 15.58\ncv: 6.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 394,
+            "range": "162.75",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 394.00\nmean: 481.00\nstdev: 162.75\ncv: 33.84%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
