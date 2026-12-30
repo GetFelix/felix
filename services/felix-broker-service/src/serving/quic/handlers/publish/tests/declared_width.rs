@@ -199,3 +199,68 @@ async fn an_acked_batch_routed_by_a_stale_width_is_told_stale_width() {
         other => panic!("unexpected outgoing {other:?}"),
     }
 }
+
+/// While a newly created stream enters the routing snapshot, a publish that
+/// declares width 1 must either see the pre-entry snapshot (shard 0) or be
+/// refused with `stale_width`. Reading the snapshot twice could observe
+/// "unknown" on the width check and then hash onto a non-zero shard on the
+/// second load, bypassing the declared-width check.
+#[tokio::test]
+async fn a_new_stream_entering_the_routing_snapshot_never_bypasses_declared_width() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ingress = Arc::new(ingress_with_routing(8, ShardRouting::JumpHash));
+    let wide = super::routing::table_with_routing(8, ShardRouting::JumpHash);
+    let empty = felix_router::RoutingTable::default();
+    let nodes = HashMap::default();
+    ingress.publish(empty.clone(), &nodes);
+
+    let key = (0u32..)
+        .map(|i| format!("customer-{i}").into_bytes())
+        .find(|k| shard_for_routing(ShardRouting::JumpHash, 8, Some(k)) != 0)
+        .expect("a key hashing off shard 0");
+
+    let (mut context, _rx, _tx) = make_publish_context(1);
+    context.ingress = Some(Arc::clone(&ingress));
+    let stale = declared("stream", 1, ShardRouting::Modulo);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop);
+    let writer_ingress = Arc::clone(&ingress);
+    let writer = std::thread::spawn(move || {
+        let nodes = HashMap::default();
+        let mut toggle = false;
+        while !writer_stop.load(Ordering::Relaxed) {
+            toggle = !toggle;
+            if toggle {
+                writer_ingress.publish(wide.clone(), &nodes);
+            } else {
+                writer_ingress.publish(empty.clone(), &nodes);
+            }
+        }
+    });
+
+    let mut saw_unknown = false;
+    let mut saw_stale = false;
+    for _ in 0..20_000 {
+        match resolve_declared_shard(
+            &context,
+            Some(&stale),
+            "t1",
+            "ns",
+            "stream",
+            Some(&key),
+            None,
+        ) {
+            Ok(0) => saw_unknown = true,
+            Ok(other) => panic!("declared width 1 bypassed onto shard {other}"),
+            Err(err) => {
+                assert_eq!(*err.code(), felix_wire::ErrorCode::StaleWidth);
+                saw_stale = true;
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().expect("writer thread");
+    assert!(saw_unknown && saw_stale, "test exercised both snapshots");
+}
