@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798613852366,
+  "lastUpdate": 1798614749814,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91468,6 +91468,58 @@ window.BENCHMARK_DATA = {
             "range": "11468.77",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 845729.24\nmean: 842643.71\nstdev: 11468.77\ncv: 1.36%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8de1e8efffda84e9eb374b6a132766d169f700c6",
+          "message": "client: drop oldest queued item under ClientSubQueuePolicy::DropOld (#4126) (#4197)\n\nClientSubQueuePolicy::DropOld previously fell back to tokio::sync::mpsc\ntry_send, dropping the arriving item instead of the oldest queued one.\n\nAdd a bounded ring-buffer queue for DropOld in subscribe/queue.rs while\nkeeping the tokio mpsc fast path for Block and DropNew. Under DropOld,\nan arriving live item evicts the oldest droppable item and keeps the\nsubscription running so the reader receives the newest items; items\nqueued via Block (control frames, history records, terminal errors) are\nmarked non-droppable and are never evicted.\n\nUpdate client documentation and remove the retired client-side\ndrop_old_emulated metrics from reference/metrics.md.\n\nFixes #4126.\n\nSpec-Unaffected: client-side subscription buffering only.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T07:03:20Z",
+          "tree_id": "42ddcc411dce1c8afdb9ff211f50ce37b9eeee1b",
+          "url": "https://github.com/GetFelix/felix/commit/8de1e8efffda84e9eb374b6a132766d169f700c6"
+        },
+        "date": 1798614748790,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 421851.69,
+            "range": "7108.57",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 421851.69\nmean: 421653.21\nstdev: 7108.57\ncv: 1.69%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 421851.69,
+            "range": "7108.57",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 421851.69\nmean: 421653.21\nstdev: 7108.57\ncv: 1.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 97719.84,
+            "range": "996.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 97719.84\nmean: 97537.72\nstdev: 996.35\ncv: 1.02%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 977198.45,
+            "range": "9963.52",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 977198.45\nmean: 975377.18\nstdev: 9963.52\ncv: 1.02%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
