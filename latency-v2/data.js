@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798616380976,
+  "lastUpdate": 1798618027533,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -116358,6 +116358,72 @@ window.BENCHMARK_DATA = {
             "range": "1062.16",
             "unit": "us",
             "extra": "trials: 5\nmedian: 1494.00\nmean: 1467.20\nstdev: 1062.16\ncv: 72.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fef5a11b7097a2fa71b9c183cfd98c412c26bc0a",
+          "message": "controlplane: match bootstrap default rules with wildcard_match (#4205)\n\nTenant bootstrap previously compared caller-supplied role:tenant-admin\npolicies against default seed rules using casbin::function_map::key_match2,\nwhich treats :name as a path parameter and therefore matched tenant:tenant-a\nagainst tenant:tenant-b. If a bootstrap request for tenant-b included a\nrule naming another tenant, bootstrap skipped seeding tenant-b's default\nadmin rules.\n\nSwitch bootstrap's coverage check to felix_authz::wildcard_match (where *\nis the only wildcard, matching runtime authorization checks), add a\nregression test confirming default rules are still seeded when a request\nnames another tenant, and update docs/auth.md, PolicyRule docs, and\ndocs-site authentication docs to describe wildcard_match accurately.\n\nFixes #4054\n\nSpec-Unaffected: control-plane bootstrap policy seeding and docs only; no modelled protocol or state machine changes\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T07:54:07Z",
+          "tree_id": "0e6ec6e7cb110b49ea567f5846c45dfc8962c94b",
+          "url": "https://github.com/GetFelix/felix/commit/fef5a11b7097a2fa71b9c183cfd98c412c26bc0a"
+        },
+        "date": 1798617995339,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 62,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 62.00\nmean: 62.00\nstdev: 0.71\ncv: 1.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 89,
+            "range": "2.77",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 89.00\nmean: 89.20\nstdev: 2.77\ncv: 3.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 127,
+            "range": "121.81",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 127.00\nmean: 173.60\nstdev: 121.81\ncv: 70.17%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "1.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 81.20\nstdev: 1.92\ncv: 2.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 183,
+            "range": "16.78",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 183.00\nmean: 184.20\nstdev: 16.78\ncv: 9.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 289,
+            "range": "42.35",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 289.00\nmean: 291.00\nstdev: 42.35\ncv: 14.55%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
