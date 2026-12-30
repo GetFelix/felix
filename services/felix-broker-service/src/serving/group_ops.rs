@@ -480,7 +480,7 @@ fn group_key(tenant_id: &str, namespace: &str, stream: &str, shard: u32, group: 
 }
 
 fn storage(err: impl std::fmt::Display) -> ClientError {
-    ClientError::new(felix_wire::ErrorCode::Storage, err.to_string())
+    ClientError::storage(err)
 }
 
 // Configuration, not state: asking again gets the same answer.

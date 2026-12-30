@@ -33,6 +33,12 @@ const QUEUE_FULL_RETRY_AFTER_MS: u64 = 10;
 /// Room comes back when data is trimmed or retained away, not in moments, and
 /// a client that will not wait this long hears about it at once.
 const STORAGE_RETRY_AFTER_MS: u64 = 30_000;
+/// Fixed client-facing sentences for storage errors so data-root paths and OS
+/// details stay in the broker log rather than reaching clients (#3218).
+const STORAGE_ERROR_MESSAGE: &str = "durable storage error";
+const STORAGE_FULL_MESSAGE: &str = "durable storage is full";
+const OPEN_FILE_LIMIT_MESSAGE: &str = "durable storage open file limit reached";
+const TENANT_KEY_UNAVAILABLE_MESSAGE: &str = "tenant encryption key unavailable";
 
 /// A failed request, as the client will see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +176,13 @@ impl ClientError {
     /// [`Self::with_retry`].
     pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal, message)
+    }
+
+    /// A durable storage failure. The raw detail goes to the broker log so
+    /// filesystem paths and OS errors never reach the client (#3218).
+    pub(crate) fn storage(detail: impl std::fmt::Display) -> Self {
+        tracing::warn!(detail = %detail, "durable storage error on client request");
+        Self::new(ErrorCode::Storage, STORAGE_ERROR_MESSAGE)
     }
 
     /// The shard cannot be served right now, and why.
@@ -359,18 +372,28 @@ impl ClientError {
             E::DurableStorageNotConfigured { .. } => {
                 Self::internal(message).with_retry(RetryClass::Fatal)
             }
-            E::Storage(_) | E::GenerationBelowFloor { .. } | E::WriterUnknown(_) => {
+            E::Storage(_) => Self::storage(&message),
+            E::GenerationBelowFloor { .. } | E::WriterUnknown(_) => {
                 Self::new(ErrorCode::Storage, message)
             }
             // Nothing was written, so the request can go again once space is freed.
-            E::StorageFull(_) => Self::overloaded(message),
+            E::StorageFull(_) => {
+                tracing::warn!(detail = %message, "durable storage full on client request");
+                Self::overloaded(STORAGE_FULL_MESSAGE)
+            }
             E::StorageRefused { limit } => Self::storage_refused(*limit, message),
             // Nothing was opened; it can go again once descriptors free up.
-            E::OpenFileLimit(_) => Self::overloaded(message),
+            E::OpenFileLimit(_) => {
+                tracing::warn!(detail = %message, "durable storage open file limit on client request");
+                Self::overloaded(OPEN_FILE_LIMIT_MESSAGE)
+            }
             // Nothing was opened or written; the tenant's key is on its way
             // from the control plane.
-            E::TenantKeyUnavailable(_) => Self::new(ErrorCode::ShardUnavailable, message)
-                .with_reason(felix_wire::shard_unavailable_reason::NOT_READY),
+            E::TenantKeyUnavailable(_) => {
+                tracing::warn!(detail = %message, "tenant encryption key unavailable on client request");
+                Self::new(ErrorCode::ShardUnavailable, TENANT_KEY_UNAVAILABLE_MESSAGE)
+                    .with_reason(felix_wire::shard_unavailable_reason::NOT_READY)
+            }
             // Written to a log that was then reset: it may or may not survive.
             E::PublishSuperseded { .. } => Self::new(ErrorCode::Unacknowledged, message),
             // The trim may still land, so the caller cannot assume it did not.
@@ -425,7 +448,7 @@ impl ClientError {
                 }
                 // The owner checks the client's own credential on a forward.
                 Some(Internal::Unauthorized) => Self::forbidden(message),
-                Some(Internal::StorageFailed) => Self::new(ErrorCode::Storage, message),
+                Some(Internal::StorageFailed) => Self::storage(&message),
                 Some(Internal::CacheFull) => Self::cache_full(message),
                 // One code for both quotas; the message says which it was.
                 Some(Internal::StorageQuota) => {
