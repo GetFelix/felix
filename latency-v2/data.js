@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798627765496,
+  "lastUpdate": 1798635254473,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -116754,6 +116754,72 @@ window.BENCHMARK_DATA = {
             "range": "513.90",
             "unit": "us",
             "extra": "trials: 5\nmedian: 870.00\nmean: 814.00\nstdev: 513.90\ncv: 63.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9ec2c5e31938e33ce742cce7f0fb319aeb2c1fd7",
+          "message": "fix(storage): compact applied head trim entries to bound memory and head snapshots (#4214)\n\nHead.entries previously retained every trim record above the log base for the lifetime of the shard, growing linearly with trim frequency (over 500k entries per month when trimming every 5s) in memory, in the persisted head snapshot, and during startup verification.\n\nCollapse applied entries in Head::compact_applied down to the single winning setter (or one zero-floor entry when all applied trims have floor 0 so holds_trims stays true) while keeping unapplied entries untouched and shrinking over-allocated Vec capacity. Stream and compact trims on FrameStore open as well, and compact on observe and rollover snapshot so write-only streams stay bounded too.\n\nTrack compaction watermarks (compacted_below and dropped_after) so cold history queries (floor_as_of) and rewinds (truncate, restore_to, hold_retention_at_commit, or pruning past the setter) fall back to scanning or rebuilding from the underlying log segments on disk.\n\nFixes #4032\nSpec-Unaffected: in-memory compaction of already-applied trim entries preserves exact floor, setter, delete_bound, and historical floor_as_of semantics\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T12:45:14Z",
+          "tree_id": "b1685cbcd5a2f9a163fecd7f12997bc3ea806872",
+          "url": "https://github.com/GetFelix/felix/commit/9ec2c5e31938e33ce742cce7f0fb319aeb2c1fd7"
+        },
+        "date": 1798635231959,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 93,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 93.00\nmean: 92.80\nstdev: 0.45\ncv: 0.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 132,
+            "range": "4.98",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 132.00\nmean: 131.40\nstdev: 4.98\ncv: 3.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 173,
+            "range": "45.78",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 173.00\nmean: 195.80\nstdev: 45.78\ncv: 23.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 125,
+            "range": "1.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 125.00\nmean: 124.80\nstdev: 1.48\ncv: 1.19%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 268,
+            "range": "9.98",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 268.00\nmean: 271.20\nstdev: 9.98\ncv: 3.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 415,
+            "range": "370.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 415.00\nmean: 558.40\nstdev: 370.85\ncv: 66.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
