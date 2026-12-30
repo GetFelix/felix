@@ -68,7 +68,7 @@ pub(super) async fn cache_put(
     }
     // Cache scope validation: cache operations are rejected if the cache isn't
     // registered for the (tenant, namespace, cache) triple.
-    if !broker.cache_exists(&tenant_id, &namespace, &cache).await {
+    let Some(cache_meta) = broker.cache_metadata(&tenant_id, &namespace, &cache).await else {
         handle_ack_enqueue_result(
             send_outgoing_critical(
                 out_ack_tx,
@@ -94,13 +94,13 @@ pub(super) async fn cache_put(
             return Ok(Step::Close(true));
         }
         return Ok(Step::Next);
-    }
+    };
     let ttl = ttl_ms.map(Duration::from_millis);
     let lookup_start = t_now_if(sample);
     // Routed, not applied locally: exactly one broker owns this
     // key's shard, and a write served here instead would be the
     // second copy nothing reconciles.
-    let applied = crate::serving::cache_routing::apply_cache_op(
+    let applied = crate::serving::cache_routing::apply_cache_op_at(
         (&publish_ctx.engine, publish_ctx.quorum_timeout),
         publish_ctx.ingress.as_deref(),
         publish_ctx.peers.as_deref(),
@@ -114,6 +114,7 @@ pub(super) async fn cache_put(
         cache.as_str(),
         key.as_str(),
         crate::serving::cache_routing::put_request(value, ttl),
+        Some(cache_meta.incarnation),
     )
     .await;
     if let Some(start) = lookup_start {
@@ -221,7 +222,7 @@ pub(super) async fn cache_get(
     }
     // Cache scope validation: cache operations are rejected if the cache isn't
     // registered for the (tenant, namespace, cache) triple.
-    if !broker.cache_exists(&tenant_id, &namespace, &cache).await {
+    let Some(cache_meta) = broker.cache_metadata(&tenant_id, &namespace, &cache).await else {
         handle_ack_enqueue_result(
             send_outgoing_critical(
                 out_ack_tx,
@@ -247,9 +248,9 @@ pub(super) async fn cache_get(
             return Ok(Step::Close(true));
         }
         return Ok(Step::Next);
-    }
+    };
     let lookup_start = t_now_if(sample);
-    let read = crate::serving::cache_routing::apply_cache_request(
+    let read = crate::serving::cache_routing::apply_cache_request_at(
         (&publish_ctx.engine, publish_ctx.quorum_timeout),
         publish_ctx.ingress.as_deref(),
         publish_ctx.peers.as_deref(),
@@ -264,6 +265,7 @@ pub(super) async fn cache_get(
         &key,
         crate::serving::forward::CacheRequest::GetVersioned,
         None,
+        Some(cache_meta.incarnation),
     )
     .await;
     if let Some(start) = lookup_start {
@@ -370,7 +372,7 @@ pub(super) async fn cache_delete(
     {
         return Ok(Step::Close(false));
     }
-    if !broker.cache_exists(&tenant_id, &namespace, &cache).await {
+    let Some(cache_meta) = broker.cache_metadata(&tenant_id, &namespace, &cache).await else {
         handle_ack_enqueue_result(
             send_outgoing_critical(
                 out_ack_tx,
@@ -394,9 +396,9 @@ pub(super) async fn cache_delete(
             return Ok(Step::Close(true));
         }
         return Ok(Step::Next);
-    }
+    };
 
-    let removed = crate::serving::cache_routing::apply_cache_op(
+    let removed = crate::serving::cache_routing::apply_cache_op_at(
         (&publish_ctx.engine, publish_ctx.quorum_timeout),
         publish_ctx.ingress.as_deref(),
         publish_ctx.peers.as_deref(),
@@ -410,6 +412,7 @@ pub(super) async fn cache_delete(
         &cache,
         &key,
         crate::serving::forward::CacheRequest::Delete,
+        Some(cache_meta.incarnation),
     )
     .await;
 
@@ -534,62 +537,63 @@ pub(super) async fn cache_conditional(
     } else {
         None
     };
-    let answer = if !broker.cache_exists(&tenant_id, &namespace, &cache).await {
-        ClientError::not_found(format!(
-            "cache scope not found: {tenant_id}/{namespace}/{cache}"
-        ))
-        .into_message()
-    } else {
-        let what = match request {
-            crate::serving::forward::CacheRequest::DeleteIf { .. } => "cache delete_if",
-            _ => "cache put_if",
-        };
-        let applied = crate::serving::cache_routing::apply_cache_request(
-            (&publish_ctx.engine, publish_ctx.quorum_timeout),
-            publish_ctx.ingress.as_deref(),
-            publish_ctx.peers.as_deref(),
-            &session
-                .auth_ctx
-                .as_ref()
-                .map(|ctx| ctx.forward_credential())
-                .unwrap_or_default(),
-            &tenant_id,
-            &namespace,
-            &cache,
-            &key,
-            request,
-            lease.as_ref(),
-        )
-        .await;
-        match applied {
-            Ok(crate::serving::cache_routing::CacheAnswer {
-                outcome: Some(outcome),
-                lease,
-                ..
-            }) => {
-                let (lease_token, lease_refused) = match lease {
-                    Some(ForwardLease::Minted { token, expires_at }) => {
-                        (Some(felix_wire::LeaseToken { token, expires_at }), None)
+    let answer =
+        if let Some(cache_meta) = broker.cache_metadata(&tenant_id, &namespace, &cache).await {
+            let what = match request {
+                crate::serving::forward::CacheRequest::DeleteIf { .. } => "cache delete_if",
+                _ => "cache put_if",
+            };
+            let applied = crate::serving::cache_routing::apply_cache_request_at(
+                (&publish_ctx.engine, publish_ctx.quorum_timeout),
+                publish_ctx.ingress.as_deref(),
+                publish_ctx.peers.as_deref(),
+                &session
+                    .auth_ctx
+                    .as_ref()
+                    .map(|ctx| ctx.forward_credential())
+                    .unwrap_or_default(),
+                &tenant_id,
+                &namespace,
+                &cache,
+                &key,
+                request,
+                lease.as_ref(),
+                Some(cache_meta.incarnation),
+            )
+            .await;
+            match applied {
+                Ok(crate::serving::cache_routing::CacheAnswer {
+                    outcome: Some(outcome),
+                    lease,
+                    ..
+                }) => {
+                    let (lease_token, lease_refused) = match lease {
+                        Some(ForwardLease::Minted { token, expires_at }) => {
+                            (Some(felix_wire::LeaseToken { token, expires_at }), None)
+                        }
+                        Some(ForwardLease::Refused(why)) => (None, Some(why)),
+                        Some(ForwardLease::NotMinted) | None => (None, None),
+                    };
+                    Message::CacheConditionResult {
+                        applied: outcome.applied,
+                        version: outcome.version,
+                        request_id,
+                        lease_token,
+                        lease_refused,
                     }
-                    Some(ForwardLease::Refused(why)) => (None, Some(why)),
-                    Some(ForwardLease::NotMinted) | None => (None, None),
-                };
-                Message::CacheConditionResult {
-                    applied: outcome.applied,
-                    version: outcome.version,
-                    request_id,
-                    lease_token,
-                    lease_refused,
                 }
+                Ok(_) => ClientError::internal(format!("{what} answered without an outcome"))
+                    .into_message(),
+                Err(reason) => ClientError::from_anyhow(&reason)
+                    .prefixed(&format!("{what} not served"))
+                    .into_message(),
             }
-            Ok(_) => {
-                ClientError::internal(format!("{what} answered without an outcome")).into_message()
-            }
-            Err(reason) => ClientError::from_anyhow(&reason)
-                .prefixed(&format!("{what} not served"))
-                .into_message(),
-        }
-    };
+        } else {
+            ClientError::not_found(format!(
+                "cache scope not found: {tenant_id}/{namespace}/{cache}"
+            ))
+            .into_message()
+        };
     send_cache_answer(cx, answer).await?;
     Ok(Step::Next)
 }

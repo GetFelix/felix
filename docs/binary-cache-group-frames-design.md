@@ -43,7 +43,7 @@ did not negotiate is answered with an error and the stream goes on
 stream (`streams/control.rs:299` `decode`).
 
 A cache request is authorized by key (`control/authz.rs:167` `authorize_cache`),
-checked against the registry (`control/cache.rs:71` `cache_exists`), and routed
+checked against the registry (`control/cache.rs:71` `cache_metadata`), and routed
 by the key's hash to the broker that owns the shard
 (`serving/cache_routing.rs:36` `resolve_cache_route`), which may be this one or
 another. A refused permission closes the stream (`control/cache.rs:61` `Close`),
@@ -422,8 +422,8 @@ The comparison is made on the group the operation then uses, found in one
 lookup:
 
 - A replicated cache. The owner of a forward already does this
-  (`forward/owner.rs:967` `other_incarnation`, then
-  `cache_routing/raft.rs:101` `apply_to`). A local operation today checks only
+  (`forward/owner.rs:1221` `other_incarnation`, then
+  `cache_routing/raft.rs:123` `apply_to`). A local operation today checks only
   the term (`cache_routing/raft.rs:84` `apply`) and has to do the same.
 - A cache or stream in memory. Its group admits only a generation
   (`felix-replication/src/raft/memory_group.rs:377` `admit`), and the
@@ -531,7 +531,7 @@ straight to 0.9. It is rejected because it is a second path to build and test.
 
 In-memory caches do not depend on this. A broker refuses a forwarded cache
 operation when it has no Raft member for the shard, which is always so for a
-cache in memory (`forward/owner.rs:587` `runs_raft`).
+cache in memory (`forward/owner.rs:588` `runs_raft`).
 
 ## The client
 

@@ -118,6 +118,7 @@ pub(crate) async fn resolve_cache_route(
 // A cache entry's identity is five fields, and routing needs two more sources
 // to resolve it. Bundling them would move the argument list rather than shorten
 // it, and the publish handlers carry the same allow for the same reason.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_cache_op(
     // Read by a write to a `Quorum` cache, which is not acknowledged until a
@@ -141,6 +142,37 @@ pub(crate) async fn apply_cache_op(
     .map(|answer| answer.value)
 }
 
+/// [`apply_cache_op`] enforcing `expected_incarnation` on local execution.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_cache_op_at(
+    quorum: (&StreamEngine, std::time::Duration),
+    ingress: Option<&IngressRouter>,
+    peers: Option<&felix_replication::peer::PeerPool>,
+    credential: &ForwardCredential,
+    tenant_id: &str,
+    namespace: &str,
+    cache: &str,
+    key: &str,
+    request: CacheRequest,
+    expected_incarnation: Option<u64>,
+) -> anyhow::Result<Option<Bytes>> {
+    apply_cache_request_at(
+        quorum,
+        ingress,
+        peers,
+        credential,
+        tenant_id,
+        namespace,
+        cache,
+        key,
+        request,
+        None,
+        expected_incarnation,
+    )
+    .await
+    .map(|answer| answer.value)
+}
+
 /// What a cache operation answered.
 #[derive(Debug, Default)]
 pub(crate) struct CacheAnswer {
@@ -158,6 +190,7 @@ pub(crate) struct CacheAnswer {
 /// With `lease`, a `PutIf` that applies also mints a lease token, on whichever
 /// broker owns the key. The token is minted only once the write has the
 /// cache's guarantee.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_cache_request(
     quorum: (&StreamEngine, std::time::Duration),
@@ -171,13 +204,44 @@ pub(crate) async fn apply_cache_request(
     request: CacheRequest,
     lease: Option<&LeaseMint>,
 ) -> anyhow::Result<CacheAnswer> {
+    apply_cache_request_at(
+        quorum, ingress, peers, credential, tenant_id, namespace, cache, key, request, lease, None,
+    )
+    .await
+}
+
+/// [`apply_cache_request`] enforcing `expected_incarnation` when applied
+/// locally, refusing as retryable if the open group serves another incarnation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_cache_request_at(
+    quorum: (&StreamEngine, std::time::Duration),
+    ingress: Option<&IngressRouter>,
+    peers: Option<&felix_replication::peer::PeerPool>,
+    credential: &ForwardCredential,
+    tenant_id: &str,
+    namespace: &str,
+    cache: &str,
+    key: &str,
+    request: CacheRequest,
+    lease: Option<&LeaseMint>,
+    expected_incarnation: Option<u64>,
+) -> anyhow::Result<CacheAnswer> {
     if lease.is_some() && !matches!(request, CacheRequest::PutIf { .. }) {
         return Err(ClientError::internal("only a conditional put mints a lease token").into());
     }
     match resolve_cache_route(ingress, Some(quorum.0), tenant_id, namespace, cache, key).await {
         CacheRoute::Local { shard, generation } => {
-            apply_cache_local(
-                quorum, tenant_id, namespace, cache, key, request, lease, shard, generation,
+            apply_cache_local_at(
+                quorum,
+                tenant_id,
+                namespace,
+                cache,
+                key,
+                request,
+                lease,
+                shard,
+                generation,
+                expected_incarnation,
             )
             .await
         }
@@ -239,6 +303,7 @@ pub(crate) async fn apply_cache_request(
 /// shard's group checks the lease and the term or generation; with no group
 /// open here the operation is refused, as retryable unless the engine runs no
 /// groups at all.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_cache_local(
     quorum: (&StreamEngine, std::time::Duration),
@@ -250,6 +315,26 @@ pub(crate) async fn apply_cache_local(
     lease: Option<&LeaseMint>,
     shard: u32,
     generation: u64,
+) -> anyhow::Result<CacheAnswer> {
+    apply_cache_local_at(
+        quorum, tenant_id, namespace, cache, key, request, lease, shard, generation, None,
+    )
+    .await
+}
+
+/// [`apply_cache_local`] with an optional `expected_incarnation` check.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_cache_local_at(
+    quorum: (&StreamEngine, std::time::Duration),
+    tenant_id: &str,
+    namespace: &str,
+    cache: &str,
+    key: &str,
+    request: CacheRequest,
+    lease: Option<&LeaseMint>,
+    shard: u32,
+    generation: u64,
+    expected_incarnation: Option<u64>,
 ) -> anyhow::Result<CacheAnswer> {
     if matches!(
         request,
@@ -275,7 +360,16 @@ pub(crate) async fn apply_cache_local(
         }
         _ => None,
     };
-    let on_group = raft::apply(engine, &written, generation, key, &request, quorum_timeout).await;
+    let on_group = raft::apply_at(
+        engine,
+        &written,
+        generation,
+        expected_incarnation,
+        key,
+        &request,
+        quorum_timeout,
+    )
+    .await;
     let Some(answered) = on_group else {
         return Err(not_open(engine, &written));
     };

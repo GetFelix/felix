@@ -710,6 +710,7 @@ impl LaneWork {
                 .write_in_memory(
                     shard.as_ref(),
                     *generation,
+                    Some(handle.incarnation()),
                     &payloads,
                     job.headers.as_deref(),
                 )
@@ -784,6 +785,7 @@ impl LaneWork {
                     .write_in_memory(
                         shard.as_ref(),
                         *generation,
+                        Some(handle.incarnation()),
                         &job.payloads,
                         job.headers.as_deref(),
                     )

@@ -114,7 +114,8 @@ pub(super) async fn delete_cache(
     let deleted_through = record_tombstone(store, &nodes, key, removed.incarnation, decide).await;
     if fence {
         let fenced = super::delete_fences::cache_key(key);
-        super::delete_fences::record(store, ShardKind::Cache, &fenced, removed.incarnation).await;
+        super::delete_fences::record(store, ShardKind::Cache, &fenced, removed.incarnation, false)
+            .await;
     }
     store
         .drop_shard_assignments_for(

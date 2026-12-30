@@ -391,8 +391,9 @@ impl InMemoryStore {
         cleanup: ShardCleanup,
         decide: Decide,
         fence: bool,
+        fence_memory: bool,
     ) -> StoreResult<()> {
-        tenants::delete_tenant(self, tenant_id, cleanup, decide, fence).await
+        tenants::delete_tenant(self, tenant_id, cleanup, decide, fence, fence_memory).await
     }
 
     /// [`MetadataStore::delete_namespace`], taking `cleanup` of its shards.
@@ -402,8 +403,9 @@ impl InMemoryStore {
         cleanup: ShardCleanup,
         decide: Decide,
         fence: bool,
+        fence_memory: bool,
     ) -> StoreResult<()> {
-        namespaces::delete_namespace(self, key, cleanup, decide, fence).await
+        namespaces::delete_namespace(self, key, cleanup, decide, fence, fence_memory).await
     }
 
     /// [`MetadataStore::create_stream`], with incarnations decided by `decide`.
@@ -454,8 +456,9 @@ impl InMemoryStore {
         cleanup: ShardCleanup,
         decide: Decide,
         fence: bool,
+        fence_memory: bool,
     ) -> StoreResult<()> {
-        streams::delete_stream(self, key, cleanup, decide, fence).await
+        streams::delete_stream(self, key, cleanup, decide, fence, fence_memory).await
     }
 
     /// [`MetadataStore::record_stream_stopped`], as a Raft entry applies it.

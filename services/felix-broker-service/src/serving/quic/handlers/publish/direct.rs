@@ -169,7 +169,13 @@ pub async fn publish_direct(
     fence::enter(ingress, shard.as_ref())
         .map_err(|refused| DirectPublishError::NotWritten(refused.into()))?;
     let turn = engine
-        .write_in_memory(shard.as_ref(), generation, payloads, None)
+        .write_in_memory(
+            shard.as_ref(),
+            generation,
+            Some(handle.incarnation()),
+            payloads,
+            None,
+        )
         .await
         .map_err(|err| match err {
             CommitError::NotAppended { .. } => DirectPublishError::NotWritten(err.into()),

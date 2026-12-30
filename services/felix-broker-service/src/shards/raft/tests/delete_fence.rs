@@ -154,3 +154,79 @@ async fn a_leader_that_missed_the_delete_stops_reads_when_its_lease_ends() {
     );
     stop(&members).await;
 }
+
+/// **An open memory group holds a delete fence on a diskless broker until the
+/// delete is applied and the group closes**, and an unstopped fence wakes the
+/// catalog sync loop immediately (#4021).
+#[tokio::test]
+async fn an_open_memory_group_holds_the_fence_and_wakes_catalog_sync() {
+    let broker = Arc::new(felix_broker::Broker::new(
+        felix_storage::EphemeralCache::new().into(),
+    ));
+    broker.register_tenant("t1").await.expect("tenant");
+    broker
+        .register_namespace("t1", "ns")
+        .await
+        .expect("namespace");
+    broker
+        .register_stream(
+            "t1",
+            "ns",
+            "scratch",
+            felix_broker::StreamMetadata {
+                durable: false,
+                incarnation: INCARNATION,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("stream");
+    let shards = held_shards(&broker);
+    let scratch = key("scratch", 0);
+    shards
+        .memory()
+        .follow_lease(Arc::new(crate::shards::raft::standalone::AlwaysHeld));
+    let mut assignment = assigned(scratch.clone(), INCARNATION);
+    assignment.replicas.clear();
+    shards.memory().apply(&assignments([assignment])).await;
+    assert!(shards.memory().serves(&scratch));
+
+    let fence = Fence::Stream(StreamFence {
+        tenant_id: "t1".to_string(),
+        namespace: "ns".to_string(),
+        stream: "scratch".to_string(),
+        incarnation: INCARNATION,
+    });
+    let wanted = broker.catalog_wanted();
+    let notified = wanted.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    assert!(
+        shards.stopped(vec![fence.clone()]).await.is_empty(),
+        "an open memory group must hold the fence"
+    );
+    tokio::time::timeout(Duration::from_secs(1), notified)
+        .await
+        .expect("an unstopped fence must wake catalog sync");
+
+    // Closing the memory group without recording the delete still holds the
+    // fence on a diskless broker until catalog sync applies the delete.
+    shards.memory().apply(&HashMap::default()).await;
+    assert!(!shards.memory().serves(&scratch));
+    assert!(
+        shards.stopped(vec![fence.clone()]).await.is_empty(),
+        "a diskless broker must not report stopped before applying the delete"
+    );
+
+    broker
+        .delete_stream_through("t1", "ns", "scratch", INCARNATION)
+        .await
+        .expect("delete");
+    assert_eq!(
+        shards.stopped(vec![fence.clone()]).await,
+        vec![fence],
+        "closed memory group plus applied delete satisfies the fence"
+    );
+    shards.shutdown().await;
+}

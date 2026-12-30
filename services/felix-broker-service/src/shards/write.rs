@@ -102,7 +102,7 @@ impl RaftShard {
         at: WriteAt<'_>,
         write: ShardWrite,
     ) -> Result<Proposed, WriteFailure> {
-        self.check_term(at.term)?;
+        self.check_term_and_incarnation(at.term, at.handle)?;
         let WriteAt {
             broker,
             handle,
@@ -208,7 +208,7 @@ impl RaftShard {
         at: WriteAt<'_>,
         trim: HeadTrim,
     ) -> Result<TrimOutcome, WriteFailure> {
-        self.check_term(at.term)?;
+        self.check_term_and_incarnation(at.term, at.handle)?;
         let expected = trim.expected;
         let proposed = self
             .group()
@@ -228,14 +228,26 @@ impl RaftShard {
     }
 
     /// A term is served only once its stream is at the committed tail, and
-    /// only the term the write was routed at. The group can move on between
-    /// this check and the proposal, so the term goes with the write and one
-    /// that lands at another is given up.
-    fn check_term(&self, term: u64) -> Result<(), NotLeading> {
-        if self.open_term() == Some(term) {
-            return Ok(());
+    /// only the term and incarnation the write was routed at. The group can
+    /// move on between this check and the proposal, so the term goes with the
+    /// write and one that lands at another is given up.
+    fn check_term_and_incarnation(
+        &self,
+        term: u64,
+        handle: &StreamHandle,
+    ) -> Result<(), WriteFailure> {
+        if self.open_term() != Some(term) {
+            return Err(WriteFailure::NotLeading(NotLeading { term }));
         }
-        Err(NotLeading { term })
+        if !handle.is_active() {
+            return Err(WriteFailure::Broker(
+                felix_broker::BrokerError::StreamHandleInactive(handle.id()),
+            ));
+        }
+        if self.incarnation() != handle.incarnation() {
+            return Err(WriteFailure::NotLeading(NotLeading { term }));
+        }
+        Ok(())
     }
 }
 

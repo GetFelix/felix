@@ -89,10 +89,32 @@ pub(crate) async fn apply(
     request: &CacheRequest,
     timeout: Duration,
 ) -> Option<Result<Answered, NotServed>> {
+    apply_at(engine, shard, term, None, key, request, timeout).await
+}
+
+/// [`apply`], refusing as retryable when `expected_incarnation` is given and
+/// differs from the group served here.
+pub(crate) async fn apply_at(
+    engine: &StreamEngine,
+    shard: &ShardKey,
+    term: u64,
+    expected_incarnation: Option<u64>,
+    key: &str,
+    request: &CacheRequest,
+    timeout: Duration,
+) -> Option<Result<Answered, NotServed>> {
     let Some(raft) = engine.raft(shard) else {
         let runtime = engine.memory_runtime(shard)?;
+        if expected_incarnation
+            .is_some_and(|expected| engine.memory_incarnation(shard) != Some(expected))
+        {
+            return Some(Err(NotServed::Refused(NotLeading { term })));
+        }
         return Some(in_memory(runtime, shard, term, key, request));
     };
+    if expected_incarnation.is_some_and(|expected| raft.incarnation() != expected) {
+        return Some(Err(NotServed::Refused(NotLeading { term })));
+    }
     let guard = engine.storage_guard();
     Some(apply_to(guard, &raft, shard, term, key, request, timeout).await)
 }

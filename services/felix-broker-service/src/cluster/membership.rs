@@ -309,6 +309,9 @@ pub struct RootSequenceSlot {
     /// The in-memory shards released from this broker and closed here.
     /// Unset on a broker that serves none.
     released: Arc<std::sync::OnceLock<ReleasedRead>>,
+    /// Wakes the catalog sync loop when a heartbeat delivers pending delete
+    /// fences so a slow sync interval does not delay stopping a deleted shard.
+    wake_catalog: Arc<std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Lists the in-memory shards released from this broker and closed here.
@@ -386,6 +389,18 @@ impl RootSequenceSlot {
 
     pub(crate) fn released(&self) -> Vec<ReleasedShard> {
         self.released.get().map(|read| read()).unwrap_or_default()
+    }
+
+    /// Wake the catalog sync loop when a heartbeat delivers pending delete
+    /// fences. False if already set.
+    pub fn set_wake_catalog(&self, wake: Arc<dyn Fn() + Send + Sync>) -> bool {
+        self.wake_catalog.set(wake).is_ok()
+    }
+
+    pub(crate) fn wake_catalog(&self) {
+        if let Some(wake) = self.wake_catalog.get() {
+            wake();
+        }
     }
 
     /// Which of `asked` have stopped here, by the check set; none without it.
@@ -912,6 +927,9 @@ async fn run_heartbeat_checked(
                     .map(Fence::Stream)
                     .chain(response.cache_fences.into_iter().map(Fence::Cache))
                     .collect();
+                if !asked.is_empty() {
+                    registration.root.wake_catalog();
+                }
                 // The control plane owns the cadence, so a change to it takes
                 // effect without touching broker configuration.
                 interval = Duration::from_millis(response.heartbeat_interval_ms.max(1));

@@ -49,6 +49,7 @@ pub(crate) async fn delete_tenant(port: &dyn Propose, tenant_id: &str) -> StoreR
             unassign: flags.unassign,
             names: flags.names,
             fence: flags.fence,
+            fence_memory: flags.fence_memory,
         },
     )
     .await
@@ -80,6 +81,7 @@ pub(crate) async fn delete_namespace(port: &dyn Propose, key: &NamespaceKey) -> 
             unassign: flags.unassign,
             names: flags.names,
             fence: flags.fence,
+            fence_memory: flags.fence_memory,
         },
     )
     .await
@@ -149,6 +151,7 @@ pub(crate) async fn delete_stream(port: &dyn Propose, key: &StreamKey) -> StoreR
             unassign: flags.unassign,
             names: flags.names,
             fence: flags.fence,
+            fence_memory: flags.fence_memory,
         },
     )
     .await

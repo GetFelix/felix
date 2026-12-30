@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 68;
+pub const METADATA_VERSION: u16 = 69;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -100,6 +100,10 @@ pub enum MetaCommand {
         /// groups stopped ([`crate::model::StreamDeleteFence`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fence: bool,
+        /// Level 69: also hold each deleted in-memory stream's name until its
+        /// owner closed its memory group (#4021).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence_memory: bool,
     },
     CreateNamespace {
         namespace: Namespace,
@@ -124,6 +128,10 @@ pub enum MetaCommand {
         /// groups stopped ([`crate::model::StreamDeleteFence`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fence: bool,
+        /// Level 69: also hold each deleted in-memory stream's name until its
+        /// owner closed its memory group (#4021).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence_memory: bool,
     },
     CreateStream {
         stream: Stream,
@@ -170,6 +178,10 @@ pub enum MetaCommand {
         /// groups stopped ([`crate::model::StreamDeleteFence`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fence: bool,
+        /// Level 69: also hold each deleted in-memory stream's name until its
+        /// owner closed its memory group (#4021).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fence_memory: bool,
     },
     CreateCache {
         cache: Cache,

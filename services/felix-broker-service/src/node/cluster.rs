@@ -861,6 +861,19 @@ where
             // The watch wakes the feed, so a cut-over runs through both as
             // soon as it is written rather than a tick apart.
             let assignments_changed = Arc::new(tokio::sync::Notify::new());
+            {
+                let catalog_updated = broker.catalog_updated();
+                let wake_feed = Arc::clone(&assignments_changed);
+                let wake_shutdown = sync_shutdown.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = wake_shutdown.cancelled() => return,
+                            _ = catalog_updated.notified() => wake_feed.notify_one(),
+                        }
+                    }
+                });
+            }
             if let Some(engine_shards) = &engine_shards {
                 engine_shards.wake_with(Arc::clone(&assignments_changed));
                 if let Some(lease) = ingress.lease() {

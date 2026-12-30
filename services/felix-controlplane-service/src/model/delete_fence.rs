@@ -52,12 +52,15 @@ pub struct FencedShard {
 impl StreamDeleteFence {
     /// The fence for deleting `incarnation` of `key`, a stream or cache of
     /// `kind`, from its shards' assignments and `issued`, every target the
-    /// control plane stored for a shard at that incarnation. `None` when no
-    /// shard has a group to stop.
+    /// control plane stored for a shard at that incarnation. When `in_memory`
+    /// is true, a placed leader runs a memory group with no Raft target, so it
+    /// is fenced instead of skipped by `never_formed`. `None` when no shard
+    /// has a group to stop.
     pub(crate) fn of<'a>(
         kind: ShardKind,
         key: &StreamKey,
         incarnation: u64,
+        in_memory: bool,
         assignments: impl IntoIterator<Item = &'a ShardAssignment>,
         issued: impl Fn(&ShardAssignment) -> Vec<BTreeSet<String>>,
     ) -> Option<Self> {
@@ -66,7 +69,7 @@ impl StreamDeleteFence {
             .filter(|assignment| assignment.incarnation == incarnation)
             .filter_map(|assignment| {
                 let issued = issued(assignment);
-                if never_formed(assignment, &issued) {
+                if !in_memory && never_formed(assignment, &issued) {
                     return None;
                 }
                 let voter_sets = voter_sets(assignment, issued);

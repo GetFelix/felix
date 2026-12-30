@@ -145,6 +145,7 @@ fn an_already_stamped_command_keeps_its_id() {
         take_shards: false,
         incarnations: false,
         fence: false,
+        fence_memory: false,
     });
     let stamped = stamp_request_id(&encoded, "first").expect("stamps");
     assert!(
@@ -165,6 +166,7 @@ fn an_unstamped_command_has_no_request_id() {
         take_shards: false,
         incarnations: false,
         fence: false,
+        fence_memory: false,
     });
     assert_eq!(request_id_of(&encoded), None);
     // And it must not appear on the wire at all, so an older peer sees the

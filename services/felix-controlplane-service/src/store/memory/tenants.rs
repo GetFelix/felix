@@ -37,6 +37,7 @@ pub(super) async fn delete_tenant(
     cleanup: ShardCleanup,
     decide: super::Decide,
     fence: bool,
+    fence_memory: bool,
 ) -> StoreResult<()> {
     let mut tenants = store.tenants.write().await;
     if tenants.remove(tenant_id).is_none() {
@@ -94,9 +95,15 @@ pub(super) async fn delete_tenant(
             let deleted_through =
                 super::streams::record_tombstone(store, &nodes, key, stream.incarnation, decide)
                     .await;
-            if fence && stream.durable {
-                super::delete_fences::record(store, ShardKind::Stream, key, stream.incarnation)
-                    .await;
+            if (stream.durable && fence) || (!stream.durable && fence_memory) {
+                super::delete_fences::record(
+                    store,
+                    ShardKind::Stream,
+                    key,
+                    stream.incarnation,
+                    !stream.durable,
+                )
+                .await;
             }
             store
                 .stream_changes
@@ -143,8 +150,14 @@ pub(super) async fn delete_tenant(
                     .await;
             if fence {
                 let fenced = super::delete_fences::cache_key(key);
-                super::delete_fences::record(store, ShardKind::Cache, &fenced, cache.incarnation)
-                    .await;
+                super::delete_fences::record(
+                    store,
+                    ShardKind::Cache,
+                    &fenced,
+                    cache.incarnation,
+                    false,
+                )
+                .await;
             }
             store.cache_changes.write().await.record(|seq| CacheChange {
                 seq,

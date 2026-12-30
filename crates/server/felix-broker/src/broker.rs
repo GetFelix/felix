@@ -165,6 +165,8 @@ pub struct Broker {
     catalog_wanted: Arc<tokio::sync::Notify>,
     /// See [`Broker::catalog_changes`].
     catalog_changes: AtomicU64,
+    /// See [`Broker::catalog_updated`].
+    catalog_updated: Arc<tokio::sync::Notify>,
     /// How consumer groups are served, when this broker serves them.
     ///
     /// `None` without durable storage: a broker that keeps nothing on disk
@@ -236,6 +238,12 @@ pub struct Broker {
     record_headers_read: std::sync::OnceLock<NodeGate>,
     /// Whether this broker takes new data. See [`Broker::storage_guard`].
     storage_guard: Arc<StorageGuard>,
+    /// Highest deleted incarnation applied per stream in this process, so a
+    /// broker without durable storage can still answer delete fences accurately.
+    deleted_streams_in_memory: parking_lot::Mutex<HashMap<StreamKey, u64>>,
+    /// Highest deleted incarnation applied per cache in this process, for
+    /// brokers without a log-backed cache store.
+    deleted_caches_in_memory: parking_lot::Mutex<HashMap<CacheKey, u64>>,
 }
 
 /// A yes or no the node decides at startup and may change its answer to
@@ -298,6 +306,7 @@ impl Broker {
             cache_registration_required: Default::default(),
             catalog_wanted: Default::default(),
             catalog_changes: AtomicU64::new(0),
+            catalog_updated: Default::default(),
             group_settings: None,
             counters: None,
             cache_watches,
@@ -324,6 +333,8 @@ impl Broker {
             record_headers: std::sync::OnceLock::new(),
             record_headers_read: std::sync::OnceLock::new(),
             storage_guard: Arc::default(),
+            deleted_streams_in_memory: parking_lot::Mutex::default(),
+            deleted_caches_in_memory: parking_lot::Mutex::default(),
         }
     }
 

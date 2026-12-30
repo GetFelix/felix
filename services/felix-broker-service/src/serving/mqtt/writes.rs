@@ -498,7 +498,13 @@ impl<P: PeerRequester + Send + Sync + 'static> BrokerWrites<P> {
         if !handle.is_durable() {
             match self
                 .engine
-                .write_in_memory(Some(key), generation, payloads, Some(headers))
+                .write_in_memory(
+                    Some(key),
+                    generation,
+                    Some(handle.incarnation()),
+                    payloads,
+                    Some(headers),
+                )
                 .await
             {
                 Ok(written) => turn = Some(written),

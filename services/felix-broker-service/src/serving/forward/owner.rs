@@ -232,6 +232,7 @@ impl ForwardingHandler {
                 .write_in_memory(
                     Some(&key),
                     publish.shard.generation,
+                    Some(handle.incarnation()),
                     &publish.payloads,
                     publish.headers.as_deref(),
                 )

@@ -377,3 +377,288 @@ async fn no_publish_is_acked_after_its_stream_delete_answered() {
         );
     }
 }
+
+/// **On a slow catalog sync interval, a write sent right after delete and
+/// re-create is either kept by the new cache or stream, or refused as
+/// retryable, never acknowledged by the deleted incarnation and lost (#4021).**
+#[serial]
+#[tokio::test]
+async fn a_write_after_delete_and_recreate_on_a_slow_sync_interval_is_never_lost() {
+    let cluster = Cluster::start(ClusterConfig {
+        nodes: 3,
+        streams: Vec::new(),
+        sync_interval_ms: 15_000,
+        inherit_output: std::env::var("FELIX_TEST_BROKER_OUTPUT").is_ok(),
+        ..Default::default()
+    })
+    .await
+    .expect("start cluster");
+
+    let http = reqwest::Client::new();
+    let caches_url = format!(
+        "{}/v1/tenants/{}/namespaces/{}/caches",
+        cluster.control_plane_url(),
+        cluster.tenant_id,
+        cluster.namespace
+    );
+
+    // 1. Durable cache: create, write "old", delete, recreate, write immediately.
+    let cache_name = "slow-sync-cache";
+    let cache_body = serde_json::json!({
+        "cache": cache_name,
+        "display_name": cache_name,
+        "shards": 1,
+        "replication_factor": 3,
+        "consistency": "Quorum",
+    });
+    let resp = http
+        .post(&caches_url)
+        .bearer_auth(cluster.admin_token())
+        .json(&cache_body)
+        .send()
+        .await
+        .expect("create cache");
+    assert!(
+        resp.status().is_success(),
+        "create cache: {}",
+        resp.status()
+    );
+
+    let client = felix_cluster::client::connect(
+        cluster.node(&cluster.node_ids()[0]).unwrap().client_addr,
+        &cluster.tenant_id,
+        &cluster.client_token(),
+    )
+    .await
+    .expect("connect");
+
+    felix_cluster::wait::until(Duration::from_secs(15), "initial cache put", || async {
+        cluster.place_shards().await;
+        client
+            .cache_put(
+                &cluster.tenant_id,
+                &cluster.namespace,
+                cache_name,
+                "k",
+                bytes::Bytes::from_static(b"old"),
+                None,
+            )
+            .await
+            .is_ok()
+    })
+    .await
+    .expect("old cache put");
+
+    let del = http
+        .delete(format!("{caches_url}/{cache_name}"))
+        .bearer_auth(cluster.admin_token())
+        .send()
+        .await
+        .expect("delete cache");
+    assert!(del.status().is_success(), "delete cache: {}", del.status());
+
+    let recreate = http
+        .post(&caches_url)
+        .bearer_auth(cluster.admin_token())
+        .json(&cache_body)
+        .send()
+        .await
+        .expect("recreate cache");
+    assert!(
+        recreate.status().is_success(),
+        "recreate cache: {}",
+        recreate.status()
+    );
+    cluster.place_shards().await;
+
+    // Immediately write through every broker while sync_interval_ms is 15s.
+    let mut acked_cache = None;
+    for node in cluster.node_ids() {
+        let c = felix_cluster::client::connect(
+            cluster.node(&node).unwrap().client_addr,
+            &cluster.tenant_id,
+            &cluster.client_token(),
+        )
+        .await
+        .expect("connect node");
+        let val = format!("new-from-{node}");
+        if c.cache_put(
+            &cluster.tenant_id,
+            &cluster.namespace,
+            cache_name,
+            "k",
+            bytes::Bytes::from(val.clone()),
+            None,
+        )
+        .await
+        .is_ok()
+        {
+            acked_cache = Some(val);
+        }
+    }
+    let got = felix_cluster::wait::until_some(Duration::from_secs(20), "cache read", || async {
+        cluster.place_shards().await;
+        client
+            .cache_get(&cluster.tenant_id, &cluster.namespace, cache_name, "k")
+            .await
+            .ok()
+    })
+    .await
+    .expect("cache get after recreate");
+    if let Some(expected) = acked_cache {
+        assert_eq!(
+            got.as_deref(),
+            Some(expected.as_bytes()),
+            "acknowledged cache write after recreate was lost"
+        );
+    } else {
+        assert_ne!(
+            got.as_deref(),
+            Some(&b"old"[..]),
+            "recreated cache read back deleted value"
+        );
+    }
+
+    // 2. Durable stream: create, write "old", delete, recreate, write immediately.
+    let first = create(&cluster).await;
+    assert_ne!(first, 0);
+    let mut acks = Acks::new();
+    publish(&cluster, &["old-0"], &mut acks).await;
+    every_copy_level(&cluster).await;
+
+    delete(&cluster).await;
+    let second = create(&cluster).await;
+    assert!(second > first);
+    cluster.place_shards().await;
+
+    let mut acked_stream = Vec::new();
+    for node in cluster.node_ids() {
+        let payload = format!("new-stream-{node}");
+        if cluster
+            .publish_acked_via(&node, STREAM, payload.as_bytes().to_vec())
+            .await
+            .is_ok()
+        {
+            acked_stream.push(payload);
+        }
+    }
+    publish(&cluster, &["after-recreate"], &mut acks).await;
+    every_copy_level(&cluster).await;
+    let replay = cluster
+        .whole_replay_on(
+            &cluster.node_ids()[0],
+            STREAM,
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("replay");
+    let payloads: Vec<String> = replay
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.payload).into_owned())
+        .collect();
+    assert!(
+        !payloads.iter().any(|p| p == "old-0"),
+        "deleted stream record survived recreate: {payloads:?}"
+    );
+    for expected in &acked_stream {
+        assert!(
+            payloads.contains(expected),
+            "acknowledged publish {expected} after recreate was lost: {payloads:?}"
+        );
+    }
+
+    // 3. In-memory stream: delete must fence its placed owner even with a 15s sync interval.
+    let mem_name = "slow-sync-mem";
+    let mem_body = serde_json::json!({
+        "tenant_id": cluster.tenant_id,
+        "namespace": cluster.namespace,
+        "stream": mem_name,
+        "kind": "Stream",
+        "shards": 1,
+        "replication_factor": 1,
+        "retention": { "max_age_seconds": null, "max_size_bytes": null },
+        "consistency": "Leader",
+        "delivery": "AtMostOnce",
+        "durable": false,
+    });
+    let resp = http
+        .post(streams_url(&cluster))
+        .bearer_auth(cluster.admin_token())
+        .json(&mem_body)
+        .send()
+        .await
+        .expect("create mem stream");
+    assert!(resp.status().is_success(), "create mem: {}", resp.status());
+
+    felix_cluster::wait::until(Duration::from_secs(15), "old mem publish", || async {
+        cluster.place_shards().await;
+        for node in cluster.node_ids() {
+            if cluster
+                .publish_acked_via(&node, mem_name, b"old-mem".to_vec())
+                .await
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("old mem publish");
+
+    let del_start = std::time::Instant::now();
+    let del = http
+        .delete(format!("{}/{mem_name}", streams_url(&cluster)))
+        .bearer_auth(cluster.admin_token())
+        .send()
+        .await
+        .expect("delete mem stream");
+    assert!(del.status().is_success(), "delete mem: {}", del.status());
+    assert!(
+        del_start.elapsed() < Duration::from_secs(10),
+        "in-memory delete waited for full 15s sync interval instead of waking catalog sync: {:?}",
+        del_start.elapsed()
+    );
+    for node in cluster.node_ids() {
+        let acked = tokio::time::timeout(
+            Duration::from_secs(5),
+            cluster.publish_acked_via(&node, mem_name, b"after-delete-mem".to_vec()),
+        )
+        .await;
+        assert!(
+            !matches!(acked, Ok(Ok(_))),
+            "{node} acked a write to deleted in-memory stream: {acked:?}"
+        );
+    }
+
+    let recreate = http
+        .post(streams_url(&cluster))
+        .bearer_auth(cluster.admin_token())
+        .json(&mem_body)
+        .send()
+        .await
+        .expect("recreate mem stream");
+    assert!(
+        recreate.status().is_success(),
+        "recreate mem: {}",
+        recreate.status()
+    );
+    cluster.place_shards().await;
+
+    felix_cluster::wait::until(Duration::from_secs(15), "new mem publish", || async {
+        cluster.place_shards().await;
+        for node in cluster.node_ids() {
+            if cluster
+                .publish_acked_via(&node, mem_name, b"new-mem".to_vec())
+                .await
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("new mem publish after recreate");
+}

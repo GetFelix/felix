@@ -459,7 +459,7 @@ one it was merged with; it is safe to send again.
 **Forwarded publishes.** The owner decides, and answers with one of two new
 internal codes: `StorageQuota` or `DiskLow`, on the next two free numbers, 16
 and 17 today. The owner turns a refusal it has no code for into `Unavailable`
-(`shards/write.rs:475` `peer_code`), which the ingress broker sends again until
+(`shards/write.rs:487` `peer_code`), which the ingress broker sends again until
 its deadline. An older broker fails to decode an unknown code
 (`internal/error_code.rs:83` `from_u16`), so the code waits for the fleet
 feature below. Neither code is retryable between brokers. Before the feature is
@@ -469,14 +469,14 @@ written, but costs the re-sends.
 **Kafka and MQTT** go through the same broker functions, so they are enforced
 by the same rows. They still need their own mapping, or the refusal is answered
 wrongly. MQTT turns any broker error it does not name into an unknown outcome
-(`mqtt/writes.rs:769` `claim_failure`), and a forwarded refusal it does not
+(`mqtt/writes.rs:775` `claim_failure`), and a forwarded refusal it does not
 name into "not the owner".
 
 **Decided:** the refusal is a new `BrokerError`, `StorageRefused`, that says
 tenant, namespace or disk. `StorageFull` is not reused, because it also reports
 a write the disk failed, where the listeners cannot tell that nothing was
 written. QUIC clients and forwards get it from the two mappings beside the write
-(`shards/write.rs:462` `into_anyhow` and `peer_code`), and caches from theirs.
+(`shards/write.rs:474` `into_anyhow` and `peer_code`), and caches from theirs.
 Kafka and MQTT have their own. All of them map `StorageRefused` in the change
 that first returns it.
 

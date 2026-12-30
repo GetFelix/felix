@@ -324,6 +324,7 @@ impl StreamEngine {
         &self,
         shard: Option<&ShardKey>,
         generation: u64,
+        expected_incarnation: Option<u64>,
         payloads: &[bytes::Bytes],
         headers: Option<&[Option<bytes::Bytes>]>,
     ) -> Result<MemoryTurn, CommitError> {
@@ -339,6 +340,21 @@ impl StreamEngine {
                 detail: "the write names no shard",
             });
         };
+        let Some(held) = raft.memory().incarnation(shard) else {
+            // Not served here: never opened, or its group is closing, and a
+            // write that slipped in would bypass the order and the close's
+            // wait. Nothing is appended.
+            return Err(CommitError::NotAppended {
+                what: "write",
+                detail: "no memory group serves the shard here",
+            });
+        };
+        if expected_incarnation.is_some_and(|expected| expected != held) {
+            return Err(CommitError::NotAppended {
+                what: "write",
+                detail: "the memory group serves another incarnation of the stream",
+            });
+        }
         // Nothing reads these records back, so they carry no time. Built
         // lazily: the group's log keeps only its newest few, and a record it
         // does not keep is never built.
@@ -350,20 +366,22 @@ impl StreamEngine {
                 .cloned()
                 .flatten(),
         });
-        if raft.memory().serves(shard) {
-            let write = raft
-                .runtime()
-                .write_memory_in_order(shard, generation, records)
-                .await?;
-            return Ok(MemoryTurn { write });
+        let write = raft
+            .runtime()
+            .write_memory_in_order(shard, generation, records)
+            .await?;
+        // Re-check after acquiring the group's turn: the group may have been
+        // closed or replaced in between. Nothing reads its log and nothing has
+        // been fanned out yet, so refusing here writes nothing.
+        if expected_incarnation
+            .is_some_and(|expected| raft.memory().incarnation(shard) != Some(expected))
+        {
+            return Err(CommitError::NotAppended {
+                what: "write",
+                detail: "the memory group's incarnation changed while admitting the write",
+            });
         }
-        // Not served here: never opened, or its group is closing, and a
-        // write that slipped in would bypass the order and the close's
-        // wait. Nothing is appended.
-        Err(CommitError::NotAppended {
-            what: "write",
-            detail: "no memory group serves the shard here",
-        })
+        Ok(MemoryTurn { write })
     }
 
     /// Whether this broker runs stream shards on Raft groups. Another

@@ -13,6 +13,7 @@ pub(super) async fn record(
     kind: ShardKind,
     key: &StreamKey,
     incarnation: u64,
+    in_memory: bool,
 ) {
     let shards = store.shards.read().await;
     let assignments = shards.records.iter().filter_map(|(shard, assignment)| {
@@ -23,7 +24,9 @@ pub(super) async fn record(
             .then_some(assignment)
     });
     let issued = |assignment: &crate::model::ShardAssignment| shards.issued_targets(assignment);
-    if let Some(pending) = StreamDeleteFence::of(kind, key, incarnation, assignments, issued) {
+    if let Some(pending) =
+        StreamDeleteFence::of(kind, key, incarnation, in_memory, assignments, issued)
+    {
         store
             .stream_fences
             .write()
