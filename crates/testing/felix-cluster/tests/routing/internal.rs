@@ -136,6 +136,11 @@ fn full_and_voting(record: &ShardAssignment) -> bool {
 #[tokio::test]
 async fn on_raft_an_internal_broker_never_holds_a_voter_seat() {
     let mut cluster = Cluster::start(config()).await.expect("start cluster");
+    let placeable = cluster.placeable_nodes().await.expect("list nodes");
+    assert!(
+        !placeable.iter().any(|id| id == INTERNAL),
+        "internal broker {INTERNAL} reported eligible in /v1/nodes: {placeable:?}"
+    );
 
     place_until(
         &cluster,

@@ -262,7 +262,7 @@ impl Cluster {
         Ok(())
     }
 
-    /// Wait for every broker to be registered and placeable.
+    /// Wait for every broker to be registered and live.
     ///
     /// A broker that exits here ends the wait with its status and log rather
     /// than a timeout: it reported ready, so the exit is a real failure, and
@@ -279,15 +279,13 @@ impl Cluster {
                     bail!("{node_id} exited after reporting ready ({status}){reason}");
                 }
             }
-            if let Ok(live) = self.placeable_nodes().await
+            if let Ok(live) = self.live_nodes().await
                 && expected.iter().all(|id| live.contains(id))
             {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                bail!(
-                    "timed out after {budget:?} waiting for every broker registered and placeable"
-                );
+                bail!("timed out after {budget:?} waiting for every broker registered and live");
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

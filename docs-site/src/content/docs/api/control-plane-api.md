@@ -441,7 +441,10 @@ Authorization: Bearer <felix-token>
 ```
 
 Filters intersect, and repeating `label` requires all of them. Each entry pairs
-the node record with why it is or is not a placement candidate. `routable`
+the node record with why it is or is not a placement candidate. A broker marked
+internal (`FELIX_NODE_ROLE=internal`, or patched with `"internal": true`) reports
+`eligible: false` with a reason because it takes no tenant shards, while staying
+`routable: true` while live or draining with a fresh heartbeat. `routable`
 says whether brokers may still send it requests for the shards it leads: true
 for a live or draining node whose heartbeat is inside the window.
 

@@ -811,3 +811,89 @@ async fn a_node_is_removed_only_once_stopped_and_unnamed() {
         .expect("request");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn an_internal_node_is_not_eligible_for_placement() {
+    use felix_common::membership::{NODE_ROLE_INTERNAL, NODE_ROLE_LABEL};
+
+    let (app, store, keys) = setup().await;
+    store
+        .register_node(node("broker-ordinary", 7001, "us-west-2", "a1"))
+        .await
+        .expect("register ordinary");
+    let mut internal = node("broker-internal", 7002, "us-west-2", "a1");
+    internal
+        .spec
+        .labels
+        .insert(NODE_ROLE_LABEL.to_string(), NODE_ROLE_INTERNAL.to_string());
+    store
+        .register_node(internal)
+        .await
+        .expect("register internal");
+
+    let view = token(&keys, vec!["node.view:cluster:*"]);
+    let response = app
+        .clone()
+        .oneshot(get("/v1/nodes", Some(&view)))
+        .await
+        .expect("list nodes");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = read_json(response).await;
+    let items = body["items"].as_array().expect("items");
+    let internal_item = items
+        .iter()
+        .find(|item| item["node"]["node_id"] == "broker-internal")
+        .expect("internal node in list");
+    assert_eq!(internal_item["placement"]["eligible"], false);
+    assert_eq!(internal_item["placement"]["routable"], true);
+    let reasons = internal_item["placement"]["reasons"]
+        .as_array()
+        .expect("reasons");
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str().is_some_and(|s| s.contains("internal"))),
+        "expected internal reason, got {reasons:?}"
+    );
+
+    let ordinary_item = items
+        .iter()
+        .find(|item| item["node"]["node_id"] == "broker-ordinary")
+        .expect("ordinary node in list");
+    assert_eq!(ordinary_item["placement"]["eligible"], true);
+
+    // Single-node detail reports the same standing.
+    let detail = app
+        .clone()
+        .oneshot(get("/v1/nodes/broker-internal", Some(&view)))
+        .await
+        .expect("get node");
+    assert_eq!(detail.status(), StatusCode::OK);
+    let detail: serde_json::Value = read_json(detail).await;
+    assert_eq!(detail["placement"]["eligible"], false);
+    assert_eq!(detail["placement"]["routable"], true);
+
+    // Clearing the internal role restores eligibility.
+    let manage = token(&keys, vec!["node.manage:cluster:*"]);
+    let patch = Request::builder()
+        .method("PATCH")
+        .uri("/v1/nodes/broker-internal")
+        .header("authorization", format!("Bearer {manage}"))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"internal":false}"#))
+        .expect("patch request");
+    let patched = app.clone().oneshot(patch).await.expect("patch");
+    assert_eq!(patched.status(), StatusCode::OK);
+
+    let after = app
+        .oneshot(get("/v1/nodes/broker-internal", Some(&view)))
+        .await
+        .expect("get node after patch");
+    assert_eq!(after.status(), StatusCode::OK);
+    let after: serde_json::Value = read_json(after).await;
+    assert_eq!(after["placement"]["eligible"], true);
+    assert_eq!(
+        after["placement"]["reasons"].as_array().map(Vec::len),
+        Some(0)
+    );
+}

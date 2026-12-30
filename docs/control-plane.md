@@ -749,13 +749,16 @@ explain each one's placement standing:
 landing on it" is otherwise answered by reading a lifecycle string and doing
 heartbeat arithmetic by hand. It reports a stale heartbeat separately from the
 lifecycle, so the window between a heartbeat lapsing and the sweep noticing,
-where a node still reads `live`, is visible rather than inferred.
+where a node still reads `live`, is visible rather than inferred. A broker
+marked internal (`FELIX_NODE_ROLE=internal` or `"internal": true`) also reports
+`eligible: false` with a reason, since placement never assigns tenant shards to
+it.
 
 `placement.routable` is what brokers read to decide whether they may forward
 to a node: true while it is live or draining and its heartbeat is inside the
-window. A draining broker is not eligible for new placement but still serves
-the shards it has not handed off yet, and writes for them are forwarded to it
-until each one moves.
+window. A draining or internal broker is not eligible for new placement but
+still serves any shard it has not handed off yet, and writes for them are
+forwarded to it until each one moves.
 
 Filters intersect, and an absent filter matches everything:
 
