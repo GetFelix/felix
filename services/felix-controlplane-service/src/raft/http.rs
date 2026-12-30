@@ -57,6 +57,7 @@ pub(super) fn router(member: RaftMember) -> Router {
         // be refused with a 413 the sender reads as a network fault. Sized
         // to the chunk plus JSON's expansion of binary data.
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+        .route(&peer_route("transfer-leader"), post(transfer_leader))
         .with_state(member.clone())
         .layer(axum::middleware::from_fn_with_state(
             member,
@@ -206,8 +207,9 @@ async fn vote(Node(handle): Node, from: Caller, Json(rpc): Json<wire::VoteReques
         )
             .into_response();
     }
-    let rpc = VoteRequest::new(rpc.vote.into(), wire::lib_log_id(rpc.last_log_id));
-    match handle.raft.vote(rpc).await {
+    let mut vote_rpc = VoteRequest::new(rpc.vote.into(), wire::lib_log_id(rpc.last_log_id));
+    vote_rpc.leadership_transfer_from = rpc.leadership_transfer_from.map(Into::into);
+    match handle.raft.vote(vote_rpc).await {
         Ok(response) => Json(wire::Reply::Ok(wire::VoteResponse {
             vote: (&response.vote).into(),
             vote_granted: response.vote_granted,
@@ -216,6 +218,52 @@ async fn vote(Node(handle): Node, from: Caller, Json(rpc): Json<wire::VoteReques
         .into_response(),
         Err(err) => stopped(err),
     }
+}
+
+/// Hand a leader's transfer request to the local node so followers clear their
+/// leader lease and the designated successor campaigns immediately.
+async fn transfer_leader(
+    Node(handle): Node,
+    from: Caller,
+    Json(rpc): Json<wire::TransferLeaderRequest>,
+) -> Response {
+    use openraft::raft::{TransferLeaderError, TransferLeaderRequest};
+
+    if let Some(refused) = PeerMember::refusal(caller(&from), rpc.from_leader.voted_for) {
+        return refused;
+    }
+    if !handle.serves_leader(rpc.from_leader.term) {
+        return below_floor();
+    }
+    if !handle.may_vote.load(std::sync::atomic::Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "vote withheld until caught up",
+        )
+            .into_response();
+    }
+    let req = TransferLeaderRequest::new(
+        rpc.from_leader.into(),
+        rpc.to_node_id,
+        wire::lib_log_id(rpc.last_log_id),
+    );
+    let response = match handle.raft.handle_transfer_leader(req).await {
+        Ok(Ok(())) => wire::TransferLeaderResponse::Ok,
+        Ok(Err(TransferLeaderError::VoteChanged { expected, actual })) => {
+            wire::TransferLeaderResponse::VoteChanged {
+                expected: (&expected).into(),
+                actual: (&actual).into(),
+            }
+        }
+        Ok(Err(TransferLeaderError::LogNotFlushed { expected, actual })) => {
+            wire::TransferLeaderResponse::LogNotFlushed {
+                expected: wire::log_id(&expected),
+                actual: wire::log_id(&actual),
+            }
+        }
+        Err(err) => return stopped(err),
+    };
+    Json(wire::Reply::Ok(response)).into_response()
 }
 
 /// A member records its incarnation in its slot

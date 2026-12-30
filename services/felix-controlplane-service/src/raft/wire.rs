@@ -153,6 +153,8 @@ pub(super) struct StoredMembership {
 pub(super) struct VoteRequest {
     pub(super) vote: Vote,
     pub(super) last_log_id: Option<LogId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) leadership_transfer_from: Option<Vote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +162,26 @@ pub(super) struct VoteResponse {
     pub(super) vote: Vote,
     pub(super) vote_granted: bool,
     pub(super) last_log_id: Option<LogId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct TransferLeaderRequest {
+    pub(super) from_leader: Vote,
+    pub(super) to_node_id: u64,
+    pub(super) last_log_id: Option<LogId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum TransferLeaderResponse {
+    Ok,
+    VoteChanged {
+        expected: Vote,
+        actual: Vote,
+    },
+    LogNotFlushed {
+        expected: Option<LogId>,
+        actual: Option<LogId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

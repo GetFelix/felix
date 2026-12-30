@@ -17,7 +17,8 @@ use openraft::errors::{NetworkError, RPCError, ReplicationClosed, StreamingError
 use openraft::network::v2::RaftNetworkV2;
 use openraft::network::{Backoff, RPCOption, RaftNetworkFactory};
 use openraft::raft::{
-    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, TransferLeaderError,
+    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 
 use std::collections::BTreeMap;
@@ -411,6 +412,7 @@ impl RaftNetworkV2<TypeConfig> for HttpNetwork {
         let request = wire::VoteRequest {
             vote: (&rpc.vote).into(),
             last_log_id: wire::log_id(&rpc.last_log_id),
+            leadership_transfer_from: rpc.leadership_transfer_from.as_ref().map(wire::Vote::from),
         };
         let response: wire::VoteResponse = self.send("vote", &request).await?;
         Ok(VoteResponse::new(
@@ -418,6 +420,34 @@ impl RaftNetworkV2<TypeConfig> for HttpNetwork {
             wire::lib_log_id(response.last_log_id),
             response.vote_granted,
         ))
+    }
+
+    async fn transfer_leader(
+        &mut self,
+        req: TransferLeaderRequest<TypeConfig>,
+        _option: RPCOption,
+    ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let request = wire::TransferLeaderRequest {
+            from_leader: req.from_leader().into(),
+            to_node_id: *req.to_node_id(),
+            last_log_id: req.last_log_id().map(wire::LogId::from),
+        };
+        let response: wire::TransferLeaderResponse = self.send("transfer-leader", &request).await?;
+        Ok(match response {
+            wire::TransferLeaderResponse::Ok => Ok(()),
+            wire::TransferLeaderResponse::VoteChanged { expected, actual } => {
+                Err(TransferLeaderError::VoteChanged {
+                    expected: expected.into(),
+                    actual: actual.into(),
+                })
+            }
+            wire::TransferLeaderResponse::LogNotFlushed { expected, actual } => {
+                Err(TransferLeaderError::LogNotFlushed {
+                    expected: wire::lib_log_id(expected),
+                    actual: wire::lib_log_id(actual),
+                })
+            }
+        })
     }
 
     /// Sent as one streamed request: the head, then the data read from the
