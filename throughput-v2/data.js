@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798616385891,
+  "lastUpdate": 1798618033024,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91624,6 +91624,58 @@ window.BENCHMARK_DATA = {
             "range": "20032.06",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1619893.19\nmean: 1619274.85\nstdev: 20032.06\ncv: 1.24%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fef5a11b7097a2fa71b9c183cfd98c412c26bc0a",
+          "message": "controlplane: match bootstrap default rules with wildcard_match (#4205)\n\nTenant bootstrap previously compared caller-supplied role:tenant-admin\npolicies against default seed rules using casbin::function_map::key_match2,\nwhich treats :name as a path parameter and therefore matched tenant:tenant-a\nagainst tenant:tenant-b. If a bootstrap request for tenant-b included a\nrule naming another tenant, bootstrap skipped seeding tenant-b's default\nadmin rules.\n\nSwitch bootstrap's coverage check to felix_authz::wildcard_match (where *\nis the only wildcard, matching runtime authorization checks), add a\nregression test confirming default rules are still seeded when a request\nnames another tenant, and update docs/auth.md, PolicyRule docs, and\ndocs-site authentication docs to describe wildcard_match accurately.\n\nFixes #4054\n\nSpec-Unaffected: control-plane bootstrap policy seeding and docs only; no modelled protocol or state machine changes\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T07:54:07Z",
+          "tree_id": "0e6ec6e7cb110b49ea567f5846c45dfc8962c94b",
+          "url": "https://github.com/GetFelix/felix/commit/fef5a11b7097a2fa71b9c183cfd98c412c26bc0a"
+        },
+        "date": 1798618032141,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 705916.77,
+            "range": "56380.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 705916.77\nmean: 714277.78\nstdev: 56380.35\ncv: 7.89%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 705916.77,
+            "range": "56380.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 705916.77\nmean: 714277.78\nstdev: 56380.35\ncv: 7.89%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 171540.67,
+            "range": "3262.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 171540.67\nmean: 171415.06\nstdev: 3262.35\ncv: 1.90%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1715406.74,
+            "range": "32623.54",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1715406.74\nmean: 1714150.63\nstdev: 32623.54\ncv: 1.90%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
