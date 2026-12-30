@@ -181,7 +181,9 @@ async fn a_low_disk_refuses_a_seek_but_not_a_poll_an_ack_or_a_delete() {
     let polled = raft.poll_group("new").await.expect("poll of a new group");
     assert_eq!(polled.len(), 4);
     raft.extend(&held[1]).await.expect("extend");
-    raft.settle(held[1].offset, Settle::Ack).await.expect("ack");
+    raft.settle(held[1].offset, Settle::Ack { attempts: None })
+        .await
+        .expect("ack");
     raft.dead_letter(held[0].offset, false)
         .await
         .expect("discard");
@@ -319,7 +321,9 @@ async fn a_poll_already_waiting_is_not_refused() {
 /// An ack, an extension, a nack and a dead letter of claims already out.
 async fn settle_the_rest(raft: &OnRaft, held: &[GroupRecord]) {
     raft.extend(&held[1]).await.expect("extend");
-    raft.settle(held[1].offset, Settle::Ack).await.expect("ack");
+    raft.settle(held[1].offset, Settle::Ack { attempts: None })
+        .await
+        .expect("ack");
     let nack = Settle::Nack {
         delay: Duration::from_secs(60),
         attempts: None,

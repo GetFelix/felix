@@ -199,6 +199,8 @@ type AckQueue = parking_lot::Mutex<Vec<QueuedAck>>;
 struct QueuedAck {
     id: u64,
     offset: u64,
+    attempts: Option<u32>,
+    now: Instant,
     verdict: tokio::sync::oneshot::Sender<AckVerdict>,
 }
 
@@ -610,6 +612,23 @@ impl<C: GroupConsensus> RaftGroups<C> {
     /// Acks that wait for the slot together are written as one proposal by
     /// the first of them to take it.
     pub async fn ack(&self, key: &GroupKey, offset: u64, deadline: Instant) -> Result<()> {
+        self.ack_claim(key, offset, None, super::now(), deadline)
+            .await
+    }
+
+    /// Finish `offset`, optionally bound to the delivery `attempts` names.
+    ///
+    /// With `attempts`, the ack is refused with [`BrokerError::GroupClaimLapsed`]
+    /// once that claim no longer stands at `now`, so a late ack cannot settle
+    /// someone else's delivery (#2207).
+    pub async fn ack_claim(
+        &self,
+        key: &GroupKey,
+        offset: u64,
+        attempts: Option<u32>,
+        now: Instant,
+        deadline: Instant,
+    ) -> Result<()> {
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let queue = self.ack_queue(key);
         loop {
@@ -620,6 +639,8 @@ impl<C: GroupConsensus> RaftGroups<C> {
             queue.lock().push(QueuedAck {
                 id,
                 offset,
+                attempts,
+                now,
                 verdict,
             });
             let waiting = Waiting { queue: &queue, id };
@@ -698,10 +719,12 @@ impl<C: GroupConsensus> RaftGroups<C> {
         &self,
         key: &GroupKey,
         fresh: &FreshGroups,
-        held: &Tracked,
+        held: &mut Tracked,
         offset: u64,
+        attempts: Option<u32>,
+        now: Instant,
     ) -> Result<()> {
-        let tracker = &held.tracker;
+        let tracker = &mut held.tracker;
         check_handed_out(tracker, offset)?;
         // A dead letter is not settled by an ack: answering OK would let a
         // redrive hand out a record the consumer was told is settled. An ack
@@ -723,6 +746,14 @@ impl<C: GroupConsensus> RaftGroups<C> {
         // wrote may be from a poll that gave up (CountOwnDeliveries). If that
         // leader did deliver it, refusing costs one more delivery.
         if tracker.is_redriven(offset) && !tracker.delivered_since_redrive(offset) {
+            return Err(BrokerError::GroupClaimLapsed { offset });
+        }
+        // With `attempts`, only the claim that delivery made may finish it
+        // (#2207): once it has lapsed or been handed out again, a late ack
+        // must not settle someone else's delivery.
+        if let Some(attempts) = attempts
+            && !tracker.claim_stands(offset, attempts, now)
+        {
             return Err(BrokerError::GroupClaimLapsed { offset });
         }
         Ok(())
@@ -747,8 +778,9 @@ impl<C: GroupConsensus> RaftGroups<C> {
         let mut offsets: Vec<u64> = Vec::new();
         let mut refused = None;
         for queued in batch {
-            let held = guard.as_ref().expect("current hydrates");
-            let fine = self.ack_refusal(key, fresh, held, queued.offset);
+            let held = guard.as_mut().expect("current hydrates");
+            let fine =
+                self.ack_refusal(key, fresh, held, queued.offset, queued.attempts, queued.now);
             if queued.id == mine {
                 match fine {
                     Ok(()) => offsets.push(queued.offset),

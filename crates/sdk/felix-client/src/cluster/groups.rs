@@ -132,6 +132,27 @@ impl Client {
         .await
     }
 
+    /// [`Connection::group_ack_record`], on whichever broker leads the shard.
+    pub async fn group_ack_record(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        shard: u32,
+        group: &str,
+        record: &felix_wire::GroupRecord,
+    ) -> Result<()> {
+        self.on_group_shard(
+            shard_key(tenant_id, namespace, stream, shard),
+            |client| async move {
+                client
+                    .group_ack_record(tenant_id, namespace, stream, shard, group, record)
+                    .await
+            },
+        )
+        .await
+    }
+
     /// [`Connection::group_nack`], on whichever broker leads the shard.
     pub async fn group_nack(
         &self,

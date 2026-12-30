@@ -249,7 +249,7 @@ pub(super) async fn group_settle(
         }
     }
     let (action, refused) = match action {
-        Settle::Ack => (Settle::Ack, "group ack not served"),
+        Settle::Ack { attempts } => (Settle::Ack { attempts }, "group ack not served"),
         Settle::Nack { delay, attempts } => (
             Settle::Nack {
                 delay: delay.min(Duration::from_millis(config.group_max_visibility_ms)),

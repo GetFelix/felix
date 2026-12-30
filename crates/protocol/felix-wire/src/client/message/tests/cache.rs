@@ -115,6 +115,17 @@ fn message_cache_operations() {
             group: "workers".to_string(),
             offset: 11,
             request_id: 42,
+            attempts: 0,
+        },
+        Message::GroupAck {
+            tenant_id: "t1".to_string(),
+            namespace: "ns".to_string(),
+            stream: "jobs".to_string(),
+            shard: 3,
+            group: "workers".to_string(),
+            offset: 11,
+            request_id: 42,
+            attempts: 2,
         },
         Message::GroupNack {
             tenant_id: "t1".to_string(),
@@ -141,7 +152,15 @@ fn message_cache_operations() {
         group: "g".to_string(),
         offset: 1,
         request_id: 1,
+        attempts: 0,
     };
+    let ack_frame = ack.encode().expect("encode");
+    assert!(
+        !std::str::from_utf8(&ack_frame.payload)
+            .expect("utf8")
+            .contains("\"attempts\""),
+        "attempts=0 must be omitted on the wire for backwards compatibility"
+    );
     let nack = Message::GroupNack {
         tenant_id: "t1".to_string(),
         namespace: "ns".to_string(),
@@ -153,10 +172,7 @@ fn message_cache_operations() {
         delay_ms: 0,
         attempts: 0,
     };
-    assert_ne!(
-        ack.encode().expect("encode"),
-        nack.encode().expect("encode"),
-    );
+    assert_ne!(ack_frame, nack.encode().expect("encode"));
 
     // A poll from a client that predates long-polling asks for no wait, which
     // is the behaviour every broker had before it.

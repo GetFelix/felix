@@ -656,6 +656,7 @@ pub(super) async fn run_control_loop<S: FrameSource + ?Sized>(
                 group,
                 offset,
                 request_id,
+                attempts,
             } => {
                 group::group_settle(
                     &cx,
@@ -668,7 +669,10 @@ pub(super) async fn run_control_loop<S: FrameSource + ?Sized>(
                         group,
                     },
                     offset,
-                    crate::serving::group_ops::Settle::Ack,
+                    crate::serving::group_ops::Settle::Ack {
+                        // Zero is a client that did not name the delivery.
+                        attempts: (attempts != 0).then_some(attempts),
+                    },
                     request_id,
                 )
                 .await?

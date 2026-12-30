@@ -31,7 +31,7 @@ first version ships without handles: every binary request carries its names, and
 ## What the code does today
 
 A frame is a 12-byte header and a payload. With no flags set the payload is a
-JSON message (`client/message.rs:1369` `encode`). The messages this page is
+JSON message (`client/message.rs:1377` `encode`). The messages this page is
 about start at `client/message.rs:661` `CachePut`,
 `client/message.rs:890` `CounterAdd` and `client/message.rs:984` `GroupPoll`.
 Their values go through a base64 serializer.
@@ -57,7 +57,7 @@ and nothing is forwarded (`serving/group_ops.rs:9` `forwarding`).
 The Rust client sends cache and counter requests over a pool of long-lived
 streams, one request at a time on each (`cache/worker.rs:4` `sequential`). Each
 group request gets a new stream, with its own `auth`
-(`client/groups.rs:718` `open_event_stream`).
+(`client/groups.rs:745` `open_event_stream`).
 
 ## Negotiation
 
@@ -360,7 +360,7 @@ a dedup identity to a counter add is a separate feature.
 
 A poll already returns a batch. Settles stay one offset to a frame: with the
 names above, an ack is 68 bytes, or 94 with an identity. Acks waiting on different streams already share a proposal
-(`queue/raft.rs:738` `write_acks`), and the client keeps that by sending
+(`queue/raft.rs:769` `write_acks`), and the client keeps that by sending
 concurrent settles on separate streams (see "The client").
 
 ### What stays JSON
@@ -431,7 +431,7 @@ lookup:
   (`shards/engine.rs:282` `memory_incarnation`). The group is given its incarnation when it is opened
   and compares it itself.
 - A consumer group. The token is compared under the lock the operation holds on
-  the group's tracker (`queue/raft.rs:1760` `current_with`), so a seek or delete
+  the group's tracker (`queue/raft.rs:1792` `current_with`), so a seek or delete
   cannot come between the check and the operation.
 
 For a cache, the broker holding the request also compares the expected
@@ -452,7 +452,7 @@ identity returned is the incarnation named on the attempt that was answered.
 Acks need one more step. The ack that takes the lock writes every ack queued for
 the group, and a queued ack holds only its offset
 (`queue/raft.rs:199` `QueuedAck`). `QueuedAck` also carries the expected token, none for a JSON ack,
-and `queue/raft.rs:738` `write_acks` checks each one. One that does not match is
+and `queue/raft.rs:769` `write_acks` checks each one. One that does not match is
 left out of the proposal and takes the lock itself, where it is answered
 `stale_identity`.
 

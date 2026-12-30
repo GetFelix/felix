@@ -152,6 +152,109 @@ async fn a_nack_naming_a_lapsed_delivery_is_refused() {
     assert_eq!(third[0].attempts, 3);
 }
 
+/// **A late ack cannot settle a redelivery held by another consumer (#2207).**
+/// Holder A's claim lapses and Holder B claims the record at attempt 2.
+/// Holder A's ack naming attempt 1 is refused with `GroupClaimLapsed` and
+/// proposes nothing, leaving Holder B's claim intact until Holder B acks
+/// attempt 2.
+#[tokio::test]
+async fn an_ack_naming_a_lapsed_delivery_is_refused() {
+    let fx = fixture(5);
+    publish(&fx.log, 1).await;
+    let base = Instant::now();
+    let first = claim_at(&fx, base, None).await;
+    let second = claim_at(&fx, secs(base, 31), None).await;
+    assert_eq!(offsets(&second), [0]);
+    assert_eq!((first[0].attempts, second[0].attempts), (1, 2));
+
+    let now = secs(base, 32);
+    let proposals_before = fx.fake().state.lock().proposals.len();
+    let err = fx
+        .groups
+        .ack_claim(&key(G), 0, Some(first[0].attempts), now, later())
+        .await
+        .expect_err("a stale ack was taken");
+    assert!(matches!(err, BrokerError::GroupClaimLapsed { offset: 0 }));
+    assert_eq!(
+        fx.fake().state.lock().proposals.len(),
+        proposals_before,
+        "a stale ack must not propose anything"
+    );
+
+    // Holder B's claim still stands: nobody else gets the record, B can extend
+    // it, and B's ack naming attempt 2 settles the record and advances cursor.
+    assert!(claim_at(&fx, secs(base, 33), None).await.is_empty());
+    fx.groups
+        .extend(&key(G), 0, second[0].attempts, VIS, now, later())
+        .await
+        .expect("the second claim was disturbed");
+    fx.groups
+        .ack_claim(&key(G), 0, Some(second[0].attempts), now, later())
+        .await
+        .expect("ack the current delivery");
+    assert_eq!(
+        fx.groups
+            .describe(&key(G), later())
+            .await
+            .expect("desc")
+            .committed,
+        Some(1)
+    );
+}
+
+/// **An ack after visibility lapses (even before redelivery) is refused.**
+/// The record stays owed for the next poll as attempt 2.
+#[tokio::test]
+async fn an_ack_naming_an_expired_unclaimed_delivery_is_refused() {
+    let fx = fixture(5);
+    publish(&fx.log, 1).await;
+    let base = Instant::now();
+    let first = claim_at(&fx, base, None).await;
+    assert_eq!(first[0].attempts, 1);
+
+    let err = fx
+        .groups
+        .ack_claim(&key(G), 0, Some(1), secs(base, 31), later())
+        .await
+        .expect_err("an expired claim was acked");
+    assert!(matches!(err, BrokerError::GroupClaimLapsed { offset: 0 }));
+
+    let second = claim_at(&fx, secs(base, 32), None).await;
+    assert_eq!(offsets(&second), [0]);
+    assert_eq!(second[0].attempts, 2);
+}
+
+/// **A stale ack racing a current ack in the same batch refuses only the stale one.**
+#[tokio::test]
+async fn a_stale_ack_and_current_ack_racing_in_one_batch_only_settle_the_current_delivery() {
+    let fx = fixture(5);
+    publish(&fx.log, 1).await;
+    let base = Instant::now();
+    let _first = claim_at(&fx, base, None).await;
+    let second = claim_at(&fx, secs(base, 31), None).await;
+    assert_eq!(second[0].attempts, 2);
+
+    let now = secs(base, 32);
+    let k = key(G);
+    let (stale, current) = tokio::join!(
+        fx.groups.ack_claim(&k, 0, Some(1), now, later()),
+        fx.groups.ack_claim(&k, 0, Some(2), now, later()),
+    );
+    assert!(
+        matches!(stale, Err(BrokerError::GroupClaimLapsed { offset: 0 })),
+        "stale ack should fail: {stale:?}"
+    );
+    current.expect("current ack should succeed");
+    assert_eq!(
+        fx.groups
+            .describe(&key(G), later())
+            .await
+            .expect("desc")
+            .committed,
+        Some(1)
+    );
+}
+
 /// **A seek voids standing claims.** Extending or dead-lettering one
 /// afterwards would hold or drop a record the group now owes.
 #[tokio::test]

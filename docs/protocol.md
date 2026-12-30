@@ -849,6 +849,13 @@ broker caps the delay at `FELIX_GROUP_MAX_VISIBILITY_MS`. Omitted or `0` is at
 once, so the frame is the one a nack always was. A broker with consumer groups
 honours it.
 
+`group_ack` takes an optional `attempts`, naming the delivery being finished as
+`attempts` does on `group_extend` and `group_nack`. When it is set, the ack is
+refused with `stale_claim` (`fatal`) once that claim no longer stands (lapsed,
+nacked, or redelivered to another member), so a late ack cannot settle someone
+else's delivery. Omitted or `0` finishes whatever claim stands, for backwards
+compatibility.
+
 `group_nack` also takes an optional `attempts`, naming the delivery being
 handed back as `attempts` does on `group_extend`. When it is set, the nack is
 refused with `stale_claim` (`fatal`) once that claim no longer stands, for the
