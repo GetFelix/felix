@@ -251,9 +251,7 @@ pub enum ClientSubQueuePolicy {
     Block,
     /// Drop the arriving item. The default.
     DropNew,
-    /// Meant to drop the oldest queued item. It currently drops the arriving
-    /// one, exactly as `DropNew` does, and counts it under
-    /// `felix_client_sub_queue_drop_old_emulated_total`.
+    /// Drop the oldest queued live item to make room for the arriving one.
     DropOld,
 }
 

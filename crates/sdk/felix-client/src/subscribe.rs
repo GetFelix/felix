@@ -21,7 +21,6 @@ use std::time::Instant;
 use anyhow::Result;
 use bytes::Bytes;
 use felix_wire::RecordHeaders;
-use tokio::sync::mpsc;
 
 use crate::connection::StreamLease;
 use crate::telemetry::record_e2e_latency;
@@ -33,7 +32,7 @@ use crate::timings;
 /// Built by [`crate::Connection::subscribe`] and its variants; read with
 /// [`Subscription::next_event`].
 pub struct Subscription {
-    event_rx: mpsc::Receiver<QueuedEvent>,
+    event_rx: queue::QueueReceiver<QueuedEvent>,
     #[cfg(feature = "telemetry")]
     pub(crate) last_poll: Option<Instant>,
     pub(crate) tenant_id: Arc<str>,

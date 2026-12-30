@@ -446,7 +446,7 @@ The groups, and the arguments in each:
   for the one on the broker. With `"drop_new"` a full queue drops the arriving
   record, and the gap shows in the offsets; `"block"` stops reading the stream
   until you catch up, so the broker's queue for you fills and its own policy
-  applies. `"drop_old"` currently drops the arriving record too.
+  applies; `"drop_old"` drops the oldest queued live record to keep the newest.
   The broker clamps its capacity to its own maximum, and
   `Subscription.queue_capacity` reports what it granted.
 - **Limits:** `max_frame_bytes` (the largest frame the client reads),

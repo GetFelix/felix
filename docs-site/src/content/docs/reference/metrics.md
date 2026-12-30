@@ -438,11 +438,9 @@ Recorded in the process using the Rust client (and the bindings built on it), no
 | `felix_client_sub_queue_enqueued_total` | counter | - | Frames placed on the client's subscribe queue. |
 | `felix_client_sub_queue_dequeued_total` | counter | - | Frames taken off the client's subscribe queue. |
 | `felix_client_sub_queue_dropped_total` | counter | - | Frames dropped because the client's subscribe queue was full. The application is not keeping up. |
-| `felix_client_sub_queue_drop_old_emulated_total` | counter | - | Drops under a `DropOld` policy, which the client implements as `DropNew`. |
 | `felix_client_sub_queue_len` | gauge | - | Frames waiting in the client's subscribe queue. |
 | `felix_client_sub_dispatch_enqueued_total` | counter | - | Events placed on the dispatch queue to application callbacks. |
 | `felix_client_sub_dispatch_dropped_total` | counter | - | Events dropped because the dispatch queue was full. |
-| `felix_client_sub_dispatch_drop_old_emulated_total` | counter | - | Dispatch drops under a `DropOld` policy, implemented as `DropNew`. |
 | `felix_client_publish_forwarded_total` | counter | `owner` | Publishes the broker had to relay to another broker, by `owner`. Telemetry only. A relayed publish costs roughly half the throughput per core; route to the owner instead. |
 | `felix_client_publish_cancelled_after_enqueue_total` | counter | - | Publishes whose caller went away after the publish was queued. Telemetry only. |
 | `felix_client_cache_conn_ops` | gauge | `conn` | Cache operations in flight on a connection. Telemetry only. |

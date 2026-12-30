@@ -1770,7 +1770,7 @@ Two queues matter to a client, and the Rust client sets both:
   own queue per subscription. `ClientSubQueuePolicy::DropNew` drops the
   arriving item. `Block` stops reading the event stream until the application
   catches up, which pushes the wait back to the broker's queue and its policy.
-  `DropOld` currently behaves as `DropNew`.
+  `DropOld` drops the oldest queued live item so the reader gets the newest.
 
 A larger queue makes drops rarer and does not change what a drop is. On a
 durable stream a drop ends the subscription with `subscription_lagged`, and

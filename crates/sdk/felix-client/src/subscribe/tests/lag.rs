@@ -232,3 +232,61 @@ async fn the_clients_own_drop_ends_an_in_memory_subscription() -> Result<()> {
     server.abort();
     Ok(())
 }
+
+/// Under `DropOld`, a full client queue evicts the oldest queued events and
+/// delivers the newest ones rather than dropping the arriving events (#4126).
+#[tokio::test]
+#[serial_test::serial]
+async fn drop_old_delivers_the_newest_events_on_durable_and_ephemeral_streams() -> Result<()> {
+    let _env = set_client_env();
+    // Durable stream: 5 events arrive while the queue holds 2 -> reader gets 10 and 11.
+    let (client, server) = stub_broker(
+        vec![
+            Write::Event(7),
+            Write::Event(8),
+            Write::Event(9),
+            Write::Event(10),
+            Write::Event(11),
+        ],
+        |config| {
+            config.client_sub_queue_capacity = 2;
+            config.client_sub_queue_policy = crate::ClientSubQueuePolicy::DropOld;
+        },
+    )
+    .await?;
+    let mut subscription = client.subscribe("t1", "default", "updates").await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let first = timeout(Duration::from_secs(5), subscription.next_event())
+        .await??
+        .expect("second-newest event");
+    let second = timeout(Duration::from_secs(5), subscription.next_event())
+        .await??
+        .expect("newest event");
+    assert_eq!(first.offset, Some(10));
+    assert_eq!(second.offset, Some(11));
+    server.abort();
+
+    // In-memory stream: 3 events arrive while the queue holds 1 -> reader gets "c".
+    let (client, server) = stub_broker(
+        vec![
+            Write::Unnumbered("a"),
+            Write::Unnumbered("b"),
+            Write::Unnumbered("c"),
+        ],
+        |config| {
+            config.client_sub_queue_capacity = 1;
+            config.client_sub_queue_policy = crate::ClientSubQueuePolicy::DropOld;
+        },
+    )
+    .await?;
+    let mut subscription = client.subscribe("t1", "default", "updates").await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let latest = timeout(Duration::from_secs(5), subscription.next_event())
+        .await??
+        .expect("newest in-memory event");
+    assert_eq!(latest.payload, Bytes::from("c"));
+    server.abort();
+    Ok(())
+}

@@ -1810,7 +1810,7 @@ mod when_a_shard_moves_1 {
     }
 }
 
-/// rust/subscribing.md line 370: "When a subscription falls behind", block 1.
+/// rust/subscribing.md line 373: "When a subscription falls behind", block 1.
 mod when_a_subscription_falls_behind_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1842,7 +1842,7 @@ mod when_a_subscription_falls_behind_1 {
     }
 }
 
-/// rust/subscribing.md line 412: "Multiple Subscriptions", block 1.
+/// rust/subscribing.md line 415: "Multiple Subscriptions", block 1.
 mod multiple_subscriptions_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1878,7 +1878,7 @@ mod multiple_subscriptions_1 {
     }
 }
 
-/// rust/subscribing.md line 445: "Async Event Processing", block 1.
+/// rust/subscribing.md line 448: "Async Event Processing", block 1.
 mod async_event_processing_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
@@ -1908,7 +1908,7 @@ mod async_event_processing_1 {
     }
 }
 
-/// rust/subscribing.md line 471: "Subscription Lifecycle", block 1.
+/// rust/subscribing.md line 474: "Subscription Lifecycle", block 1.
 mod subscription_lifecycle_1 {
     #![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unreachable_pub)]
     use super::prelude::*;
