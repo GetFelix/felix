@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798662626522,
+  "lastUpdate": 1798666791426,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -117282,6 +117282,72 @@ window.BENCHMARK_DATA = {
             "range": "195.91",
             "unit": "us",
             "extra": "trials: 5\nmedian: 636.00\nmean: 557.80\nstdev: 195.91\ncv: 35.12%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ea0fd9e16680919519a748c001ecfbf4d05d3904",
+          "message": "fix(controlplane): report internal brokers as ineligible in /v1/nodes (#4220)\n\nBrokers registered with FELIX_NODE_ROLE=internal (or patched with\ninternal: true) never take tenant shards, yet /v1/nodes and\n/v1/nodes/{node_id} previously reported placement.eligible as true.\n\nReport internal nodes with eligible: false and a placement reason while\nkeeping routable: true when live or draining with a fresh heartbeat so\nany shard moving off the node stays reachable. Update felix-cluster's\nregistration and restart waits to check live_nodes instead of\nplaceable_nodes so clusters containing internal brokers boot and restart\ncleanly, assert internal-broker ineligibility in routing/internal.rs,\nand document the behavior in the control-plane API docs.\n\nFixes #3403\n\nSpec-Unaffected: only changes control-plane /v1/nodes placement\nreporting and cluster test waits; Raft and placement protocols are\nunchanged.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T21:33:14Z",
+          "tree_id": "605d2e8d31c7c991c9e8d1b7d3647ea9d4a83057",
+          "url": "https://github.com/GetFelix/felix/commit/ea0fd9e16680919519a748c001ecfbf4d05d3904"
+        },
+        "date": 1798666768959,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 92,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 92.00\nmean: 91.80\nstdev: 0.45\ncv: 0.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 129,
+            "range": "1.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 129.00\nmean: 128.40\nstdev: 1.82\ncv: 1.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 171,
+            "range": "15.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 171.00\nmean: 180.20\nstdev: 15.55\ncv: 8.63%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 124,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 124.00\nmean: 123.60\nstdev: 0.55\ncv: 0.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 246,
+            "range": "10.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 246.00\nmean: 250.40\nstdev: 10.24\ncv: 4.09%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 370,
+            "range": "788.80",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 370.00\nmean: 849.80\nstdev: 788.80\ncv: 92.82%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
