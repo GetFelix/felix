@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798662630948,
+  "lastUpdate": 1798666795728,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92352,6 +92352,58 @@ window.BENCHMARK_DATA = {
             "range": "29006.99",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1119417.17\nmean: 1128508.71\nstdev: 29006.99\ncv: 2.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ea0fd9e16680919519a748c001ecfbf4d05d3904",
+          "message": "fix(controlplane): report internal brokers as ineligible in /v1/nodes (#4220)\n\nBrokers registered with FELIX_NODE_ROLE=internal (or patched with\ninternal: true) never take tenant shards, yet /v1/nodes and\n/v1/nodes/{node_id} previously reported placement.eligible as true.\n\nReport internal nodes with eligible: false and a placement reason while\nkeeping routable: true when live or draining with a fresh heartbeat so\nany shard moving off the node stays reachable. Update felix-cluster's\nregistration and restart waits to check live_nodes instead of\nplaceable_nodes so clusters containing internal brokers boot and restart\ncleanly, assert internal-broker ineligibility in routing/internal.rs,\nand document the behavior in the control-plane API docs.\n\nFixes #3403\n\nSpec-Unaffected: only changes control-plane /v1/nodes placement\nreporting and cluster test waits; Raft and placement protocols are\nunchanged.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T21:33:14Z",
+          "tree_id": "605d2e8d31c7c991c9e8d1b7d3647ea9d4a83057",
+          "url": "https://github.com/GetFelix/felix/commit/ea0fd9e16680919519a748c001ecfbf4d05d3904"
+        },
+        "date": 1798666794872,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 550603.04,
+            "range": "42406.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 550603.04\nmean: 533414.05\nstdev: 42406.34\ncv: 7.95%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 550603.04,
+            "range": "42406.34",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 550603.04\nmean: 533414.05\nstdev: 42406.34\ncv: 7.95%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124977.1,
+            "range": "3571.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124977.10\nmean: 123677.75\nstdev: 3571.23\ncv: 2.89%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1249771,
+            "range": "35712.32",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1249771.00\nmean: 1236777.46\nstdev: 35712.32\ncv: 2.89%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
