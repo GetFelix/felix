@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798586225925,
+  "lastUpdate": 1798613339061,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -116028,6 +116028,72 @@ window.BENCHMARK_DATA = {
             "range": "833.10",
             "unit": "us",
             "extra": "trials: 5\nmedian: 357.00\nmean: 716.00\nstdev: 833.10\ncv: 116.35%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8b7155fb7b808d946c6379a2f0dee9f0c5ea44a3",
+          "message": "storage,replication: seal shard snapshots, key offline reform, and harden sealed-file checks (#4201)\n\n* storage,replication: seal shard snapshots, key offline reform, and harden sealed-file checks\n\nFixes #3928.\n\n- Expose FrameStore::segment_keys and pass the shard keyring into stream and cache SnapshotStore opens in felix-replication (group::snapshot_store and machine::gap_snapshot) so shard Raft snapshots are sealed at rest under the shard keyring.\n- Add keyring-aware offline reform reads (read_copy_with_keys, read_copies_with_keys, build_report_with_keys, reform_report_with_keys) so offline reform can unseal raft-floor and raft-snapshot files on keyed copies.\n- Log open_whole_file errors separately from decode failures in disk_log::head::load so operators can tell wrong/missing keys apart from torn head files.\n- Clarify the disk read-vs-write threat model for plaintext migration files in docs/encryption-at-rest-design.md.\n- Add unit tests for unknown key IDs, unsupported format versions, head-over-producers rename binding, tampered sealed head files, wrong-keyring raft-floor loads, retired-key snapshot failures, keyed offline reform, and sealed stream/cache snapshots.\n\nSpec-Unaffected: encrypting shard snapshots at rest and reading sealed state files with a keyring preserves all Raft protocol state, transitions, and safety invariants modeled in the TLA+ specs.\n\n* ci: update affected-metadata.json for felix-replication felix-keys dev-dependency\n\nSpec-Unaffected: CI crate-graph fixture update only\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-29T22:39:04-08:00",
+          "tree_id": "5501f0379e62eae60bc454ef650eeedc2a9caed2",
+          "url": "https://github.com/GetFelix/felix/commit/8b7155fb7b808d946c6379a2f0dee9f0c5ea44a3"
+        },
+        "date": 1798613316115,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 92,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 92.00\nmean: 92.00\nstdev: 0.71\ncv: 0.77%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 126,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 126.00\nmean: 126.40\nstdev: 0.55\ncv: 0.43%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 171,
+            "range": "6.95",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 171.00\nmean: 168.60\nstdev: 6.95\ncv: 4.12%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 124,
+            "range": "4.21",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 124.00\nmean: 125.80\nstdev: 4.21\ncv: 3.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 249,
+            "range": "38.27",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 249.00\nmean: 273.60\nstdev: 38.27\ncv: 13.99%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 355,
+            "range": "171.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 355.00\nmean: 473.20\nstdev: 171.70\ncv: 36.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
