@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798618033024,
+  "lastUpdate": 1798618938640,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91676,6 +91676,58 @@ window.BENCHMARK_DATA = {
             "range": "32623.54",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1715406.74\nmean: 1714150.63\nstdev: 32623.54\ncv: 1.90%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "47f340611d12154048b66c8c622852fa763f7af7",
+          "message": "broker: load routing view once in resolve_declared_shard (#4206)\n\nresolve_declared_shard previously loaded the routing snapshot once via\nplacement_for and, when the stream was not yet present, called\nresolve_shard which loaded the snapshot a second time. If a new stream\nentered the snapshot between the two loads, a publish carrying a stale\ndeclared width could hash onto a non-zero shard without failing the\nwidth check.\n\nReturn shard 0 directly from the single placement_for snapshot load\nwhen the stream is unknown (or when no cluster ingress router is\npresent), matching RoutingTable::shard_for_key on that same snapshot,\nand add a concurrent snapshot-transition regression test.\n\nFixes #4093\n\nSpec-Unaffected: broker publish routing lookup only; no modelled protocol or state machine changes\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T08:10:44Z",
+          "tree_id": "838426165a1235aea89563e296fd2f67cd9ccff2",
+          "url": "https://github.com/GetFelix/felix/commit/47f340611d12154048b66c8c622852fa763f7af7"
+        },
+        "date": 1798618937840,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 660656.59,
+            "range": "82571.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 660656.59\nmean: 657542.42\nstdev: 82571.63\ncv: 12.56%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 660656.59,
+            "range": "82571.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 660656.59\nmean: 657542.42\nstdev: 82571.63\ncv: 12.56%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 161573.06,
+            "range": "7718.60",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 161573.06\nmean: 161929.79\nstdev: 7718.60\ncv: 4.77%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1615730.59,
+            "range": "77185.99",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1615730.59\nmean: 1619297.89\nstdev: 77185.99\ncv: 4.77%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
