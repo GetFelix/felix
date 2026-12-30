@@ -19,7 +19,7 @@ pub(crate) const PLACED_TRANSFERS_TOTAL: &str = "felix_broker_raft_placed_transf
 /// How often a leader held back from a transfer looks again. A preferred
 /// member must stay caught up between looks, so this also bounds how much
 /// of a lag the settle window can miss.
-const POLL: Duration = Duration::from_secs(1);
+pub(crate) const POLL: Duration = Duration::from_secs(1);
 
 /// How a leader hands its leadership to the broker placement names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -469,6 +469,11 @@ impl Placing {
     /// How long a transfer asked may take before its permit is given back.
     pub(crate) fn hold_for(&self) -> Duration {
         self.hold_for
+    }
+
+    /// Cap on the backoff between majority checks while cut off.
+    pub(crate) fn unheard_cap(&self) -> Duration {
+        self.config.backoff
     }
 
     fn release(&mut self) {
