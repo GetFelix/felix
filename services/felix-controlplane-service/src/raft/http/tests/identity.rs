@@ -146,6 +146,15 @@ async fn a_member_presenting_another_members_id_is_refused() {
         send(&router, Some(two), "append-entries", Some(append)).await,
         StatusCode::FORBIDDEN
     );
+    let transfer = serde_json::json!({
+        "from_leader": {"term": 7, "voted_for": 3, "committed": true},
+        "to_node_id": 1,
+        "last_log_id": null,
+    });
+    assert_eq!(
+        send(&router, Some(two), "transfer-leader", Some(transfer)).await,
+        StatusCode::FORBIDDEN
+    );
     let pieces = super::snapshot::whole(7, 5, b"state");
     let mut request = Request::post(format!("{PEER_PREFIX}/install-snapshot"))
         .header(CLUSTER_ID_HEADER, "test-cluster")

@@ -18,9 +18,10 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 /// calls.
 const OTHER_PREFIX: &str = "/internal/raft";
 
-const ROUTES: [(Method, &str); 9] = [
+const ROUTES: [(Method, &str); 10] = [
     (Method::POST, "append-entries"),
     (Method::POST, "vote"),
+    (Method::POST, "transfer-leader"),
     (Method::POST, "install-snapshot"),
     (Method::POST, "propose"),
     (Method::POST, "leader"),

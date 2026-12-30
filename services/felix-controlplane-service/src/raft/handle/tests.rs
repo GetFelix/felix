@@ -317,3 +317,117 @@ async fn the_replay_gate_opens_once_the_log_tail_is_committed() {
     assert!(applied.is_some_and(|id| id.index >= 4), "{applied:?}");
     handle.shutdown().await.expect("shutdown");
 }
+
+/// #2887: `trigger().transfer_leader(to)` sends `transfer-leader` and then the
+/// successor's `VoteRequest` carrying `leadership_transfer_from` over peer
+/// HTTP, so a leader whose quorum is still acking heartbeats grants the vote
+/// and leadership moves well before an election timeout could fire.
+#[tokio::test]
+async fn leader_transfer_moves_leadership_over_peer_http() {
+    let mut dirs = Vec::new();
+    let mut listeners = Vec::new();
+    let mut peers = BTreeMap::new();
+    for id in 1..=3u64 {
+        dirs.push(tempfile::tempdir().expect("tempdir"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        peers.insert(id, addr);
+        listeners.push(listener);
+    }
+
+    let mut handles = Vec::new();
+    let mut servers = Vec::new();
+    for (idx, listener) in listeners.into_iter().enumerate() {
+        let id = (idx + 1) as u64;
+        let mut cfg = settings(dirs[idx].path());
+        cfg.node_id = id;
+        cfg.peer_addrs = peers.clone();
+        cfg.heartbeat_interval = Duration::from_millis(50);
+        // Long enough that an organic election cannot fire during the transfer.
+        cfg.election_timeout = (Duration::from_secs(4), Duration::from_secs(6));
+        let handle = RaftHandle::start(cfg, Arc::new(NullApp))
+            .await
+            .expect("start");
+        let router = handle.rpc_router();
+        servers.push(tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        }));
+        handles.push(handle);
+    }
+
+    let nodes: BTreeMap<NodeId, crate::raft::types::MemberNode> = peers
+        .iter()
+        .map(|(id, addr)| (*id, crate::raft::types::MemberNode::at(addr.clone())))
+        .collect();
+    handles[0].raft.initialize(nodes).await.expect("initialize");
+
+    // Wait for a leader and for every member to commit and apply its initial log.
+    let init_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let leader_idx = loop {
+        assert!(
+            tokio::time::Instant::now() < init_deadline,
+            "no leader elected"
+        );
+        if let Some(idx) = handles.iter().position(|h| h.is_leader()) {
+            let leader_id = (idx + 1) as u64;
+            let leader_last = handles[idx]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .last_applied
+                .map(|id| id.index);
+            if leader_last.is_some()
+                && handles.iter().all(|h| {
+                    let metrics = h.raft.metrics();
+                    let m = metrics.borrow_watched();
+                    m.current_leader == Some(leader_id)
+                        && m.last_applied.map(|id| id.index) >= leader_last
+                })
+            {
+                break idx;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    let target_idx = (leader_idx + 1) % handles.len();
+    let target_id = (target_idx + 1) as u64;
+    let term_before = handles[leader_idx].current_term();
+
+    handles[leader_idx]
+        .raft
+        .trigger()
+        .transfer_leader(target_id)
+        .await
+        .expect("trigger transfer_leader");
+
+    // Strictly shorter than the 4s election timeout so only an authorized
+    // leadership transfer can elect the target in time.
+    let transfer_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if handles[target_idx].is_leader()
+            && !handles[leader_idx].is_leader()
+            && handles[leader_idx].status().leader == Some(target_id)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < transfer_deadline,
+            "leadership did not transfer to {target_id} before election timeout: old={:?} target={:?}",
+            handles[leader_idx].status(),
+            handles[target_idx].status(),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(handles[target_idx].current_term() > term_before);
+
+    for handle in handles {
+        handle.shutdown().await.expect("shutdown");
+    }
+    for server in servers {
+        server.abort();
+        let _ = server.await;
+    }
+}

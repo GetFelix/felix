@@ -91,6 +91,7 @@ fn the_peer_and_stored_forms_are_pinned() {
             serde_json::to_value(VoteRequest {
                 vote,
                 last_log_id: id(4, 6),
+                leadership_transfer_from: None,
             })
             .expect("json"),
             r#"{"last_log_id":{"index":6,"term":4},"vote":{"committed":true,"term":5,"voted_for":2}}"#,
@@ -176,4 +177,70 @@ fn a_node_without_an_incarnation_keeps_its_old_form() {
         serde_json::from_slice::<Node>(&bytes).expect("decode"),
         recorded
     );
+}
+
+/// A VoteRequest without leadership_transfer_from emits the exact old bytes,
+/// old peers' frames decode with the field absent, and a transfer VoteRequest
+/// and TransferLeader RPC frames round-trip cleanly.
+#[test]
+fn a_vote_request_without_leadership_transfer_keeps_its_old_form() {
+    let vote = Vote {
+        term: 6,
+        voted_for: 2,
+        committed: false,
+    };
+    let leader = Vote {
+        term: 5,
+        voted_for: 1,
+        committed: true,
+    };
+    let plain = VoteRequest {
+        vote,
+        last_log_id: Some(LogId { term: 5, index: 8 }),
+        leadership_transfer_from: None,
+    };
+    let plain_json = serde_json::to_string(&plain).expect("encode plain");
+    assert!(!plain_json.contains("leadership_transfer_from"));
+    assert_eq!(
+        serde_json::from_str::<VoteRequest>(&plain_json).expect("decode plain"),
+        plain
+    );
+
+    let transfer = VoteRequest {
+        leadership_transfer_from: Some(leader),
+        ..plain
+    };
+    let transfer_json = serde_json::to_string(&transfer).expect("encode transfer");
+    assert_eq!(
+        serde_json::from_str::<VoteRequest>(&transfer_json).expect("decode transfer"),
+        transfer
+    );
+
+    let req = TransferLeaderRequest {
+        from_leader: leader,
+        to_node_id: 2,
+        last_log_id: Some(LogId { term: 5, index: 8 }),
+    };
+    assert_eq!(
+        serde_json::from_str::<TransferLeaderRequest>(&serde_json::to_string(&req).expect("req"))
+            .expect("decode req"),
+        req
+    );
+    for resp in [
+        TransferLeaderResponse::Ok,
+        TransferLeaderResponse::VoteChanged {
+            expected: leader,
+            actual: vote,
+        },
+        TransferLeaderResponse::LogNotFlushed {
+            expected: Some(LogId { term: 5, index: 8 }),
+            actual: None,
+        },
+    ] {
+        let encoded = serde_json::to_string(&resp).expect("resp");
+        assert_eq!(
+            serde_json::from_str::<TransferLeaderResponse>(&encoded).expect("decode resp"),
+            resp
+        );
+    }
 }
