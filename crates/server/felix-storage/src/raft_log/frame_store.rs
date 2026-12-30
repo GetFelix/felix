@@ -32,8 +32,8 @@ use tokio::sync::watch;
 
 use super::entry_frame::{frame_ref, record_from_frame, records_from_frame};
 use super::frame_log::{
-    ColdSegment, EpochGap, FrameLog, FrameLogConfig, LogStart, ReadError, ReformSkip, Repair, Warm,
-    offset_after, remove_segments,
+    ActiveSegmentInfo, ColdSegment, EpochGap, FrameLog, FrameLogConfig, LogStart, ReadError,
+    ReformSkip, Repair, Warm, offset_after, remove_segments,
 };
 use super::purged;
 use super::store::{Appended, RaftStore};
@@ -766,56 +766,86 @@ impl FrameStore {
     /// See [`DiskLog::retention_cut`](crate::DiskLog::retention_cut): where
     /// `bounds` would start the log, always a segment boundary. A size cut
     /// keeps at least `bounds.bytes` of the newest records so cutting at a
-    /// fresh boundary never hides records just written. The leader hides what
-    /// it names with a head trim; only a purge removes segments.
+    /// fresh boundary never hides records just written. When an age bound
+    /// drops every sealed segment and the active segment holds expired data
+    /// records above the current floor, this seals and settles the active
+    /// segment so the cut includes it. The leader hides what it names with a
+    /// head trim; only a purge removes segments.
     pub async fn retention_cut(&self, bounds: Retention) -> Result<Option<Offset>> {
         if !bounds.is_set() {
             return Ok(None);
         }
         let hidden_below = self.inner.head_floor();
-        self.blocking(move |inner| {
-            inner.check_usable()?;
-            let (sealed, active, active_holds_any) = {
-                let log = inner.log.read();
-                let (sealed, active) = log.sealed_sizes();
-                (sealed, active, log.active_holds_any())
-            };
-            let mut total = sealed.iter().map(|(_, bytes)| bytes).sum::<u64>()
-                + if active_holds_any { active } else { 0 };
-            let max_age = bounds
-                .age
-                .map(|age| age.as_micros().min(u128::from(u64::MAX)) as u64);
-            let now = now_micros();
-            let mut cut = None;
-            for (next, bytes) in sealed {
-                // The segment ends at an index. Past the offset-rule marker
-                // its offset can be lower, and the cut is a trim's floor.
-                let Some(end) = inner.log.read().offset_at(next)? else {
-                    break;
+        let (pending_seal, cut) = self
+            .blocking(move |inner| {
+                inner.check_usable()?;
+                let (sealed, active, active_holds_any) = {
+                    let log = inner.log.read();
+                    let (sealed, active) = log.sealed_sizes();
+                    (sealed, active, log.active_holds_any())
                 };
-                let hidden = end <= hidden_below;
-                let over_size = bounds
-                    .bytes
-                    .is_some_and(|max| total.saturating_sub(bytes) >= max);
-                // The newest entry decides, so nothing younger than the
-                // bound goes; a segment whose last entry cannot be read is
-                // kept.
-                let too_old = !hidden
-                    && match max_age {
-                        Some(max_age) => inner
-                            .newest_timestamp(next)?
-                            .is_some_and(|newest| now.saturating_sub(newest) > max_age),
-                        None => false,
+                let mut total = sealed.iter().map(|(_, bytes)| bytes).sum::<u64>()
+                    + if active_holds_any { active } else { 0 };
+                let max_age = bounds
+                    .age
+                    .map(|age| age.as_micros().min(u128::from(u64::MAX)) as u64);
+                let now = now_micros();
+                let mut cut = None;
+                let mut all_sealed_dropped = true;
+                for (next, bytes) in sealed {
+                    // The segment ends at an index. Past the offset-rule marker
+                    // its offset can be lower, and the cut is a trim's floor.
+                    let Some(end) = inner.log.read().offset_at(next)? else {
+                        all_sealed_dropped = false;
+                        break;
                     };
-                if !hidden && !over_size && !too_old {
-                    break;
+                    let hidden = end <= hidden_below;
+                    let over_size = bounds
+                        .bytes
+                        .is_some_and(|max| total.saturating_sub(bytes) >= max);
+                    // The newest entry decides, so nothing younger than the
+                    // bound goes; a segment whose last entry cannot be read is
+                    // kept.
+                    let too_old = !hidden
+                        && match max_age {
+                            Some(max_age) => inner
+                                .newest_timestamp(next)?
+                                .is_some_and(|newest| now.saturating_sub(newest) > max_age),
+                            None => false,
+                        };
+                    if !hidden && !over_size && !too_old {
+                        all_sealed_dropped = false;
+                        break;
+                    }
+                    total = total.saturating_sub(bytes);
+                    cut = Some(end);
                 }
-                total = total.saturating_sub(bytes);
-                cut = Some(end);
-            }
-            Ok(cut)
-        })
-        .await
+                let mut pending_seal = None;
+                if all_sealed_dropped && let Some(max_age) = max_age {
+                    let cuts = inner.cuts.load(Ordering::Acquire);
+                    let active_info = inner.log.read().active_info();
+                    if let Some(info) = active_info
+                        && info.next_offset > hidden_below
+                        && inner.active_expired_data(info, hidden_below, now, max_age)?
+                    {
+                        let _fence = inner.fence.read();
+                        let mut log = inner.log.write();
+                        if inner.cuts.load(Ordering::Acquire) == cuts
+                            && let Some(seal) = log.roll_active_if_at(info.next_index)?
+                        {
+                            inner.moved(&log);
+                            pending_seal = Some(seal);
+                            cut = Some(info.next_offset);
+                        }
+                    }
+                }
+                Ok((pending_seal, cut))
+            })
+            .await?;
+        if let Some(seal) = pending_seal {
+            self.settle_seal(seal).await?;
+        }
+        Ok(cut)
     }
 
     pub fn carry_floor(&self, carried: CarriedFloor) -> Result<HeadTrim> {
@@ -1797,6 +1827,71 @@ impl Inner {
         Ok(records.last().map(|record| record.timestamp_micros))
     }
 
+    /// Whether the active segment described by `info` holds at least one data
+    /// record above `hidden_below` and its newest entry (and newest data
+    /// record, when the last entry is non-data before the offset-rule marker)
+    /// is older than `max_age`.
+    fn active_expired_data(
+        &self,
+        info: ActiveSegmentInfo,
+        hidden_below: Offset,
+        now: u64,
+        max_age: u64,
+    ) -> Result<bool> {
+        let Some(last) = info.next_index.prev() else {
+            return Ok(false);
+        };
+        let frame = self
+            .log
+            .read()
+            .read_held(last, info.next_index)?
+            .into_iter()
+            .next();
+        let Some(frame) = frame.filter(|frame| frame.index == last) else {
+            return Ok(false);
+        };
+        let records = records_from_frame(frame).map_err(StorageError::Io)?;
+        let Some(newest) = records.last() else {
+            return Ok(false);
+        };
+        if now.saturating_sub(newest.timestamp_micros) <= max_age {
+            return Ok(false);
+        }
+        if records.iter().any(|record| record.mark.is_data()) {
+            return Ok(true);
+        }
+        if info.switched {
+            // Past the offset-rule marker, only data records advance offsets.
+            // Checking against `base_offset.max(hidden_below)` confirms at
+            // least one unhidden data record landed in this active segment.
+            return Ok(info.next_offset > info.base_offset.max(hidden_below));
+        }
+        // Before the offset-rule marker, walk backwards within the active
+        // segment so an idle segment holding only non-data entries (such as a
+        // previous retention trim) is not sealed in a loop.
+        let mut cursor = last;
+        while cursor > info.first_index {
+            let Some(prev) = cursor.prev() else {
+                break;
+            };
+            let frame = self.log.read().read_held(prev, cursor)?.into_iter().next();
+            let Some(frame) = frame.filter(|frame| frame.index == prev) else {
+                return Ok(false);
+            };
+            let end_offset = offset_after(frame.base_offset, frame.count(), frame.switched)
+                .unwrap_or(frame.base_offset);
+            if end_offset <= hidden_below {
+                return Ok(false);
+            }
+            let records = records_from_frame(frame).map_err(StorageError::Io)?;
+            if let Some(data) = records.iter().rev().find(|record| record.mark.is_data()) {
+                return Ok(now.saturating_sub(data.timestamp_micros) > max_age);
+            }
+            cursor = prev;
+        }
+        Ok(false)
+    }
+
     /// Keep the trims of what `log` still holds.
     fn keep_head(&self, log: &FrameLog) -> Result<()> {
         let mut head = self.head.lock();
@@ -1919,6 +2014,24 @@ impl FrameStore {
     /// The shard's rotating encryption keyring, when the log seals on disk.
     pub fn segment_keys(&self) -> Option<crate::encryption::SegmentKeys> {
         self.inner.config.frames.keys.clone()
+    }
+
+    /// Drive a pending seal through its sync and rename until settled.
+    async fn settle_seal(&self, seal: u64) -> Result<()> {
+        let mut turn = Arc::clone(&self.inner.sync_turn).lock_owned().await;
+        loop {
+            if self.inner.log.read().settled() >= seal {
+                return Ok(());
+            }
+            self.inner.check_usable()?;
+            let (synced, kept) = self.sync_holding(turn).await;
+            if synced? {
+                build_spare(&self.inner);
+            }
+            turn = kept.ok_or_else(|| {
+                StorageError::Io(io::Error::other("a sync's blocking task was lost"))
+            })?;
+        }
     }
 }
 

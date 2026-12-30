@@ -1664,6 +1664,42 @@ impl FrameLog {
         self.config.segment_bytes = bytes;
     }
 
+    /// Bounds of the active segment when it holds at least one entry, or
+    /// `None` when it is empty.
+    pub(crate) fn active_info(&self) -> Option<ActiveSegmentInfo> {
+        let header = self.active.header();
+        let next_index = self.active.next_index();
+        (next_index > header.first_index).then_some(ActiveSegmentInfo {
+            first_index: header.first_index,
+            next_index,
+            base_offset: header.base_offset,
+            next_offset: self.next_offset,
+            switched: header.switched,
+        })
+    }
+
+    /// Seal the active segment when it is still at `expected_next`, holds at
+    /// least one entry, and no other seal is pending. Returns the new
+    /// pending seal number, or `None` when nothing rolled.
+    pub(crate) fn roll_active_if_at(&mut self, expected_next: Index) -> Result<Option<u64>> {
+        self.check_usable()?;
+        if self.pending.is_some() {
+            return Ok(None);
+        }
+        if self.active.next_index() != expected_next
+            || self.active.next_index() <= self.active.header().first_index
+        {
+            return Ok(None);
+        }
+        let start = LogStart {
+            index: self.next_index(),
+            offset: self.next_offset,
+        };
+        let switched = self.next_switched;
+        self.roll(start, switched)?;
+        Ok(self.sealing())
+    }
+
     /// Drop every entry up to and including `index`.
     ///
     /// The caller stores `index` as its purged id before calling: from then
@@ -2554,6 +2590,16 @@ fn now_micros() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_micros() as u64)
+}
+
+/// Snapshot of the active segment's bounds for an age-retention check.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActiveSegmentInfo {
+    pub(crate) first_index: Index,
+    pub(crate) next_index: Index,
+    pub(crate) base_offset: Offset,
+    pub(crate) next_offset: Offset,
+    pub(crate) switched: bool,
 }
 
 #[cfg(test)]
