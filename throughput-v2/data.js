@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798614749814,
+  "lastUpdate": 1798615799413,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91520,6 +91520,58 @@ window.BENCHMARK_DATA = {
             "range": "9963.52",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 977198.45\nmean: 975377.18\nstdev: 9963.52\ncv: 1.02%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c477c4c5c0a214a48316915c86600ac22d77e8e5",
+          "message": "broker: answer idempotent header refusals in idempotent encoding and cover all publish paths (#4199)\n\nFixes #2968.\n\n- Derive AckEncoding from batch.producer before post-decode refusals in handle_acked_binary_publish_batch_control so idempotent publishes rejected for reserved felix. headers (or auth/authz) answer as PublishError rather than binary PublishAck.\n- Add broker handler tests covering single, batch, idempotent, unacked control, and unacked uni publishes carrying reserved felix. headers and non-reserved look-alikes.\n\nSpec-Unaffected: record header validation and ack framing are transport-layer checks not modeled in the TLA+ specs.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T07:11:47Z",
+          "tree_id": "b6ae6b9bf64a154a0e5b176aa2785684fbbcdf5c",
+          "url": "https://github.com/GetFelix/felix/commit/c477c4c5c0a214a48316915c86600ac22d77e8e5"
+        },
+        "date": 1798615798856,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 526938.8,
+            "range": "58054.37",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 526938.80\nmean: 526771.88\nstdev: 58054.37\ncv: 11.02%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 526938.8,
+            "range": "58054.37",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 526938.80\nmean: 526771.88\nstdev: 58054.37\ncv: 11.02%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 127991.3,
+            "range": "4498.97",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 127991.30\nmean: 125659.21\nstdev: 4498.97\ncv: 3.58%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1279913.05,
+            "range": "44989.73",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1279913.05\nmean: 1256592.13\nstdev: 44989.73\ncv: 3.58%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
