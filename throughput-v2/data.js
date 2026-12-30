@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798626882069,
+  "lastUpdate": 1798627770076,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91884,6 +91884,58 @@ window.BENCHMARK_DATA = {
             "range": "120654.70",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1752545.83\nmean: 1704313.25\nstdev: 120654.70\ncv: 7.08%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2f770683a4ce5f977037d3a7ab164fdc4402444b",
+          "message": "feat(storage): bound active segment size under small retention_bytes (#4211)\n\nAdd LogConfig::effective_segment_size_bytes so streams configured with a\nretention_bytes smaller than segment_size_bytes roll smaller segments\n(retention_bytes / 2, floored at 1024.min(configured)) on both DiskLog and\nRaft FrameStore, updating live when retention bounds change.\n\nTighten size-based retention cuts in FrameStore::retention_cut and\nDiskLog's RetentionPlan::choose so a cut only drops a sealed segment when\nremaining non-empty segments still hold at least retention_bytes, excluding\nempty active segment headers so cutting at a fresh boundary never hides\nrecords just written.\n\nAdd unit and Raft retention integration tests covering small retention_bytes\nrollover and newest-record retention bounds.\n\nFixes #4007\n\nSpec-Unaffected: bounding segment rollover size and retaining at least\nretention_bytes on size cuts does not change Raft protocol transitions\nmodelled in TLA+.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T10:41:49Z",
+          "tree_id": "0570c2d60969c0d546431379f5e1f65f0c7c8784",
+          "url": "https://github.com/GetFelix/felix/commit/2f770683a4ce5f977037d3a7ab164fdc4402444b"
+        },
+        "date": 1798627768856,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 508105.9,
+            "range": "34195.81",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 508105.90\nmean: 519421.23\nstdev: 34195.81\ncv: 6.58%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 508105.9,
+            "range": "34195.81",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 508105.90\nmean: 519421.23\nstdev: 34195.81\ncv: 6.58%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 126500.1,
+            "range": "1533.03",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 126500.10\nmean: 126430.48\nstdev: 1533.03\ncv: 1.21%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1265000.96,
+            "range": "15330.30",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1265000.96\nmean: 1264304.80\nstdev: 15330.30\ncv: 1.21%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
