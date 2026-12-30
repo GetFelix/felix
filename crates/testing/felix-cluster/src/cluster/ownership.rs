@@ -267,6 +267,39 @@ impl Cluster {
             .collect())
     }
 
+    /// Node ids the control plane currently considers live and routable,
+    /// including brokers marked internal that are not eligible for tenant
+    /// shard placement.
+    pub async fn live_nodes(&self) -> Result<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Item {
+            node: Node,
+            placement: Placement,
+        }
+        #[derive(serde::Deserialize)]
+        struct Node {
+            node_id: String,
+            status: Status,
+        }
+        #[derive(serde::Deserialize)]
+        struct Status {
+            lifecycle: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Placement {
+            routable: bool,
+        }
+
+        let items: Vec<Item> = self
+            .get_all(&format!("{}/v1/nodes", self.control_plane_url()))
+            .await?;
+        Ok(items
+            .into_iter()
+            .filter(|item| item.placement.routable && item.node.status.lifecycle == "live")
+            .map(|item| item.node.node_id)
+            .collect())
+    }
+
     /// Every item of a paged control-plane listing, following `next_cursor`.
     async fn get_all<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<Vec<T>> {
         #[derive(serde::Deserialize)]

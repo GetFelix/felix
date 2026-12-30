@@ -203,6 +203,9 @@ fn placement_for(node: &Node, now_millis: u64, expiry_timeout_ms: u64) -> NodePl
         ));
     }
 
+    if node.spec.is_internal() {
+        reasons.push("node is marked internal and takes no tenant shards".into());
+    }
     if node.spec.capacity.max_shards == Some(0) {
         reasons.push("capacity hint max_shards is zero".into());
     }

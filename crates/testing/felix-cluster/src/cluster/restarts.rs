@@ -248,16 +248,10 @@ impl Cluster {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let this = &*self;
-        wait::until(
-            READY_TIMEOUT,
-            &format!("{node_id} to be placeable"),
-            || {
-                let expected = node_id.clone();
-                async move {
-                    matches!(this.placeable_nodes().await, Ok(live) if live.contains(&expected))
-                }
-            },
-        )
+        wait::until(READY_TIMEOUT, &format!("{node_id} to be live"), || {
+            let expected = node_id.clone();
+            async move { matches!(this.live_nodes().await, Ok(live) if live.contains(&expected)) }
+        })
         .await
     }
 }
