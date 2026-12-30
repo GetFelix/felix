@@ -206,10 +206,11 @@ where
     /// this, and so does a log directory that was emptied.
     pub async fn is_blank(&self) -> io::Result<bool> {
         let log = &self.shared.log;
-        let tail = log.tail_index().await.map_err(io_error)?;
+        let _ = log.tail_index().await.map_err(io_error)?;
+        let (base, tail) = log.index_bounds();
         Ok(matches!(log.accepted_vote(), (0, None, _))
             && self.shared.bounds.lock().on_disk.is_none()
-            && tail == log.base_index())
+            && tail == base)
     }
 }
 
@@ -338,7 +339,7 @@ where
                 log.tail_index_now()
             }
             None => {
-                let tail = log.tail_index_now();
+                let (base_index, tail) = log.index_bounds();
                 let purged = shared.bounds.lock().on_disk;
                 // No entry above the purged id: the log restarts where this
                 // append begins. That is right after the purged id when
@@ -381,7 +382,7 @@ where
                                 log.open_gap(first, at).await.map_err(io_error)?
                             }
                             GapCheck::Other(Some(first_index))
-                                if first <= first_index && log.base_index() < tail =>
+                                if first <= first_index && base_index < tail =>
                             {
                                 return Err(invalid(format!(
                                     "{}: the epoch's first append at {first} finds the log \
@@ -696,11 +697,11 @@ where
         }
         // An id more than one below the log's base would record a purge with
         // missing entries between it and the first one held.
-        if index.saturating_next() < log.base_index() {
+        let base = log.base_index();
+        if index.saturating_next() < base {
             return Err(invalid(format!(
-                "{}: asked to purge through index {index}, below the log's base {}",
-                shared.label(),
-                log.base_index()
+                "{}: asked to purge through index {index}, below the log's base {base}",
+                shared.label()
             )));
         }
         shared.check_held(purged).await?;
@@ -708,9 +709,9 @@ where
         // snapshot at the gap's end, and openraft purges through it. The
         // base stays below the purged id, as on a re-formed voter: the
         // stream still serves it, and the epoch's first append opens the gap.
-        let tail = log.tail_index_now();
+        let (base, tail) = log.index_bounds();
         if index.saturating_next() >= tail
-            && log.base_index() < tail
+            && base < tail
             && matches!(
                 reform_gap(shared.dir(), tail, index.saturating_next()).await?,
                 GapCheck::Gap(_)

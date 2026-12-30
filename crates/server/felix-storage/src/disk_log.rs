@@ -1752,6 +1752,13 @@ impl DiskLog {
         self.inner.segments.read().tail_offset()
     }
 
+    /// The oldest and next offsets from one read of the segment list.
+    #[cfg(feature = "raft")]
+    pub(crate) fn bounds_now(&self) -> (Offset, Offset) {
+        let segments = self.inner.segments.read();
+        (segments.base_offset(), segments.tail_offset())
+    }
+
     /// Call `progress` each time the durable bound rises or the log stops,
     /// on the thread that did it. It must not block or call back into this
     /// log's flushes. Only one may be set; false if one already was.

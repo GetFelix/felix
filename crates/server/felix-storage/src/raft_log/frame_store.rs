@@ -817,7 +817,8 @@ impl FrameStore {
         let Some(next) = index.checked_next() else {
             return Ok(None);
         };
-        if next < RaftStore::base_index(self) || next > RaftStore::tail_index_now(self) {
+        let (base, tail) = self.inner.positions.bounds();
+        if next < base || next > tail {
             return Ok(None);
         }
         self.inner.exact_offset_at(next)
@@ -1944,6 +1945,10 @@ impl RaftStore for FrameStore {
 
     fn tail_index_now(&self) -> Index {
         self.inner.positions.tail_index()
+    }
+
+    fn index_bounds(&self) -> (Index, Index) {
+        self.inner.positions.bounds()
     }
 
     async fn tail_index(&self) -> Result<Index> {

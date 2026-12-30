@@ -71,3 +71,65 @@ fn an_append_the_store_counts_differently_fails() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("decided up to 7"), "{err}");
 }
+
+/// **Both `DiskLog` and `FrameStore` report consistent `(base, tail)` bounds
+/// through [`RaftStore::index_bounds`] across appends, truncations, and resets.**
+#[tokio::test]
+async fn index_bounds_tracks_base_and_tail_together() {
+    use crate::raft_log::frame_store::{FrameStore, FrameStoreConfig};
+
+    let (_dir, disk) = log();
+    assert_eq!(disk.index_bounds(), (Index::new(0), Index::new(0)));
+    let (stopping, _) = tokio::sync::watch::channel(false);
+    let clock = Arc::new(WriteClock::default());
+    let mut backed_off = Duration::ZERO;
+    assert!(
+        write_until_taken(
+            &disk,
+            "disk",
+            &stopping,
+            &mut batch(),
+            &clock,
+            &mut backed_off
+        )
+        .await
+        .expect("disk append")
+        .is_some()
+    );
+    assert_eq!(disk.index_bounds(), (Index::new(0), Index::new(1)));
+    RaftStore::reset_to(&disk, Index::new(10), 10, false)
+        .await
+        .expect("disk reset");
+    assert_eq!(disk.index_bounds(), (Index::new(10), Index::new(10)));
+
+    let frame_dir = tempdir().expect("frame dir");
+    let frame = FrameStore::open(
+        frame_dir.path(),
+        "t/ns/frame/0",
+        FrameStoreConfig::from(&LogConfig {
+            preallocate_segments: false,
+            ..LogConfig::default()
+        }),
+    )
+    .expect("open frame store");
+    assert_eq!(frame.index_bounds(), (Index::new(0), Index::new(0)));
+    assert!(
+        write_until_taken(
+            &frame,
+            "frame",
+            &stopping,
+            &mut batch(),
+            &clock,
+            &mut backed_off
+        )
+        .await
+        .expect("frame append")
+        .is_some()
+    );
+    assert_eq!(frame.index_bounds(), (Index::new(0), Index::new(1)));
+    frame
+        .reset_to(Index::new(20), 20, false)
+        .await
+        .expect("frame reset");
+    assert_eq!(frame.index_bounds(), (Index::new(20), Index::new(20)));
+}
