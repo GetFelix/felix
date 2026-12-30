@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798622223140,
+  "lastUpdate": 1798626882069,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -91832,6 +91832,58 @@ window.BENCHMARK_DATA = {
             "range": "13387.15",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1304276.27\nmean: 1304845.44\nstdev: 13387.15\ncv: 1.03%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2b9abeaf2b0e88397771ee6a1434791702986e0b",
+          "message": "fix(storage): hold REWRITE across run_state::begin_with read, decide, and write (#4213)\n\n* fix(storage): hold REWRITE across run_state::begin_with read, decide, and write\n\nEstablish a strict global lock order in `run_state`:\n`REWRITE` -> `ID_RECORDS` -> `DURABLE_CHANGES` -> leaf locks (`WATCHED`,\n`STOPPED_DIRS`, `BEGAN_IN`, `RELAXED_RUNS`).\n\n- Hold `REWRITE` across the entire read, rotation decision, and record\n  write in `begin_with` so a detached `forget_boot` or `name_boot` from an\n  earlier run in the same process cannot land between reading the last\n  run's record and writing the new one.\n- Take `REWRITE` before `DURABLE_CHANGES` in `mark_clean` to match\n  `begin_with`, and clone `WATCHED` before calling `forget_boot` in\n  `forget_watched`.\n- Guard `REWRITE` and `ID_RECORDS` with a thread-local depth-counted\n  `StopDeferral` so a sync failure inside `durable_change` defers\n  `note_lost_durability` and `forget_watched` until the outermost\n  `REWRITE`/`ID_RECORDS` guard on that thread drops, preventing any\n  re-entrant or AB-BA deadlock.\n- Add regression tests for `forget_boot` serialization during `begin_with`\n  and deadlock-free sync failure deferral under `REWRITE` and `ID_RECORDS`.\n\nFixes #3672\nSpec-Unaffected: tightens in-process mutex ordering around local `run-state`\nfile rewrites without changing TLA+-modelled replication or consensus state.\n\n* test: isolate run_state deadlock test from unrelated process poison\n\nRegister the test roots in WATCHED only while holding REWRITE or ID_RECORDS so an unrelated test's earlier sync-failure poison in the same binary cannot demote the root before the test enters its lock, and remove them afterwards.\n\nSpec-Unaffected: unit test isolation only.\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T10:27:24Z",
+          "tree_id": "e385ab9ee5f14e058184785e4dd064ecd1c67ea4",
+          "url": "https://github.com/GetFelix/felix/commit/2b9abeaf2b0e88397771ee6a1434791702986e0b"
+        },
+        "date": 1798626881271,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 780732.56,
+            "range": "85502.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 780732.56\nmean: 757936.75\nstdev: 85502.23\ncv: 11.28%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 780732.56,
+            "range": "85502.23",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 780732.56\nmean: 757936.75\nstdev: 85502.23\ncv: 11.28%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 175254.58,
+            "range": "12065.47",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 175254.58\nmean: 170431.32\nstdev: 12065.47\ncv: 7.08%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1752545.83,
+            "range": "120654.70",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1752545.83\nmean: 1704313.25\nstdev: 120654.70\ncv: 7.08%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
