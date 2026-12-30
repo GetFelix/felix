@@ -1425,3 +1425,71 @@ async fn an_untold_pass_settles_an_earlier_transfer() {
     assert!(!driver.placing.holds_permit());
     assert_eq!(driver.placing.failures(), 1);
 }
+
+/// **A leader cut off from its majority backs off on a membership step
+/// transfer without closing its term** (#3868). Once a majority answers again,
+/// the step transfer proceeds promptly.
+#[tokio::test(start_paused = true)]
+async fn a_cut_off_leader_with_a_step_transfer_backs_off_without_closing_its_term() {
+    let fake = Fake::leading(settled(&["a", "b", "c"], &[], 1));
+    fake.log.lock().unheard = true;
+    let term = fake.log.lock().term;
+    let (driver, progress) = driving(&fake);
+    let (goal, goals) = watch::channel(Some(told(&["b", "c"], 2, term)));
+    let (_lead, leads) = watch::channel(Lead::default());
+    let (_preferred, preference) = watch::channel(None);
+    let stop = CancellationToken::new();
+    let running = tokio::spawn(driver::run(driver, goals, leads, preference, stop.clone()));
+
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(
+        fake.log.lock().transfers.is_empty(),
+        "cut-off leader closed its term: {:?}",
+        fake.log.lock().transfers
+    );
+    let rounds = fake.log.lock().rounds;
+    assert!((4..=12).contains(&rounds), "{rounds} rounds in 120 s");
+    assert!(
+        matches!(*progress.borrow(), MembershipProgress::Stuck(_)),
+        "{:?}",
+        *progress.borrow()
+    );
+
+    // Once a majority answers, the next look runs the transfer.
+    fake.log.lock().unheard = false;
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    assert_eq!(fake.log.lock().transfers.len(), 1);
+    drop(goal);
+    stop.cancel();
+    let _ = running.await;
+}
+
+/// **A shard not open for the leader's term holds a step transfer without
+/// marking the group stuck or closing the term.**
+#[tokio::test(start_paused = true)]
+async fn an_unopened_term_holds_a_step_transfer_without_counting_stuck() {
+    let fake = Fake::leading(settled(&["a", "b", "c"], &[], 1));
+    fake.log.lock().unopened = true;
+    let term = fake.log.lock().term;
+    let (driver, progress) = driving(&fake);
+    let (goal, goals) = watch::channel(Some(told(&["b", "c"], 2, term)));
+    let (_lead, leads) = watch::channel(Lead::default());
+    let (_preferred, preference) = watch::channel(None);
+    let stop = CancellationToken::new();
+    let running = tokio::spawn(driver::run(driver, goals, leads, preference, stop.clone()));
+
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(fake.log.lock().transfers.is_empty());
+    assert!(
+        !matches!(*progress.borrow(), MembershipProgress::Stuck(_)),
+        "{:?}",
+        *progress.borrow()
+    );
+
+    fake.log.lock().unopened = false;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(fake.log.lock().transfers.len(), 1);
+    drop(goal);
+    stop.cancel();
+    let _ = running.await;
+}

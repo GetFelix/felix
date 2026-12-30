@@ -229,6 +229,10 @@ pub(crate) enum Pass {
     Parked(Wait),
     /// No membership work, and placement names another leader.
     Placed(Wait, Placed),
+    /// A step transfer is waiting for a majority to answer before closing the term.
+    StepUnheard(Duration),
+    /// A step transfer is waiting for the shard to open for this term.
+    StepNotOpen(Duration),
     /// A target is held, but it was not told for the term this member
     /// leads. Nothing to do until it is told again.
     Untold,
@@ -271,6 +275,10 @@ pub(crate) struct Driver<M> {
     /// never lands is paced like any other retry.
     transfers: u32,
     last_transfer: Option<tokio::time::Instant>,
+    /// Majority checks in a row that came back silent before a step transfer.
+    step_unheard: u32,
+    /// No step transfer majority check is asked before this.
+    step_backoff: Option<tokio::time::Instant>,
     /// A step that timed out: the term, the entry it was decided on and
     /// the voters then. Checked when its entry shows up.
     unchecked: Option<(u64, Basis)>,
@@ -300,6 +308,8 @@ impl<M: Member> Driver<M> {
             mark: None,
             transfers: 0,
             last_transfer: None,
+            step_unheard: 0,
+            step_backoff: None,
             unchecked: None,
             progress: Reported(progress),
             placing,
@@ -395,6 +405,31 @@ impl<M: Member> Driver<M> {
                 if self.transfers >= self.retry.attempts && self.last_transfer.is_some_and(recent) {
                     return Pass::Waiting(Wait::NoSuccessor);
                 }
+                if let Some(until) = self
+                    .step_backoff
+                    .filter(|until| *until > tokio::time::Instant::now())
+                {
+                    return Pass::StepUnheard(until - tokio::time::Instant::now());
+                }
+                match self.member.heard_by_majority(basis.term).await {
+                    Heard::Majority => {
+                        self.step_unheard = 0;
+                        self.step_backoff = None;
+                    }
+                    Heard::Silent => {
+                        self.step_unheard = self.step_unheard.saturating_add(1);
+                        let wait = super::placed::POLL
+                            .saturating_mul(1 << (self.step_unheard - 1).min(16))
+                            .min(self.placing.unheard_cap());
+                        self.step_backoff = Some(tokio::time::Instant::now() + wait);
+                        return Pass::StepUnheard(wait);
+                    }
+                    Heard::NotOpen => return Pass::StepNotOpen(super::placed::POLL),
+                    Heard::Lost => {
+                        self.placing.not_leading();
+                        return Pass::NotLeading;
+                    }
+                }
                 return match self.member.transfer(basis.term, to).await {
                     Some(term) => {
                         self.transfer = Some(term);
@@ -428,6 +463,8 @@ impl<M: Member> Driver<M> {
             Some(Ok(())) => {
                 metrics::counter!(STEPS_TOTAL, "step" => kind).increment(1);
                 self.transfers = 0;
+                self.step_unheard = 0;
+                self.step_backoff = None;
                 let after = self.member.look().await;
                 let after = after.filter(|after| after.basis.term == basis.term);
                 match after.map_or(Ok(()), |after| kept(&me, basis, &after.basis)) {
@@ -530,6 +567,22 @@ impl<M: Member> Driver<M> {
                     _ => None,
                 };
             }
+            Pass::StepNotOpen(again) => {
+                self.idle_looks = 0;
+                self.progress.set(MembershipProgress::Converging);
+                return Some(*again);
+            }
+            Pass::StepUnheard(again) => {
+                self.idle_looks = 0;
+                if self.step_unheard >= self.retry.attempts {
+                    self.progress.set(MembershipProgress::Stuck(
+                        "waiting: no majority answers".into(),
+                    ));
+                } else {
+                    self.progress.set(MembershipProgress::Converging);
+                }
+                return Some(*again);
+            }
             Pass::Halted => return None,
             Pass::Stepped if self.transfers >= self.retry.attempts => {
                 self.progress.set(MembershipProgress::Stuck(
@@ -603,6 +656,8 @@ impl<M: Member> Driver<M> {
     /// are still counted: each one that fails ends in a new term.
     fn led(&mut self) {
         self.idle_looks = 0;
+        self.step_unheard = 0;
+        self.step_backoff = None;
     }
 }
 
