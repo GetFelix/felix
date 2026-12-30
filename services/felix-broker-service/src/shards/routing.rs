@@ -870,6 +870,13 @@ pub trait EngineShards: Send + Sync {
         let _ = (as_of, checkpoint);
     }
 
+    /// Wait until every replicated shard this broker leads has shipped its
+    /// current tail to at least one voting follower. Called on graceful stop
+    /// after client writes finish and before peer transport shuts down.
+    fn wait_followers_caught_up(&self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::ready(()))
+    }
+
     /// Stop every member and close its log. The broker calls it once, when
     /// it stops, before storage is flushed. False when a log failed to
     /// close, here or earlier, so the stop may have left it unsynced.

@@ -114,6 +114,12 @@ pub(crate) async fn inspect(
         observed.tail = log.tail_offset().await.ok();
         observed.accepted_generation = Some(log.accepted_generation());
     }
+    if observed.committed.is_none()
+        && let felix_broker::ReadBound::Committed(committed) =
+            publish_ctx.engine.committed_bound(key)
+    {
+        observed.committed = Some(committed);
+    }
     build(observed)
 }
 

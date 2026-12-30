@@ -244,6 +244,11 @@ async fn a_raft_leader_reports_its_tail() {
 
     let view = inspect(&broker, &publish_ctx, &orders).await;
     assert!(view.tail.is_some_and(|tail| tail > at), "{:?}", view.tail);
+    assert!(
+        view.committed.is_some_and(|committed| committed >= at),
+        "{:?}",
+        view.committed
+    );
     EngineShards::shutdown(&*shards).await;
 }
 

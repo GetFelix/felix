@@ -43,7 +43,11 @@ pub(crate) async fn list_shard_moves(
     let read = PlacementRead::load(state.store.as_ref(), &state.node_liveness)
         .await
         .map_err(|ref err| api_internal("read placement state", err))?;
-    let items = read.existing.iter().filter_map(shard_move).collect();
+    let items = read
+        .existing
+        .iter()
+        .filter_map(|assignment| shard_move(assignment, &read))
+        .collect();
     Ok(Json(ShardMoveListResponse {
         paused: read.paused,
         items,
@@ -541,29 +545,155 @@ fn store_error(message: &str, err: &crate::store::StoreError) -> ApiError {
 }
 
 /// The move in progress on `assignment`, if there is one.
-fn shard_move(assignment: &crate::model::ShardAssignment) -> Option<ShardMove> {
-    let (step, destination, replacing) = if assignment.state == ShardState::Draining {
-        (ShardMoveStep::Fenced, assignment.successor.clone(), None)
+fn shard_move(
+    assignment: &crate::model::ShardAssignment,
+    read: &PlacementRead,
+) -> Option<ShardMove> {
+    let is_draining = |id: &str| {
+        read.nodes.iter().any(|node| {
+            node.node_id == id
+                && (node.status.lifecycle == crate::model::NodeLifecycle::Draining
+                    || (node.status.lifecycle == crate::model::NodeLifecycle::Live
+                        && node.spec.is_internal()))
+        })
+    };
+    let is_live = |id: &str| {
+        read.nodes.iter().any(|node| {
+            node.node_id == id
+                && node.status.lifecycle == crate::model::NodeLifecycle::Live
+                && !node.spec.is_internal()
+        })
+    };
+    let (step, destination, replacing, reason) = if assignment.state == ShardState::Draining {
+        (
+            ShardMoveStep::Fenced,
+            assignment.successor.clone(),
+            None,
+            assignment.move_reason,
+        )
     } else if let Some(successor) = &assignment.successor {
-        (ShardMoveStep::Staged, Some(successor.clone()), None)
+        (
+            ShardMoveStep::Staged,
+            Some(successor.clone()),
+            None,
+            assignment.move_reason,
+        )
     } else if let Some(joining) = &assignment.joining
         && assignment.move_reason == Some(MoveReason::Restore)
     {
         // Which follower it stands in for, if any, is in
         // `/v1/placement/replication`, which reads the brokers.
-        (ShardMoveStep::Restoring, Some(joining.clone()), None)
+        (
+            ShardMoveStep::Restoring,
+            Some(joining.clone()),
+            None,
+            assignment.move_reason,
+        )
     } else if let Some(joining) = &assignment.joining {
         let replacing = assignment
             .replicas
             .iter()
             .find(|replica| *replica != joining)
             .cloned();
-        (ShardMoveStep::Replacing, Some(joining.clone()), replacing)
+        (
+            ShardMoveStep::Replacing,
+            Some(joining.clone()),
+            replacing,
+            assignment.move_reason,
+        )
+    } else if let Some(voters) = assignment.raft.voters() {
+        let joining = assignment
+            .nodes()
+            .find(|node| !voters.members.contains_key(*node))
+            .cloned();
+        let leaving = voters
+            .members
+            .keys()
+            .find(|node| !assignment.nodes().any(|member| member == *node))
+            .cloned();
+        match (joining, leaving) {
+            (Some(join), Some(leave)) => {
+                let reason = assignment.move_reason.or_else(|| {
+                    if is_draining(&leave) {
+                        Some(MoveReason::Replace)
+                    } else if !is_live(&leave) {
+                        Some(MoveReason::Restore)
+                    } else {
+                        Some(MoveReason::Balance)
+                    }
+                });
+                (ShardMoveStep::Replacing, Some(join), Some(leave), reason)
+            }
+            (Some(join), None) => {
+                let rf = desired_rf(assignment, read);
+                let step = if rf == 1 {
+                    ShardMoveStep::Staged
+                } else {
+                    ShardMoveStep::Restoring
+                };
+                let reason = assignment.move_reason.or_else(|| {
+                    if is_draining(&assignment.leader) {
+                        Some(MoveReason::Drain)
+                    } else if rf == 1 {
+                        Some(MoveReason::Balance)
+                    } else {
+                        Some(MoveReason::Restore)
+                    }
+                });
+                (step, Some(join), None, reason)
+            }
+            (None, Some(leave)) => {
+                let reason = assignment.move_reason.or_else(|| {
+                    if is_draining(&leave) {
+                        Some(MoveReason::Drain)
+                    } else if !is_live(&leave) {
+                        Some(MoveReason::Restore)
+                    } else {
+                        Some(MoveReason::Balance)
+                    }
+                });
+                (
+                    ShardMoveStep::Replacing,
+                    Some(assignment.leader.clone()),
+                    Some(leave),
+                    reason,
+                )
+            }
+            (None, None) => {
+                if assignment.move_reason == Some(MoveReason::Operator) {
+                    (
+                        ShardMoveStep::Leading,
+                        Some(assignment.leader.clone()),
+                        None,
+                        assignment.move_reason,
+                    )
+                } else if let Some(reported) = assignment.reported_leader()
+                    && reported != assignment.leader
+                {
+                    let reason = assignment.move_reason.or_else(|| {
+                        if is_draining(reported) {
+                            Some(MoveReason::Drain)
+                        } else {
+                            Some(MoveReason::Balance)
+                        }
+                    });
+                    (
+                        ShardMoveStep::Leading,
+                        Some(assignment.leader.clone()),
+                        None,
+                        reason,
+                    )
+                } else {
+                    return None;
+                }
+            }
+        }
     } else if assignment.move_reason == Some(MoveReason::Operator) {
         (
             ShardMoveStep::Leading,
             Some(assignment.leader.clone()),
             None,
+            assignment.move_reason,
         )
     } else {
         return None;
@@ -582,10 +712,38 @@ fn shard_move(assignment: &crate::model::ShardAssignment) -> Option<ShardMove> {
         destination,
         replacing,
         step,
-        reason: assignment.move_reason,
+        reason,
         started_at_millis: assignment.move_started_at_millis,
         generation: assignment.generation,
     })
+}
+
+fn desired_rf(assignment: &crate::model::ShardAssignment, read: &PlacementRead) -> u32 {
+    let key = &assignment.key;
+    match key.kind {
+        ShardKind::Stream => read
+            .streams
+            .iter()
+            .find(|s| {
+                s.tenant_id == key.tenant_id
+                    && s.namespace == key.namespace
+                    && s.stream == key.stream
+            })
+            .map(|s| s.replication_factor)
+            .unwrap_or(1)
+            .max(1),
+        ShardKind::Cache => read
+            .caches
+            .iter()
+            .find(|c| {
+                c.tenant_id == key.tenant_id
+                    && c.namespace == key.namespace
+                    && c.cache == key.stream
+            })
+            .map(|c| c.replication_factor)
+            .unwrap_or(1)
+            .max(1),
+    }
 }
 
 #[cfg(test)]
