@@ -909,8 +909,18 @@ impl RaftShards {
                     tracing::warn!(shard = ?shard, epoch = bases.len(), why, "a Raft copy without raft-epoch in a group past epoch 0 does not take the epoch; it never votes");
                 }
             }
+            let segment_size_bytes = match shard.kind {
+                ShardKind::Stream => LogConfig::effective_segment_size_bytes(
+                    storage.config().segment_size_bytes,
+                    storage
+                        .stream_retention(&shard.tenant_id, &shard.namespace, &shard.stream)
+                        .bytes,
+                ),
+                ShardKind::Cache => storage.config().segment_size_bytes,
+            };
             let config = LogConfig {
                 raft_log: true,
+                segment_size_bytes,
                 fsync_mode: raft_fsync_mode(storage.config().fsync_mode, written_commit, &dir),
                 // A Raft log refuses retention bounds, so the broker-wide
                 // ones are left off it: its leader enforces the stream's

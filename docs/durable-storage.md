@@ -2351,9 +2351,9 @@ These properties are worth knowing, because each rules out a class of surprise:
   what lets recovery keep trusting "valid bytes end at EOF". A partial segment is
   never trimmed.
 - **The active segment is never deleted.** A log therefore retains at least the
-  records written since its last roll, no matter how small the bound. Setting
-  `retention_bytes` below `segment_size_bytes` does not empty the log; it just
-  cannot be satisfied.
+  records written since its last roll, and a size cut always leaves at least
+  `retention_bytes` of the newest records. When `retention_bytes` is below
+  `segment_size_bytes`, the log rolls smaller segments to keep overhead bounded.
 - **Age comes from the records, not the filesystem.** `timestamp_micros` on the
   newest record in a segment decides, so restoring or copying a directory does
   not reset the clock. The *newest* record is the one that counts, which is the

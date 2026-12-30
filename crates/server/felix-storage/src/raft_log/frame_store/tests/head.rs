@@ -364,3 +364,79 @@ async fn a_cut_past_the_marker_drops_trims_by_index() {
     RaftStore::sync(&store).await.expect("sync");
     assert_eq!(store.readable_base(), 6, "after a reopen");
 }
+
+/// **A `retention_bytes` below the configured segment size rolls smaller
+/// segments, and a cut always leaves at least `retention_bytes` of the newest
+/// records.**
+#[tokio::test]
+async fn small_retention_bytes_rolls_smaller_segments_and_keeps_at_least_bound() {
+    let dir = tempdir().expect("dir");
+    let configured = 1 << 20;
+    let bound = 4096;
+    let mut cfg = LogConfig {
+        fsync_mode: FsyncMode::OnCommit,
+        preallocate_segments: false,
+        segment_size_bytes: configured,
+        ..LogConfig::default()
+    };
+    cfg.segment_size_bytes = LogConfig::effective_segment_size_bytes(configured, Some(bound));
+    assert!(cfg.segment_size_bytes < bound, "{}", cfg.segment_size_bytes);
+
+    let store = FrameStore::open(dir.path(), "t/ns/s/0", FrameStoreConfig::from(&cfg))
+        .expect("open frame store");
+
+    // Write enough data (~14 KiB) to roll multiple smaller segments even though
+    // `configured` is 1 MiB. Sync periodically so pending seals settle between
+    // rolls, as they do under normal operation.
+    let mut idx = 0_u64;
+    for _ in 0..24 {
+        put_now(&store, idx, 10).await;
+        idx += 10;
+        RaftStore::sync(&store).await.expect("sync");
+    }
+    let (sealed, active) = store.inner.log.read().sealed_sizes();
+    assert!(
+        sealed.len() >= 3,
+        "expected smaller segments to roll well below 1 MiB, got {} sealed",
+        sealed.len()
+    );
+
+    let cut = store
+        .retention_cut(bounds(Some(bound), None))
+        .await
+        .expect("cut")
+        .expect("old segments dropped");
+    let kept_bytes: u64 = sealed
+        .iter()
+        .filter(|(next, _)| next.get() > cut)
+        .map(|(_, bytes)| *bytes)
+        .sum::<u64>()
+        + active;
+    assert!(
+        kept_bytes >= bound,
+        "cut {cut} left only {kept_bytes} bytes, below retention_bytes={bound}"
+    );
+    assert!(
+        kept_bytes < configured,
+        "kept {kept_bytes} bytes should stay well below 1 MiB"
+    );
+
+    // A cut never drops below `retention_bytes` even when total > retention_bytes.
+    let larger_bound = kept_bytes + 1;
+    let tight_cut = store
+        .retention_cut(bounds(Some(larger_bound), None))
+        .await
+        .expect("tight cut");
+    if let Some(tight_cut) = tight_cut {
+        let tight_kept: u64 = sealed
+            .iter()
+            .filter(|(next, _)| next.get() > tight_cut)
+            .map(|(_, bytes)| *bytes)
+            .sum::<u64>()
+            + active;
+        assert!(
+            tight_kept >= larger_bound,
+            "tight cut {tight_cut} left {tight_kept} < {larger_bound}"
+        );
+    }
+}

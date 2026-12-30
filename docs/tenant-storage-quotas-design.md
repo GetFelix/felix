@@ -93,7 +93,7 @@ nobody publishing. Counting one copy was rejected because the limit would not
 say how much disk it protects.
 
 The log's size is what retention already weighs: sealed segments plus the
-active one (`disk_log/segments.rs:276` `retention_plan`,
+active one (`disk_log/segments.rs:284` `retention_plan`,
 `raft_log/frame_log.rs:1645` `sealed_sizes`). So everything in the log counts
 without a rule of its own:
 
@@ -684,7 +684,7 @@ nothing by itself. Felix keeps records until retention or a trim takes them.
 Today that can leave a full tenant stuck. A trim hides records, and members
 then purge whole sealed segments below the floor on the retention tick, 60 s by
 default (`shards/raft/retention.rs:106`). The active segment is never removed
-(`raft_log/frame_log.rs:1662` `purge_through`), and it can hold 256 MiB. A
+(`raft_log/frame_log.rs:1675` `purge_through`), and it can hold 256 MiB. A
 64-shard stream at replication factor 3 can keep 48 GiB in active segments that
 no trim reaches. Refused writes also mean the segments never fill and roll. A
 cache's log is cut only every 16,384 entries
@@ -727,7 +727,7 @@ does not cost a snapshot on every tick.
 
 **Store the floor before the entry that set it goes.** Today's bound never
 reaches the trim entry behind the floor. The new one does. After that purge the
-log forgets the trim (`raft_log/frame_store.rs:1757` `keep_head`,
+log forgets the trim (`raft_log/frame_store.rs:1777` `keep_head`,
 `disk_log/head.rs:180` `prune_below`). The floor is rebuilt at open only from
 trim entries and the `raft-floor` file (`disk_log/head/frames.rs:32`
 `rebuild`), and that file is written today only by a snapshot install
@@ -824,7 +824,7 @@ data. The tenant can write again within one or two retention ticks and a
 report, about 65 to 125 seconds.
 
 Retention does not get this. It weighs sealed segments only
-(`raft_log/frame_store.rs:734` `retention_cut`), so each shard can keep a
+(`raft_log/frame_store.rs:747` `retention_cut`), so each shard can keep a
 segment beyond its bound, and `docs/durable-storage.md` says that a small
 `retention_bytes` does not empty the log. A tenant that relies on retention
 needs a limit of at least `(retention_bytes + 256 MiB) x shards x replicas` for
