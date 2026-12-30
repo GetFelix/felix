@@ -1307,6 +1307,7 @@ dependencies = [
  "crc32fast",
  "felix-broker",
  "felix-common",
+ "felix-keys",
  "felix-replication",
  "felix-storage",
  "felix-transport",

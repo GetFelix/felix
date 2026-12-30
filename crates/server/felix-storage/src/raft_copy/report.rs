@@ -12,8 +12,9 @@ use std::path::Path;
 
 use bytes::Bytes;
 
-use super::reform::{CopyRead, read_copies};
+use super::reform::{CopyRead, read_copies_with_keys};
 use super::vouch::BrokerReport;
+use crate::encryption::OpenKeyring;
 use crate::log::Index;
 use crate::raft_log::{held, snapshot};
 
@@ -57,11 +58,25 @@ pub fn build_report<B: Ord + Clone>(
     leads: bool,
     reader: &impl MembershipReader<B>,
 ) -> io::Result<BrokerReport<B>> {
-    let copies = read_copies(dir, index_spacing_bytes, probes)?;
+    build_report_with_keys(dir, index_spacing_bytes, probes, epoch, leads, None, reader)
+}
+
+/// [`build_report`] opening sealed `raft-floor` and `raft-snapshot` files
+/// under `keys` when given.
+pub fn build_report_with_keys<B: Ord + Clone>(
+    dir: &Path,
+    index_spacing_bytes: u64,
+    probes: &BTreeSet<u64>,
+    epoch: u64,
+    leads: bool,
+    keys: Option<&OpenKeyring>,
+    reader: &impl MembershipReader<B>,
+) -> io::Result<BrokerReport<B>> {
+    let copies = read_copies_with_keys(dir, index_spacing_bytes, probes, keys)?;
     let mut memberships = Vec::new();
     let mut newest: Option<(u64, VoterSets<B>)> = None;
     for read in std::iter::once(&copies.current).chain(&copies.kept) {
-        let Some(held) = epoch_memberships(read, index_spacing_bytes, epoch, reader)? else {
+        let Some(held) = epoch_memberships(read, index_spacing_bytes, epoch, keys, reader)? else {
             continue;
         };
         for (index, sets) in held {
@@ -98,6 +113,7 @@ fn epoch_memberships<B>(
     read: &CopyRead,
     index_spacing_bytes: u64,
     epoch: u64,
+    keys: Option<&OpenKeyring>,
     reader: &impl MembershipReader<B>,
 ) -> io::Result<Option<Vec<Indexed<B>>>> {
     if !crate::fs::try_exists(&read.path)? {
@@ -114,9 +130,7 @@ fn epoch_memberships<B>(
     };
     let label = read.path.display().to_string();
     let mut out = Vec::new();
-    // Read offline without a keyring: a sealed snapshot is refused, as
-    // sealed frame bodies are.
-    let stored = snapshot::read(&read.path, None)?;
+    let stored = snapshot::read(&read.path, keys)?;
     // A purge drops entries only below a stored snapshot, whose membership
     // then is the newest of them. A purge past it would hide one.
     if let Some(purged) = read.purged

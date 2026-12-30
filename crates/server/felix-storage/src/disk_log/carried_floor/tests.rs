@@ -85,3 +85,19 @@ fn a_floor_kept_in_the_clear_reads_under_a_keyring_and_is_sealed_when_raised() {
         Some(floor(6, b"six"))
     );
 }
+
+#[test]
+fn a_sealed_floor_fails_under_the_wrong_keyring() {
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    let keys = crate::encryption::Keyring::create(b"t", tenant.public_key(), 0)
+        .expect("keyring")
+        .1;
+    let other = crate::encryption::Keyring::create(b"t", tenant.public_key(), 1)
+        .expect("other keyring")
+        .1;
+    let dir = tempfile::tempdir().expect("dir");
+    raise(dir.path(), Some(&keys), floor(7, b"seven")).unwrap();
+
+    let err = load(dir.path(), Some(&other)).expect_err("wrong keyring");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}

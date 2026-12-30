@@ -651,6 +651,41 @@ async fn a_copy_reads_its_floor_from_the_trim_records_below_its_commit() {
     assert_eq!(floor.headers, bytes::Bytes::from_static(b"trim:4"));
 }
 
+/// Offline reform reads a copy's sealed `raft-floor` when given its keyring,
+/// and refuses the copy when the keyring is missing or wrong (#3928).
+#[tokio::test]
+async fn offline_reform_reads_a_sealed_carried_floor_with_its_keyring() {
+    use crate::disk_log::carried_floor::{self, CarriedFloor};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    let keys = crate::encryption::Keyring::create(b"t", tenant.public_key(), 0)
+        .expect("keyring")
+        .1;
+    let other = crate::encryption::Keyring::create(b"t", tenant.public_key(), 1)
+        .expect("other keyring")
+        .1;
+
+    let mut raft = open(&dir);
+    let entries: Vec<_> = (0..4).map(|index| normal(1, index, "r")).collect();
+    append_flushed(&mut raft, &entries).await;
+    raft.frame_store().close().await.expect("close");
+
+    let sealed_floor = CarriedFloor {
+        offset: 12,
+        floor: 10,
+        headers: bytes::Bytes::from_static(b"sealed-trim"),
+    };
+    carried_floor::raise(dir.path(), Some(&keys), sealed_floor.clone()).expect("raise");
+
+    assert!(read_copy(dir.path(), SPACING, &BTreeSet::new()).is_err());
+    assert!(read_copy_with_keys(dir.path(), SPACING, &BTreeSet::new(), Some(&other)).is_err());
+
+    let read = read_copy_with_keys(dir.path(), SPACING, &BTreeSet::new(), Some(&keys))
+        .expect("read keyed copy");
+    assert_eq!(read.floor, Some(sealed_floor));
+}
+
 /// A kept frame log is read as frames, without opening it: its last entry,
 /// its saved commit, the term at an index and its membership entries, with
 /// a torn tail ignored and left in place. Read as a record log, it holds

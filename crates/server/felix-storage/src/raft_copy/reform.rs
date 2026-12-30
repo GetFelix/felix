@@ -139,17 +139,29 @@ pub(crate) struct BrokerCopies {
 
 /// Read the current copy in `dir` and every kept copy beside it, with the
 /// term of each at `probes`.
+#[cfg(test)]
 pub(crate) fn read_copies(
     dir: &Path,
     index_spacing_bytes: u64,
     probes: &BTreeSet<u64>,
 ) -> io::Result<BrokerCopies> {
-    let mut current = read_copy(dir, index_spacing_bytes, probes)?;
+    read_copies_with_keys(dir, index_spacing_bytes, probes, None)
+}
+
+/// Read the current copy in `dir` and every kept copy beside it, opening
+/// sealed whole-file state (such as `raft-floor`) under `keys` when given.
+pub(crate) fn read_copies_with_keys(
+    dir: &Path,
+    index_spacing_bytes: u64,
+    probes: &BTreeSet<u64>,
+    keys: Option<&crate::encryption::OpenKeyring>,
+) -> io::Result<BrokerCopies> {
+    let mut current = read_copy_with_keys(dir, index_spacing_bytes, probes, keys)?;
     current.copy = super::copy_file::load(dir)?.map(|found| found.copy);
     let kept = kept_copies(dir)?
         .into_iter()
         .map(|KeptCopy { path, copy }| {
-            let mut read = read_copy(&path, index_spacing_bytes, probes)?;
+            let mut read = read_copy_with_keys(&path, index_spacing_bytes, probes, keys)?;
             read.copy = copy;
             read.rotated_by = Some(rotated_by::load(&path)?);
             Ok(read)
@@ -160,10 +172,21 @@ pub(crate) fn read_copies(
 
 /// [`CopyRead`] for one directory, with its copy id and rotation reason
 /// left `None`. A missing directory reads as an empty copy.
+#[cfg(test)]
 pub(crate) fn read_copy(
     path: &Path,
     index_spacing_bytes: u64,
     probes: &BTreeSet<u64>,
+) -> io::Result<CopyRead> {
+    read_copy_with_keys(path, index_spacing_bytes, probes, None)
+}
+
+/// [`read_copy`] opening sealed `raft-floor` under `keys` when given.
+pub(crate) fn read_copy_with_keys(
+    path: &Path,
+    index_spacing_bytes: u64,
+    probes: &BTreeSet<u64>,
+    keys: Option<&crate::encryption::OpenKeyring>,
 ) -> io::Result<CopyRead> {
     let label = path.display().to_string();
     let named = |err: io::Error| io::Error::new(err.kind(), format!("{label}: {err}"));
@@ -271,7 +294,7 @@ pub(crate) fn read_copy(
         Some(through) => held::trim_floor(path, &label, index_spacing_bytes, Index::new(through))?,
         None => None,
     };
-    let floor = [crate::disk_log::carried_floor::load(path, None)?, recorded]
+    let floor = [crate::disk_log::carried_floor::load(path, keys)?, recorded]
         .into_iter()
         .flatten()
         .max_by_key(|floor| floor.floor);

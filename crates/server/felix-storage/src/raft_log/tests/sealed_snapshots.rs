@@ -211,3 +211,29 @@ async fn a_snapshot_end_is_read_from_a_sealed_snapshot() {
         end
     );
 }
+
+#[tokio::test]
+async fn a_snapshot_sealed_under_a_retired_key_fails_clearly() {
+    let dir = tempdir().expect("dir");
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    let (mut stored, mut open) = Keyring::create(b"t", tenant.public_key(), 0).expect("keyring");
+    let keys_v1 = SegmentKeys::new(open.clone());
+    let store = SnapshotStore::open_with(dir.path(), None, Some(keys_v1)).expect("open");
+    assert!(store.install(snapshot(11)).await.expect("install"));
+    drop(store);
+
+    // Rotate to key 2 and retire key 1 without rewriting the snapshot.
+    stored
+        .add_key(&mut open, b"t", tenant.public_key(), 1)
+        .expect("add key 2");
+    stored.remove_key(&mut open, 1).expect("retire key 1");
+    let keys_without_v1 = SegmentKeys::new(open);
+
+    let err = SnapshotStore::open_with(dir.path(), None, Some(keys_without_v1))
+        .expect_err("retired key must fail snapshot open");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("key 1"),
+        "expected error naming retired key 1, got: {err}"
+    );
+}

@@ -10,7 +10,10 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use felix_storage::raft_copy::{BrokerReport, GapFold, MembershipReader, VoterSets, build_report};
+use felix_storage::encryption::OpenKeyring;
+use felix_storage::raft_copy::{
+    BrokerReport, GapFold, MembershipReader, VoterSets, build_report_with_keys,
+};
 use felix_storage::raft_log::FrameStore;
 use felix_storage::raft_log::{EntryCodec, LogPoint, StoredSnapshot};
 
@@ -53,7 +56,28 @@ pub fn reform_report(
     epoch: u64,
     leads: bool,
 ) -> io::Result<BrokerReport<Arc<str>>> {
-    build_report(dir, index_spacing_bytes, probes, epoch, leads, &Memberships)
+    reform_report_with_keys(dir, index_spacing_bytes, probes, epoch, leads, None)
+}
+
+/// [`reform_report`] opening sealed `raft-floor` and `raft-snapshot` files
+/// under `keys` when given.
+pub fn reform_report_with_keys(
+    dir: &Path,
+    index_spacing_bytes: u64,
+    probes: &BTreeSet<u64>,
+    epoch: u64,
+    leads: bool,
+    keys: Option<&OpenKeyring>,
+) -> io::Result<BrokerReport<Arc<str>>> {
+    build_report_with_keys(
+        dir,
+        index_spacing_bytes,
+        probes,
+        epoch,
+        leads,
+        keys,
+        &Memberships,
+    )
 }
 
 /// The snapshot a voter of a re-formed epoch stores at the gap's end, for

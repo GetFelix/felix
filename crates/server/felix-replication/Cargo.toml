@@ -88,6 +88,7 @@ felix-broker = { path = "../felix-broker", version = "0.9.0-preview.0", features
 felix-storage = { path = "../felix-storage", version = "0.9.0-preview.0", features = ["fault-injection", "sim"] }
 # The tests seed jitter, which an optimised build has only with `sim`.
 felix-common = { path = "../felix-common", version = "0.9.0-preview.0", features = ["sim"] }
+felix-keys = { path = "../felix-keys", version = "0.9.0-preview.0" }
 axum = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 tempfile = { workspace = true }

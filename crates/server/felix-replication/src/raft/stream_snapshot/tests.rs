@@ -349,13 +349,33 @@ async fn a_stream_groups_snapshot_store_reads_the_carried_end() {
         (crate::ShardKind::Cache, 41),
     ] {
         let dir = tempfile::tempdir().expect("dir");
-        let store = crate::raft::group::snapshot_store(dir.path(), kind).expect("open");
+        let store = crate::raft::group::snapshot_store(dir.path(), kind, None).expect("open");
         let snapshot = StoredSnapshot {
             last: Some(last),
             meta: Bytes::new(),
             data: data.clone(),
         };
-        assert!(store.install(snapshot).await.expect("install"));
+        assert!(store.install(snapshot.clone()).await.expect("install"));
         assert_eq!(store.covered_end(), Some((last, end)), "{kind:?}");
+
+        // With a keyring, both stream and cache snapshots are sealed on disk
+        // and still report their carried end.
+        let sealed_dir = tempfile::tempdir().expect("sealed dir");
+        let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+        let keys = felix_storage::encryption::SegmentKeys::new(
+            felix_storage::encryption::Keyring::create(b"t", tenant.public_key(), 0)
+                .expect("keyring")
+                .1,
+        );
+        let sealed =
+            crate::raft::group::snapshot_store(sealed_dir.path(), kind, Some(keys.clone()))
+                .expect("open sealed");
+        assert!(sealed.install(snapshot).await.expect("install sealed"));
+        let on_disk = std::fs::read(sealed_dir.path().join("raft-snapshot")).expect("read");
+        assert!(on_disk.starts_with(b"FXSN"), "{kind:?} snapshot not sealed");
+        assert_eq!(sealed.covered_end(), Some((last, end)), "{kind:?}");
+        let reopened = crate::raft::group::snapshot_store(sealed_dir.path(), kind, Some(keys))
+            .expect("reopen sealed");
+        assert_eq!(reopened.covered_end(), Some((last, end)), "{kind:?}");
     }
 }

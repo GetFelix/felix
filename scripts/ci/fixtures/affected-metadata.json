@@ -469,6 +469,10 @@
     {
      "name": "felix-storage",
      "path": "crates/server/felix-storage"
+    },
+    {
+     "name": "felix-keys",
+     "path": "crates/server/felix-keys"
     }
    ],
    "id": "felix-replication",

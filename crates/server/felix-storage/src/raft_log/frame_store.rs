@@ -1864,6 +1864,11 @@ impl FrameStore {
             () = self.inner.durable.wait_stopped() => {}
         }
     }
+
+    /// The shard's rotating encryption keyring, when the log seals on disk.
+    pub fn segment_keys(&self) -> Option<crate::encryption::SegmentKeys> {
+        self.inner.config.frames.keys.clone()
+    }
 }
 
 #[cfg(test)]
