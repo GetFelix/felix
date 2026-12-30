@@ -422,7 +422,7 @@ That lets you assign roles by group without writing per-user policies.
 
 ## Broker Enforcement
 
-Brokers validate Felix tokens (signature and claims) against the tenant JWKS the control plane publishes, and enforce permissions locally with wildcard matching (`keyMatch2` semantics).
+Brokers validate Felix tokens (signature and claims) against the tenant JWKS the control plane publishes, and enforce permissions locally with wildcard matching (where `*` is the only wildcard).
 
 ```mermaid
 sequenceDiagram

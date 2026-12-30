@@ -440,3 +440,82 @@ async fn bootstrap_initialize_reports_internal_error_when_signing_key_ensure_fai
     let response = app.oneshot(request).await.expect("response");
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
+
+#[tokio::test]
+async fn bootstrap_initialize_seeds_default_rules_when_request_names_another_tenant() {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let store = Arc::new(MetadataStore::in_memory(StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    }));
+    let mut state = crate::test_support::app_state_ready(Arc::clone(&store));
+    state.bootstrap_enabled = true;
+    state.bootstrap_tokens = vec!["secret".to_string()];
+    let app = crate::api::router::build_bootstrap_router(state);
+
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/internal/bootstrap/tenants/tenant-b/initialize")
+        .header("content-type", "application/json")
+        .header("X-Felix-Bootstrap-Token", "secret")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "display_name": "Tenant B",
+                "idp_issuers": [],
+                "initial_admin_principals": ["p:admin-b"],
+                "policies": [
+                    {
+                        "subject": "role:tenant-admin",
+                        "object": "tenant:tenant-a",
+                        "action": "tenant.manage"
+                    },
+                    {
+                        "subject": "role:tenant-admin",
+                        "object": "tenant:tenant-a",
+                        "action": "rbac.view"
+                    },
+                    {
+                        "subject": "role:tenant-admin",
+                        "object": "tenant:tenant-a",
+                        "action": "rbac.policy.manage"
+                    },
+                    {
+                        "subject": "role:tenant-admin",
+                        "object": "tenant:tenant-a",
+                        "action": "rbac.assignment.manage"
+                    },
+                    {
+                        "subject": "role:tenant-admin",
+                        "object": "namespace:tenant-a/*",
+                        "action": "ns.manage"
+                    }
+                ]
+            })
+            .to_string(),
+        ))
+        .expect("request");
+
+    let response = app.oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let policies = store
+        .list_rbac_policies("tenant-b")
+        .await
+        .expect("list policies");
+    for (object, action) in [
+        ("tenant:tenant-b", "tenant.manage"),
+        ("tenant:tenant-b", "rbac.view"),
+        ("tenant:tenant-b", "rbac.policy.manage"),
+        ("tenant:tenant-b", "rbac.assignment.manage"),
+        ("namespace:tenant-b/*", "ns.manage"),
+    ] {
+        assert!(
+            policies.iter().any(|p| p.subject == "role:tenant-admin"
+                && p.object == object
+                && p.action == action),
+            "missing default rule ({object}, {action}) in {policies:?}"
+        );
+    }
+}

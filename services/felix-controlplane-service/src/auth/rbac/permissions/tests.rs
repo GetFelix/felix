@@ -136,40 +136,50 @@ async fn inherited_role_gives_its_permissions() {
     assert!(perms.contains(&"ns.manage:namespace:tenant-a/payments".to_string()));
 }
 
-// Bootstrap uses `key_match2` to decide whether a caller's policy already covers
-// a seed rule. It reads `:name` as a path parameter, so the tenant id in a
-// pattern matches any tenant. These cases record that, not what it should do.
+// Bootstrap uses `felix_authz::wildcard_match` (where `*` is the only wildcard)
+// to decide whether a caller's policy already covers a default seed rule.
 #[test]
-fn key_match2_matches_these_and_nothing_wider() {
-    use casbin::function_map::key_match2;
+fn wildcard_match_does_not_match_across_tenants() {
+    use felix_authz::wildcard_match;
 
-    for (key, pattern) in [
+    for (pattern, value) in [
         ("tenant:tenant-a", "tenant:tenant-a"),
-        ("tenant:tenant-b", "tenant:tenant-a"),
-        ("namespace:tenant-a/payments", "namespace:tenant-a/*"),
-        ("namespace:tenant-b/payments", "namespace:tenant-a/*"),
+        ("tenant:*", "tenant:tenant-a"),
+        ("namespace:tenant-a/*", "namespace:tenant-a/*"),
+        ("namespace:tenant-a/*", "namespace:tenant-a/payments"),
         (
-            "stream:tenant-b/payments/orders",
             "stream:tenant-a/payments/*",
+            "stream:tenant-a/payments/orders",
         ),
     ] {
-        assert!(key_match2(key, pattern), "{key} should match {pattern}");
+        assert!(
+            wildcard_match(pattern, value),
+            "{pattern} should match {value}"
+        );
     }
 
-    for (key, pattern) in [
+    for (pattern, value) in [
+        ("tenant:tenant-a", "tenant:tenant-b"),
+        ("namespace:tenant-a/*", "namespace:tenant-b/*"),
+        ("namespace:tenant-a/*", "namespace:tenant-b/payments"),
+        ("namespace:tenant-a/payments", "namespace:tenant-a/*"),
+        (
+            "stream:tenant-a/payments/*",
+            "stream:tenant-b/payments/orders",
+        ),
         ("tenant", "tenant:tenant-a"),
         ("tenant:tenant-a/payments", "tenant:tenant-a"),
         ("namespace:tenant-a/payments", "tenant:tenant-a"),
         ("namespace:tenant-a", "namespace:tenant-a/*"),
         ("stream:tenant-a/payments", "namespace:tenant-a/*"),
         (
-            "stream:tenant-a/billing/orders",
             "stream:tenant-a/payments/*",
+            "stream:tenant-a/billing/orders",
         ),
     ] {
         assert!(
-            !key_match2(key, pattern),
-            "{key} should not match {pattern}"
+            !wildcard_match(pattern, value),
+            "{pattern} should not match {value}"
         );
     }
 }
