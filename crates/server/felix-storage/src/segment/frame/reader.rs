@@ -308,6 +308,80 @@ impl FrameReader {
         Ok(frames)
     }
 
+    /// Walk frames from `seek_offset` (or the segment start when `None`),
+    /// decoding each body when plaintext or when its key is held, or verifying
+    /// its ciphertext checksum when sealed without a key (#4040).
+    ///
+    /// Stops when `visit` returns `false` or on the first corrupt/truncated
+    /// frame (which is handed to `visit` as `Err`). Returns `(start_pos, via_index)`.
+    #[cfg(feature = "raft")]
+    pub(crate) fn inspect_from(
+        &self,
+        index: Option<&FrameIndex>,
+        seek_offset: Option<Offset>,
+        mut visit: impl FnMut(
+            u64,
+            std::result::Result<InspectedFrame, (Option<Offset>, Corruption)>,
+        ) -> bool,
+    ) -> Result<(u64, bool)> {
+        let file_len = self.file.metadata()?.len();
+        let mut cursor = SegmentCursor::ending_at(&self.file, file_len);
+        let seek_entry = seek_offset
+            .zip(index)
+            .and_then(|(offset, idx)| idx.seek_offset(offset));
+        let start_pos = self.start(&mut cursor, seek_entry, file_len);
+        let via_index = seek_entry
+            .is_some_and(|e| start_pos == e.position && start_pos > self.header.encoded_len());
+        let mut position = start_pos;
+
+        while position < file_len {
+            let header = match self.header_at(&mut cursor, position) {
+                Ok(header) => header,
+                Err(StorageError::Corruption(detail)) => {
+                    visit(position, Err((None, detail)));
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+            if position.saturating_add(header.total_len) > file_len {
+                let detail = Corruption::new(CorruptionKind::Truncated {
+                    needed: header.total_len,
+                    available: file_len.saturating_sub(position),
+                })
+                .in_segment(&self.label, self.segment_id)
+                .at_position(position);
+                visit(position, Err((Some(header.base_offset), detail)));
+                break;
+            }
+            let inspected = if self.header.seal.is_some() && self.key.is_none() {
+                let bytes = cursor.slice_at(position, header.total_len as usize)?;
+                match verify_sealed_frame(&header, bytes) {
+                    Ok(_) => Ok(InspectedFrame::Sealed { header }),
+                    Err(err) => Err((
+                        Some(header.base_offset),
+                        err.in_segment(&self.label, self.segment_id)
+                            .at_position(position),
+                    )),
+                }
+            } else {
+                match self.body_at(&mut cursor, header, position) {
+                    Ok(frame) => Ok(InspectedFrame::Decoded { header, frame }),
+                    Err(StorageError::Corruption(detail)) => {
+                        Err((Some(header.base_offset), detail))
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            let is_err = inspected.is_err();
+            let keep_going = visit(position, inspected);
+            if is_err || !keep_going {
+                break;
+            }
+            position += header.total_len;
+        }
+        Ok((start_pos, via_index))
+    }
+
     /// Where a walk starts: at `entry` when a frame with its index and base
     /// offset is there, else at the first frame. An index is never trusted,
     /// so a rotted entry costs a longer walk, never a wrong answer.
@@ -381,6 +455,15 @@ impl FrameReader {
 
 fn corrupt(err: Corruption, label: &str, segment_id: SegmentId, position: u64) -> StorageError {
     StorageError::Corruption(err.in_segment(label, segment_id).at_position(position))
+}
+
+/// One frame inspected from a segment: decoded when plaintext or when its
+/// key is held, or verified-ciphertext-only when sealed without a key.
+#[cfg(feature = "raft")]
+#[derive(Debug)]
+pub(crate) enum InspectedFrame {
+    Decoded { header: FrameHeader, frame: Frame },
+    Sealed { header: FrameHeader },
 }
 
 #[cfg(test)]

@@ -592,3 +592,95 @@ fn json_for_a_stop_is_a_line_with_the_error() {
             .is_some_and(|e| e.contains("checksum"))
     );
 }
+
+#[tokio::test]
+async fn raft_frames_records_render_plaintext_and_sealed_clearly() {
+    fn make_raft_shard(data: &Path, sealed: bool) {
+        use bytes::Bytes;
+        use felix_storage::encryption::{Keyring, SegmentKeys};
+        use felix_storage::log::Index;
+        use felix_storage::raft_log::FrameStoreConfig;
+        use felix_storage::raft_log::frame_log::{FrameLog, LogStart};
+        use felix_storage::segment::frame::{Frame, FrameBody, FrameKind, FrameRecord};
+
+        let dir = felix_storage::inspect::shard_dir(data, Store::Stream, &key());
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = FrameStoreConfig::from(&config()).frames;
+        if sealed {
+            let tenant = felix_keys::HybridPrivateKey::generate().expect("key");
+            let (keyring, open) = Keyring::create(b"acme", tenant.public_key(), 0).expect("kr");
+            keyring.store(&dir).expect("store");
+            cfg.keys = Some(SegmentKeys::new(open));
+        }
+        let mut log = FrameLog::open(
+            &dir,
+            "acme/default/orders/0",
+            cfg,
+            LogStart {
+                index: Index::new(0),
+                offset: 0,
+            },
+            None,
+            &[],
+        )
+        .expect("open");
+        let frames: Vec<Frame> = (0..5u64)
+            .map(|i| Frame {
+                index: Index::new(i),
+                generation: 1,
+                base_offset: i,
+                kind: FrameKind::Data { producer: None },
+                switched: false,
+                body: FrameBody::Records(vec![FrameRecord {
+                    timestamp_micros: WHEN + i,
+                    payload: Bytes::from(format!("raft-{i:02}")),
+                    headers: None,
+                    publisher: None,
+                }]),
+            })
+            .collect();
+        log.append(&frames).expect("append");
+    }
+
+    // Plaintext Raft shard decodes offsets and payloads cleanly with exit 0.
+    let plain = tempfile::tempdir().expect("dir");
+    make_raft_shard(plain.path(), false);
+    let mut asked = args(plain.path(), 2, 1);
+    asked.payload = true;
+    let (plain_report, offset) = read(&asked).expect("read");
+    assert_eq!(offset, 2);
+    assert_eq!(outcome(&plain_report, offset), (0, vec![]));
+    let text = render(&plain_report, offset, true);
+    assert!(text.contains("|raft-02|"), "{text}");
+    assert!(text.contains("ok"), "{text}");
+    let json_val: Value = serde_json::from_str(&json_lines(&plain_report)[1]).expect("json");
+    assert_eq!(json_val["offset"], 2);
+    assert_eq!(json_val["sealed"], false);
+    assert_eq!(json_val["payload_utf8"], "raft-02");
+
+    // Sealed Raft shard without key marks rows sealed, notes the exact range, and exits 1.
+    let sealed = tempfile::tempdir().expect("dir");
+    make_raft_shard(sealed.path(), true);
+    let mut asked_sealed = args(sealed.path(), 2, 1);
+    asked_sealed.payload = true;
+    let (sealed_report, offset) = read(&asked_sealed).expect("read");
+    let (code, notes) = outcome(&sealed_report, offset);
+    assert_eq!(code, 1);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("3 records at offsets 1 to 3 are sealed")),
+        "{notes:?}"
+    );
+    let text = render(&sealed_report, offset, true);
+    assert!(text.contains("sealed (key required)"), "{text}");
+    assert!(
+        text.contains("offset 2 payload: sealed (key required)"),
+        "{text}"
+    );
+    assert!(!text.contains("raft-02"), "plaintext must not leak: {text}");
+    let sealed_json: Value = serde_json::from_str(&json_lines(&sealed_report)[1]).expect("json");
+    assert_eq!(sealed_json["offset"], 2);
+    assert_eq!(sealed_json["sealed"], true);
+    assert!(sealed_json["payload_bytes"].is_null());
+}

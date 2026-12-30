@@ -245,7 +245,62 @@ fn outcome(report: &RecordsReport, offset: u64) -> (u8, Vec<String>) {
             code = EXIT_WOULD_REPAIR;
         }
     }
+    let sealed_offsets: Vec<u64> = report
+        .records
+        .iter()
+        .filter(|record| record.sealed)
+        .map(|record| record.offset)
+        .collect();
+    if !sealed_offsets.is_empty() {
+        notes.push(sealed_note(&sealed_offsets));
+        if code == 0 {
+            code = 1;
+        }
+    }
     (code, notes)
+}
+
+fn sealed_note(offsets: &[u64]) -> String {
+    let ranges = offset_ranges(offsets);
+    let noun = if offsets.len() == 1 {
+        "1 record"
+    } else {
+        "records"
+    };
+    if offsets.len() == 1 {
+        format!(
+            "{noun} at {ranges} is sealed: stored bytes verified, but timestamps, payloads and \
+             headers require the tenant key"
+        )
+    } else {
+        format!(
+            "{} {noun} at {ranges} are sealed: stored bytes verified, but timestamps, payloads \
+             and headers require the tenant key",
+            offsets.len()
+        )
+    }
+}
+
+fn offset_ranges(offsets: &[u64]) -> String {
+    let mut parts = Vec::new();
+    let mut idx = 0;
+    while idx < offsets.len() {
+        let start = offsets[idx];
+        let mut end = start;
+        while idx + 1 < offsets.len()
+            && (offsets[idx + 1] == end || offsets[idx + 1] == end.saturating_add(1))
+        {
+            idx += 1;
+            end = offsets[idx];
+        }
+        if start == end {
+            parts.push(format!("offset {start}"));
+        } else {
+            parts.push(format!("offsets {start} to {end}"));
+        }
+        idx += 1;
+    }
+    parts.join(", ")
 }
 
 fn stop_note(stop: &Stop) -> String {
@@ -273,15 +328,20 @@ fn render(report: &RecordsReport, asked: u64, payloads: bool) -> String {
         .records
         .iter()
         .map(|record| {
+            let (payload_bytes, checksum) = if record.sealed {
+                ("sealed".to_string(), "sealed (key required)".to_string())
+            } else {
+                (record.payload_len.to_string(), "ok".to_string())
+            };
             vec![
                 marker(record.offset, asked),
                 record.offset.to_string(),
                 time(record.timestamp_micros),
                 kind(&record.mark),
-                record.payload_len.to_string(),
+                payload_bytes,
                 record.segment.to_string(),
                 record.position.to_string(),
-                "ok".to_string(),
+                checksum,
             ]
         })
         .collect();
@@ -319,7 +379,13 @@ fn render(report: &RecordsReport, asked: u64, payloads: bool) -> String {
     )];
     if payloads {
         for record in &report.records {
-            if let Some(bytes) = &record.payload {
+            if record.sealed {
+                out.push(String::new());
+                out.push(format!(
+                    "offset {} payload: sealed (key required)",
+                    record.offset
+                ));
+            } else if let Some(bytes) = &record.payload {
                 out.push(String::new());
                 out.push(payload_dump(record, bytes));
             }
@@ -396,9 +462,10 @@ fn record_json(record: &RecordView) -> Value {
         "time": (record.timestamp_micros != 0).then(|| time(record.timestamp_micros)),
         "timestamp_micros": record.timestamp_micros,
         "kind": kind(&record.mark),
-        "payload_bytes": record.payload_len,
+        "payload_bytes": (!record.sealed).then_some(record.payload_len),
         "checksum": format!("{:#010x}", record.checksum),
         "checksum_ok": true,
+        "sealed": record.sealed,
         "segment": record.segment,
         "byte": record.position,
         "publisher": record.publisher.as_ref().map(|p| String::from_utf8_lossy(p).into_owned()),

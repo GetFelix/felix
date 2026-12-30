@@ -951,6 +951,11 @@ impl FrameHeader {
         offset_after(self.base_offset, self.count, self.switched)
     }
 
+    /// Checksum stored in the frame header covering the frame body.
+    pub fn checksum(&self) -> u32 {
+        self.checksum
+    }
+
     fn header_len(&self) -> u64 {
         FRAME_HEADER_LEN + self.kind.tag_len()
     }

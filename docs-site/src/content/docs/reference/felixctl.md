@@ -2050,7 +2050,7 @@ felixctl inspect subs --node broker-a --cursor eyJ0ZW5hbnRfaWQiOi4uLn0
 
 Work on a broker's data directory with the tools in the felix-broker binary. These run on the host that holds the directory, with felix-broker installed there: felixctl finds it with --broker-bin (before `data`), then $FELIX_BROKER_BIN, then PATH, passes every argument after the subcommand through unchanged, --help included, and ends with its exit status.
 
-`data inspect segments\|records` reads a data directory, read-only: what startup would decide about every shard's segments and, for a log an older release wrote, the records around an offset. `data restore-point` cuts a stopped broker's logs back to a backup point written by `felixctl backup-point`, and with --check says whether a copy can be cut back. For their own usage run `felixctl data inspect --help` or `felixctl data restore-point --help`.
+`data inspect segments\|records` reads a data directory, read-only: what startup would decide about every shard's segments and the records around an offset (for both Raft `.frames` logs and older `.log` segments). `data restore-point` cuts a stopped broker's logs back to a backup point written by `felixctl backup-point`, and with --check says whether a copy can be cut back. For their own usage run `felixctl data inspect --help` or `felixctl data restore-point --help`.
 
 ```text
 felixctl data [OPTIONS] <COMMAND>

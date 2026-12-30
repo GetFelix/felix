@@ -91,6 +91,10 @@ pub struct RecordView {
     pub headers_len: Option<u64>,
     /// The payload cut at [`PAYLOAD_PREVIEW_BYTES`], only when asked for.
     pub payload: Option<Vec<u8>>,
+    /// The record sits in a sealed frame whose key was not provided, so its
+    /// body could not be decoded (its frame header and ciphertext checksum
+    /// still verified).
+    pub sealed: bool,
 }
 
 /// Where a read stopped on a record that does not verify.
@@ -139,6 +143,11 @@ pub struct Seek {
 /// `repair_checksum_tail` and `verify_all_on_open` affect the result. Nothing
 /// is written.
 pub fn read_records(dir: &Path, query: &RecordsQuery, config: &LogConfig) -> Result<RecordsReport> {
+    #[cfg(feature = "raft")]
+    if holds_raft_log(dir, &label_of(dir))? {
+        return retrying(dir, || super::frames::read_records(dir, query, config));
+    }
+    #[cfg(not(feature = "raft"))]
     refuse_raft_log(dir)?;
     retrying(dir, || read_once(dir, query, config))
 }
@@ -146,6 +155,11 @@ pub fn read_records(dir: &Path, query: &RecordsQuery, config: &LogConfig) -> Res
 /// The first record that does not verify, reading the shard from its start.
 /// `None` when every record does.
 pub fn first_damage(dir: &Path, config: &LogConfig) -> Result<Option<Stop>> {
+    #[cfg(feature = "raft")]
+    if holds_raft_log(dir, &label_of(dir))? {
+        return retrying(dir, || super::frames::first_damage(dir, config));
+    }
+    #[cfg(not(feature = "raft"))]
     refuse_raft_log(dir)?;
     retrying(dir, || {
         let label = label_of(dir);
@@ -171,13 +185,12 @@ pub fn first_damage(dir: &Path, config: &LogConfig) -> Result<Option<Stop>> {
     })
 }
 
-/// Refuse a Raft shard's log, which keeps its records in frames this read
-/// does not decode. Read as a record log it would look empty.
+/// Refuse a Raft shard's log when built without the `raft` feature.
+#[cfg(not(feature = "raft"))]
 fn refuse_raft_log(dir: &Path) -> Result<()> {
     if holds_raft_log(dir, &label_of(dir))? {
         return Err(StorageError::Unsupported(
-            "a Raft shard's log keeps its records in frames, which `inspect records` does not \
-             read; `inspect segments` checks them",
+            "a Raft shard's log keeps its records in frames, which requires the `raft` feature",
         ));
     }
     Ok(())
@@ -354,7 +367,7 @@ fn retired_cut_continues(actions: &[Action], id: SegmentId, position: u64) -> bo
 
 /// Whether startup cuts segment `id` at `position`: a torn tail of the active
 /// segment, or an unsealed retired segment back to its last intact record.
-fn startup_cuts(actions: &[Action], id: SegmentId, position: u64) -> bool {
+pub(super) fn startup_cuts(actions: &[Action], id: SegmentId, position: u64) -> bool {
     actions.iter().any(|action| match action {
         Action::TruncateTail {
             segment,
@@ -545,6 +558,7 @@ impl<'a> Walk<'a> {
                         let keep = decoded.payload.len().min(PAYLOAD_PREVIEW_BYTES);
                         decoded.payload[..keep].to_vec()
                     }),
+                    sealed: false,
                 });
             }
             position += total;

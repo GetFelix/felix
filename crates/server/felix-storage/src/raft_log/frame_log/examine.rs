@@ -377,5 +377,18 @@ fn view_of(
     Ok(view)
 }
 
+/// The on-disk path of every live segment (including an adoptable provisional
+/// segment that recovery would adopt on open), keyed by segment `first_index`.
+pub(crate) fn live_segment_paths(
+    dir: &Path,
+    label: &str,
+    config: &FrameLogConfig,
+) -> Result<std::collections::HashMap<u64, PathBuf>> {
+    Ok(live_segments(dir, label, config, &mut Vec::new())?
+        .into_iter()
+        .map(|segment| (segment.first.get(), segment.path))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests;

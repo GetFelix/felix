@@ -47,7 +47,7 @@ use crate::segment::frame::stamp;
 mod examine;
 mod mark;
 mod sealed_index;
-pub(crate) use examine::{entries_ending_at, examine};
+pub(crate) use examine::{entries_ending_at, examine, live_segment_paths};
 pub(crate) use mark::FILE_NAME as MARK_FILE_NAME;
 pub(crate) use sealed_index::{ColdSegment, ReadError, Repair, Warm};
 use sealed_index::{IndexRef, Sealed, Seek};
