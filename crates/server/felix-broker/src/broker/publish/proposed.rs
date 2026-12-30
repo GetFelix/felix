@@ -593,12 +593,10 @@ impl<E: Send + 'static> ProposedPublish<E> {
         answered: impl FnOnce(std::result::Result<PublishOutcome, E>),
     ) {
         let bounded = self.answer_within.is_some();
-        let outcome = self.answer().await;
-        let stop_on_err = bounded && outcome.is_err();
-        answered(outcome);
-        // A caller that bounded its wait is not held past a timeout or refusal
-        // by a commit still to come: `Drop` finishes the batch on a task.
-        if stop_on_err && self.finishing.is_some() {
+        answered(self.answer().await);
+        // A caller that bounded its wait is not held past it by a commit
+        // still to come: `Drop` finishes the batch on a task.
+        if bounded && self.finishing.is_some() {
             return;
         }
         // Each is left in place while it runs: dropped part way, `Drop`
@@ -624,15 +622,26 @@ impl<E: Send + 'static> ProposedPublish<E> {
         F: FnOnce(std::result::Result<PublishOutcome, E>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        let bounded = self.answer_within.is_some();
+        let deadline = self
+            .answer_within
+            .as_ref()
+            .map(|(timeout, _)| tokio::time::Instant::now() + *timeout);
         let outcome = self.answer().await;
-        let stop_on_err = bounded && outcome.is_err();
+        let stop_on_err = deadline.is_some() && outcome.is_err();
         answered(outcome).await;
         if stop_on_err && self.finishing.is_some() {
             return;
         }
         if let Some(finishing) = self.finishing.as_mut() {
-            let finished = finishing.await;
+            let finished = match deadline {
+                Some(deadline) => match tokio::time::timeout_at(deadline, finishing).await {
+                    Ok(finished) => finished,
+                    // A partitioned leader answered early on its lease; free
+                    // the caller's task at the deadline and let `Drop` finish.
+                    Err(_) => return,
+                },
+                None => finishing.await,
+            };
             self.finishing = None;
             self.releasing = finished.release.map(releasing);
         }
