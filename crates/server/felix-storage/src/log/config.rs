@@ -530,6 +530,22 @@ impl LogConfig {
     pub(crate) fn may_seal_as(status: Option<&crate::encryption::TenantStatus>) -> bool {
         status == Some(&crate::encryption::TenantStatus::Encrypts)
     }
+
+    /// Effective segment size for a log with `configured` `segment_size_bytes`
+    /// and `retention_bytes`. When `retention_bytes` is smaller than
+    /// `configured`, rolls smaller segments (`retention_bytes / 2`, floored at
+    /// `1024.min(configured)`) so an active segment cannot keep a whole
+    /// 256 MiB segment beyond a small retention bound.
+    pub fn effective_segment_size_bytes(configured: u64, retention_bytes: Option<u64>) -> u64 {
+        const MIN_BOUNDED_SEGMENT_BYTES: u64 = 1024;
+        match retention_bytes {
+            Some(max_bytes) if max_bytes < configured => {
+                let floor = MIN_BOUNDED_SEGMENT_BYTES.min(configured);
+                (max_bytes / 2).clamp(floor, configured)
+            }
+            _ => configured,
+        }
+    }
 }
 
 impl Default for LogConfig {

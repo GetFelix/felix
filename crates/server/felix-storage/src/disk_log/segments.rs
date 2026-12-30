@@ -81,11 +81,15 @@ impl SegmentSet {
     pub(super) fn new(
         dir: PathBuf,
         label: String,
-        config: LogConfig,
+        mut config: LogConfig,
         sealed: Vec<SealedEntry>,
         active: SegmentWriter,
         files: Arc<SealedFiles>,
     ) -> Result<Self> {
+        config.segment_size_bytes = LogConfig::effective_segment_size_bytes(
+            config.segment_size_bytes,
+            config.retention_bytes,
+        );
         let active_reader = Arc::new(SegmentReader::open_with(
             active.path(),
             active.id(),
@@ -106,6 +110,10 @@ impl SegmentSet {
             next_segment_id,
             closed: false,
         })
+    }
+
+    pub(super) fn set_segment_size_bytes(&mut self, bytes: u64) {
+        self.config.segment_size_bytes = bytes;
     }
 
     #[cfg(test)]
@@ -274,13 +282,18 @@ impl SegmentSet {
     /// The sealed segments retention may look at, oldest first, and the log's
     /// size. Copied out so the pass can read timestamps without the lock.
     pub(super) fn retention_plan(&self) -> RetentionPlan {
+        let active_bytes = if self.active.record_count() > 0 {
+            self.active.size_bytes()
+        } else {
+            0
+        };
         RetentionPlan {
             total_bytes: self
                 .sealed
                 .iter()
                 .map(|entry| entry.descriptor.size_bytes)
                 .sum::<u64>()
-                + self.active.size_bytes(),
+                + active_bytes,
             candidates: self
                 .sealed
                 .iter()
@@ -499,7 +512,8 @@ impl RetentionPlan {
                 break;
             }
             let hidden = candidate.descriptor().last_offset < hidden_below;
-            let over_size = max_bytes.is_some_and(|max| total_bytes > max);
+            let over_size = max_bytes
+                .is_some_and(|max| total_bytes.saturating_sub(candidate.valid_bytes()) >= max);
             let too_old = !hidden
                 && match max_age_micros {
                     // The newest record decides: a segment is only expired once

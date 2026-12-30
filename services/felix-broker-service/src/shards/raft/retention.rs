@@ -84,6 +84,11 @@ impl RaftShards {
             loop {
                 ticker.tick().await;
                 let Some(shards) = me.upgrade() else { return };
+                if let Some(storage) = shards.broker.durable_storage() {
+                    let bounds =
+                        storage.stream_retention(&key.tenant_id, &key.namespace, &key.stream);
+                    log.bound_segment_size(storage.config().segment_size_bytes, bounds.bytes);
+                }
                 match shards.enforce_retention(&key, &log, &stream).await {
                     Pass::Nothing => {}
                     Pass::Trimmed(floor) => {
@@ -136,6 +141,7 @@ impl RaftShards {
             return Pass::Nothing;
         };
         let bounds = storage.stream_retention(&key.tenant_id, &key.namespace, &key.stream);
+        log.bound_segment_size(storage.config().segment_size_bytes, bounds.bytes);
         let cut = match log.retention_cut(bounds).await {
             Ok(Some(cut)) => cut,
             Ok(None) => return Pass::Nothing,

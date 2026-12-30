@@ -728,9 +728,22 @@ impl FrameStore {
         sealed.iter().map(|(_, bytes)| bytes).sum::<u64>() + active
     }
 
+    /// Adjust the active segment rollover target for `retention_bytes` against
+    /// `configured_segment_bytes` so a small `retention_bytes` rolls smaller
+    /// segments.
+    pub fn bound_segment_size(&self, configured_segment_bytes: u64, retention_bytes: Option<u64>) {
+        let target =
+            LogConfig::effective_segment_size_bytes(configured_segment_bytes, retention_bytes);
+        if self.inner.log.read().segment_bytes() != target {
+            self.inner.log.write().set_segment_bytes(target);
+        }
+    }
+
     /// See [`DiskLog::retention_cut`](crate::DiskLog::retention_cut): where
-    /// `bounds` would start the log, always a segment boundary. The leader
-    /// hides what it names with a head trim; only a purge removes segments.
+    /// `bounds` would start the log, always a segment boundary. A size cut
+    /// keeps at least `bounds.bytes` of the newest records so cutting at a
+    /// fresh boundary never hides records just written. The leader hides what
+    /// it names with a head trim; only a purge removes segments.
     pub async fn retention_cut(&self, bounds: Retention) -> Result<Option<Offset>> {
         if !bounds.is_set() {
             return Ok(None);
@@ -738,8 +751,13 @@ impl FrameStore {
         let hidden_below = self.inner.head_floor();
         self.blocking(move |inner| {
             inner.check_usable()?;
-            let (sealed, active) = inner.log.read().sealed_sizes();
-            let mut total = sealed.iter().map(|(_, bytes)| bytes).sum::<u64>() + active;
+            let (sealed, active, active_holds_any) = {
+                let log = inner.log.read();
+                let (sealed, active) = log.sealed_sizes();
+                (sealed, active, log.active_holds_any())
+            };
+            let mut total = sealed.iter().map(|(_, bytes)| bytes).sum::<u64>()
+                + if active_holds_any { active } else { 0 };
             let max_age = bounds
                 .age
                 .map(|age| age.as_micros().min(u128::from(u64::MAX)) as u64);
@@ -752,7 +770,9 @@ impl FrameStore {
                     break;
                 };
                 let hidden = end <= hidden_below;
-                let over_size = bounds.bytes.is_some_and(|max| total > max);
+                let over_size = bounds
+                    .bytes
+                    .is_some_and(|max| total.saturating_sub(bytes) >= max);
                 // The newest entry decides, so nothing younger than the
                 // bound goes; a segment whose last entry cannot be read is
                 // kept.

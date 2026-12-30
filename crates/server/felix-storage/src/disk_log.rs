@@ -843,6 +843,14 @@ impl DiskLog {
         self.inner.segments.read().check_open()?;
         self.inner.config.check_retention(retention)?;
         *self.inner.retention_bounds.lock() = retention;
+        let effective = LogConfig::effective_segment_size_bytes(
+            self.inner.config.segment_size_bytes,
+            retention.bytes,
+        );
+        self.inner
+            .segments
+            .write()
+            .set_segment_size_bytes(effective);
         if retention.is_set() {
             self.inner.start_retention()?;
         }

@@ -419,3 +419,87 @@ async fn a_raft_member_does_not_offload() {
     assert!(shards.log_of(&key("orders", 0)).await.is_some());
     shards.runtime.shutdown().await;
 }
+
+/// **A Raft stream with `retention_bytes` below the broker's
+/// `segment_size_bytes` rolls smaller segments, trims and purges well below
+/// the default segment size, and always leaves at least `retention_bytes` of
+/// the newest records.**
+#[tokio::test]
+async fn small_retention_bytes_bounds_raft_active_segment_and_keeps_newest_records() {
+    let root = tempfile::tempdir().expect("tempdir");
+    const BOUND: u64 = 4096;
+    const CONFIGURED: u64 = 1 << 20;
+    let config = LogConfig {
+        fsync_mode: FsyncMode::None,
+        preallocate_segments: false,
+        segment_size_bytes: CONFIGURED,
+        retention_check_interval: NO_TIMER,
+        ..LogConfig::default()
+    };
+    let broker = broker_with_config(
+        root.path(),
+        1,
+        INCARNATION,
+        ConsistencyLevel::Leader,
+        config,
+    )
+    .await;
+    broker.allow_raft_head_trims_when(|| true);
+    broker
+        .register_stream(
+            "t1",
+            "ns",
+            "orders",
+            StreamMetadata {
+                durable: true,
+                incarnation: INCARNATION,
+                replication_factor: Some(1),
+                consistency: ConsistencyLevel::Leader,
+                retention: Retention {
+                    bytes: Some(BOUND),
+                    age: None,
+                },
+                ..StreamMetadata::default()
+            },
+        )
+        .await
+        .expect("register stream");
+    let shards = shards(&broker);
+    lead_orders(&shards).await;
+    let orders = key("orders", 0);
+    let term = shards.leading(&orders).expect("term");
+    let engine = Arc::new(engine(&shards));
+    let handle = broker
+        .resolve_stream_handle("t1", "ns", "orders", 0)
+        .await
+        .expect("handle");
+    let log = shards.log_of(&orders).await.expect("log");
+
+    for _ in 0..160 {
+        publish_one(&broker, &engine, &handle, term).await;
+    }
+
+    let pass = shards.enforce_retention(&orders, &log, &handle).await;
+    assert!(
+        matches!(pass, Pass::Trimmed(floor) if floor > 0),
+        "expected smaller segments to roll and trim well below 1 MiB: {pass:?}"
+    );
+
+    let purged = shards.runtime.purge_below_floor(&orders).await;
+    assert!(purged.is_some(), "expected purge below floor");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while log.segment_bytes() > BOUND * 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("purged segments freed disk well below 1 MiB");
+
+    assert!(
+        log.segment_bytes() >= BOUND,
+        "retention must keep at least retention_bytes ({BOUND}), left {}",
+        log.segment_bytes()
+    );
+
+    shards.runtime.shutdown().await;
+}

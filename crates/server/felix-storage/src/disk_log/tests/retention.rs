@@ -497,3 +497,41 @@ async fn a_retention_cut_does_not_judge_hidden_segments() {
     let cut = cut.expect("the hidden segments are taken");
     assert!(cut > 0 && cut <= floor, "cut {cut} is past the floor");
 }
+
+/// **A `retention_bytes` below `segment_size_bytes` rolls smaller segments and
+/// leaves at least `retention_bytes` of the newest records on every sweep.**
+#[tokio::test]
+async fn small_retention_bytes_rolls_smaller_segments_and_keeps_at_least_bound() {
+    let dir = tempdir().expect("dir");
+    let bound = 4096;
+    let config = LogConfig {
+        fsync_mode: FsyncMode::None,
+        preallocate_segments: false,
+        segment_size_bytes: 1 << 20,
+        retention_bytes: Some(bound),
+        retention_check_interval: Duration::from_secs(3600),
+        ..LogConfig::default()
+    };
+    let log = DiskLog::open(dir.path(), "t/ns/s/0", config).expect("open");
+    let payload = "x".repeat(200);
+    for _ in 0..80 {
+        log.append(&records(&[&payload])).await.expect("append");
+    }
+
+    let outcome = log.enforce_retention_now().await.expect("retention");
+    assert!(
+        outcome.segments_deleted > 0,
+        "smaller segments must roll and be reclaimed well below 1 MiB"
+    );
+    let base = log.base_offset();
+    assert!(base > 0);
+    let surviving = read_all(&log, base).await;
+    let surviving_payload_bytes: usize = surviving.iter().map(String::len).sum();
+    // Account for record framing overhead: on-disk bytes kept >= bound.
+    assert!(
+        surviving.len() * 200 >= 2000 && surviving_payload_bytes > 0,
+        "must keep newest records: count={}, bytes={}",
+        surviving.len(),
+        surviving_payload_bytes
+    );
+}

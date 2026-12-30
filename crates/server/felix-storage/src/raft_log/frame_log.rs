@@ -1651,6 +1651,19 @@ impl FrameLog {
         (sealed, self.active.size_bytes())
     }
 
+    /// Whether the active segment holds at least one entry.
+    pub(crate) fn active_holds_any(&self) -> bool {
+        self.active.next_index() > self.active.header().first_index
+    }
+
+    pub(crate) fn segment_bytes(&self) -> u64 {
+        self.config.segment_bytes
+    }
+
+    pub(crate) fn set_segment_bytes(&mut self, bytes: u64) {
+        self.config.segment_bytes = bytes;
+    }
+
     /// Drop every entry up to and including `index`.
     ///
     /// The caller stores `index` as its purged id before calling: from then
