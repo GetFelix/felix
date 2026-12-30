@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798613847769,
+  "lastUpdate": 1798614745952,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -116160,6 +116160,72 @@ window.BENCHMARK_DATA = {
             "range": "924.22",
             "unit": "us",
             "extra": "trials: 5\nmedian: 580.00\nmean: 985.40\nstdev: 924.22\ncv: 93.79%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8de1e8efffda84e9eb374b6a132766d169f700c6",
+          "message": "client: drop oldest queued item under ClientSubQueuePolicy::DropOld (#4126) (#4197)\n\nClientSubQueuePolicy::DropOld previously fell back to tokio::sync::mpsc\ntry_send, dropping the arriving item instead of the oldest queued one.\n\nAdd a bounded ring-buffer queue for DropOld in subscribe/queue.rs while\nkeeping the tokio mpsc fast path for Block and DropNew. Under DropOld,\nan arriving live item evicts the oldest droppable item and keeps the\nsubscription running so the reader receives the newest items; items\nqueued via Block (control frames, history records, terminal errors) are\nmarked non-droppable and are never evicted.\n\nUpdate client documentation and remove the retired client-side\ndrop_old_emulated metrics from reference/metrics.md.\n\nFixes #4126.\n\nSpec-Unaffected: client-side subscription buffering only.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-30T07:03:20Z",
+          "tree_id": "42ddcc411dce1c8afdb9ff211f50ce37b9eeee1b",
+          "url": "https://github.com/GetFelix/felix/commit/8de1e8efffda84e9eb374b6a132766d169f700c6"
+        },
+        "date": 1798614688777,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 103,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 103.00\nmean: 103.00\nstdev: 0.71\ncv: 0.69%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 146,
+            "range": "2.17",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 146.00\nmean: 145.20\nstdev: 2.17\ncv: 1.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 196,
+            "range": "2.24",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 196.00\nmean: 196.00\nstdev: 2.24\ncv: 1.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 133,
+            "range": "6.39",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 133.00\nmean: 137.60\nstdev: 6.39\ncv: 4.64%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 287,
+            "range": "270.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 287.00\nmean: 463.20\nstdev: 270.15\ncv: 58.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 504,
+            "range": "1178.97",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 504.00\nmean: 1294.60\nstdev: 1178.97\ncv: 91.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
