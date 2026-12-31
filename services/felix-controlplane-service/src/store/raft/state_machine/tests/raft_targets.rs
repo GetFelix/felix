@@ -24,6 +24,7 @@ async fn copy_id(
         hold_target: false,
         group_epoch: None,
         keep_seed: false,
+        if_unreported: false,
     }
 }
 

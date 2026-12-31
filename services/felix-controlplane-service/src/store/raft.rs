@@ -195,6 +195,11 @@ pub(crate) const MEMORY_STREAM_FENCE_LEVEL: u16 = 69;
 /// ids as tombstones so brokers can drop them without warning (#3956).
 pub(crate) const DELETED_TENANT_KEYS_LEVEL: u16 = 70;
 
+/// The metadata level whose members accept `if_unreported` on
+/// `MetaCommand::RecordRaftCopyId` so a placement vouch never overwrites a
+/// copy id the broker already reported (#3322).
+pub(crate) const VOUCH_COPY_ID_LEVEL: u16 = 71;
+
 /// The metadata level whose members keep every Raft target ordered in a
 /// shard's epoch (`ShardAssignment::raft_ordered`).
 pub(crate) const RAFT_ORDERED_LEVEL: u16 = 39;

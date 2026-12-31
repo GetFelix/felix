@@ -2209,3 +2209,4 @@
 70 delete_tenant.retire_keys
 70 import_state.state.deleted_tenant_encryption_keys
 70 snapshot.state.deleted_tenant_encryption_keys
+71 record_raft_copy_id.if_unreported

@@ -492,7 +492,7 @@ pub(super) async fn apply_pass(
     // since the pass was planned from what that writer replaced.
     for vouched in plan.vouched.iter().filter(|_| !outcome.fenced) {
         match store
-            .record_raft_copy_id(
+            .vouch_raft_copy_id(
                 &vouched.key,
                 &vouched.node_id,
                 vouched.registered_at_millis,

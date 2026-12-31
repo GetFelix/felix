@@ -540,6 +540,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             hold_target: _,
             group_epoch,
             keep_seed,
+            if_unreported,
         } => store
             .apply_record_raft_copy_id(
                 &key,
@@ -553,6 +554,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
                 set_hold(hooks.join_floor(), false, false).formed,
                 group_epoch,
                 keeps_epochs(hooks.join_floor(), keep_seed),
+                if_unreported,
             )
             .await
             .map(|changed| MetaResponse::Count {

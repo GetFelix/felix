@@ -288,6 +288,34 @@ impl MetadataStore {
         .await
     }
 
+    /// Record a down voter's Raft copy id from reported voters only if the
+    /// node has not yet reported a copy id on the shard (#3322). Refused
+    /// below metadata level 71 or when a copy id is already recorded for
+    /// `node_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn vouch_raft_copy_id(
+        &self,
+        key: &ShardKey,
+        node_id: &str,
+        node_registered_at_millis: u64,
+        node_incarnation: u64,
+        copy_id: u64,
+        shard_incarnation: Option<u64>,
+        group_epoch: Option<u64>,
+    ) -> StoreResult<bool> {
+        writes::vouch_raft_copy_id(
+            self.port(),
+            key,
+            node_id,
+            node_registered_at_millis,
+            node_incarnation,
+            copy_id,
+            shard_incarnation,
+            group_epoch,
+        )
+        .await
+    }
+
     /// Raise each reported shard's offset floor
     /// (`ShardAssignment` raft floor) where the report is
     /// above it, and return how many moved. Decided per entry against the

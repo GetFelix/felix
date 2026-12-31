@@ -6640,11 +6640,11 @@ How a broker reports its copy id:
   copy ids and one member has not reported again, placement reports for it
   once its broker is down, every other member serves and has reported, and
   the group's reported voters name it. The report carries the broker's
-  current registration and goes through the same command and checks as the
-  broker's own, so no metadata level changes. If the broker comes back with
-  a rotated copy, its own report replaces this one, and a target naming the
-  old copy forms nothing: a copy refuses requests for any member id but its
-  own.
+  current registration and, from metadata level 71, sets `if_unreported` on
+  `record_raft_copy_id` (`vouch_raft_copy_id`, #3322) so the store refuses
+  it when the broker already holds a copy id on the shard. A rotated copy
+  reported between the plan and the write is therefore never overwritten by
+  the older voted id, and below level 71 the vouch is not proposed.
 - **As fast as the control plane answers,** one at a time for up to a second
   a tick: no target is written until every placed broker has reported.
 - **Until the target names it.** A report is idempotent. The broker sends

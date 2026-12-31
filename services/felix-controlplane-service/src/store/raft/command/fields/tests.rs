@@ -744,6 +744,7 @@ fn commands() -> Vec<MetaCommand> {
             hold_target: true,
             group_epoch: Some(1),
             keep_seed: true,
+            if_unreported: true,
         },
         MetaCommand::DeclareNodeDead {
             node_id: s("b"),
