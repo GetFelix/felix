@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798701803467,
+  "lastUpdate": 1798703847039,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92820,6 +92820,58 @@ window.BENCHMARK_DATA = {
             "range": "58809.96",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 836646.74\nmean: 809382.35\nstdev: 58809.96\ncv: 7.27%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7e254a3dc2c9b6b328508527ce56d5ad2a35f3d0",
+          "message": "fix(broker): stop waiting group_poll once its request stream is abandoned (#4228)\n\nDetect peer abandonment on bidirectional control streams via both `RecvStream::received_reset()` (`RESET_STREAM` or connection loss, ignoring clean `finish()` EOF) and `SendStream::stopped()` (`STOP_SENDING` or connection loss), combined with stream cancellation.\n\nPass the abandonment future through `group::group_poll` and `group_ops::poll_until_abandoned` into `Served::poll` and `Served::wait_out`, checking before each `poll_below` pass and selecting while parked between passes so in-flight claims stay consistent and abandoned polls never claim later records.\n\n- Add `FrameSource::wait_abandoned` and `ControlStreamSource` in `serving/quic/streams/frame_source.rs`.\n- Wire `ControlStreamSource` in `serving/quic/streams.rs` without changing `run_control_loop` or `run_writer_loop` signatures.\n- Add broker QUIC tests for cancelled Rust client polls, `RESET_STREAM`, `STOP_SENDING`, and clean `finish()`.\n- Strengthen Python interrupt/asyncio tests and C# `ACancelledPollEndsAsCancelled`, and update `docs-site/src/content/docs/clients/python.md` and `docs/binary-cache-group-frames-design.md` line citations.\n\nFixes #4140\nSpec-Unaffected: QUIC stream abandonment detection for long-polling consumer group reads does not alter TLA+ protocol transitions.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T07:51:07Z",
+          "tree_id": "619e42fea2a16a8450814de40de2ee62c49d9e56",
+          "url": "https://github.com/GetFelix/felix/commit/7e254a3dc2c9b6b328508527ce56d5ad2a35f3d0"
+        },
+        "date": 1798703846274,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 756673.85,
+            "range": "11450.99",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 756673.85\nmean: 754563.83\nstdev: 11450.99\ncv: 1.52%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 756673.85,
+            "range": "11450.99",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 756673.85\nmean: 754563.83\nstdev: 11450.99\ncv: 1.52%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 163493.39,
+            "range": "10327.59",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 163493.39\nmean: 158285.46\nstdev: 10327.59\ncv: 6.52%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1634933.92,
+            "range": "103275.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1634933.92\nmean: 1582854.56\nstdev: 103275.96\ncv: 6.52%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
