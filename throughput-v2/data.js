@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798704321740,
+  "lastUpdate": 1798709393283,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92924,6 +92924,58 @@ window.BENCHMARK_DATA = {
             "range": "55806.69",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 836752.21\nmean: 815343.89\nstdev: 55806.69\ncv: 6.84%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4b1e10b1cf66b1f27cbf791094006907980affb0",
+          "message": "feat(encryption): seal open plaintext shards live when a tenant gets its first key (#4230)\n\nAdd OpenPlaintextAction to TenantKeys and KeyringSource so open plaintext Raft shards either install a keyring live on keyed brokers (after marking encrypted_storage in the copy root) or close immediately on rootless brokers when a tenant gains its first encryption key. Install SegmentKeys across FrameLog, FrameStore (under cut locks after settling any pending seal), FrameProducers, FrameHead, and SnapshotStore so the next append rolls to a sealed segment and future snapshots and small state files are sealed. Trigger background key pruning when purges drop plaintext segments so the plaintext segment gauge refreshes. Update docs, shifted line citations, and add storage unit and RF=3 cluster live-sealing tests.\n\nCloses #4123\n\nSpec-Unaffected: live keyring installation and segment sealing on open shards do not alter modelled Raft consensus or state-machine transitions.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T09:19:18Z",
+          "tree_id": "60f1d91e028ff374b7ad0252391569bdf7998c54",
+          "url": "https://github.com/GetFelix/felix/commit/4b1e10b1cf66b1f27cbf791094006907980affb0"
+        },
+        "date": 1798709392388,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 347987.76,
+            "range": "30163.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 347987.76\nmean: 342522.29\nstdev: 30163.41\ncv: 8.81%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 347987.76,
+            "range": "30163.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 347987.76\nmean: 342522.29\nstdev: 30163.41\ncv: 8.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 82916.01,
+            "range": "679.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 82916.01\nmean: 82993.10\nstdev: 679.68\ncv: 0.82%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 829160.14,
+            "range": "6796.83",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 829160.14\nmean: 829931.02\nstdev: 6796.83\ncv: 0.82%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
