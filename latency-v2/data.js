@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798680314048,
+  "lastUpdate": 1798694939683,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -117678,6 +117678,72 @@ window.BENCHMARK_DATA = {
             "range": "804.27",
             "unit": "us",
             "extra": "trials: 5\nmedian: 817.00\nmean: 1114.00\nstdev: 804.27\ncv: 72.20%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ecb40ab961f4f3cc9a0260bb0b389afc6b2d8055",
+          "message": "feat(backup): check and restore encrypted Raft shard copies (#4227)\n\nAllow offline backup verification (`restore-point --check`) and restoration (`restore-point`) to decrypt and verify sealed Raft shard copies using the broker's encryption root key configuration together with `tenant_keys` and `controlplane_group`.\n\n- Add read-only keyring opening (`open_existing_read_only`, `LogConfig::keyed_read_only`) so `--check` never creates, registers, or rewraps keyrings.\n- Validate encryption configuration offline (`BrokerConfig::validate_offline`, `BrokerConfig::from_env_or_yaml_offline`) and verify every encrypted shard before rotating the storage id or modifying any copy.\n- Treat `KeyringError::Unanswered` and `KeyringError::UnknownTenantKey` as plaintext fallback in offline `restore_copy` so mixed plaintext and encrypted backups restore cleanly while still refusing sealed files without a keyring.\n- Update `docs-site/src/content/docs/deployment/backup-and-restore.md` and `docs/replication-engine.md` (`FsyncMode` citation) and add unit and cluster integration tests covering missing keys, wrong keys, missing metadata, corrupted ciphertext, read-only checks, and mixed restores.\n\nFixes #4039\nSpec-Unaffected: offline backup verification and restore-point decryption do not alter TLA+ protocol transitions.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T05:18:35Z",
+          "tree_id": "167b4192ec359075907a75cf3f144d0d995c00fb",
+          "url": "https://github.com/GetFelix/felix/commit/ecb40ab961f4f3cc9a0260bb0b389afc6b2d8055"
+        },
+        "date": 1798694913453,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 148,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 148.00\nmean: 148.80\nstdev: 1.30\ncv: 0.88%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 219,
+            "range": "15.80",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 219.00\nmean: 224.20\nstdev: 15.80\ncv: 7.05%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 692,
+            "range": "352.86",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 692.00\nmean: 625.80\nstdev: 352.86\ncv: 56.39%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 190,
+            "range": "1.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 190.00\nmean: 189.80\nstdev: 1.48\ncv: 0.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 387,
+            "range": "7.60",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 387.00\nmean: 388.60\nstdev: 7.60\ncv: 1.96%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 684,
+            "range": "508.76",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 684.00\nmean: 919.60\nstdev: 508.76\ncv: 55.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
