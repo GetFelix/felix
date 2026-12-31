@@ -871,3 +871,156 @@ fn a_remembered_publish_grant_answers_as_the_matcher() {
     assert!(!moved.allows_stream(Action::StreamPublish, "ns", "a"));
     assert!(moved.allows_stream(Action::StreamPublish, "ns", "b"));
 }
+
+#[tokio::test]
+async fn forwarded_auth_caches_verified_tokens_and_isolates_tenants() -> Result<()> {
+    let cp = KeyServer::start(key_set(&[&K1])).await?;
+    let store = Arc::new(cp.store());
+    let auth = BrokerAuth::with_key_store(Arc::clone(&store));
+    let token = K1.mint("t1");
+
+    let first = auth.authenticate_forwarded("t1", &token, None).await?;
+    assert_eq!(store.verified_tokens.hits.load(Ordering::Relaxed), 0);
+
+    let second = auth.authenticate_forwarded("t1", &token, None).await?;
+    assert_eq!(store.verified_tokens.hits.load(Ordering::Relaxed), 1);
+    assert_eq!(first.subject, second.subject);
+    assert_eq!(first.scope.tenant_id(), second.scope.tenant_id());
+
+    // An unchanged JWKS renewal keeps the generation and preserves cache hits.
+    store.insert_jwks(&TenantId::new("t1"), key_set(&[&K1]));
+    auth.authenticate_forwarded("t1", &token, None).await?;
+    assert_eq!(store.verified_tokens.hits.load(Ordering::Relaxed), 2);
+
+    // Presenting t1's token under t2 never hits t1's cached entry.
+    assert!(
+        auth.authenticate_forwarded("t2", &token, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.verified_tokens.hits.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn forwarded_auth_cache_honors_expiry_and_revocation() -> Result<()> {
+    let cp = KeyServer::start(key_set(&[&K1])).await?;
+    let store = Arc::new(cp.store());
+    let auth = BrokerAuth::with_key_store(Arc::clone(&store));
+    let token = K1.mint("t1");
+
+    auth.authenticate_forwarded("t1", &token, None).await?;
+    // Expire the cached entry directly so we verify expiry without sleeping.
+    {
+        let mut guard = store.verified_tokens.inner.write();
+        let entry = guard
+            .by_tenant
+            .get_mut("t1")
+            .and_then(|tokens| tokens.get_mut(token.as_str()))
+            .expect("cached token");
+        entry.context.revocable = entry.context.revocable.clone().ending_at(unix_now() - 1);
+    }
+    let hits_before = store.verified_tokens.hits.load(Ordering::Relaxed);
+    // Ended cache entry is dropped and re-verified against the key store.
+    auth.authenticate_forwarded("t1", &token, None).await?;
+    assert_eq!(
+        store.verified_tokens.hits.load(Ordering::Relaxed),
+        hits_before
+    );
+
+    // Revoking the principal rejects the cached token immediately.
+    store.revocations().revoke("t1", "p:test", unix_now() + 1);
+    let err = auth
+        .authenticate_forwarded("t1", &token, None)
+        .await
+        .err()
+        .expect("revoked token must be rejected");
+    assert!(err.is::<Revoked>(), "{err:#}");
+    assert_eq!(
+        store.verified_tokens.hits.load(Ordering::Relaxed),
+        hits_before
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn forwarded_auth_cache_invalidates_on_jwks_rotation_or_staleness() -> Result<()> {
+    let cp = KeyServer::start(key_set(&[&K1])).await?;
+    let store = Arc::new(cp.store());
+    let auth = BrokerAuth::with_key_store(Arc::clone(&store));
+    let old_token = K1.mint("t1");
+
+    auth.authenticate_forwarded("t1", &old_token, None).await?;
+    auth.authenticate_forwarded("t1", &old_token, None).await?;
+    assert_eq!(store.verified_tokens.hits.load(Ordering::Relaxed), 1);
+
+    // Rotating to K2 drops K1's cached token immediately.
+    store.insert_jwks(&TenantId::new("t1"), key_set(&[&K2]));
+    assert!(
+        auth.authenticate_forwarded("t1", &old_token, None)
+            .await
+            .is_err()
+    );
+
+    // A stale JWKS entry stops serving cached tokens when the control plane is down.
+    let new_token = K2.mint("t1");
+    auth.authenticate_forwarded("t1", &new_token, None).await?;
+    auth.authenticate_forwarded("t1", &new_token, None).await?;
+    assert_eq!(store.verified_tokens.hits.load(Ordering::Relaxed), 2);
+
+    cp.serve(None);
+    store.cache.get_mut("t1").expect("cached jwks").expires_at = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .expect("past");
+    assert!(
+        auth.authenticate_forwarded("t1", &new_token, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.verified_tokens.hits.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn forwarded_auth_cache_still_enforces_subject_binding_and_cert_expiry() -> Result<()> {
+    let cp = KeyServer::start(key_set(&[&K1])).await?;
+    let store = Arc::new(cp.store());
+    let unbound = BrokerAuth::with_key_store(Arc::clone(&store));
+    let bound = BrokerAuth::with_key_store(Arc::clone(&store)).with_subject_binding(true);
+    let token = K1.mint("t1");
+
+    // Warm the cache first.
+    unbound.authenticate_forwarded("t1", &token, None).await?;
+
+    // Missing cert must still be refused when subject binding is enabled.
+    let err = bound
+        .authenticate_forwarded("t1", &token, None)
+        .await
+        .err()
+        .expect("missing cert refused");
+    assert!(err.is::<CredentialRefused>(), "{err:#}");
+
+    // Unparseable cert must still be refused when subject binding is enabled.
+    let junk = [bytes::Bytes::from_static(b"not-a-cert")];
+    let err = bound
+        .authenticate_forwarded("t1", &token, Some(&junk))
+        .await
+        .err()
+        .expect("junk cert refused");
+    assert!(err.is::<CredentialRefused>(), "{err:#}");
+
+    // An expired leaf certificate must still be refused even when the token is cached.
+    let key = rcgen::KeyPair::generate().expect("key");
+    let mut params = rcgen::CertificateParams::new(vec!["p.test".to_string()]).expect("params");
+    params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+    let expired_der = params.self_signed(&key).expect("cert").der().to_vec();
+    let expired_chain = [bytes::Bytes::from(expired_der)];
+    let err = unbound
+        .authenticate_forwarded("t1", &token, Some(&expired_chain))
+        .await
+        .err()
+        .expect("expired leaf refused");
+    assert!(err.is::<CredentialRefused>(), "{err:#}");
+    Ok(())
+}

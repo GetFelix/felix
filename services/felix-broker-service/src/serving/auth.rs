@@ -23,7 +23,9 @@ mod scope;
 
 pub(crate) use scope::Scope;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -259,6 +261,15 @@ impl BrokerAuth {
     /// [`Self::authenticate`] for a client behind a forward, with the
     /// certificate chain the forwarding broker says the client presented.
     ///
+    /// Verified token claims are reused from a bounded per-tenant cache keyed
+    /// by `(tenant_id, token)` so repeated forwarded publishes skip Ed25519
+    /// verification and permission-matcher parsing. Reuse is sound because a
+    /// hit is only returned while the token has not ended (`has_ended()`), is
+    /// not revoked (`is_revoked()`), its tenant is still present in the seeded
+    /// catalog, and its live non-stale JWKS generation (or active
+    /// `LeaseTokens` instance) is unchanged. The forwarded certificate chain's
+    /// expiry and subject binding are checked afresh on every call.
+    ///
     /// When this broker binds subjects, the chain must verify against its own
     /// client CA, now, exactly as its listeners would verify it in a
     /// handshake, and then bind the token as [`Self::authenticate_peer`] does.
@@ -272,7 +283,7 @@ impl BrokerAuth {
         token: &str,
         client_chain: Option<&[bytes::Bytes]>,
     ) -> Result<AuthContext> {
-        let mut context = self.authenticate(tenant_id, token).await?;
+        let mut context = self.authenticate_cached(tenant_id, token).await?;
         // Only ever shortens what the token opens, so it is safe to apply
         // before the chain is verified, or when it is not verified at all.
         if let Some(chain) = client_chain {
@@ -397,6 +408,58 @@ impl BrokerAuth {
             revocable,
             client_chain: None,
         })
+    }
+
+    /// [`Self::authenticate`] reusing cached verified claims while expiry,
+    /// revocation, tenant catalog presence, and the verifying key source are
+    /// unchanged.
+    async fn authenticate_cached(&self, tenant_id: &str, token: &str) -> Result<AuthContext> {
+        if let Some((context, origin)) = self.key_store.verified_tokens.get(tenant_id, token) {
+            let origin_valid = match origin {
+                TokenOrigin::Jwks { generation } => {
+                    !self.key_store.drop_if_removed(tenant_id).await
+                        && self.key_store.live_jwks_generation(tenant_id) == Some(generation)
+                }
+                TokenOrigin::Lease(weak) => self
+                    .lease
+                    .as_ref()
+                    .is_some_and(|current| weak.ptr_eq(&Arc::downgrade(current))),
+            };
+            if origin_valid && !context.revocable.has_ended() {
+                if context.revocable.is_revoked() {
+                    self.key_store.verified_tokens.remove(tenant_id, token);
+                    return Err(anyhow::Error::new(Revoked));
+                }
+                #[cfg(test)]
+                self.key_store
+                    .verified_tokens
+                    .hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(context);
+            }
+            self.key_store.verified_tokens.remove(tenant_id, token);
+        }
+        let context = self.authenticate(tenant_id, token).await?;
+        let origin = if context.lease_token {
+            self.lease
+                .as_ref()
+                .map(|lease| TokenOrigin::Lease(Arc::downgrade(lease)))
+        } else {
+            self.key_store
+                .live_jwks_generation(tenant_id)
+                .map(|generation| TokenOrigin::Jwks { generation })
+        };
+        if let Some(origin) = origin {
+            self.key_store.verified_tokens.insert(
+                tenant_id,
+                Arc::clone(&context.token),
+                CachedToken {
+                    context: context.clone(),
+                    origin,
+                },
+            );
+        }
+        Ok(context)
     }
 }
 
@@ -557,6 +620,99 @@ const RENEW_ERRORS_TOTAL: &str = "felix_jwks_renew_errors_total";
 const OLDEST_AGE_GAUGE: &str = "felix_jwks_oldest_age_seconds";
 /// Longer tenant ids are refused without a lookup.
 const TENANT_ID_MAX_BYTES: usize = 256;
+/// Maximum verified tokens cached across all tenants for forwarded requests.
+const VERIFIED_TOKEN_CACHE_MAX: usize = 4096;
+
+/// Source of trust that authorized a cached token entry.
+#[derive(Clone)]
+enum TokenOrigin {
+    Jwks { generation: u64 },
+    Lease(Weak<LeaseTokens>),
+}
+
+struct CachedToken {
+    context: AuthContext,
+    origin: TokenOrigin,
+}
+
+#[derive(Default)]
+struct VerifiedTokens {
+    by_tenant: HashMap<String, HashMap<Arc<str>, CachedToken>>,
+    total: usize,
+}
+
+/// Bounded per-tenant cache of verified [`AuthContext`] values for forwarded
+/// requests. Uses an `RwLock` so hits take one shared lock with zero
+/// allocations and tenant invalidation keeps `total` exact without races.
+#[derive(Default)]
+struct VerifiedTokenCache {
+    inner: parking_lot::RwLock<VerifiedTokens>,
+    #[cfg(test)]
+    hits: AtomicU64,
+}
+
+impl VerifiedTokenCache {
+    fn get(&self, tenant_id: &str, token: &str) -> Option<(AuthContext, TokenOrigin)> {
+        let guard = self.inner.read();
+        let entry = guard.by_tenant.get(tenant_id)?.get(token)?;
+        Some((entry.context.clone(), entry.origin.clone()))
+    }
+
+    fn insert(&self, tenant_id: &str, token: Arc<str>, entry: CachedToken) {
+        let mut guard = self.inner.write();
+        if guard.total >= VERIFIED_TOKEN_CACHE_MAX {
+            let mut kept = 0usize;
+            guard.by_tenant.retain(|_, tokens| {
+                tokens.retain(|_, cached| !cached.context.revocable.has_ended());
+                kept += tokens.len();
+                !tokens.is_empty()
+            });
+            guard.total = kept;
+            if guard.total >= VERIFIED_TOKEN_CACHE_MAX {
+                let already_present = guard
+                    .by_tenant
+                    .get(tenant_id)
+                    .is_some_and(|tokens| tokens.contains_key(&token));
+                if !already_present {
+                    return;
+                }
+            }
+        }
+        let replaced = match guard.by_tenant.get_mut(tenant_id) {
+            Some(tokens) => tokens.insert(token, entry),
+            None => {
+                let mut tokens = HashMap::new();
+                let prev = tokens.insert(token, entry);
+                guard.by_tenant.insert(tenant_id.to_string(), tokens);
+                prev
+            }
+        };
+        if replaced.is_none() {
+            guard.total += 1;
+        }
+    }
+
+    fn remove(&self, tenant_id: &str, token: &str) {
+        let mut guard = self.inner.write();
+        let (removed, empty) = match guard.by_tenant.get_mut(tenant_id) {
+            Some(tokens) => (tokens.remove(token).is_some(), tokens.is_empty()),
+            None => (false, false),
+        };
+        if removed {
+            guard.total = guard.total.saturating_sub(1);
+        }
+        if empty {
+            guard.by_tenant.remove(tenant_id);
+        }
+    }
+
+    fn invalidate_tenant(&self, tenant_id: &str) {
+        let mut guard = self.inner.write();
+        if let Some(tokens) = guard.by_tenant.remove(tenant_id) {
+            guard.total = guard.total.saturating_sub(tokens.len());
+        }
+    }
+}
 
 /// The tenants this broker has learned from the control plane.
 ///
@@ -607,6 +763,8 @@ pub struct ControlPlaneKeyStore {
     renew_tick: Duration,
     max_staleness: Duration,
     key_cache: Arc<TenantKeyCache>,
+    next_generation: Arc<AtomicU64>,
+    verified_tokens: Arc<VerifiedTokenCache>,
     catalog: Option<TenantCatalog>,
     revocations: Arc<Revocations>,
 }
@@ -649,6 +807,9 @@ enum Renewal {
 #[derive(Clone)]
 struct CachedJwks {
     jwks: Jwks,
+    /// Bumped whenever `jwks` changes, so unchanged renewals preserve cached
+    /// verified tokens while rotations invalidate them immediately.
+    generation: u64,
     /// When the control plane last answered with it.
     fetched_at: Instant,
     /// Past this the keys are not used: [`JWKS_MAX_STALENESS`] after
@@ -685,6 +846,8 @@ impl ControlPlaneKeyStore {
             renew_tick: JWKS_RENEW_TICK,
             max_staleness: JWKS_MAX_STALENESS,
             key_cache,
+            next_generation: Arc::new(AtomicU64::new(1)),
+            verified_tokens: Arc::new(VerifiedTokenCache::default()),
             catalog: None,
             revocations: Arc::new(Revocations::default()),
         }
@@ -702,28 +865,56 @@ impl ControlPlaneKeyStore {
         self
     }
 
+    /// Live, non-stale JWKS generation for `tenant_id`, if cached.
+    fn live_jwks_generation(&self, tenant_id: &str) -> Option<u64> {
+        self.cache
+            .get(tenant_id)
+            .filter(|entry| entry.expires_at > Instant::now())
+            .map(|entry| entry.generation)
+    }
+
     /// Cache JWKS for a tenant, replacing any existing entry. A key set that
-    /// differs from the cached one also drops the derived decoding keys, so a
-    /// rotation takes effect immediately.
+    /// differs from the cached one also drops the derived decoding keys and
+    /// cached verified tokens, so a rotation takes effect immediately.
     pub fn insert_jwks(&self, tenant_id: &TenantId, jwks: Jwks) {
         let now = Instant::now();
-        let fresh = CachedJwks {
-            jwks,
-            fetched_at: now,
-            expires_at: now + self.max_staleness,
-            renew_at: now + self.renew_every,
-            attempted_at: now,
-            failures: 0,
-        };
+        let expires_at = now + self.max_staleness;
+        let renew_at = now + self.renew_every;
         // A renewal usually brings back the same keys. Invalidating then would
-        // take the decoding-key cache's write lock for nothing.
-        let changed = match self.cache.insert(tenant_id.to_string(), fresh.clone()) {
-            Some(previous) => previous.jwks != fresh.jwks,
-            None => true,
+        // take the decoding-key cache's write lock and drop verified tokens for
+        // nothing.
+        let changed = match self.cache.entry(tenant_id.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                let current = entry.get_mut();
+                let changed = current.jwks != jwks;
+                current.jwks = jwks;
+                current.fetched_at = now;
+                current.expires_at = expires_at;
+                current.renew_at = renew_at;
+                current.attempted_at = now;
+                current.failures = 0;
+                if changed {
+                    current.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                }
+                changed
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(CachedJwks {
+                    jwks,
+                    generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
+                    fetched_at: now,
+                    expires_at,
+                    renew_at,
+                    attempted_at: now,
+                    failures: 0,
+                });
+                true
+            }
         };
         self.misses.remove(tenant_id.as_str());
         if changed {
             self.key_cache.invalidate_tenant(tenant_id);
+            self.verified_tokens.invalidate_tenant(tenant_id.as_str());
         }
     }
 
@@ -977,6 +1168,7 @@ impl ControlPlaneKeyStore {
             let _guard = flight.lock().await;
             self.cache.remove(tenant_id);
             self.key_cache.invalidate_tenant(&TenantId::new(tenant_id));
+            self.verified_tokens.invalidate_tenant(tenant_id);
         }
         self.leave_flight(tenant_id, &flight);
         true
