@@ -35,6 +35,7 @@ pub(super) async fn group_poll(
     consumer: Option<String>,
     reclaim: bool,
     visibility_ms: u64,
+    abandoned: impl std::future::Future<Output = ()>,
 ) -> Result<Step> {
     let Ctx {
         broker,
@@ -122,7 +123,7 @@ pub(super) async fn group_poll(
             return Ok(Step::Next);
         }
     }
-    let polled = crate::serving::group_ops::poll(
+    let polled = crate::serving::group_ops::poll_until_abandoned(
         broker,
         publish_ctx,
         &tenant_id,
@@ -139,10 +140,12 @@ pub(super) async fn group_poll(
         (visibility_ms > 0)
             .then(|| Duration::from_millis(visibility_ms.min(config.group_max_visibility_ms))),
         crate::serving::group_ops::new_claims(session.peer_features_hi),
+        abandoned,
     )
     .await;
     let records = match polled {
-        Ok(records) => for_peer(records, session.peer_features),
+        Ok(Some(records)) => for_peer(records, session.peer_features),
+        Ok(None) => return Ok(Step::Close(false)),
         Err(reason) => {
             // Refused rather than answered with an empty batch: a
             // consumer told "nothing available" would poll for ever

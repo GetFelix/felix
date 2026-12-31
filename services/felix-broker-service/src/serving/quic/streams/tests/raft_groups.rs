@@ -698,3 +698,292 @@ async fn an_ack_naming_a_lapsed_delivery_is_refused_on_raft() -> Result<()> {
     shard.stop().await;
     Ok(())
 }
+
+impl RaftShard {
+    async fn serve_quic(
+        &self,
+        auth: &AuthFixture,
+    ) -> Result<(
+        std::net::SocketAddr,
+        rustls::pki_types::CertificateDer<'static>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        let (server_config, cert) = build_server_config()?;
+        let server = Arc::new(QuicServer::bind(
+            "127.0.0.1:0".parse()?,
+            server_config,
+            TransportConfig::default(),
+        )?);
+        let addr = server.local_addr()?;
+        let broker = Arc::clone(&self.broker);
+        let config = self.config.clone();
+        let auth = Arc::clone(&auth.auth);
+        let cluster = self.cluster.clone();
+        let task = tokio::spawn(async move {
+            while let Ok(connection) = server.accept().await {
+                let broker = Arc::clone(&broker);
+                let config = config.clone();
+                let auth = Arc::clone(&auth);
+                let cluster = cluster.clone();
+                tokio::spawn(async move {
+                    while let Ok((send, recv)) = connection.accept_bi().await {
+                        let broker = Arc::clone(&broker);
+                        let config = config.clone();
+                        let auth = Arc::clone(&auth);
+                        let cluster = cluster.clone();
+                        let connection = connection.clone();
+                        tokio::spawn(async move {
+                            let publish_ctx =
+                                crate::serving::quic::handlers::publish::build_publish_context(
+                                    Arc::clone(&broker),
+                                    &config,
+                                    cluster,
+                                );
+                            let _ = handle_stream(
+                                broker,
+                                connection,
+                                config,
+                                auth,
+                                publish_ctx,
+                                send,
+                                recv,
+                            )
+                            .await;
+                        });
+                    }
+                });
+            }
+        });
+        Ok((addr, cert, task))
+    }
+
+    async fn publish_one(&self, auth: &AuthFixture, payload: &[u8]) {
+        let tail = match self.answer(auth, publish_if(1, b"probe", 1_000_000)).await {
+            Message::PublishRefused {
+                reason: felix_wire::PublishRefusalReason::OffsetMismatch { tail },
+                ..
+            } => tail,
+            other => panic!("not refused with the tail: {other:?}"),
+        };
+        ok(&self.answer(auth, publish_if(1, payload, tail)).await);
+    }
+
+    async fn create_group_latest(&self, auth: &AuthFixture, name: &str) {
+        ok(&self
+            .answer(
+                auth,
+                frame(Message::GroupSeek {
+                    tenant_id: "t1".to_string(),
+                    namespace: "ns".to_string(),
+                    stream: "orders".to_string(),
+                    shard: 0,
+                    group: name.to_string(),
+                    start: StartPosition::Latest,
+                    if_new: false,
+                    request_id: 1,
+                }),
+            )
+            .await);
+    }
+}
+
+/// **Cancelled Rust client group_polls end at the broker without burning delivery attempts (#4140).**
+#[tokio::test]
+async fn cancelled_client_group_polls_end_at_the_broker_without_burning_attempts() -> Result<()> {
+    let auth = auth_fixture("t1", group_perms(true));
+    let shard = RaftShard::start().await?;
+    let (addr, cert, server_task) = shard.serve_quic(&auth).await?;
+    shard.create_group_latest(&auth, "workers").await;
+
+    let client = felix_client::Connection::connect_with_transport(
+        addr,
+        "localhost",
+        build_client_config(cert, &auth)?,
+        TransportConfig::default(),
+    )
+    .await?;
+    let options = felix_client::GroupPollOptions {
+        member: None,
+        wait: Duration::from_secs(10),
+        visibility: Some(Duration::from_millis(200)),
+    };
+    for _ in 0..8 {
+        let res = tokio::time::timeout(
+            Duration::from_millis(40),
+            client.group_poll_with("t1", "ns", "orders", 0, "workers", 1, &options),
+        )
+        .await;
+        assert!(res.is_err(), "empty poll returned before timeout");
+    }
+
+    shard.publish_one(&auth, b"job-after-cancel").await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let records = client
+        .group_poll_with(
+            "t1",
+            "ns",
+            "orders",
+            0,
+            "workers",
+            1,
+            &felix_client::GroupPollOptions {
+                member: None,
+                wait: Duration::from_millis(500),
+                visibility: Some(Duration::from_secs(5)),
+            },
+        )
+        .await?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].payload.as_ref(), b"job-after-cancel");
+    assert_eq!(records[0].attempts, 1);
+    assert!(
+        client
+            .group_dead_letters("t1", "ns", "orders", 0, "workers")
+            .await?
+            .is_empty()
+    );
+
+    server_task.abort();
+    shard.stop().await;
+    Ok(())
+}
+
+async fn read_msg(
+    recv: &mut quinn::RecvStream,
+    max_frame_bytes: usize,
+    scratch: &mut crate::serving::quic::FrameScratch,
+) -> Result<Option<Message>> {
+    let Some(frame) =
+        crate::serving::quic::read_frame_limited_into(recv, max_frame_bytes, scratch).await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Message::decode(frame)?))
+}
+
+/// **A waiting group_poll ends on RESET_STREAM or STOP_SENDING, and keeps waiting after a clean finish (#4140).**
+#[tokio::test]
+async fn a_group_poll_ends_on_stream_reset_or_stop_sending_and_waits_after_clean_finish()
+-> Result<()> {
+    let auth = auth_fixture("t1", group_perms(true));
+    let shard = RaftShard::start().await?;
+    let (addr, cert, server_task) = shard.serve_quic(&auth).await?;
+    let client = QuicClient::bind(
+        "0.0.0.0:0".parse()?,
+        build_quinn_client_config(cert)?,
+        TransportConfig::default(),
+    )?;
+    let connection = client.connect(addr, "localhost").await?;
+    let max_frame_bytes = shard.config.max_frame_bytes;
+
+    for (name, stop_send) in [("reset-only", true), ("stop-sending-only", false)] {
+        shard.create_group_latest(&auth, name).await;
+        let (mut send, mut recv) = connection.open_bi().await?;
+        let mut scratch = crate::serving::quic::FrameScratch::new();
+        crate::serving::quic::write_message(&mut send, auth_message(&auth)).await?;
+        let ok_msg = read_msg(&mut recv, max_frame_bytes, &mut scratch).await?;
+        assert!(matches!(ok_msg, Some(Message::AuthOk { .. })), "{ok_msg:?}");
+        crate::serving::quic::write_message(
+            &mut send,
+            Message::GroupPoll {
+                tenant_id: "t1".to_string(),
+                namespace: "ns".to_string(),
+                stream: "orders".to_string(),
+                shard: 0,
+                group: name.to_string(),
+                max_records: 1,
+                wait_ms: 10_000,
+                request_id: 7,
+                consumer: None,
+                reclaim: false,
+                visibility_ms: 200,
+            },
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        if stop_send {
+            send.reset(0u32.into())?;
+        } else {
+            recv.stop(0u32.into())?;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        shard.publish_one(&auth, name.as_bytes()).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        let poll_reply = shard
+            .answer(
+                &auth,
+                frame(Message::GroupPoll {
+                    tenant_id: "t1".to_string(),
+                    namespace: "ns".to_string(),
+                    stream: "orders".to_string(),
+                    shard: 0,
+                    group: name.to_string(),
+                    max_records: 1,
+                    wait_ms: 0,
+                    request_id: 8,
+                    consumer: None,
+                    reclaim: false,
+                    visibility_ms: 5_000,
+                }),
+            )
+            .await;
+        match poll_reply {
+            Message::GroupRecords { records, .. } => {
+                assert_eq!(records.len(), 1, "{name}");
+                assert_eq!(records[0].payload.as_ref(), name.as_bytes(), "{name}");
+                assert_eq!(records[0].attempts, 1, "{name}");
+            }
+            other => panic!("{name}: unexpected reply {other:?}"),
+        }
+        drop((send, recv));
+    }
+
+    // Subcase 3: clean send.finish() leaves the broker waiting for the reply.
+    let name = "clean-finish";
+    shard.create_group_latest(&auth, name).await;
+    let (mut send, mut recv) = connection.open_bi().await?;
+    let mut scratch = crate::serving::quic::FrameScratch::new();
+    crate::serving::quic::write_message(&mut send, auth_message(&auth)).await?;
+    let ok_msg = read_msg(&mut recv, max_frame_bytes, &mut scratch).await?;
+    assert!(matches!(ok_msg, Some(Message::AuthOk { .. })), "{ok_msg:?}");
+    crate::serving::quic::write_message(
+        &mut send,
+        Message::GroupPoll {
+            tenant_id: "t1".to_string(),
+            namespace: "ns".to_string(),
+            stream: "orders".to_string(),
+            shard: 0,
+            group: name.to_string(),
+            max_records: 1,
+            wait_ms: 10_000,
+            request_id: 9,
+            consumer: None,
+            reclaim: false,
+            visibility_ms: 5_000,
+        },
+    )
+    .await?;
+    send.finish()?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    shard.publish_one(&auth, b"after-finish").await;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_msg(&mut recv, max_frame_bytes, &mut scratch),
+    )
+    .await??;
+    match reply {
+        Some(Message::GroupRecords { records, .. }) => {
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].payload.as_ref(), b"after-finish");
+            assert_eq!(records[0].attempts, 1);
+        }
+        other => panic!("clean-finish: unexpected reply {other:?}"),
+    }
+
+    server_task.abort();
+    shard.stop().await;
+    Ok(())
+}

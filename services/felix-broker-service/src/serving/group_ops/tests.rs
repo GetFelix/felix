@@ -150,8 +150,10 @@ impl OnRaft {
                 None,
                 None,
                 felix_broker::ClaimsSetting::Leader,
+                std::future::pending(),
             )
             .await
+            .map(Option::unwrap_or_default)
         })
     }
 
@@ -647,8 +649,10 @@ async fn a_waiting_raft_poll_is_woken_by_a_commit() {
                 None,
                 None,
                 felix_broker::ClaimsSetting::Leader,
+                std::future::pending(),
             )
             .await
+            .map(Option::unwrap_or_default)
         })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;

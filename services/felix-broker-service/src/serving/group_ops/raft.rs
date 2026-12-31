@@ -242,15 +242,23 @@ impl Served {
         consumer: Option<&felix_broker::GroupConsumer>,
         visibility: Option<Duration>,
         new_claims: felix_broker::ClaimsSetting,
-    ) -> Result<Vec<GroupRecord>, ClientError> {
+        abandoned: impl std::future::Future<Output = ()>,
+    ) -> Result<Option<Vec<GroupRecord>>, ClientError> {
+        let mut abandoned = std::pin::pin!(abandoned);
+        if is_ready(&mut abandoned) {
+            return Ok(None);
+        }
         let Some(log) = &self.log else {
-            return self.wait_out(wait, recheck).await;
+            return self.wait_out(wait, recheck, abandoned).await;
         };
         // Once: a poll that has started, or is parked for records, finishes.
         self.admit(GroupRequest::Consume).map_err(broker)?;
         let until = Instant::now() + wait;
         let mut first = true;
         loop {
+            if is_ready(&mut abandoned) {
+                return Ok(None);
+            }
             // Armed before the read, so a commit landing between the read and
             // the wait still wakes it. The stream's commit follower signals
             // it each time the shard's commit index moves here; `recheck`
@@ -290,17 +298,19 @@ impl Served {
                 Ok(claimed) => claimed,
                 // Leadership moved while the poll waited: nothing was
                 // claimed, and the next poll goes to the new leader.
-                Err((refused, moved)) => return failed(first, refused, moved),
+                Err((refused, moved)) => return failed(first, refused, moved).map(Some),
             };
             first = false;
             if !claimed.is_empty() {
-                return Ok(claimed.into_iter().map(super::record).collect());
+                return Ok(Some(claimed.into_iter().map(super::record).collect()));
             }
             let now = Instant::now();
             if now >= until {
-                return Ok(Vec::new());
+                return Ok(Some(Vec::new()));
             }
             tokio::select! {
+                biased;
+                () = &mut abandoned => return Ok(None),
                 () = tokio::time::sleep_until(until.min(now + recheck).into()) => {}
                 () = super::fired(&mut on_append) => {}
             }
@@ -310,29 +320,43 @@ impl Served {
     /// A poll of a shard with no log: nothing to hand out, so it waits out
     /// `wait` and answers empty, without making the group. It answers early
     /// once the shard stops serving here, as a poll that waited does.
-    async fn wait_out(
+    async fn wait_out<F: std::future::Future<Output = ()>>(
         &self,
         wait: Duration,
         recheck: Duration,
-    ) -> Result<Vec<GroupRecord>, ClientError> {
+        mut abandoned: std::pin::Pin<&mut F>,
+    ) -> Result<Option<Vec<GroupRecord>>, ClientError> {
+        if is_ready(&mut abandoned) {
+            return Ok(None);
+        }
         self.groups
             .confirm(&self.key, self.deadline())
             .await
             .map_err(broker)?;
         let until = Instant::now() + wait;
         loop {
+            if is_ready(&mut abandoned) {
+                return Ok(None);
+            }
             let now = Instant::now();
             if now >= until {
-                return Ok(Vec::new());
+                return Ok(Some(Vec::new()));
             }
-            tokio::time::sleep_until(until.min(now + recheck).into()).await;
+            tokio::select! {
+                biased;
+                () = &mut abandoned => return Ok(None),
+                () = tokio::time::sleep_until(until.min(now + recheck).into()) => {}
+            }
+            if is_ready(&mut abandoned) {
+                return Ok(None);
+            }
             if self
                 .groups
                 .confirm(&self.key, self.deadline())
                 .await
                 .is_err()
             {
-                return Ok(Vec::new());
+                return Ok(Some(Vec::new()));
             }
         }
     }
@@ -559,6 +583,11 @@ pub(super) fn moved(err: &BrokerError) -> bool {
         err,
         BrokerError::StateNotReadable(felix_broker::NotReadable::Refused)
     )
+}
+
+fn is_ready<F: std::future::Future<Output = ()>>(fut: &mut std::pin::Pin<&mut F>) -> bool {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    fut.as_mut().poll(&mut cx).is_ready()
 }
 
 /// An ack or poll whose entries may still commit, answered as retryable

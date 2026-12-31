@@ -46,6 +46,7 @@ pub(crate) fn new_claims(peer_features_hi: u32) -> felix_broker::ClaimsSetting {
 ///
 /// The wait happens on a stream of the client's own, so holding it open blocks
 /// nothing else on that connection.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn poll(
     broker: &Broker,
@@ -61,6 +62,44 @@ pub(crate) async fn poll(
     visibility: Option<Duration>,
     new_claims: felix_broker::ClaimsSetting,
 ) -> Result<Vec<GroupRecord>, ClientError> {
+    poll_until_abandoned(
+        broker,
+        publish_ctx,
+        tenant_id,
+        namespace,
+        stream,
+        shard,
+        group,
+        max_records,
+        wait,
+        consumer,
+        visibility,
+        new_claims,
+        std::future::pending(),
+    )
+    .await
+    .map(Option::unwrap_or_default)
+}
+
+/// [`poll`], stopping early with `Ok(None)` once `abandoned` resolves while
+/// waiting for work. A poll pass that has already started finishes so tracker
+/// and Raft claim state stay consistent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn poll_until_abandoned(
+    broker: &Broker,
+    publish_ctx: &PublishContext,
+    tenant_id: &str,
+    namespace: &str,
+    stream: &str,
+    shard: u32,
+    group: &str,
+    max_records: usize,
+    wait: Duration,
+    consumer: Option<&felix_broker::GroupConsumer>,
+    visibility: Option<Duration>,
+    new_claims: felix_broker::ClaimsSetting,
+    abandoned: impl std::future::Future<Output = ()>,
+) -> Result<Option<Vec<GroupRecord>>, ClientError> {
     poll_rechecking(
         broker,
         publish_ctx,
@@ -75,11 +114,13 @@ pub(crate) async fn poll(
         consumer,
         visibility,
         new_claims,
+        abandoned,
     )
     .await
 }
 
-/// [`poll`], looking again unprompted every `recheck` while it waits.
+/// [`poll_until_abandoned`], looking again unprompted every `recheck` while it
+/// waits.
 #[allow(clippy::too_many_arguments)]
 async fn poll_rechecking(
     broker: &Broker,
@@ -95,7 +136,8 @@ async fn poll_rechecking(
     consumer: Option<&felix_broker::GroupConsumer>,
     visibility: Option<Duration>,
     new_claims: felix_broker::ClaimsSetting,
-) -> Result<Vec<GroupRecord>, ClientError> {
+    abandoned: impl std::future::Future<Output = ()>,
+) -> Result<Option<Vec<GroupRecord>>, ClientError> {
     let served = raft::served(
         broker,
         publish_ctx,
@@ -127,6 +169,7 @@ async fn poll_rechecking(
             consumer,
             visibility,
             new_claims,
+            abandoned,
         )
         .await
 }

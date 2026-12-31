@@ -60,7 +60,7 @@ pub(crate) async fn handle_stream(
     auth: Arc<BrokerAuth>,
     mut publish_ctx: PublishContext,
     send: SendStream,
-    mut recv: RecvStream,
+    recv: RecvStream,
 ) -> Result<()> {
     // All outbound acks/responses go through this queue to the writer task —
     // nothing else may touch the SendStream.
@@ -110,6 +110,8 @@ pub(crate) async fn handle_stream(
     // twice that plus a second is a bound only a lost answer can reach.
     let stall_limit = 2 * (ack_wait_timeout + publish_ctx.wait_timeout) + Duration::from_secs(1);
 
+    let mut source = frame_source::ControlStreamSource::new(recv, &send);
+
     let writer_handle = tokio::spawn(run_writer_loop(
         send,
         out_ack_rx,
@@ -135,7 +137,7 @@ pub(crate) async fn handle_stream(
     // Ok(true) = graceful EOF; Ok(false) = protocol violation or
     // handler-initiated close; Err = fatal decode/protocol error.
     let result = run_control_loop(
-        &mut recv,
+        &mut source,
         Arc::clone(&broker),
         connection.clone(),
         config.clone(),

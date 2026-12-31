@@ -320,22 +320,21 @@ def read(**options):
 
 
 def test_an_interrupted_group_poll_keeps_its_claim_and_nacks_nothing(fixture):
-    # Several polls are left at the broker. A nack from one would be claimed by
-    # the next at once, round and round until the record was dead-lettered.
+    # The broker ends interrupted waiting polls once their request streams
+    # close, so a record published afterwards is delivered on its first attempt.
     _interrupt(
         GROUP_PREAMBLE
         + """
 for _ in range(3):
     try:
-        blocked(client.group_poll, *scope(), 0, group, wait=10.0, visibility=12.0)
+        blocked(client.group_poll, *scope(), 0, group, wait=10.0, visibility=0.3)
     except KeyboardInterrupt:
         say("interrupted")
 publish()
-time.sleep(1)
-assert client.group_poll(*scope(), 0, group, wait=0.5) == [], "handed back early"
+time.sleep(0.5)
 assert client.group_dead_letters(*scope(), 0, group) == []
 record = read(wait=1.0)
-assert record.attempts == 2, record.attempts
+assert record.attempts == 1, record.attempts
 """,
         fixture,
         signals=3,
@@ -372,13 +371,16 @@ async def abandon():
     for _ in range(8):
         try:
             await asyncio.wait_for(
-                asynchronous.group_poll(*scope(), 0, group, wait=3.0, visibility=5.0), 0.2)
+                asynchronous.group_poll(*scope(), 0, group, wait=10.0, visibility=0.3), 0.05)
         except asyncio.TimeoutError:
             pass
+    publish()
+    await asyncio.sleep(0.5)
+    record = read(wait=1.0)
+    assert record.attempts == 1, record.attempts
+    assert client.group_dead_letters(*scope(), 0, group) == []
 
 asyncio.run(abandon())
-publish()
-read(wait=1.0)
 """
     _run(child, fixture)
 
