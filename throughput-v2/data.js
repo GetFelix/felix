@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798695868582,
+  "lastUpdate": 1798701803467,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92768,6 +92768,58 @@ window.BENCHMARK_DATA = {
             "range": "32629.81",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 988221.36\nmean: 973693.90\nstdev: 32629.81\ncv: 3.35%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0e9bc44c354751423bad5f2bf7c1abd37d697a2b",
+          "message": "fix(raft): report clean pre-append refusals as unavailable across all write paths (#4226)\n\nFixes #3073\n\nMap CommitError::NotAppended to PeerCode::Unavailable on both unsequenced and sequenced forwarded writes, map CommitError::NotAppended to Sent::Leaderless in MQTT raft_failure, and return unacked.told() in RaftShard::propose_groups so lapsed-lease and wrong-term pre-append refusals report CommitError::NotAppended with may_commit false. Remove the now-unused Unacknowledged::refused_on_lease helper and update shifted doc line citations.\n\nSpec-Unaffected: broker error classification for pre-append Raft refusals does not alter TLA+ protocol transitions.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T07:12:48Z",
+          "tree_id": "b8e38742b837619a87061d901ce110a87fb5e15d",
+          "url": "https://github.com/GetFelix/felix/commit/0e9bc44c354751423bad5f2bf7c1abd37d697a2b"
+        },
+        "date": 1798701802522,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 361098.17,
+            "range": "7430.71",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 361098.17\nmean: 361986.69\nstdev: 7430.71\ncv: 2.05%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 361098.17,
+            "range": "7430.71",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 361098.17\nmean: 361986.69\nstdev: 7430.71\ncv: 2.05%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83664.67,
+            "range": "5880.99",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83664.67\nmean: 80938.23\nstdev: 5880.99\ncv: 7.27%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 836646.74,
+            "range": "58809.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 836646.74\nmean: 809382.35\nstdev: 58809.96\ncv: 7.27%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
