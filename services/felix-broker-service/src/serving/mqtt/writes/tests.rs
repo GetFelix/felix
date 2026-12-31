@@ -632,7 +632,7 @@ fn a_raft_failure_is_refused_only_when_nothing_was_written() {
         ),
         (
             CommitError::NotAppended { what, detail }.into(),
-            Sent::Unanswered("leadership_lost"),
+            Sent::Leaderless,
         ),
         (
             CommitError::TooLarge { bytes: 3, max: 2 }.into(),

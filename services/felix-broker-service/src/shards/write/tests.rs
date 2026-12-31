@@ -297,7 +297,7 @@ fn each_failure_has_one_answer_per_protocol() {
         (
             engine(CommitError::NotAppended { what, detail }),
             (Client::ShardUnavailable, Retry),
-            (PeerCode::StorageFailed, PeerCode::LeadershipLost),
+            (PeerCode::Unavailable, PeerCode::Unavailable),
         ),
         (
             engine(CommitError::TooLarge { bytes: 3, max: 2 }),

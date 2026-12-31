@@ -825,8 +825,10 @@ fn raft_sent(outcome: Result<crate::shards::write::Written, WriteFailure>) -> Se
 
 fn raft_failure(failed: WriteFailure) -> Sent {
     match failed {
-        // Deposed since the check: nothing was written.
-        WriteFailure::NotLeading(_) => Sent::Leaderless,
+        // Deposed or refused before anything was appended: nothing was written.
+        WriteFailure::NotLeading(_) | WriteFailure::Engine(CommitError::NotAppended { .. }) => {
+            Sent::Leaderless
+        }
         WriteFailure::Broker(err) => claim_failure(err),
         WriteFailure::Engine(CommitError::TimedOut { .. }) => Sent::Unknown("quorum_timeout"),
         // Refused before it was proposed.
