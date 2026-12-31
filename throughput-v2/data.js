@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798694944503,
+  "lastUpdate": 1798695868582,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92716,6 +92716,58 @@ window.BENCHMARK_DATA = {
             "range": "4609.81",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 829830.82\nmean: 830265.79\nstdev: 4609.81\ncv: 0.56%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ca36be0f997556e6def751d27efbe93c14a81165",
+          "message": "fix(client): keep healthy entry connection on refused redirect (#4225)\n\n* fix(client): keep healthy entry connection on refused redirect\n\nFixes #3079\n\nStop Client::reopen_after_loss from blindly reconnecting the shared entry connection on attempt > 0 when a redirect target fails during failover. Track hop-0 failures on the active entry connection in subscribe_shard_from and watch_via_tracking so only a lost, unusable, or failing entry connection is replaced. Add four tests in sharded_entry_loss covering refused redirects keeping a healthy entry connection, bounded task counts when all brokers are down, dropping a sharded subscription mid-reconnect, and reporting a retention floor gap after switching brokers.\n\nSpec-Unaffected: client-side cluster reader failover and entry-connection reuse are outside the TLA+ protocol specifications.\n\n* test(client): check bounded dial rate and teardown drain in every-broker-down test\n\nReplace the tight hardcoded task peak check in `every_broker_down_retries_boundedly_without_growing_tasks` with a direct check on refused dial rate, a bounded task plateau across ~25 retry cycles that tolerates Quinn RFC 9000 `3 * PTO` RTT jitter, and an exact drain back to zero tasks on teardown.\n\nSpec-Unaffected: client unit test assertion refinement; no protocol transitions changed.\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T05:35:56Z",
+          "tree_id": "0a1b8bb2621c35339010286499cdb91b97cbff68",
+          "url": "https://github.com/GetFelix/felix/commit/ca36be0f997556e6def751d27efbe93c14a81165"
+        },
+        "date": 1798695867646,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 433477.31,
+            "range": "16629.04",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 433477.31\nmean: 429659.75\nstdev: 16629.04\ncv: 3.87%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 433477.31,
+            "range": "16629.04",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 433477.31\nmean: 429659.75\nstdev: 16629.04\ncv: 3.87%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 98822.14,
+            "range": "3262.98",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 98822.14\nmean: 97369.39\nstdev: 3262.98\ncv: 3.35%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 988221.36,
+            "range": "32629.81",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 988221.36\nmean: 973693.90\nstdev: 32629.81\ncv: 3.35%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
