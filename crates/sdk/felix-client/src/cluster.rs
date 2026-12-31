@@ -379,11 +379,6 @@ impl Client {
         self.nodes.ensure_publishing()
     }
 
-    /// See `Nodes::prefetch`.
-    pub(crate) async fn nodes_prefetch(&self) -> Result<()> {
-        self.nodes.prefetch().await
-    }
-
     /// Where a broker that advertised `addr`, an address or a name, is
     /// reached now. See `Nodes::resolve`.
     pub(crate) async fn resolve(&self, advertised: &str) -> Option<SocketAddr> {
