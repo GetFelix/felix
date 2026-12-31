@@ -134,6 +134,35 @@ impl RaftShard {
         answer: AnswerAt,
         timeout: Duration,
     ) -> Result<ProposedPublish<CommitError>, BrokerError> {
+        self.publish_with_hold(
+            broker,
+            stream,
+            term,
+            payloads,
+            attribution,
+            ack,
+            answer,
+            timeout,
+            (),
+        )
+    }
+
+    /// [`Self::publish_with`], dropping `hold` as soon as the batch is
+    /// written on this leader's log, refused, lost, or stopped (before any
+    /// local flush or quorum wait).
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_with_hold<H: Send + 'static>(
+        &self,
+        broker: &Broker,
+        stream: &StreamHandle,
+        term: Option<u64>,
+        payloads: Vec<Bytes>,
+        attribution: Attribution,
+        ack: AckAt,
+        answer: AnswerAt,
+        timeout: Duration,
+        hold: H,
+    ) -> Result<ProposedPublish<CommitError>, BrokerError> {
         let attribution = broker.admit_attribution(&payloads, attribution)?;
         let records = payloads.clone();
         let (on_lease, answered) = oneshot::channel();
@@ -150,7 +179,7 @@ impl RaftShard {
             payloads,
             attribution.clone(),
             timeout,
-            self.proposer(
+            self.proposer_with_hold(
                 term,
                 records,
                 attribution,
@@ -162,6 +191,7 @@ impl RaftShard {
                 on_majority,
                 timeout,
                 None,
+                hold,
             ),
         )?;
         // The early answers share `answer_at`'s pacing: a publisher answered
@@ -402,6 +432,38 @@ impl RaftShard {
         timeout: Duration,
         refused: Option<Arc<AtomicBool>>,
     ) -> impl FnOnce(u64) -> Settling + use<> {
+        self.proposer_with_hold(
+            term,
+            records,
+            attribution,
+            expected,
+            trim,
+            commit,
+            ack,
+            on_lease,
+            on_majority,
+            timeout,
+            refused,
+            (),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn proposer_with_hold<H: Send + 'static>(
+        &self,
+        term: Option<u64>,
+        records: Vec<Bytes>,
+        attribution: Attribution,
+        expected: Option<u64>,
+        trim: Option<u64>,
+        commit: bool,
+        ack: AckAt,
+        on_lease: Option<(AckAt, oneshot::Sender<u64>)>,
+        on_majority: Option<(AckAt, oneshot::Sender<u64>)>,
+        timeout: Duration,
+        refused: Option<Arc<AtomicBool>>,
+        hold: H,
+    ) -> impl FnOnce(u64) -> Settling + use<H> {
         // A conditional batch is sent expecting the leader's last log id,
         // which names a term: the one this member has the shard open in, when
         // the caller named none.
@@ -432,7 +494,7 @@ impl RaftShard {
                 publisher,
             };
             let skips = shard.claim_skips();
-            let written = shard.propose_reaching(batch, heard);
+            let written = shard.propose_reaching_holding(batch, heard, hold);
             let batch = Proposed {
                 skips,
                 shard,

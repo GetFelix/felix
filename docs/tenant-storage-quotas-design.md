@@ -452,14 +452,14 @@ is reached (`publish/proposed.rs:366` `Held`). So a producer that lost its
 answer still gets it from a full tenant.
 
 The worker merges queued publishes to one stream into one proposal
-(`publish/worker.rs:535` `take_queued_on_raft`). The merged batch is admitted
+(`publish/worker.rs:542` `take_queued_on_raft`). The merged batch is admitted
 or refused whole. Near the limit a small publish can be refused with a large
 one it was merged with; it is safe to send again.
 
 **Forwarded publishes.** The owner decides, and answers with one of two new
 internal codes: `StorageQuota` or `DiskLow`, on the next two free numbers, 16
 and 17 today. The owner turns a refusal it has no code for into `Unavailable`
-(`shards/write.rs:520` `peer_code`), which the ingress broker sends again until
+(`shards/write.rs:544` `peer_code`), which the ingress broker sends again until
 its deadline. An older broker fails to decode an unknown code
 (`internal/error_code.rs:83` `from_u16`), so the code waits for the fleet
 feature below. Neither code is retryable between brokers. Before the feature is
@@ -476,7 +476,7 @@ name into "not the owner".
 tenant, namespace or disk. `StorageFull` is not reused, because it also reports
 a write the disk failed, where the listeners cannot tell that nothing was
 written. QUIC clients and forwards get it from the two mappings beside the write
-(`shards/write.rs:507` `into_anyhow` and `peer_code`), and caches from theirs.
+(`shards/write.rs:531` `into_anyhow` and `peer_code`), and caches from theirs.
 Kafka and MQTT have their own. All of them map `StorageRefused` in the change
 that first returns it.
 
@@ -710,7 +710,7 @@ took an offset of its own, so the tenant trims once more to reach the tail.
 
 *Let the purge reach the end of the log.* Sealing is not enough with today's
 purge bound. A member purges up to the entry before the first one at or past
-the floor (`raft/group.rs:1620` `purge_below_floor`, `:4168` `below_floor`,
+the floor (`raft/group.rs:1620` `purge_below_floor`, `:4189` `below_floor`,
 `segment/frame/reader.rs:199` `index_at_offset`). An entry that holds no record
 counts as "at" the floor when it follows the last record. After a trim to the
 tail, the trim entry is such an entry, and so is any group entry behind it. The

@@ -2335,11 +2335,14 @@ impl Group {
     /// A cache shard takes no batch: its entries are commands stamped by
     /// its publish task, and a raw record would fail to apply on every
     /// member.
-    pub(crate) fn propose(
+    /// Queue `batch` with the proposer, dropping `hold` once it is written on
+    /// this leader's log, refused, lost, or stopped.
+    pub(crate) fn propose_holding<H: Send + 'static>(
         &self,
         batch: Batch,
         heard: Heard,
-    ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
+        hold: H,
+    ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<H> {
         #[cfg(any(test, feature = "testing"))]
         self.proposed.fetch_add(1, Ordering::Relaxed);
         let whole = self.batch_entries();
@@ -2350,7 +2353,7 @@ impl Group {
                 (proposal, waiting)
             }),
         };
-        self.queue(split)
+        self.queue_holding(split, hold)
     }
 
     /// Queue consumer-group writes, each an encoded
@@ -2397,7 +2400,17 @@ impl Group {
         &self,
         split: Result<(Proposal, Waiting), CommitError>,
     ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
-        let acknowledged = self.send(split).map(|waiting| self.acknowledge(waiting));
+        self.queue_holding(split, ())
+    }
+
+    fn queue_holding<H: Send + 'static>(
+        &self,
+        split: Result<(Proposal, Waiting), CommitError>,
+        hold: H,
+    ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<H> {
+        let acknowledged = self
+            .send(split)
+            .map(|waiting| self.acknowledge_holding(waiting, hold));
         async move { acknowledged?.await }
     }
 
@@ -2419,11 +2432,19 @@ impl Group {
         &self,
         waiting: Waiting,
     ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
+        self.acknowledge_holding(waiting, ())
+    }
+
+    fn acknowledge_holding<H: Send + 'static>(
+        &self,
+        waiting: Waiting,
+        hold: H,
+    ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<H> {
         let positions = self.positions.clone();
         let flushed = self.flushed_waiters.clone();
         let leading = self.leadership.watch(&self.raft);
         let stop = self.stop.clone();
-        propose::acknowledged(waiting, positions, flushed, leading, stop)
+        propose::acknowledged_holding(waiting, hold, positions, flushed, leading, stop)
     }
 
     /// The member's copy, for deciding whether a kept copy of an earlier

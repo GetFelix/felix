@@ -102,6 +102,18 @@ impl RaftShard {
         at: WriteAt<'_>,
         write: ShardWrite,
     ) -> Result<Proposed, WriteFailure> {
+        self.write_holding(at, write, ())
+    }
+
+    /// [`Self::write`], dropping `hold` once a plain publish is written on
+    /// this leader's log, refused, lost, or stopped. Other write kinds drop
+    /// `hold` before returning.
+    pub(crate) fn write_holding<H: Send + 'static>(
+        &self,
+        at: WriteAt<'_>,
+        write: ShardWrite,
+        hold: H,
+    ) -> Result<Proposed, WriteFailure> {
         self.check_term_and_incarnation(at.term, at.handle)?;
         let WriteAt {
             broker,
@@ -117,7 +129,7 @@ impl RaftShard {
                 attribution,
             } => {
                 let ack = ack_at(broker);
-                Pending::Batch(group.publish_with(
+                Pending::Batch(group.publish_with_hold(
                     broker,
                     handle,
                     Some(term),
@@ -126,6 +138,7 @@ impl RaftShard {
                     ack,
                     answer_at(handle.consistency(), ack),
                     timeout,
+                    hold,
                 )?)
             }
             ShardWrite::Idempotent {
@@ -261,8 +274,19 @@ impl StreamEngine {
         at: WriteAt<'_>,
         write: ShardWrite,
     ) -> Result<Proposed, WriteFailure> {
+        self.write_holding(shard, at, write, ())
+    }
+
+    /// [`RaftShard::write_holding`] to the group that runs `shard` here.
+    pub(crate) fn write_holding<H: Send + 'static>(
+        &self,
+        shard: &ShardKey,
+        at: WriteAt<'_>,
+        write: ShardWrite,
+        hold: H,
+    ) -> Result<Proposed, WriteFailure> {
         let raft = self.raft_shard(shard).ok_or(NotLeading { term: at.term })?;
-        raft.write(at, write)
+        raft.write_holding(at, write, hold)
     }
 
     /// [`RaftShard::trim`] on the group that runs `shard` here, refused as
