@@ -484,9 +484,17 @@ impl RaftShards {
         }
     }
 
-    /// Members that open before `registered` is cancelled vote but do not
-    /// lead until it is ([`replication::raft::GroupRuntime::stand_after`]).
-    pub(crate) fn stand_after(&self, registered: tokio_util::sync::CancellationToken) {
+    /// Members that open before `ready` is cancelled vote but do not lead
+    /// until it is ([`replication::raft::GroupRuntime::stand_after`]). Keeps
+    /// the fleet feature wait in place.
+    pub(crate) fn stand_after(&self, ready: tokio_util::sync::CancellationToken) {
+        self.runtime.stand_after(ready);
+    }
+
+    /// Members open before the restore check while the control plane is down
+    /// (bypassing the fleet wait), and vote without leading until `registered`
+    /// is cancelled.
+    pub(crate) fn vote_unchecked_until(&self, registered: tokio_util::sync::CancellationToken) {
         self.votes_unchecked.store(true, Ordering::Release);
         self.runtime.stand_after(registered);
     }

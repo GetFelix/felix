@@ -610,6 +610,15 @@ where
         clients,
         restore_checked,
     } = membership::Gates::new(view.is_some(), &seeded);
+    // A broker started from its saved view may open Raft members once the
+    // routing feed answers, before it finishes registering and serving clients.
+    // Hold candidacy until `clients` opens so it does not win a group it
+    // cannot yet serve (#3436).
+    if view.is_some()
+        && let Some(members) = &raft_shards.members
+    {
+        members.stand_after(clients.clone());
+    }
     let root_sequence = crate::cluster::membership::RootSequenceSlot::default();
     {
         let broker = Arc::clone(&broker);
