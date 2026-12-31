@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798718046093,
+  "lastUpdate": 1798723887680,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -118272,6 +118272,72 @@ window.BENCHMARK_DATA = {
             "range": "522.02",
             "unit": "us",
             "extra": "trials: 5\nmedian: 563.00\nmean: 800.60\nstdev: 522.02\ncv: 65.20%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d45095c540a1989f8007cbde3ee40f7d59ec5c09",
+          "message": "feat(encryption): drop deleted tenants' encryption keys on brokers (#4231)\n\n* feat(encryption): salvage deleted tenants' encryption keys after census\n\nAt metadata Raft level 70, DeleteTenant sets retire_keys to move a deleted tenant's active and retired encryption key ids into deleted_tenant_encryption_keys tombstones, advancing tenant_keys_seq and exposing deleted_tenants in GET /v1/encryption-keys, snapshots, and exports. Brokers treat tombstoned deleted tenants separately from unexpected snapshot drops, clear the active key right away when absent from the snapshot, trigger an immediate refresh on deletion and salvage, and drop deleted keys after a complete census finds no remaining keyrings or offloaded segments (with exponential backoff while shards finish closing).\n\nCloses #3956\n\nSpec-Unaffected: control-plane tenant-key metadata and broker key census are not modelled in TLA+ specs\n\n* test(controlplane): expect level 70 floor after flagged tenant delete\n\nSpec-Unaffected: test expectation update for level 70 tenant delete flag\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T13:22:57Z",
+          "tree_id": "a96d0149fa941799bdcac73ce0f46dbf84a4ff7e",
+          "url": "https://github.com/GetFelix/felix/commit/d45095c540a1989f8007cbde3ee40f7d59ec5c09"
+        },
+        "date": 1798723849891,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 63,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 63.00\nmean: 63.40\nstdev: 0.55\ncv: 0.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 113,
+            "range": "2.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 113.00\nmean: 112.80\nstdev: 2.59\ncv: 2.29%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 138,
+            "range": "227.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 138.00\nmean: 238.80\nstdev: 227.64\ncv: 95.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 79,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 79.20\nstdev: 0.45\ncv: 0.56%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 173,
+            "range": "4.09",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 173.00\nmean: 172.20\nstdev: 4.09\ncv: 2.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 308,
+            "range": "433.17",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 308.00\nmean: 481.80\nstdev: 433.17\ncv: 89.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
