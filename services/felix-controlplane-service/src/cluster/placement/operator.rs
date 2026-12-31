@@ -438,7 +438,8 @@ fn raft_move_back(
     else {
         return Err(Refused::AlreadyLeads(destination.to_string()));
     };
-    if existing.reports_voting(node) && !lifecycle_of(catalog, node).is_some_and(|l| l.is_serving())
+    if existing.move_destination_may_vote(node)
+        && !lifecycle_of(catalog, node).is_some_and(|l| l.is_serving())
     {
         return Err(Refused::MemberDown(node.to_string()));
     }

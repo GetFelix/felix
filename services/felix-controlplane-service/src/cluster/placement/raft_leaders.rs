@@ -147,6 +147,11 @@ pub(super) fn raft_step<'a>(
     {
         return decision;
     }
+    if replication_factor.max(1) == 1
+        && let Some(node) = existing.stranded_voter_outside_set(is_serving)
+    {
+        return Decision::Waiting(Blocked::MoveStranded { node });
+    }
     let leader = existing.leader.as_str();
     let down = !is_serving(leader);
     let key = &existing.key;
@@ -597,12 +602,15 @@ fn finish_single_move(
 ) -> Option<Decision> {
     let to = single_move_destination(existing, replication_factor)?;
     if !is_live(to) {
-        if existing.reports_voting(to) && !is_serving(to) {
+        if existing.move_destination_may_vote(to) && !is_serving(to) {
             return Some(Decision::Waiting(Blocked::MoveStranded {
                 node: to.to_string(),
             }));
         }
         let (node, undone) = single_move_undone(existing, replication_factor)?;
+        if existing.holds_formed_set(&undone.raft_set()) {
+            return Some(Decision::Waiting(Blocked::Unapplied));
+        }
         let step = MoveStep::RaftMoveUndone {
             node: node.to_string(),
         };

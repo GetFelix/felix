@@ -340,6 +340,56 @@ impl ShardAssignment {
         matches!(self.formed_voters(), Some(Some(voters)) if !voters.members.contains_key(node))
     }
 
+    /// Whether an RF 1 move destination `node` may already be a voter in the
+    /// group (#3049): the latest voter report names it (even if `copy_ids` has
+    /// not yet refreshed), or the report at this incarnation and epoch is
+    /// missing after a target naming `node` was already stored. A report that
+    /// omits `node` returns `false`.
+    pub(crate) fn move_destination_may_vote(&self, node: &str) -> bool {
+        if self.voted_copy(node).is_some() {
+            return true;
+        }
+        if self.formed_voters() != Some(None) {
+            return false;
+        }
+        let in_current = self
+            .raft
+            .target
+            .as_ref()
+            .is_some_and(|target| target.members.contains_key(node));
+        let key = self.formed_key();
+        let in_ordered = self.raft.ordered.as_ref().is_some_and(|ordered| {
+            ordered.incarnation == key.incarnation
+                && ordered.epoch == key.epoch
+                && ordered
+                    .targets
+                    .iter()
+                    .any(|target| target.members.contains_key(node))
+        });
+        in_current || in_ordered
+    }
+
+    /// When the group lacks a serving majority, return a non-serving voter
+    /// named in the latest voter report that lies outside the current placed
+    /// set (#3049).
+    pub(crate) fn stranded_voter_outside_set(
+        &self,
+        serving: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
+        if self.has_serving_majority(serving) {
+            return None;
+        }
+        let Some(Some(voters)) = self.formed_voters() else {
+            return None;
+        };
+        let set = self.raft_set();
+        voters
+            .members
+            .keys()
+            .find(|node| !set.contains(*node) && !serving(node))
+            .cloned()
+    }
+
     /// The copy id under which the voters a leader of this record's formed
     /// group reported, at its incarnation and epoch, name `node`.
     pub(crate) fn voted_copy(&self, node: &str) -> Option<u64> {

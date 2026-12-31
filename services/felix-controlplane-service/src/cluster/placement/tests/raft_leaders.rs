@@ -519,6 +519,88 @@ fn a_one_member_raft_move_is_stranded_once_a_down_destination_votes() {
     assert_eq!(written.leader, "broker-a");
 }
 
+/// **A missing voter report once a target named the destination strands
+/// rather than undoing (#3049).** Before any target names the destination, a
+/// missing report does not falsely strand.
+#[test]
+fn a_missing_voter_report_strands_only_once_the_target_named_the_destination() {
+    let streams = vec![replicated_stream("orders", 1, 1)];
+    let nodes = a_live_b(NodeLifecycle::Down);
+
+    let mut targeted = single_grown(&["broker-a"]);
+    *targeted.raft.voters_mut() = None;
+    let plan = plan_with(
+        &streams,
+        &[],
+        &nodes,
+        std::slice::from_ref(&targeted),
+        &NothingCaughtUp,
+        raft(),
+    );
+    assert_eq!(plan.moves().count(), 0, "{plan:?}");
+    assert!(
+        matches!(
+            plan.waiting().next(),
+            Some((_, Blocked::MoveStranded { node })) if node == "broker-b"
+        ),
+        "{plan:?}"
+    );
+    let catalog = Catalog {
+        streams: &streams,
+        caches: &[],
+        nodes: &nodes,
+        existing: std::slice::from_ref(&targeted),
+        caught_up: &NothingCaughtUp,
+        policy: raft(),
+    };
+    assert_eq!(
+        start_move(&catalog, &targeted.key, "broker-a").unwrap_err(),
+        Refused::MemberDown("broker-b".to_string())
+    );
+
+    let mut untargeted = targeted;
+    untargeted.raft.set_target(None);
+    untargeted.raft.set_ordered(None);
+    let plan = plan_with(
+        &streams,
+        &[],
+        &nodes,
+        std::slice::from_ref(&untargeted),
+        &NothingCaughtUp,
+        raft(),
+    );
+    assert_eq!(plan.moves().count(), 0, "{plan:?}");
+    assert!(
+        matches!(plan.waiting().next(), Some((_, Blocked::Unapplied))),
+        "{plan:?}"
+    );
+}
+
+/// **A down voter reported outside the placed set is reported stranded
+/// (#3049).**
+#[test]
+fn a_down_voter_outside_a_settled_set_is_reported_stranded() {
+    let streams = vec![replicated_stream("orders", 1, 1)];
+    let nodes = a_live_b(NodeLifecycle::Down);
+    let mut settled = single_on_a();
+    settled
+        .raft
+        .voters_mut()
+        .as_mut()
+        .unwrap()
+        .members
+        .insert("broker-b".to_string(), 9);
+    let plan = plan_with(&streams, &[], &nodes, &[settled], &NothingCaughtUp, raft());
+    assert_eq!(plan.moves().count(), 0, "{plan:?}");
+    assert!(
+        matches!(
+            plan.waiting().next(),
+            Some((_, Blocked::MoveStranded { node })) if node == "broker-b"
+        ),
+        "{plan:?}"
+    );
+}
+
 /// **A drain of the old broker finishes the move, not blocks it.** With a
 /// live destination the shard waits for it to vote and then shrinks to
 /// it, as for any move.
