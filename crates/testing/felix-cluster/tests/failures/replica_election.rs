@@ -853,6 +853,96 @@ async fn a_broker_restarted_while_the_control_plane_is_down_waits_for_it_under_t
     raft_restarted_member_waits_for_the_control_plane(true).await;
 }
 
+/// **A broker restarted from its saved control-plane view stays out of
+/// leadership until it registers, leaving the shard writable (#3436).**
+#[serial]
+#[tokio::test]
+async fn a_view_started_broker_keeps_the_shard_writable_across_restart() {
+    let mut cluster = raft_start_with(3, 3, false, start_from_view_env()).await;
+    let first = raft_serving(&cluster).await;
+    let mut acked = publish_acked(&cluster, &first, "before", 10).await;
+    let restarted = cluster
+        .wait_for_every_member_level(STREAM, Duration::from_secs(30))
+        .await
+        .expect("every member holds the records");
+    let survivor = cluster
+        .node_ids()
+        .into_iter()
+        .find(|id| *id != restarted)
+        .expect("a surviving broker");
+    let generation = stored_assignment(&cluster).await.generation;
+    view_written(&cluster, &restarted, generation).await;
+
+    cluster.kill_node(&restarted).expect("kill the leader");
+    let during_leader = raft_serving(&cluster).await;
+    acked.extend(publish_acked(&cluster, &during_leader, "during", 5).await);
+
+    cluster
+        .crash_control_plane()
+        .await
+        .expect("crash control plane so restarted broker boots from view");
+    cluster
+        .start_node_unready_in_place(&restarted)
+        .expect("restart leader from view");
+    felix_cluster::wait::until(
+        Duration::from_secs(30),
+        "the restarted broker to start from its view",
+        || async { node_logged(&cluster, &restarted, FROM_VIEW) },
+    )
+    .await
+    .expect("restarted broker did not start from its control-plane view");
+    cluster
+        .recover_control_plane()
+        .await
+        .expect("recover control plane");
+    // While the restarted broker has not yet reported ready (registered +
+    // seeded), it must not lead the group, and the survivors keep taking writes.
+    let ready_url = format!(
+        "http://{}/ready",
+        cluster.node(&restarted).expect("node").metrics_addr
+    );
+    let http = reqwest::Client::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline {
+        let led = cluster
+            .metric(&restarted, "felix_broker_raft_shards_led")
+            .await
+            .ok()
+            .flatten();
+        let ready = http
+            .get(&ready_url)
+            .send()
+            .await
+            .is_ok_and(|res| res.status().is_success());
+        if ready {
+            break;
+        }
+        if let Some(led) = led {
+            assert!(
+                led < 1.0,
+                "{restarted} led its group before registering and becoming ready"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    cluster
+        .await_node_ready(&restarted)
+        .await
+        .expect("restarted broker becomes ready");
+    let after_leader = raft_serving(&cluster).await;
+    acked.extend(publish_acked(&cluster, &after_leader, "after", 5).await);
+    let missing = missing_on(&cluster, &survivor, &acked).await;
+    assert!(
+        missing.is_empty(),
+        "{survivor} lost acknowledged records: {missing:?}"
+    );
+    cluster
+        .wait_for_every_member_level(STREAM, Duration::from_secs(30))
+        .await
+        .expect("every member holds the records after restart");
+    cluster.shutdown().await;
+}
+
 #[test]
 fn a_refused_read_is_not_a_lost_record() {
     let wanted = vec!["a".to_string(), "b".to_string()];

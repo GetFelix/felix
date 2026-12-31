@@ -79,9 +79,36 @@ async fn a_start_that_votes_unchecked_opens_at_once_and_strict() {
     let member = relaxed(&net, Arc::new(FleetGate::for_this_build())).await;
     member
         .shards
-        .stand_after(tokio_util::sync::CancellationToken::new());
+        .vote_unchecked_until(tokio_util::sync::CancellationToken::new());
     pass(&member).await;
     assert_eq!(mode(&member).await, Some(FsyncMode::OnCommit));
+    assert!(EngineShards::shutdown(&*member.shards).await);
+}
+
+/// **Holding candidacy with `stand_after` keeps the fleet wait intact**
+/// (#3436): a start from the control-plane view waits for undecided fleet
+/// features before opening members, and once opened does not stand for
+/// election until its serving token is cancelled.
+#[tokio::test]
+async fn stand_after_keeps_the_fleet_wait() {
+    let net = Arc::new(Loopback::default());
+    let gate = Arc::new(FleetGate::for_this_build());
+    let member = relaxed(&net, Arc::clone(&gate)).await;
+    let ready = tokio_util::sync::CancellationToken::new();
+    member.shards.stand_after(ready.clone());
+    pass(&member).await;
+    assert_eq!(mode(&member).await, None, "stand_after bypassed fleet wait");
+
+    gate.restart([fleet::RAFT_WRITTEN_COMMIT.name()]);
+    pass(&member).await;
+    assert_eq!(mode(&member).await, Some(PERIODIC));
+    let orders = key("orders", 0);
+    assert!(member.shards.shard_for(&orders).is_some());
+    assert!(
+        member.shards.leading(&orders).is_none(),
+        "must not lead before ready token cancels"
+    );
+    ready.cancel();
     assert!(EngineShards::shutdown(&*member.shards).await);
 }
 

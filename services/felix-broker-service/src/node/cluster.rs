@@ -460,7 +460,7 @@ pub(super) fn open_raft_root<L: ControlPlaneLink>(
     }
     writers.spawn(async move {
         match &on.votes_unchecked {
-            Some(registered) => members.stand_after(registered.clone()),
+            Some(registered) => members.vote_unchecked_until(registered.clone()),
             None => tokio::select! {
                 () = on.stop.cancelled() => return,
                 () = on.restore_checked.cancelled() => {}
