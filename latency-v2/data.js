@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798703843370,
+  "lastUpdate": 1798704317394,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -117942,6 +117942,72 @@ window.BENCHMARK_DATA = {
             "range": "59.93",
             "unit": "us",
             "extra": "trials: 5\nmedian: 262.00\nmean: 275.60\nstdev: 59.93\ncv: 21.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7dd49f33d6a9c2851aab915642bdc4cc337037dc",
+          "message": "fix(client): retain healthy shard owners and share owner connects (#4229)\n\nKeep cached shard owners on non-reroute refusals such as Overloaded via owner_in_doubt, guard forget_owner and forget_owner_if_same with Arc::ptr_eq so late failures from older owners cannot evict fresher entries, insert Owner with an empty Once before connecting in remember_owner_by so racing publishes share one handshake, and hold self.owners.write() across state.finish in Discovery::install. Remove the now-unused Client::nodes_prefetch helper and update the shifted replaces citation in docs/memory-groups-design.md.\n\nCloses #3474\n\nSpec-Unaffected: client-side cluster shard-owner cache retention and lazy connection sharing do not alter modelled Raft or broker state transitions.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T07:52:43Z",
+          "tree_id": "a8beb1e795219957c9f64abd2a3ab32a6d66ca04",
+          "url": "https://github.com/GetFelix/felix/commit/7dd49f33d6a9c2851aab915642bdc4cc337037dc"
+        },
+        "date": 1798704290975,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 150,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 150.00\nmean: 150.20\nstdev: 0.84\ncv: 0.56%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 212,
+            "range": "3.03",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 212.00\nmean: 210.80\nstdev: 3.03\ncv: 1.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 271,
+            "range": "280.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 271.00\nmean: 468.40\nstdev: 280.45\ncv: 59.87%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 190,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 190.00\nmean: 190.40\nstdev: 1.14\ncv: 0.60%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 394,
+            "range": "10.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 394.00\nmean: 391.80\nstdev: 10.85\ncv: 2.77%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 692,
+            "range": "83.15",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 692.00\nmean: 652.00\nstdev: 83.15\ncv: 12.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
