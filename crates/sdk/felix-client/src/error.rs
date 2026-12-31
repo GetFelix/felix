@@ -214,12 +214,13 @@ pub struct SubscriptionLost {
     pub reason: String,
 }
 
-/// A publish, commit, cache write or counter add was sent, and no answer to it
-/// arrived.
+/// A publish, commit, cache write, counter add, group write, or head trim was
+/// sent, and no answer to it arrived.
 ///
 /// The broker may have applied it, so the outcome is unknown, the same fact an
-/// `outcome_unknown` retry class states. Resend only an idempotent write.
-/// Recover it from an `anyhow::Error` with `downcast_ref`.
+/// `outcome_unknown` retry class states. Resend only an idempotent write (or
+/// check the group or shard first). Recover it from an `anyhow::Error` with
+/// `downcast_ref`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("acknowledgement lost, the write may have been applied: {reason}")]
 pub struct AckLost {
@@ -233,7 +234,9 @@ pub struct AckLost {
 /// `outcome_unknown`. False for everything else a write can fail with
 /// (validation, [`crate::PublishRefused`], `forbidden`, an unsupported broker,
 /// a `not_leader`), none of which wrote anything. After a `true` on a
-/// multi-record `publish_if`, any prefix of the batch may exist.
+/// multi-record `publish_if`, any prefix of the batch may exist. For
+/// `group_poll`, a lost stream stays a plain error because a consumer loop
+/// always recovers by polling again.
 pub fn outcome_unknown(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.is::<AckLost>()

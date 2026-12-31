@@ -5,7 +5,9 @@
 //! has cut over, so a consumer that stays connected to one broker stops working
 //! on the first rebalance unless something follows the redirect. This does,
 //! and remembers where each shard was served so the next call goes straight
-//! there.
+//! there. A lost answer on a group write returns [`crate::outcome_unknown`]
+//! without retrying; a lost `group_poll` stays a plain error because a
+//! consumer loop always recovers by polling again.
 
 use std::future::Future;
 use std::net::SocketAddr;

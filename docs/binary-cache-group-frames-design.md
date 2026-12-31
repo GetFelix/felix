@@ -57,7 +57,7 @@ and nothing is forwarded (`serving/group_ops.rs:9` `forwarding`).
 The Rust client sends cache and counter requests over a pool of long-lived
 streams, one request at a time on each (`cache/worker.rs:4` `sequential`). Each
 group request gets a new stream, with its own `auth`
-(`client/groups.rs:745` `open_event_stream`).
+(`client/groups.rs:793` `open_event_stream`).
 
 ## Negotiation
 

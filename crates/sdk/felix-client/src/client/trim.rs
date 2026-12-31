@@ -28,10 +28,13 @@ impl Connection {
     /// finalized head trims, and is not worth retrying until it has.
     /// `stream_has_commits` is final unless its reason is `commit_in_flight`,
     /// when nothing was written and the trim can be sent again.
-    /// `unacknowledged` (`trim_timed_out`) is ambiguous: the trim may have
-    /// been written, and the same call again is then answered `Refused` with
-    /// the current tail, one past the trim if nothing else was written since. Read the shard's earliest offset to tell the two
-    /// apart.
+    /// `unacknowledged` (`trim_timed_out`) or an [`crate::outcome_unknown`]
+    /// error (`AckLost` / `OutcomeUnknown`) is ambiguous: the trim may have
+    /// been written, and the same call again is safe. If it landed, it is
+    /// answered `Refused` with the current tail (one past the trim if nothing
+    /// else was written since), or `Trimmed` with no offset if the floor
+    /// already stood at or past `before`. Read the shard's earliest offset to
+    /// tell the two apart.
     ///
     /// Bound to this broker: a shard led elsewhere is refused with a
     /// [`crate::NotLeaderError`], which a [`crate::Client`] follows.
@@ -61,7 +64,7 @@ impl Connection {
             request_id,
         };
         match self
-            .group_round_trip(message, request_id, "trim_before refused")
+            .write_round_trip(message, request_id, "trim_before refused")
             .await?
         {
             Message::TrimOk { offset, oldest, .. } => {
@@ -88,17 +91,22 @@ impl Connection {
                 retry,
                 detail,
                 ..
-            } => Err(crate::error::refused(
-                "trim_before refused",
-                message,
-                code,
-                retry,
-                detail,
-            )),
-            other => Err(anyhow::anyhow!(
+            } => {
+                let uncoded = code.is_none();
+                let refusal =
+                    crate::error::refused("trim_before refused", message, code, retry, detail);
+                // A coded refusal says what happened; an uncoded one says
+                // nothing about whether the trim landed.
+                Err(if uncoded {
+                    crate::answer::lost(format!("{refusal:#}"))
+                } else {
+                    refusal
+                })
+            }
+            other => Err(crate::answer::lost(format!(
                 "unexpected answer to trim_before: {:?}",
                 std::mem::discriminant(&other)
-            )),
+            ))),
         }
     }
 }

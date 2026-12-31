@@ -15,8 +15,9 @@ impl Client {
     /// `commit_in_flight`): the broker answers both before it writes anything.
     /// The client's [`crate::ReconnectPolicy`] bounds it, and the last refusal
     /// is returned when that runs out. A stale tail is returned as
-    /// [`ConditionalTrim::Refused`] and never retried, and `unacknowledged`
-    /// is returned as it came because the trim may have landed.
+    /// [`ConditionalTrim::Refused`] and never retried. `unacknowledged` or a
+    /// lost answer ([`crate::outcome_unknown`]) is returned as it came because
+    /// the trim may have landed; repeating the same call is safe.
     #[allow(clippy::too_many_arguments)]
     pub async fn trim_before(
         &self,

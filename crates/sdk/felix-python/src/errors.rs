@@ -66,7 +66,7 @@ create_exception!(
     _felix,
     OutcomeUnknownError,
     FelixError,
-    "The write may or may not have been applied. Only an idempotent request is safe to resend."
+    "The write (publish, commit, cache write, counter add, group write, or head trim) may or may not have been applied. Only an idempotent request is safe to resend; otherwise inspect the group or shard first."
 );
 create_exception!(
     _felix,

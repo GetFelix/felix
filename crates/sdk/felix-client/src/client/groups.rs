@@ -1,7 +1,10 @@
 //! Consumer groups and their dead letters, through a [`Connection`].
 //!
 //! Every request here is a single exchange on a stream of its own; see
-//! [`Connection::group_round_trip`].
+//! [`Connection::group_round_trip`] for reads and polls and
+//! [`Connection::write_round_trip`] for writes. A lost answer on a write is an
+//! [`crate::AckLost`] ([`crate::outcome_unknown`]); a lost `group_poll` stays
+//! a plain error because a consumer loop always recovers by polling again.
 //!
 //! Only the shard's leader serves its groups. Any other broker, including the
 //! old leader once a shard move cuts over, answers with [`NotLeaderError`],
@@ -198,6 +201,13 @@ impl Connection {
     /// Take up to `max_records` for a consumer group on one shard, as
     /// `options` says: as a named member, waiting for work, or with claims
     /// that stand longer or shorter than the broker's visibility timeout.
+    ///
+    /// A lost stream returns a plain error rather than
+    /// [`crate::outcome_unknown`]: a consumer loop has no offset in hand to
+    /// inspect and always recovers by polling again. Any records claimed on
+    /// the lost stream return after their visibility timeout lapses (or at
+    /// once to a named consumer polling with [`GroupMember::reclaim`]), with
+    /// `attempts` incremented.
     #[allow(clippy::too_many_arguments)]
     pub async fn group_poll_with(
         &self,
@@ -241,6 +251,10 @@ impl Connection {
     }
 
     /// Finish one record. Everything below the group's cursor stays finished.
+    ///
+    /// A lost answer returns [`crate::outcome_unknown`]. Repeating the call is
+    /// safe because finishing an already-finished record is harmless, though
+    /// [`Connection::group_ack_record`] avoids settling a newer delivery.
     pub async fn group_ack(
         &self,
         tenant_id: &str,
@@ -266,6 +280,9 @@ impl Connection {
     /// stands. Refused with `stale_claim` once the claim has lapsed or the
     /// record has been handed out again, so a late ack cannot settle someone
     /// else's delivery.
+    ///
+    /// A lost answer returns [`crate::outcome_unknown`]; repeating the call is
+    /// safe because it is guarded by `record.attempts`.
     pub async fn group_ack_record(
         &self,
         tenant_id: &str,
@@ -297,6 +314,9 @@ impl Connection {
     /// claim lapsed is refused with `stale_claim` rather than taking the
     /// record from whoever holds it now. A broker without
     /// `FEATURE_GROUP_CLAIM_CONTROL` hands back whatever claim stands.
+    ///
+    /// A lost answer returns [`crate::outcome_unknown`]; repeating the call is
+    /// safe.
     pub async fn group_nack(
         &self,
         tenant_id: &str,
@@ -331,6 +351,9 @@ impl Connection {
     /// from whoever holds it now. A broker without
     /// `FEATURE_GROUP_CLAIM_CONTROL` only takes a zero delay, and hands back
     /// whatever claim stands.
+    ///
+    /// A lost answer returns [`crate::outcome_unknown`]; repeating the call is
+    /// safe.
     #[allow(clippy::too_many_arguments)]
     pub async fn group_nack_after(
         &self,
@@ -359,7 +382,10 @@ impl Connection {
     /// finish it, as the group does once a record runs out of attempts.
     /// [`Connection::group_redrive`] puts it back.
     ///
-    /// Refused for a record already finished, which is not listed.
+    /// Refused for a record already finished, which is not listed. A lost
+    /// answer returns [`crate::outcome_unknown`]; check
+    /// [`Connection::group_dead_letters`] if you need to know whether it
+    /// landed.
     pub async fn group_dead_letter(
         &self,
         tenant_id: &str,
@@ -393,6 +419,9 @@ impl Connection {
     /// group's, and finishing it is no longer this delivery's to do. On a
     /// Raft shard the extension survives a failover; on the default engine it
     /// is the leader's memory, so a failover hands the record out again sooner.
+    ///
+    /// A lost answer returns [`crate::outcome_unknown`]; repeating the call is
+    /// safe because it is guarded by `record.attempts`.
     #[allow(clippy::too_many_arguments)]
     pub async fn group_extend(
         &self,
@@ -418,15 +447,15 @@ impl Connection {
             request_id,
         };
         match self
-            .group_round_trip(message, request_id, "group extend refused")
+            .write_round_trip(message, request_id, "group extend refused")
             .await?
         {
             Message::GroupExtended { visible_ms, .. } => {
                 Ok(std::time::Duration::from_millis(visible_ms))
             }
-            other => Err(anyhow::anyhow!(
+            other => Err(crate::answer::lost(format!(
                 "unexpected answer to a group extend: {other:?}"
-            )),
+            ))),
         }
     }
 
@@ -465,6 +494,9 @@ impl Connection {
 
     /// Stop tracking one dead letter, having decided the record is not worth
     /// reprocessing. The record itself is untouched.
+    ///
+    /// A lost answer returns [`crate::outcome_unknown`]; repeating the call is
+    /// safe.
     pub async fn group_discard(
         &self,
         tenant_id: &str,
@@ -483,6 +515,10 @@ impl Connection {
     /// For when the reason it failed has been fixed. The group's cursor does
     /// not move backwards: everything it finished stays finished, and only this
     /// record is delivered again.
+    ///
+    /// A lost answer returns [`crate::outcome_unknown`]; check
+    /// [`Connection::group_dead_letters`] if you need to know whether it
+    /// landed before retrying.
     pub async fn group_redrive(
         &self,
         tenant_id: &str,
@@ -505,6 +541,9 @@ impl Connection {
     /// delivered again from the new position. Dead letters below it are
     /// kept; those at or above it are delivered again.
     /// Needs the `group.manage` permission.
+    ///
+    /// A lost answer returns [`crate::outcome_unknown`]; repeating the call is
+    /// safe (or inspect with [`Connection::group_describe`]).
     pub async fn group_seek(
         &self,
         tenant_id: &str,
@@ -524,6 +563,9 @@ impl Connection {
     /// A group that already exists here, with a cursor or with records handed
     /// out, is left where it is, and [`GroupPosition::moved`] is false. Safe to
     /// call on every start of a consumer. Needs the `group.manage` permission.
+    ///
+    /// A lost answer returns [`crate::outcome_unknown`]; repeating the call is
+    /// safe.
     pub async fn group_create(
         &self,
         tenant_id: &str,
@@ -586,6 +628,9 @@ impl Connection {
     /// records it has handed out. Returns whether there was anything to
     /// delete. A consumer that polls the group again starts it afresh.
     /// Needs the `group.manage` permission.
+    ///
+    /// A lost answer returns [`crate::outcome_unknown`]; repeating the call is
+    /// safe.
     pub async fn group_delete(
         &self,
         tenant_id: &str,
@@ -605,13 +650,13 @@ impl Connection {
             request_id,
         };
         match self
-            .group_round_trip(message, request_id, "group delete refused")
+            .write_round_trip(message, request_id, "group delete refused")
             .await?
         {
             Message::GroupDeleted { existed, .. } => Ok(existed),
-            other => Err(anyhow::anyhow!(
+            other => Err(crate::answer::lost(format!(
                 "unexpected answer to a group delete: {other:?}"
-            )),
+            ))),
         }
     }
 
@@ -628,6 +673,9 @@ impl Connection {
     ///
     /// The setting is kept by name: a seek or a delete leaves it, and only
     /// another configure changes it. Needs the `group.manage` permission.
+    ///
+    /// A lost answer returns [`crate::outcome_unknown`]; repeating the call is
+    /// safe (or inspect with [`Connection::group_describe`]).
     pub async fn group_configure(
         &self,
         tenant_id: &str,
@@ -649,13 +697,13 @@ impl Connection {
             request_id,
         };
         match self
-            .group_round_trip(message, request_id, "group configure refused")
+            .write_round_trip(message, request_id, "group configure refused")
             .await?
         {
             Message::GroupConfigured { claims, .. } => Ok(claims),
-            other => Err(anyhow::anyhow!(
+            other => Err(crate::answer::lost(format!(
                 "unexpected answer to a group configure: {other:?}"
-            )),
+            ))),
         }
     }
 
@@ -683,13 +731,13 @@ impl Connection {
             request_id,
         };
         match self
-            .group_round_trip(message, request_id, "group seek refused")
+            .write_round_trip(message, request_id, "group seek refused")
             .await?
         {
             Message::GroupPosition { offset, moved, .. } => Ok(GroupPosition { offset, moved }),
-            other => Err(anyhow::anyhow!(
+            other => Err(crate::answer::lost(format!(
                 "unexpected answer to a group seek: {other:?}"
-            )),
+            ))),
         }
     }
 
@@ -874,13 +922,13 @@ impl Connection {
             group.to_string(),
         );
         match self
-            .group_round_trip(message, request_id, "group settle refused")
+            .write_round_trip(message, request_id, "group settle refused")
             .await?
         {
             Message::CacheOk { .. } => Ok(()),
-            other => Err(anyhow::anyhow!(
+            other => Err(crate::answer::lost(format!(
                 "unexpected answer to a group settle: {other:?}"
-            )),
+            ))),
         }
     }
 
@@ -919,13 +967,13 @@ impl Connection {
             }
         };
         match self
-            .group_round_trip(message, request_id, dead_letter_change_refusal(redrive))
+            .write_round_trip(message, request_id, dead_letter_change_refusal(redrive))
             .await?
         {
             Message::CacheOk { .. } => Ok(()),
-            other => Err(anyhow::anyhow!(
+            other => Err(crate::answer::lost(format!(
                 "unexpected answer to a dead-letter change: {other:?}"
-            )),
+            ))),
         }
     }
 

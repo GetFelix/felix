@@ -311,6 +311,7 @@ fn publishing(publish: OnPublish) -> StubBroker {
     StubBroker::start(Script {
         publish,
         subscribe: OnSubscribe::Disconnect,
+        group: OnGroup::Ignore,
         durable: false,
     })
 }
@@ -411,6 +412,7 @@ fn a_storage_refusal_reaches_the_caller_with_its_reason_and_wait() {
                 detail: Some(detail),
             }),
             subscribe: OnSubscribe::Disconnect,
+            group: OnGroup::Ignore,
             durable: true,
         });
         let client = connect(&broker);
@@ -509,6 +511,7 @@ fn a_failed_batch_carries_the_refusal_behind_its_status() {
 fn a_range_that_falls_behind_says_where_to_resume() {
     let broker = StubBroker::start(Script {
         publish: OnPublish::Vanish,
+        group: OnGroup::Ignore,
         subscribe: OnSubscribe::Send(|subscription_id| Message::SubscriptionLagged {
             subscription_id,
             resume_from: 41,
@@ -527,6 +530,7 @@ fn a_range_that_falls_behind_says_where_to_resume() {
 fn an_in_memory_drop_has_a_status_of_its_own() {
     let broker = StubBroker::start(Script {
         publish: OnPublish::Vanish,
+        group: OnGroup::Ignore,
         subscribe: OnSubscribe::Send(|subscription_id| Message::SubscriptionDropped {
             subscription_id,
         }),
@@ -609,6 +613,7 @@ fn subscribe_from(client: *const FelixClient, shards: &[u32], offsets: &[u64]) -
 fn trimmed() -> StubBroker {
     StubBroker::start(Script {
         publish: OnPublish::Vanish,
+        group: OnGroup::Ignore,
         subscribe: OnSubscribe::Trimmed {
             shard: 2,
             oldest: 50,
@@ -679,4 +684,108 @@ fn resume_offsets_fill_what_there_is_room_for() {
     assert_eq!(status, FELIX_STATUS_INVALID_ARGUMENT);
     // SAFETY: freed once.
     unsafe { felix_sharded_subscription_free(subscription) };
+}
+
+unsafe extern "C" fn done(data: *mut c_void, status: FelixStatus, message: *const c_char) {
+    saw(data, status, message, 0);
+}
+
+unsafe extern "C" fn polled_group(
+    data: *mut c_void,
+    status: FelixStatus,
+    message: *const c_char,
+    _records: *const FelixGroupRecord,
+    _count: usize,
+) {
+    saw(data, status, message, 0);
+}
+
+unsafe extern "C" fn trimmed_cb(
+    data: *mut c_void,
+    status: FelixStatus,
+    message: *const c_char,
+    _outcome: *const FelixTrimOutcome,
+) {
+    saw(data, status, message, 0);
+}
+
+fn vanishing_group() -> StubBroker {
+    StubBroker::start(Script {
+        publish: OnPublish::Vanish,
+        subscribe: OnSubscribe::Disconnect,
+        group: OnGroup::Vanish,
+        durable: true,
+    })
+}
+
+#[test]
+fn lost_group_writes_and_trims_report_outcome_unknown_while_poll_reports_connection() {
+    let broker = vanishing_group();
+    let client = connect(&broker);
+    let ack = call(|data| {
+        // SAFETY: live client, NUL-terminated literals, and callback for `data`.
+        unsafe {
+            felix_client_group_ack(
+                client.0,
+                c"t1".as_ptr(),
+                c"default".as_ptr(),
+                c"orders".as_ptr(),
+                0,
+                c"g".as_ptr(),
+                1,
+                ptr::null(),
+                Some(done),
+                data,
+            )
+        }
+    });
+    assert_eq!(ack.status, FELIX_STATUS_OUTCOME_UNKNOWN, "{ack:?}");
+
+    let broker = vanishing_group();
+    let client = connect(&broker);
+    let trim = call(|data| {
+        // SAFETY: live client, NUL-terminated literals, null headers with length 0, and callback for `data`.
+        unsafe {
+            felix_client_trim_before(
+                client.0,
+                c"t1".as_ptr(),
+                c"default".as_ptr(),
+                c"orders".as_ptr(),
+                0,
+                1,
+                1,
+                ptr::null(),
+                0,
+                ptr::null(),
+                Some(trimmed_cb),
+                data,
+            )
+        }
+    });
+    assert_eq!(trim.status, FELIX_STATUS_OUTCOME_UNKNOWN, "{trim:?}");
+
+    let broker = vanishing_group();
+    let client = connect(&broker);
+    let poll = call(|data| {
+        // SAFETY: live client, NUL-terminated literals, and callback for `data`.
+        unsafe {
+            felix_client_group_poll(
+                client.0,
+                c"t1".as_ptr(),
+                c"default".as_ptr(),
+                c"orders".as_ptr(),
+                0,
+                c"g".as_ptr(),
+                1,
+                0,
+                0,
+                ptr::null(),
+                false,
+                ptr::null(),
+                Some(polled_group),
+                data,
+            )
+        }
+    });
+    assert_eq!(poll.status, FELIX_STATUS_CONNECTION, "{poll:?}");
 }

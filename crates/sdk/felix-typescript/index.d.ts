@@ -994,18 +994,19 @@ export declare class ShardedGroupHandle {
   /**
    * Take up to `maxRecords` (32 by default) from the next shard that has any.
    * The shards are not merged into one order; each record says which shard it
-   * is from.
+   * is from. A lost connection raises a plain connection error rather than
+   * `OutcomeUnknownError`.
    */
   poll(maxRecords?: number): Promise<ShardedGroupRecord[]>;
-  /** Finish a record on its shard. */
+  /** Finish a record on its shard. A lost answer raises `OutcomeUnknownError`. */
   ack(record: ShardedGroupDelivery): Promise<void>;
-  /** Hand a record back for redelivery at once. */
+  /** Hand a record back for redelivery at once. A lost answer raises `OutcomeUnknownError`. */
   nack(record: ShardedGroupDelivery): Promise<void>;
-  /** Hand a record back to be redelivered after `delayMs`. */
+  /** Hand a record back to be redelivered after `delayMs`. A lost answer raises `OutcomeUnknownError`. */
   nackAfter(record: ShardedGroupDelivery, delayMs: number): Promise<void>;
-  /** Keep a record's claim standing for `extendMs` from now. Resolves with how many milliseconds it now stands. */
+  /** Keep a record's claim standing for `extendMs` from now. Resolves with how many milliseconds it now stands. A lost answer raises `OutcomeUnknownError`. */
   extend(record: ShardedGroupDelivery, extendMs: number): Promise<number>;
-  /** Give up on a record: list it as a dead letter of the group. */
+  /** Give up on a record: list it as a dead letter of the group. A lost answer raises `OutcomeUnknownError`. */
   deadLetter(record: ShardedGroupDelivery): Promise<void>;
 }
 
@@ -1508,8 +1509,9 @@ export declare class Client {
    * when the tail matches. Needs `stream.trim`, and a durable stream without
    * atomic commits.
    *
-   * A trim that timed out rejects with an `OutcomeUnknownError`: it may have
-   * landed, and sending it again then resolves with the current tail.
+   * A trim that timed out or whose answer was lost rejects with an
+   * `OutcomeUnknownError`: it may have landed, and sending it again then
+   * resolves with the current tail (or `offset: null` when already trimmed).
    */
   trimBefore(
     tenantId: string,
@@ -1572,7 +1574,9 @@ export declare class Client {
    * Each record stays claimed until acked or the visibility timeout lapses, at
    * which point it is handed to someone else — which is why `attempts` is
    * worth reading. An empty array is an answer, not a failure: the group is
-   * owed nothing right now.
+   * owed nothing right now. A lost stream rejects with a plain connection
+   * error rather than `OutcomeUnknownError` because a consumer loop always
+   * recovers by polling again.
    */
   groupPoll(
     tenantId: string,
@@ -1599,7 +1603,11 @@ export declare class Client {
     visibilityMs?: number,
   ): Promise<GroupRecord[]>;
 
-  /** Finish a record: it will not be handed out again. */
+  /**
+   * Finish a record: it will not be handed out again. A lost answer rejects
+   * with `OutcomeUnknownError`; repeating the call is safe (or check
+   * `groupDescribe`).
+   */
   groupAck(
     tenantId: string,
     namespace: string,
@@ -1612,7 +1620,8 @@ export declare class Client {
   /**
    * Return a record for redelivery without waiting out its timeout. Pass the
    * record `groupPoll` returned: it names that delivery, and is refused once
-   * its claim has lapsed or the record has gone out again.
+   * its claim has lapsed or the record has gone out again. A lost answer
+   * rejects with `OutcomeUnknownError`; repeating the call is safe.
    */
   groupNack(
     tenantId: string,
@@ -1632,7 +1641,10 @@ export declare class Client {
     group: string,
   ): Promise<bigint[]>;
 
-  /** Drop a dead-lettered record permanently. */
+  /**
+   * Drop a dead-lettered record permanently. A lost answer rejects with
+   * `OutcomeUnknownError`; repeating the call is safe.
+   */
   groupDiscard(
     tenantId: string,
     namespace: string,
@@ -1642,7 +1654,11 @@ export declare class Client {
     offset: bigint,
   ): Promise<void>;
 
-  /** Put a dead-lettered record back into the group for another attempt. */
+  /**
+   * Put a dead-lettered record back into the group for another attempt. A lost
+   * answer rejects with `OutcomeUnknownError`; check `groupDeadLetters` if you
+   * need to know whether it landed before retrying.
+   */
   groupRedrive(
     tenantId: string,
     namespace: string,
@@ -1657,7 +1673,8 @@ export declare class Client {
    * how many milliseconds it now stands, which is less than asked when the
    * broker capped it. Pass the record `groupPoll` returned: it names that
    * delivery, and is refused once the claim has lapsed or the record has gone
-   * out again at another attempt.
+   * out again at another attempt. A lost answer rejects with
+   * `OutcomeUnknownError`; repeating the call is safe.
    */
   groupExtend(
     tenantId: string,
@@ -1672,7 +1689,9 @@ export declare class Client {
   /**
    * Move a group's cursor on one shard to `start`. Records the group had
    * handed out are void and delivered again from the new position; dead
-   * letters are kept. Needs the `group.manage` permission.
+   * letters are kept. Needs the `group.manage` permission. A lost answer
+   * rejects with `OutcomeUnknownError`; repeating the call is safe (or check
+   * `groupDescribe`).
    */
   groupSeek(
     tenantId: string,
@@ -1687,6 +1706,8 @@ export declare class Client {
    * Create a group on one shard at `start`, so its first poll begins there. A
    * group that already exists is left where it is and `moved` is `false`, so
    * this is safe to call on every start. Needs the `group.manage` permission.
+   * A lost answer rejects with `OutcomeUnknownError`; repeating the call is
+   * safe.
    */
   groupCreate(
     tenantId: string,
@@ -1709,7 +1730,8 @@ export declare class Client {
   /**
    * Delete a group on one shard: its cursor, its dead letters and the records
    * it has handed out. Resolves with whether there was anything to delete.
-   * Needs the `group.manage` permission.
+   * Needs the `group.manage` permission. A lost answer rejects with
+   * `OutcomeUnknownError`; repeating the call is safe.
    */
   groupDelete(
     tenantId: string,
@@ -1725,7 +1747,8 @@ export declare class Client {
    * `groupNack`. The broker caps the delay, and it is the leader's memory: a
    * failover redelivers the record sooner. Pass the record `groupPoll`
    * returned: it names that delivery, and is refused once the claim has lapsed
-   * or the record has gone out again.
+   * or the record has gone out again. A lost answer rejects with
+   * `OutcomeUnknownError`; repeating the call is safe.
    */
   groupNackAfter(
     tenantId: string,
@@ -1740,7 +1763,9 @@ export declare class Client {
   /**
    * Give up on one record: list it as a dead letter of the group and finish
    * it, as the group does once a record runs out of attempts. `groupRedrive`
-   * puts it back. Refused for a record already finished.
+   * puts it back. Refused for a record already finished. A lost answer rejects
+   * with `OutcomeUnknownError`; check `groupDeadLetters` if you need to know
+   * whether it landed.
    */
   groupDeadLetter(
     tenantId: string,
@@ -1758,7 +1783,8 @@ export declare class Client {
    * One request per shard, not one cut across them: `"latest"` is each
    * shard's tail when its own seek lands. An offset is refused for a stream
    * with more than one shard, since offsets are per shard. A failure partway
-   * leaves the earlier shards moved; the call is safe to repeat. Needs the
+   * leaves the earlier shards moved, and a lost answer rejects with
+   * `OutcomeUnknownError`; the call is safe to repeat. Needs the
    * `group.manage` permission.
    */
   groupSeekStream(
@@ -1771,7 +1797,8 @@ export declare class Client {
 
   /**
    * `groupCreate` on every shard of the stream, as `groupSeekStream` does. A
-   * shard where the group already exists is left alone.
+   * shard where the group already exists is left alone. A lost answer rejects
+   * with `OutcomeUnknownError`; the call is safe to repeat.
    */
   groupCreateStream(
     tenantId: string,
@@ -1791,7 +1818,8 @@ export declare class Client {
 
   /**
    * `groupDelete` on every shard of the stream. Resolves with whether any
-   * shard had anything to delete. Safe to repeat after a failure partway.
+   * shard had anything to delete. A lost answer rejects with
+   * `OutcomeUnknownError`; safe to repeat after a failure partway.
    */
   groupDeleteStream(
     tenantId: string,

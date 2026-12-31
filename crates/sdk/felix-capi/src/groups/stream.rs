@@ -131,8 +131,8 @@ impl Deliver for Infos {
 /// `FELIX_START_LATEST` there. This is one request per shard, so a failure
 /// partway leaves the earlier shards created; the call is safe to repeat.
 ///
-/// A write: cancelled after it may have been sent it completes with
-/// `FELIX_STATUS_OUTCOME_UNKNOWN`.
+/// A write: cancelled after it may have been sent, or when a broker's answer
+/// is lost, it completes with `FELIX_STATUS_OUTCOME_UNKNOWN`.
 ///
 /// # Safety
 ///

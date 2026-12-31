@@ -55,7 +55,8 @@ public sealed partial class FelixClient
     /// <remarks>
     /// An offset start is refused for a stream with more than one shard, since an offset means
     /// something different on each. It is one request per shard, so a failure partway leaves the
-    /// earlier shards created; the call is safe to repeat.
+    /// earlier shards created, and a lost answer fails with <see cref="FelixStatus.OutcomeUnknown"/>;
+    /// the call is safe to repeat.
     /// </remarks>
     public unsafe Task<GroupPosition[]> CreateStreamGroupAsync(string tenant, string ns, string stream, string group, StartPosition start, CancellationToken cancellationToken = default)
     {
@@ -70,7 +71,8 @@ public sealed partial class FelixClient
 
     /// <summary>
     /// Moves a group's cursor on every shard of a stream. <see cref="StartPosition.Latest"/> is each
-    /// shard's tail when its own request lands, not one cut across them. Safe to repeat.
+    /// shard's tail when its own request lands, not one cut across them. A lost answer fails with
+    /// <see cref="FelixStatus.OutcomeUnknown"/>. Safe to repeat.
     /// </summary>
     public unsafe Task<GroupPosition[]> SeekStreamGroupAsync(string tenant, string ns, string stream, string group, StartPosition start, CancellationToken cancellationToken = default)
     {
@@ -97,7 +99,8 @@ public sealed partial class FelixClient
 
     /// <summary>
     /// Deletes a group, with its cursor and dead letters, on every shard of a stream. Returns whether
-    /// any shard had it. A failure partway leaves the earlier shards deleted; the call is safe to repeat.
+    /// any shard had it. A failure partway leaves the earlier shards deleted, and a lost answer fails
+    /// with <see cref="FelixStatus.OutcomeUnknown"/>; the call is safe to repeat.
     /// </summary>
     public unsafe Task<bool> DeleteStreamGroupAsync(string tenant, string ns, string stream, string group, CancellationToken cancellationToken = default)
     {

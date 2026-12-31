@@ -127,11 +127,12 @@ unsafe fn optional_headers(headers: *const u8, len: usize) -> Result<Option<Vec<
 /// has not finalized head trims, are `FELIX_STATUS_ERROR` with the broker's
 /// reason in the message.
 ///
-/// A write: cancelled after it may have been sent, or when the broker stopped
-/// waiting for it, it completes with `FELIX_STATUS_OUTCOME_UNKNOWN`. The trim
-/// may have landed. Sending the same call again is safe. If the trim did land,
-/// the answer is `trimmed` true with `has_offset` false, or, from a shard where
-/// a trim takes an offset, `trimmed` false with the current `tail`.
+/// A write: cancelled after it may have been sent, when the broker's answer is
+/// lost, or when the broker stopped waiting for it, it completes with
+/// `FELIX_STATUS_OUTCOME_UNKNOWN`. The trim may have landed. Sending the same
+/// call again is safe. If the trim did land, the answer is `trimmed` true with
+/// `has_offset` false, or, from a shard where a trim takes an offset,
+/// `trimmed` false with the current `tail`.
 ///
 /// # Safety
 ///

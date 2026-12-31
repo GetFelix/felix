@@ -36,11 +36,21 @@ pub(crate) enum OnSubscribe {
     },
 }
 
+/// What to do with a group request or head trim.
+#[derive(Clone, Copy)]
+pub(crate) enum OnGroup {
+    /// Leave the request unanswered.
+    Ignore,
+    /// Take the request, drop every connection and accept no more.
+    Vanish,
+}
+
 pub(crate) const TRIMMED_SHARDS: u32 = 3;
 
 pub(crate) struct Script {
     pub(crate) publish: OnPublish,
     pub(crate) subscribe: OnSubscribe,
+    pub(crate) group: OnGroup,
     /// Whether the stream has a log, so a subscription has offsets.
     pub(crate) durable: bool,
 }
@@ -174,6 +184,13 @@ async fn serve(
                     felix_wire::BROKER_BASELINE_FLAGS_EXT,
                     client_flags.unwrap_or(0),
                 );
+                let (group_features, group_features_hi) = match state.script.group {
+                    OnGroup::Ignore => (0, 0),
+                    OnGroup::Vanish => (
+                        felix_wire::FEATURE_CONSUMER_GROUP | felix_wire::FEATURE_GROUP_ADMIN,
+                        felix_wire::FEATURE_HEAD_TRIM,
+                    ),
+                };
                 Message::AuthOk {
                     server_flags: server_flags | felix_wire::BROKER_BASELINE_FLAGS,
                     server_features: Some(
@@ -181,9 +198,12 @@ async fn serve(
                             | felix_wire::FEATURE_ERROR_CODES
                             | felix_wire::FEATURE_STREAM_SHARDS
                             | felix_wire::FEATURE_SHARD_OWNERS
-                            | felix_wire::FEATURE_EXTENDED,
+                            | felix_wire::FEATURE_EXTENDED
+                            | group_features,
                     ),
-                    server_features_hi: Some(felix_wire::BROKER_BASELINE_FEATURES_HI),
+                    server_features_hi: Some(
+                        felix_wire::BROKER_BASELINE_FEATURES_HI | group_features_hi,
+                    ),
                     server_flags_ext,
                     listener_ports: None,
                     publish_window: None,
@@ -256,6 +276,13 @@ async fn serve(
                             drop(events);
                         });
                     }
+                }
+                continue;
+            }
+            Message::GroupAck { .. } | Message::GroupPoll { .. } | Message::TrimBefore { .. } => {
+                if matches!(state.script.group, OnGroup::Vanish) {
+                    state.gone.store(true, Ordering::SeqCst);
+                    state.disconnect();
                 }
                 continue;
             }

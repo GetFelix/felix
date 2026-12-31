@@ -64,8 +64,9 @@ impl Client {
     /// a `ConditionalTrim` with `trimmed` false and the shard's `tail`.
     /// Needs `stream.trim`, and a durable stream without atomic commits.
     ///
-    /// A trim that timed out raises `OutcomeUnknownError`: it may have
-    /// landed, and sending it again then answers with the tail.
+    /// A trim that timed out or whose answer was lost raises
+    /// `OutcomeUnknownError`: it may have landed, and sending it again then
+    /// answers with the tail (or `offset=None` if already trimmed).
     #[pyo3(signature = (tenant_id, namespace, stream, shard, before, expected_offset, *, headers=None))]
     #[allow(clippy::too_many_arguments)]
     fn trim_before(

@@ -224,8 +224,11 @@ type PollOptions struct {
 }
 
 // PollShard claims records of one shard. It returns none when there is nothing
-// to claim. What a poll claimed as its context ended is handed out again once
-// the claims lapse.
+// to claim. A lost stream returns a connection error rather than
+// [ErrOutcomeUnknown], because a consumer loop always recovers by polling
+// again. What a poll claimed as its context ended or its stream dropped is
+// handed out again once the claims lapse (or at once to a named member with
+// Reclaim), with Attempts incremented.
 func (g *Group) PollShard(ctx context.Context, shard uint32, opts PollOptions) ([]GroupRecord, error) {
 	op := g.onShard("poll ", shard)
 	if g.err != nil {
@@ -251,9 +254,10 @@ func (g *Group) PollShard(ctx context.Context, shard uint32, opts PollOptions) (
 
 // Ack finishes a record.
 //
-// Ack and the other ways to settle are writes: one whose context ends after it
-// may have been sent matches [ErrOutcomeUnknown]. Settling again is harmless or
-// refused.
+// Ack and the other group writes (settle, extend, create, seek, delete) match
+// [ErrOutcomeUnknown] when the context ends after sending or the broker's
+// answer is lost. Settling again is harmless or refused; for DeadLetter and
+// Redrive, check [Group.DeadLetters] if you need to know whether it landed.
 func (g *Group) Ack(ctx context.Context, r GroupRecord) error {
 	return g.settle(ctx, "ack", native.Ack, r.Shard, r.Offset, 0, 0)
 }
@@ -362,7 +366,9 @@ func (g *Group) Open(ctx context.Context) (*GroupReader, error) {
 func (r *GroupReader) Shards() uint32 { return r.shards }
 
 // Poll claims up to maxRecords (0 is 1), all from the next shard that has any. Settle
-// them with the [Group]. It fails if a shard cannot be polled.
+// them with the [Group]. It fails if a shard cannot be polled. A lost stream
+// returns a connection error rather than [ErrOutcomeUnknown], because a
+// consumer loop always recovers by polling again.
 //
 // Poll does not wait: it returns no records when no shard has any, so pause
 // before polling again. [Group.PollShard] can wait, on one shard.
