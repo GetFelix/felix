@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798673851357,
+  "lastUpdate": 1798677202418,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92508,6 +92508,58 @@ window.BENCHMARK_DATA = {
             "range": "10490.69",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1291958.93\nmean: 1295642.55\nstdev: 10490.69\ncv: 0.81%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "749150dd1819d461e0260721f562edd556c45d26",
+          "message": "fix(testing,transport): remember swept reset flows and guard clamp warning (#4223)\n\nThree follow-ups from #3663:\n- Remember flows killed by a LinkFault::Reset across idle sweeps in a\n  bounded table (RESET_MEMORY = 300s, MAX_SWEPT_FLOWS = 4096) so a\n  later non-Initial datagram or retransmitted Initial on the same\n  source port cannot revive the reset flow, while a fresh QUIC v1\n  Initial opens a new flow.\n- Cancel delayed datagram sends in deliver() when the flow closes so a\n  stalled packet is never sent after its flow is dropped.\n- Avoid spending the once-per-process UDP buffer clamp warning flag in\n  felix-transport when no tracing subscriber is installed yet.\n\nFixes #3664\n\nSpec-Unaffected: only changes the conformance test link interposer and\nan advisory startup warning flag in felix-transport; wire and consensus\nprotocols are unchanged.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T00:27:44Z",
+          "tree_id": "784807bde57deb0b0cd0a2d515d7a0ba04201054",
+          "url": "https://github.com/GetFelix/felix/commit/749150dd1819d461e0260721f562edd556c45d26"
+        },
+        "date": 1798677201753,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 695870.45,
+            "range": "17523.78",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 695870.45\nmean: 689010.66\nstdev: 17523.78\ncv: 2.54%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 695870.45,
+            "range": "17523.78",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 695870.45\nmean: 689010.66\nstdev: 17523.78\ncv: 2.54%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 163973.23,
+            "range": "7827.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 163973.23\nmean: 162391.71\nstdev: 7827.26\ncv: 4.82%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1639732.31,
+            "range": "78272.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1639732.31\nmean: 1623917.05\nstdev: 78272.63\ncv: 4.82%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
