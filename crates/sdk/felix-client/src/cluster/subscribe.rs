@@ -2,7 +2,7 @@
 //! broker that owns it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -206,7 +206,7 @@ impl Client {
         let cursor = AtomicUsize::new(0);
         loop {
             let error = match self
-                .subscribe_shard_rotating(&cursor, tenant_id, namespace, stream, shard, start)
+                .subscribe_shard_rotating(&cursor, None, tenant_id, namespace, stream, shard, start)
                 .await
             {
                 Ok(opened) => return Ok(opened),
@@ -233,9 +233,11 @@ impl Client {
     ///
     /// Shared by every loop that waits for a shard to open, so they rotate
     /// the same way. The resume position is `start`, passed through as is.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn subscribe_shard_rotating(
         &self,
         cursor: &AtomicUsize,
+        entry_failed: Option<&AtomicBool>,
         tenant_id: &str,
         namespace: &str,
         stream: &str,
@@ -274,7 +276,16 @@ impl Client {
             // which may be the one that is not ready.
             let back = Some(Arc::clone(&first));
             let opened = self
-                .subscribe_shard_from(first, back, tenant_id, namespace, stream, shard, start)
+                .subscribe_shard_from(
+                    first,
+                    back,
+                    entry_failed,
+                    tenant_id,
+                    namespace,
+                    stream,
+                    shard,
+                    start,
+                )
                 .await;
             let next = match &opened {
                 Ok(_) => 0,
@@ -303,8 +314,10 @@ impl Client {
         shard: u32,
         start: Option<felix_wire::StartPosition>,
     ) -> Result<(Arc<Connection>, crate::Subscription)> {
-        self.subscribe_shard_from(first, None, tenant_id, namespace, stream, shard, start)
-            .await
+        self.subscribe_shard_from(
+            first, None, None, tenant_id, namespace, stream, shard, start,
+        )
+        .await
     }
 
     /// [`Self::subscribe_shard_via`], going back to `back` instead of the
@@ -314,6 +327,7 @@ impl Client {
         &self,
         first: Arc<Connection>,
         back: Option<Arc<Connection>>,
+        entry_failed: Option<&AtomicBool>,
         tenant_id: &str,
         namespace: &str,
         stream: &str,
@@ -348,6 +362,15 @@ impl Client {
                 continue;
             }
             let Some(redirect) = error.downcast_ref::<crate::NotLeaderError>().cloned() else {
+                if visited.is_empty()
+                    && !went_back
+                    && !error.is::<crate::SubscribeCursorError>()
+                    && super::wants_reconnect(&error)
+                    && Arc::ptr_eq(&client, &*self.client.read().await)
+                    && let Some(flag) = entry_failed
+                {
+                    flag.store(true, Ordering::Relaxed);
+                }
                 return Err(error);
             };
             if visited.iter().any(|seen| seen == &redirect.node_id) {

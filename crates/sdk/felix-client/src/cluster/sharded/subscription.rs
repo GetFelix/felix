@@ -481,10 +481,25 @@ async fn forward_shard(
             // when that is the one lost, the client moves to a broker that
             // answers before asking again. Asking the dead one never succeeds.
             let reopened = cluster
-                .reopen_after_loss(&feed.0, || {
-                    cluster.subscribe_shard_rotating(
-                        &cursor, &tenant_id, &namespace, &stream, shard, at,
-                    )
+                .reopen_after_loss(&feed.0, |entry_failed| {
+                    let cluster = &cluster;
+                    let cursor = &cursor;
+                    let tenant_id = &tenant_id;
+                    let namespace = &namespace;
+                    let stream = &stream;
+                    async move {
+                        cluster
+                            .subscribe_shard_rotating(
+                                cursor,
+                                Some(&entry_failed),
+                                tenant_id,
+                                namespace,
+                                stream,
+                                shard,
+                                at,
+                            )
+                            .await
+                    }
                 })
                 .await;
             match reopened {

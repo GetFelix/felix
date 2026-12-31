@@ -13,7 +13,7 @@ pub(crate) use cache_watch::{WatchProgress, WatchStep, WatchTarget};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -316,8 +316,20 @@ impl Client {
         start: StartPosition,
     ) -> Result<(Arc<Connection>, Subscription)> {
         let cursor = AtomicUsize::new(0);
-        self.reopen_after_loss(lost_client, || {
-            self.subscribe_shard_rotating(&cursor, tenant_id, namespace, stream, shard, Some(start))
+        self.reopen_after_loss(lost_client, |entry_failed| {
+            let cursor = &cursor;
+            async move {
+                self.subscribe_shard_rotating(
+                    cursor,
+                    Some(&entry_failed),
+                    tenant_id,
+                    namespace,
+                    stream,
+                    shard,
+                    Some(start),
+                )
+                .await
+            }
         })
         .await
         .with_context(|| {
@@ -333,24 +345,30 @@ impl Client {
         open: F,
     ) -> Result<T>
     where
-        F: Fn() -> Fut,
+        F: Fn(Arc<AtomicBool>) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
         let deadline = Instant::now() + self.policy.budget(FOLLOW_DEADLINE);
         let mut attempt = 0usize;
+        let mut replace_entry = false;
+        let entry_failed = Arc::new(AtomicBool::new(false));
         loop {
-            // The entry broker may be the dead one, and after a failed attempt
-            // it may have died too; `connect_any` moves on to one that answers.
+            // Reconnect when the entry broker itself is the lost connection,
+            // its transport is no longer usable, or the previous attempt
+            // failed on the entry broker itself rather than on a redirect
+            // target.
             let current = self.client().await;
-            if (attempt > 0 || Arc::ptr_eq(&current, lost_client))
+            if (replace_entry || Arc::ptr_eq(&current, lost_client) || !current.is_usable())
                 && let Err(err) = self.reconnect(&current).await
             {
                 tracing::debug!(error = %err, "no broker answered while reopening");
             }
-            let error = match open().await {
+            entry_failed.store(false, Ordering::Relaxed);
+            let error = match open(Arc::clone(&entry_failed)).await {
                 Ok(reopened) => return Ok(reopened),
                 Err(err) => err,
             };
+            replace_entry = entry_failed.load(Ordering::Relaxed);
             if next_step(&error, Attempt::default()) == Next::Fail {
                 return Err(error);
             }

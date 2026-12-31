@@ -33,6 +33,10 @@ type Script = Arc<dyn Fn(u64) -> Message + Send + Sync>;
 /// it, as a broker does.
 type EventScript = Arc<dyn Fn(Option<u32>, Option<StartPosition>) -> Vec<Message> + Send + Sync>;
 
+/// Optional per-subscribe answer overriding the stub's default script.
+type SubscribeReply =
+    Arc<dyn Fn(Option<u32>, Option<StartPosition>) -> Option<Message> + Send + Sync>;
+
 /// The shard and start position a subscribe asked for.
 pub(super) type SubscribeStart = (Option<u32>, Option<StartPosition>);
 
@@ -132,6 +136,7 @@ impl StubBroker {
         let task = tokio::spawn(async move {
             while let Some(incoming) = server.accept_incoming().await {
                 if refuse.load(Ordering::SeqCst) {
+                    counts.refused.fetch_add(1, Ordering::SeqCst);
                     incoming.refuse();
                     continue;
                 }
@@ -203,6 +208,15 @@ impl StubBroker {
         events: impl Fn(Option<u32>, Option<StartPosition>) -> Vec<Message> + Send + Sync + 'static,
     ) {
         *self.seen.events.lock().unwrap() = Some(Arc::new(events));
+    }
+
+    /// Override the answer to each subscribe based on its shard and start.
+    /// Returning `None` falls back to the stub's default script.
+    pub(super) fn set_subscribe_reply(
+        &self,
+        reply: impl Fn(Option<u32>, Option<StartPosition>) -> Option<Message> + Send + Sync + 'static,
+    ) {
+        *self.seen.subscribe_reply.lock().unwrap() = Some(Arc::new(reply));
     }
 
     /// The shard and start position of each subscribe, in arrival order.
@@ -310,6 +324,11 @@ impl StubBroker {
     /// Client connections ever accepted.
     pub(super) fn accepted_connections(&self) -> usize {
         self.connections.lock().unwrap().len()
+    }
+
+    /// Client connections refused while [`Self::shut_down`] is in effect.
+    pub(super) fn refused_connections(&self) -> usize {
+        self.seen.refused.load(Ordering::SeqCst)
     }
 
     /// Hold every publish answer until [`Self::release_acks`], so a client
@@ -432,6 +451,7 @@ struct Seen {
     /// The shard and start of each subscribe.
     starts: Arc<Mutex<Vec<SubscribeStart>>>,
     events: Arc<Mutex<Option<EventScript>>>,
+    subscribe_reply: Arc<Mutex<Option<SubscribeReply>>>,
     /// The routing key of each idempotent batch and the QUIC stream it came on.
     batch_streams: Arc<Mutex<Vec<Sequenced>>>,
     sequences: Arc<Mutex<Vec<Sequenced>>>,
@@ -485,6 +505,8 @@ struct Seen {
     /// The ports `AuthOk` names.
     listener_ports: Arc<Mutex<Option<Vec<u16>>>>,
     arrivals: Arc<Mutex<Option<(SocketAddr, Arrivals)>>>,
+    /// Incoming connections refused while shutting down.
+    refused: Arc<AtomicUsize>,
 }
 
 impl Default for Seen {
@@ -495,6 +517,7 @@ impl Default for Seen {
             shards: Arc::default(),
             starts: Arc::default(),
             events: Arc::default(),
+            subscribe_reply: Arc::default(),
             batch_streams: Arc::default(),
             sequences: Arc::default(),
             cache_requests: Arc::default(),
@@ -527,6 +550,7 @@ impl Default for Seen {
             lost_hellos: Arc::default(),
             listener_ports: Arc::default(),
             arrivals: Arc::default(),
+            refused: Arc::default(),
         }
     }
 }
@@ -967,7 +991,13 @@ async fn serve_stream(
                     .unwrap()
                     .as_ref()
                     .map(|events| events(shard, start));
-                let answer = match script(0) {
+                let override_reply = seen
+                    .subscribe_reply
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|reply| reply(shard, start));
+                let answer = match override_reply.unwrap_or_else(|| script(0)) {
                     Message::Subscribed {
                         start_offset,
                         live_offset,
