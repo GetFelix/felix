@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798680319375,
+  "lastUpdate": 1798694944503,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92664,6 +92664,58 @@ window.BENCHMARK_DATA = {
             "range": "39879.56",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 833537.26\nmean: 816576.89\nstdev: 39879.56\ncv: 4.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ecb40ab961f4f3cc9a0260bb0b389afc6b2d8055",
+          "message": "feat(backup): check and restore encrypted Raft shard copies (#4227)\n\nAllow offline backup verification (`restore-point --check`) and restoration (`restore-point`) to decrypt and verify sealed Raft shard copies using the broker's encryption root key configuration together with `tenant_keys` and `controlplane_group`.\n\n- Add read-only keyring opening (`open_existing_read_only`, `LogConfig::keyed_read_only`) so `--check` never creates, registers, or rewraps keyrings.\n- Validate encryption configuration offline (`BrokerConfig::validate_offline`, `BrokerConfig::from_env_or_yaml_offline`) and verify every encrypted shard before rotating the storage id or modifying any copy.\n- Treat `KeyringError::Unanswered` and `KeyringError::UnknownTenantKey` as plaintext fallback in offline `restore_copy` so mixed plaintext and encrypted backups restore cleanly while still refusing sealed files without a keyring.\n- Update `docs-site/src/content/docs/deployment/backup-and-restore.md` and `docs/replication-engine.md` (`FsyncMode` citation) and add unit and cluster integration tests covering missing keys, wrong keys, missing metadata, corrupted ciphertext, read-only checks, and mixed restores.\n\nFixes #4039\nSpec-Unaffected: offline backup verification and restore-point decryption do not alter TLA+ protocol transitions.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T05:18:35Z",
+          "tree_id": "167b4192ec359075907a75cf3f144d0d995c00fb",
+          "url": "https://github.com/GetFelix/felix/commit/ecb40ab961f4f3cc9a0260bb0b389afc6b2d8055"
+        },
+        "date": 1798694943093,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 344336.19,
+            "range": "6970.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 344336.19\nmean: 344825.63\nstdev: 6970.35\ncv: 2.02%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 344336.19,
+            "range": "6970.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 344336.19\nmean: 344825.63\nstdev: 6970.35\ncv: 2.02%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 82983.08,
+            "range": "460.98",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 82983.08\nmean: 83026.58\nstdev: 460.98\ncv: 0.56%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 829830.82,
+            "range": "4609.81",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 829830.82\nmean: 830265.79\nstdev: 4609.81\ncv: 0.56%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
