@@ -38,6 +38,14 @@ const MAX_DATAGRAM: usize = 65_536;
 /// gone: a live one sends keep-alives every 2 seconds.
 const FLOW_IDLE: Duration = Duration::from_secs(30);
 
+/// How long a swept flow that was killed by a reset is remembered so a later
+/// non-Initial datagram or retransmitted Initial on the same source port does
+/// not revive it.
+const RESET_MEMORY: Duration = Duration::from_secs(300);
+
+/// Upper bound on remembered swept flows, evicting the soonest to expire.
+const MAX_SWEPT_FLOWS: usize = 4096;
+
 /// What a fault step does to the link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -76,10 +84,19 @@ pub struct Interposer {
 impl Interposer {
     /// Listen on a fresh loopback port and forward to `upstream`.
     pub async fn start(upstream: SocketAddr) -> Result<Self> {
-        Self::start_with_idle(upstream, FLOW_IDLE).await
+        Self::start_with_timings(upstream, FLOW_IDLE, RESET_MEMORY).await
     }
 
+    #[cfg(test)]
     async fn start_with_idle(upstream: SocketAddr, idle: Duration) -> Result<Self> {
+        Self::start_with_timings(upstream, idle, (idle * 10).max(Duration::from_secs(1))).await
+    }
+
+    async fn start_with_timings(
+        upstream: SocketAddr,
+        idle: Duration,
+        reset_memory: Duration,
+    ) -> Result<Self> {
         let listener = UdpSocket::bind("127.0.0.1:0")
             .await
             .context("bind the interposer")?;
@@ -97,6 +114,7 @@ impl Interposer {
             Arc::clone(&shared),
             stopped,
             idle,
+            reset_memory,
         ));
         Ok(Self { addr, shared, stop })
     }
@@ -216,20 +234,29 @@ struct Flow {
     _open: watch::Sender<()>,
 }
 
+struct SweptFlow {
+    generation: u64,
+    initial_dcid: Option<Vec<u8>>,
+    server_scids: HashSet<Vec<u8>>,
+    expires_at: Instant,
+}
+
 async fn serve(
     listener: Arc<UdpSocket>,
     shared: Arc<Shared>,
     mut stopped: watch::Receiver<bool>,
     idle: Duration,
+    reset_memory: Duration,
 ) {
     let mut flows: HashMap<SocketAddr, Flow> = HashMap::new();
+    let mut swept: HashMap<SocketAddr, SweptFlow> = HashMap::new();
     let mut buf = vec![0u8; MAX_DATAGRAM];
     let mut sweep = tokio::time::interval(idle / 2);
     loop {
         let (len, source) = tokio::select! {
             _ = stopped.changed() => return,
             _ = sweep.tick() => {
-                close_idle(&mut flows, &shared, idle);
+                close_idle(&mut flows, &mut swept, &shared, idle, reset_memory);
                 continue;
             }
             received = listener.recv_from(&mut buf) => match received {
@@ -250,6 +277,23 @@ async fn serve(
             let label = source.to_string();
             shared.flush_discards(|flow| flow == label || flow == format!("replies to {source}"));
             flows.remove(&source);
+        }
+        if !flows.contains_key(&source)
+            && let Some(old) = swept.get(&source)
+        {
+            if old.expires_at <= Instant::now() || old.generation == shared.generation() {
+                swept.remove(&source);
+            } else if initial_dcid(datagram).is_some_and(|dcid| {
+                old.initial_dcid.as_deref() != Some(dcid) && !old.server_scids.contains(dcid)
+            }) {
+                let label = source.to_string();
+                shared
+                    .flush_discards(|flow| flow == label || flow == format!("replies to {source}"));
+                swept.remove(&source);
+            } else {
+                let _ = shared.verdict(&source.to_string(), old.generation);
+                continue;
+            }
         }
         let flow = match flows.get_mut(&source) {
             Some(flow) => flow,
@@ -272,17 +316,50 @@ async fn serve(
 
 /// Close every flow the client has been silent on for `idle`. Datagrams a
 /// fault discards still count, so a flow killed by a reset stays dead for as
-/// long as its client keeps trying.
-fn close_idle(flows: &mut HashMap<SocketAddr, Flow>, shared: &Shared, idle: Duration) {
+/// long as its client keeps trying. Flows killed by a reset are remembered in
+/// `swept` for `reset_memory` (bounded by `MAX_SWEPT_FLOWS`).
+fn close_idle(
+    flows: &mut HashMap<SocketAddr, Flow>,
+    swept: &mut HashMap<SocketAddr, SweptFlow>,
+    shared: &Shared,
+    idle: Duration,
+    reset_memory: Duration,
+) {
     let now = Instant::now();
-    flows.retain(|source, flow| {
-        if now.duration_since(flow.last_seen) < idle {
-            return true;
-        }
+    swept.retain(|_, old| now < old.expires_at);
+    let current_generation = shared.generation();
+    let expired: Vec<SocketAddr> = flows
+        .iter()
+        .filter(|(_, flow)| now.duration_since(flow.last_seen) >= idle)
+        .map(|(source, _)| *source)
+        .collect();
+    for source in expired {
+        let Some(flow) = flows.remove(&source) else {
+            continue;
+        };
         let label = source.to_string();
-        shared.flush_discards(|flow| flow == label || flow == format!("replies to {source}"));
-        false
-    });
+        shared.flush_discards(|name| name == label || name == format!("replies to {source}"));
+        if flow.generation != current_generation {
+            if swept.len() >= MAX_SWEPT_FLOWS
+                && !swept.contains_key(&source)
+                && let Some(oldest) = swept
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(addr, _)| *addr)
+            {
+                swept.remove(&oldest);
+            }
+            swept.insert(
+                source,
+                SweptFlow {
+                    generation: flow.generation,
+                    initial_dcid: flow.initial_dcid,
+                    server_scids: flow.server_scids.lock().expect("scid lock").clone(),
+                    expires_at: now + reset_memory,
+                },
+            );
+        }
+    }
 }
 
 /// The destination connection ID of a QUIC v1 Initial, or `None` for any other
@@ -415,7 +492,11 @@ async fn deliver<F, Fut>(
                 None => return,
             },
         };
-        tokio::time::sleep_until(due).await;
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => return,
+            _ = tokio::time::sleep_until(due) => {}
+        }
         send(datagram).await;
     }
 }

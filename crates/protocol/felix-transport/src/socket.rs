@@ -65,7 +65,7 @@ pub(crate) fn effective_udp_buffer_bytes(socket: &std::net::UdpSocket) -> usize 
 pub(crate) fn warn_if_udp_buffers_were_clamped(socket: &std::net::UdpSocket, requested: usize) {
     static WARNED: AtomicBool = AtomicBool::new(false);
     let granted = effective_udp_buffer_bytes(socket);
-    if !first_clamped(granted, requested, &WARNED) {
+    if !warn_with_flag(granted, requested, &WARNED) {
         return;
     }
     tracing::warn!(
@@ -75,6 +75,16 @@ pub(crate) fn warn_if_udp_buffers_were_clamped(socket: &std::net::UdpSocket, req
          dropped at the socket and surface as QUIC retransmits. On Linux raise \
          net.core.rmem_max and net.core.wmem_max (perf sessions use 26 MiB)",
     );
+}
+
+/// Whether `granted` is a clamp worth reporting now: skips spending `warned`
+/// while no tracing subscriber is installed so the warning is not lost during
+/// early startup.
+fn warn_with_flag(granted: usize, requested: usize, warned: &AtomicBool) -> bool {
+    if tracing::dispatcher::get_default(|d| d.is::<tracing::subscriber::NoSubscriber>()) {
+        return false;
+    }
+    first_clamped(granted, requested, warned)
 }
 
 /// Whether `granted` is a clamp worth reporting and `warned` has not seen one
