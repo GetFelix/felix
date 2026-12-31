@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798711161094,
+  "lastUpdate": 1798717295794,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93028,6 +93028,58 @@ window.BENCHMARK_DATA = {
             "range": "14523.50",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1258736.75\nmean: 1254681.00\nstdev: 14523.50\ncv: 1.16%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8d8a0bd2c1f20292ae77456c0dec8f5b6a6061e2",
+          "message": "perf(raft): skip quiet routing feed ticks and drive 1 Hz reports from changes (#4233)\n\nSkip full routing feed passes on un-woken timer ticks once all durable\nassignments, catalog pointer, joint-fence state, and member consensus\nfingerprints are unchanged (with a 30s safety refresh), while still\nconfirming answered heartbeats and lease validity. Drive 1 Hz copy-id\nand re-form floor observations from versioned changes instead of\ncloning held copies and voter sets every second.\n\nCloses #4065\nSpec-Unaffected: skipping redundant routing feed and reporter passes does not alter modelled Raft consensus, placement targets, or re-form floor rules\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T11:34:13Z",
+          "tree_id": "f91a2eeef943a64fa1ba3e92deaba7d1fd1fe301",
+          "url": "https://github.com/GetFelix/felix/commit/8d8a0bd2c1f20292ae77456c0dec8f5b6a6061e2"
+        },
+        "date": 1798717294777,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 679855.46,
+            "range": "55308.71",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 679855.46\nmean: 699750.66\nstdev: 55308.71\ncv: 7.90%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 679855.46,
+            "range": "55308.71",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 679855.46\nmean: 699750.66\nstdev: 55308.71\ncv: 7.90%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 165560.67,
+            "range": "2424.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 165560.67\nmean: 165713.76\nstdev: 2424.53\ncv: 1.46%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1655606.73,
+            "range": "24245.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1655606.73\nmean: 1657137.57\nstdev: 24245.26\ncv: 1.46%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
