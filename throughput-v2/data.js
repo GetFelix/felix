@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798739063959,
+  "lastUpdate": 1798739652340,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93392,6 +93392,58 @@ window.BENCHMARK_DATA = {
             "range": "11161.64",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 847844.28\nmean: 847218.25\nstdev: 11161.64\ncv: 1.32%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2eb80120ebe5fea5d64e5a1213027828ab63c95d",
+          "message": "test(ci): harden state-read, head-trim, failover-budget, and deadline conformance tests (#4240)\n\nScope the 300ms publish_quorum_timeout_ms in a_state_read_on_raft_waits_for_the_view_to_reach_the_read_index to the final state_get(6) read so slow runner appends cannot fail setup writes, allow 1ms Tokio timer-wheel rounding in failover_budget, accept both pre-marker and post-marker trim tails in head_trim, and align retry.deadline_bounds_an_operation across scenarios.toml and all five SDK conformance suites with the Rust unit test when the deadline cuts off an in-flight attempt.\n\nSpec-Unaffected: test-only determinism fixes and conformance description alignment do not alter modelled Raft or broker state transitions.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T17:46:20Z",
+          "tree_id": "1050357da24194ebf9cc945cd749c0180f09bb36",
+          "url": "https://github.com/GetFelix/felix/commit/2eb80120ebe5fea5d64e5a1213027828ab63c95d"
+        },
+        "date": 1798739651497,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 344436.35,
+            "range": "19213.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 344436.35\nmean: 351191.29\nstdev: 19213.69\ncv: 5.47%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 344436.35,
+            "range": "19213.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 344436.35\nmean: 351191.29\nstdev: 19213.69\ncv: 5.47%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83664.41,
+            "range": "458.24",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83664.41\nmean: 83449.44\nstdev: 458.24\ncv: 0.55%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 836644.12,
+            "range": "4582.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 836644.12\nmean: 834494.46\nstdev: 4582.41\ncv: 0.55%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
