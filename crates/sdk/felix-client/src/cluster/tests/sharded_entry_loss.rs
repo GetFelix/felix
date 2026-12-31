@@ -286,25 +286,51 @@ fn every_broker_down_retries_boundedly_without_growing_tasks() -> Result<()> {
 
         let handle = tokio::runtime::Handle::current();
         // Quinn holds each refused client dial's EndpointDriver and
-        // ConnectionDriver in RFC 9000's 3 * PTO (~3.3s) draining state.
-        // Sample the peak across one 300ms backoff period once steady state
-        // is reached, then repeat after several more retry cycles.
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        // ConnectionDriver in RFC 9000's 3 * PTO (3 * (smoothed_rtt + 4 * rttvar))
+        // draining state (~49 tasks at sub-ms localhost RTT, ~77 under CPU
+        // contention jitter, ~160 at RFC 9002's 333ms initial_rtt). Check:
+        // 1. Bounded retry rate (active retries, no tight spin loop).
+        // 2. Bounded in-flight task plateau across ~25 retry cycles.
+        // 3. Exact drain back to zero tasks on teardown.
+        tokio::time::sleep(Duration::from_millis(3800)).await;
+        let dials_before = entry.refused_connections() + other.refused_connections();
         let mut first_peak = 0;
-        for _ in 0..5 {
+        for _ in 0..6 {
             first_peak = first_peak.max(handle.metrics().num_alive_tasks());
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
-        tokio::time::sleep(Duration::from_millis(2200)).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
         let mut later_peak = 0;
-        for _ in 0..5 {
+        for _ in 0..6 {
             later_peak = later_peak.max(handle.metrics().num_alive_tasks());
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
+        let dials = (entry.refused_connections() + other.refused_connections()) - dials_before;
         assert!(
-            later_peak <= first_peak + 16 && later_peak < 100,
+            (4..=250).contains(&dials),
+            "retry rate out of bounds over 3.2s window: {dials} refused dials"
+        );
+        assert!(
+            first_peak < 320 && later_peak < 320 && later_peak <= first_peak.max(80) + 80,
             "alive tasks grew across retry cycles: {first_peak} -> {later_peak}"
         );
+
+        drop(subscription);
+        drop(cluster);
+        drop(entry);
+        drop(other);
+        let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            let remaining = handle.metrics().num_alive_tasks();
+            if remaining == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < cleanup_deadline,
+                "{remaining} background task(s) remained alive after teardown"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         Ok(())
     })
 }

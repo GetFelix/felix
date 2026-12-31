@@ -136,6 +136,7 @@ impl StubBroker {
         let task = tokio::spawn(async move {
             while let Some(incoming) = server.accept_incoming().await {
                 if refuse.load(Ordering::SeqCst) {
+                    counts.refused.fetch_add(1, Ordering::SeqCst);
                     incoming.refuse();
                     continue;
                 }
@@ -325,6 +326,11 @@ impl StubBroker {
         self.connections.lock().unwrap().len()
     }
 
+    /// Client connections refused while [`Self::shut_down`] is in effect.
+    pub(super) fn refused_connections(&self) -> usize {
+        self.seen.refused.load(Ordering::SeqCst)
+    }
+
     /// Hold every publish answer until [`Self::release_acks`], so a client
     /// is left waiting with its batch already received.
     pub(super) fn hold_acks(&self) {
@@ -499,6 +505,8 @@ struct Seen {
     /// The ports `AuthOk` names.
     listener_ports: Arc<Mutex<Option<Vec<u16>>>>,
     arrivals: Arc<Mutex<Option<(SocketAddr, Arrivals)>>>,
+    /// Incoming connections refused while shutting down.
+    refused: Arc<AtomicUsize>,
 }
 
 impl Default for Seen {
@@ -542,6 +550,7 @@ impl Default for Seen {
             lost_hellos: Arc::default(),
             listener_ports: Arc::default(),
             arrivals: Arc::default(),
+            refused: Arc::default(),
         }
     }
 }
