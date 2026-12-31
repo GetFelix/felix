@@ -59,9 +59,11 @@ async fn the_default_waits_out_a_shard_with_no_leader_ready() {
         let started = Instant::now();
         exhaust(&mut pace, &error).await;
         let waited = started.elapsed();
-        // It stops when the next wait would end past the budget.
+        // It stops when the next wait would end past the budget. Tokio's timer
+        // wheel rounds sub-millisecond jittered sleeps up to the next 1 ms tick.
         assert!(
-            waited >= FAILOVER_BUDGET - policy.max_backoff && waited < FAILOVER_BUDGET,
+            waited >= FAILOVER_BUDGET - policy.max_backoff
+                && waited <= FAILOVER_BUDGET + Duration::from_millis(1),
             "{error:#}: waited {waited:?}"
         );
     }

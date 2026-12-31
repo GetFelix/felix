@@ -204,35 +204,44 @@ async fn a_trim_hides_history_and_a_stale_one_is_refused() -> Result<()> {
         other => anyhow::bail!("expected records from 5, got {other:?}"),
     }
 
-    // The same request again: it landed, so the tail moved past it.
-    match session.trim(5, 10).await? {
+    // The same request again: if the offset-rule marker had not committed yet,
+    // the trim took one offset and the tail moved to 11; past the marker it
+    // took no offset, so the tail stayed at 10 and the retry is a no-op.
+    let tail_rel = match session.trim(5, 10).await? {
         Message::PublishRefused {
             request_id: 7,
             reason: felix_wire::PublishRefusalReason::OffsetMismatch { tail },
             ..
-        } if tail == base + 11 => {}
-        other => anyhow::bail!("expected offset_mismatch with tail 11, got {other:?}"),
-    }
+        } if tail == base + 11 => 11,
+        Message::TrimOk {
+            request_id: 7,
+            offset: None,
+            oldest,
+        } if oldest == base + 5 => 10,
+        other => anyhow::bail!(
+            "expected offset_mismatch with tail 11 or no-op trim_ok at 5, got {other:?}"
+        ),
+    };
     let (mut late, _) = Session::open(addr, cert, MANAGER, base).await?;
-    match late.trim(8, 10).await? {
+    match late.trim(8, tail_rel - 1).await? {
         Message::PublishRefused {
             reason: felix_wire::PublishRefusalReason::OffsetMismatch { tail },
             ..
-        } if tail == base + 11 => {}
-        other => anyhow::bail!("expected offset_mismatch, got {other:?}"),
+        } if tail == base + tail_rel => {}
+        other => anyhow::bail!("expected offset_mismatch with tail {tail_rel}, got {other:?}"),
     }
     match late.read_from(0).await? {
         Message::SubscribeCursorError { available, .. } if available == base + 5 => {}
         other => anyhow::bail!("a refused trim moved the floor: {other:?}"),
     }
     // Each refused trim wrote nothing.
-    match session.trim(5, 11).await? {
+    match session.trim(5, tail_rel).await? {
         Message::TrimOk {
             offset: None,
             oldest,
             ..
         } if oldest == base + 5 => {}
-        other => anyhow::bail!("expected a no-op at the tail 11, got {other:?}"),
+        other => anyhow::bail!("expected a no-op at the tail {tail_rel}, got {other:?}"),
     }
     server_task.abort();
     Ok(())

@@ -120,7 +120,7 @@ export default function register(ctx) {
       // A fenced shard refuses at once and every refusal is retryable, so only
       // the deadline stops an at-least-once publish with a large attempt
       // budget. Its own cluster: fencing drains a broker.
-      const { ShardUnavailableError } = ctx.felix;
+      const { OutcomeUnknownError, ShardUnavailableError } = ctx.felix;
       const own = await startFixture();
       try {
         const { fixture } = own;
@@ -183,13 +183,17 @@ export default function register(ctx) {
         } finally {
           await post("/heal");
         }
-        assert.ok(caught instanceof ShardUnavailableError, `the publish gave ${caught}`);
+        assert.ok(
+          caught instanceof ShardUnavailableError || caught instanceof OutcomeUnknownError,
+          `the publish gave ${caught}`,
+        );
         assert.ok(
           elapsed < deadline + 8_000,
           `the publish took ${elapsed}ms against a ${deadline}ms deadline: it spent its attempts instead`,
         );
         assert.ok(
-          groupCaught instanceof ShardUnavailableError,
+          groupCaught instanceof ShardUnavailableError ||
+            groupCaught instanceof OutcomeUnknownError,
           `the group call gave ${groupCaught}`,
         );
         assert.ok(

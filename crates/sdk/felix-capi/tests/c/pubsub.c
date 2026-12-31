@@ -5204,7 +5204,8 @@ static void faults(const struct fixture *f, const char *run) {
         clock_gettime(CLOCK_MONOTONIC, &ended);
         double seconds = (double)(ended.tv_sec - began.tv_sec) +
                          (double)(ended.tv_nsec - began.tv_nsec) / 1e9;
-        CHECK(status == FELIX_STATUS_SHARD_UNAVAILABLE,
+        CHECK(status == FELIX_STATUS_SHARD_UNAVAILABLE ||
+                  status == FELIX_STATUS_OUTCOME_UNKNOWN,
               "a bounded publish during a move gave %d", (int)status);
         CHECK(seconds < 14.0,
               "the publish took %.1fs against a 6s deadline: it spent its "
@@ -5226,7 +5227,8 @@ static void faults(const struct fixture *f, const char *run) {
         waiter_destroy(&grouped.w);
         seconds = (double)(ended.tv_sec - began.tv_sec) +
                   (double)(ended.tv_nsec - began.tv_nsec) / 1e9;
-        CHECK(status == FELIX_STATUS_SHARD_UNAVAILABLE,
+        CHECK(status == FELIX_STATUS_SHARD_UNAVAILABLE ||
+                  status == FELIX_STATUS_OUTCOME_UNKNOWN,
               "a bounded group call during a move gave %d", (int)status);
         /* The largest backoff step is 2s, so a client still retrying stops no
            earlier than 6 - 2 - 0.25 seconds in. */

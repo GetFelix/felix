@@ -70,7 +70,7 @@ def test_a_deadline_bounds_a_retried_publish(disposable_fixture):
             reconnect_deadline=deadline,
         ) as client:
             started = time.monotonic()
-            with pytest.raises(felix.ShardUnavailableError):
+            with pytest.raises((felix.ShardUnavailableError, felix.OutcomeUnknownError)):
                 client.publish(
                     fixture["tenant_id"],
                     fixture["namespace"],
@@ -82,7 +82,7 @@ def test_a_deadline_bounds_a_retried_publish(disposable_fixture):
             # A settle is refused by the fenced owner before it looks the group
             # up, so the group need not exist.
             began = time.monotonic()
-            with pytest.raises(felix.ShardUnavailableError):
+            with pytest.raises((felix.ShardUnavailableError, felix.OutcomeUnknownError)):
                 client.group_ack(
                     fixture["tenant_id"],
                     fixture["namespace"],

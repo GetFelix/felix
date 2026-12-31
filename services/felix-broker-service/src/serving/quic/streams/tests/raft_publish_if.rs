@@ -478,7 +478,8 @@ async fn a_state_read_on_raft_waits_for_the_view_to_reach_the_read_index() -> Re
     let engine =
         Arc::new(StreamEngine::new(Some(fixture::ingress(&shards))).with_fleet(Arc::clone(&gate)));
     engine.set_raft(Arc::clone(&shards));
-    let config = BrokerConfig {
+    let config = BrokerConfig::default();
+    let short_config = BrokerConfig {
         publish_quorum_timeout_ms: 300,
         ..BrokerConfig::default()
     };
@@ -487,21 +488,22 @@ async fn a_state_read_on_raft_waits_for_the_view_to_reach_the_read_index() -> Re
         ..ClusterContext::default()
     };
     let auth = auth_fixture("t1", default_perms());
-    let run = |frames: Vec<Result<Option<Frame>>>| {
+    let run_with = |cfg: &BrokerConfig, frames: Vec<Result<Option<Frame>>>| {
         let mut frames_with_auth = vec![Ok(Some(frame_from_message(auth_message(&auth))))];
         frames_with_auth.extend(frames);
         run_control_loop_on(
             Arc::clone(&broker),
             Arc::clone(&auth.auth),
             frames_with_auth,
-            config.clone(),
+            cfg.clone(),
             crate::serving::quic::handlers::publish::build_publish_context(
                 Arc::clone(&broker),
-                &config,
+                cfg,
                 cluster.clone(),
             ),
         )
     };
+    let run = |frames: Vec<Result<Option<Frame>>>| run_with(&config, frames);
 
     let (_, written) = run(vec![commit(1, b"placed", None)]).await?;
     let Message::CommitOk { offset: at, .. } = *answer(&written, 1) else {
@@ -530,7 +532,7 @@ async fn a_state_read_on_raft_waits_for_the_view_to_reach_the_read_index() -> Re
     })
     .await;
 
-    let (_, read) = run(vec![state_get(6)]).await?;
+    let (_, read) = run_with(&short_config, vec![state_get(6)]).await?;
     let answered = format!("{read:?}");
     assert!(
         !answered.contains("StateValue") && answered.contains("not_ready"),
