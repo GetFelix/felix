@@ -1710,11 +1710,13 @@ impl FrameLog {
     /// a sealed one whose seal is pending: its flush holds its file.
     pub fn purge_through(&mut self, index: Index) -> Result<()> {
         let keys_before = self.segment_key_ids();
+        let plaintext_before = self.plaintext_segments();
         let dropped = self.drop_through(index)?;
         remove_segments(&self.dir, &dropped)?;
-        // The last segment under a key went: a key no file names goes too.
-        // The scan and the keyring sync run off this log's lock.
-        if !keys_before.is_subset(&self.segment_key_ids())
+        // The last segment under a key went, or a plaintext segment aged out:
+        // scan off this log's lock to drop unused keys and refresh the gauge.
+        if (!keys_before.is_subset(&self.segment_key_ids())
+            || self.plaintext_segments() < plaintext_before)
             && let Some(keys) = &self.config.keys
         {
             keys.prune_in_background();
@@ -1732,6 +1734,30 @@ impl FrameLog {
             .chain(std::iter::once(self.active.header()))
             .filter_map(|header| header.seal.as_ref().map(|seal| seal.key_id))
             .collect()
+    }
+
+    /// Install `keys` on a log opened in the clear so subsequent segments are
+    /// sealed. `active_closed()` immediately treats the plaintext active
+    /// segment as closed, so the next append rolls to a sealed segment.
+    pub(crate) fn set_keys(&mut self, keys: crate::encryption::SegmentKeys) {
+        if self.config.keys.is_none() {
+            self.config.keys = Some(keys);
+        }
+    }
+
+    /// Finish a pending seal under the caller's cut locks.
+    pub(crate) fn finish_pending_seal(&mut self) -> Result<()> {
+        self.seal_now()
+    }
+
+    /// Count of segments (sealed and active) written without a seal.
+    pub(crate) fn plaintext_segments(&self) -> usize {
+        self.sealed
+            .iter()
+            .map(|sealed| &sealed.header)
+            .chain(std::iter::once(self.active.header()))
+            .filter(|header| header.seal.is_none())
+            .count()
     }
 
     /// [`Self::purge_through`], leaving the files on disk: the first index

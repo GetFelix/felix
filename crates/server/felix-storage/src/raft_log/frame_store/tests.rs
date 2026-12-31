@@ -1687,3 +1687,63 @@ async fn a_durable_wait_below_a_reset_log_answers_at_once() {
     store.ensure_durable(5).await.expect("below the log");
     store.ensure_durable(40).await.expect("below the log");
 }
+
+#[tokio::test]
+async fn begin_sealing_rolls_plaintext_segment_and_reads_both() {
+    use crate::encryption::test_keys::TestKeys;
+    use crate::encryption::{KeyringSource, RotationPolicy};
+    use crate::segment::frame::FrameSegmentHeader;
+    use std::sync::Arc;
+
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    put(&store, 0, 5).await;
+    store.sync().await.expect("sync plaintext");
+    assert!(store.segment_keys().is_none());
+    assert!(!RaftStore::seals(&store));
+
+    let first_seg = dir.path().join(format!("{:020}.frames", 0));
+    let bytes0 = std::fs::read(&first_seg).expect("read seg 0");
+    let header0 = FrameSegmentHeader::decode(&bytes0).expect("read header 0");
+    assert!(header0.seal.is_none());
+
+    let tenant_keys = Arc::new(TestKeys::default());
+    tenant_keys.rotate("t1");
+    let source =
+        KeyringSource::new("cluster", tenant_keys).with_rotation(RotationPolicy::default());
+    let keys = source
+        .open(dir.path(), "t1")
+        .expect("open keyring")
+        .expect("keyring created");
+
+    store
+        .begin_sealing(keys.clone())
+        .await
+        .expect("begin sealing");
+    assert!(store.segment_keys().is_some());
+    assert!(RaftStore::seals(&store));
+
+    put(&store, 5, 5).await;
+    store.sync().await.expect("sync sealed");
+    let firsts = store.segment_firsts();
+    assert_eq!(
+        firsts.len(),
+        2,
+        "expected roll to sealed segment: {firsts:?}"
+    );
+    let second_seg = dir.path().join(format!("{:020}.frames", firsts[1].get()));
+    let bytes1 = std::fs::read(&second_seg).expect("read seg 1");
+    let header1 = FrameSegmentHeader::decode(&bytes1).expect("read header 1");
+    assert!(header1.seal.is_some());
+    store.close().await.expect("close");
+
+    let mut config = frame_config(FsyncMode::OnCommit);
+    config.frames.segment_bytes = 1 << 20;
+    config.frames.keys = Some(keys);
+    let reopened = FrameStore::open(dir.path(), "t/ns/raft/0", config).expect("reopen");
+    let read = reopened
+        .read_held(Index::new(0), Index::new(10))
+        .expect("read all");
+    assert_eq!(read.len(), 10);
+    reopened.close().await.expect("close reopened");
+}

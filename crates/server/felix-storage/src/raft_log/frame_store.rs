@@ -209,6 +209,9 @@ struct Inner {
     label: String,
     dir: PathBuf,
     config: FrameStoreConfig,
+    /// The shard's keyring, set at open or once an open plaintext shard begins
+    /// sealing. Written under `log` (alongside `FrameLog.config.keys`).
+    keys: OnceLock<crate::encryption::SegmentKeys>,
     log: parking_lot::RwLock<FrameLog>,
     /// Where the log starts and ends, readable without the lock.
     positions: Positions,
@@ -393,10 +396,15 @@ impl FrameStore {
         let overshoot = log.overshoot_bytes();
         let fsync_mode = config.fsync_mode;
         let segment_bytes = config.frames.segment_bytes;
+        let keys = OnceLock::new();
+        if let Some(existing) = config.frames.keys.clone() {
+            let _ = keys.set(existing);
+        }
         let inner = Arc::new(Inner {
             label: label.to_owned(),
             dir: dir.to_path_buf(),
             config,
+            keys,
             positions: Positions::new(log.oldest_index(), log.offset_runs(), log.oldest_offset()),
             log: parking_lot::RwLock::new(log),
             cuts: AtomicU64::new(0),
@@ -1037,9 +1045,11 @@ impl FrameStore {
         &self.inner.label
     }
 
-    /// The settings this log was opened with.
+    /// The settings this log was opened with, with any keyring installed since.
     pub fn config(&self) -> FrameStoreConfig {
-        self.inner.config.clone()
+        let mut config = self.inner.config.clone();
+        config.frames.keys = self.segment_keys();
+        config
     }
 
     /// The first index of every segment on disk, oldest first.
@@ -2013,7 +2023,38 @@ impl FrameStore {
 
     /// The shard's rotating encryption keyring, when the log seals on disk.
     pub fn segment_keys(&self) -> Option<crate::encryption::SegmentKeys> {
-        self.inner.config.frames.keys.clone()
+        self.inner.keys.get().cloned()
+    }
+
+    /// Install `keys` on a log opened in the clear so every segment and small
+    /// state file written from now on is sealed. Any pending seal is settled
+    /// first under the cut locks; the active plaintext segment rolls to a
+    /// sealed segment on the next append.
+    pub async fn begin_sealing(&self, keys: crate::encryption::SegmentKeys) -> Result<()> {
+        if self.inner.keys.get().is_some() {
+            return Ok(());
+        }
+        let pending = self.inner.log.read().sealing();
+        if let Some(seal) = pending {
+            self.settle_seal(seal).await?;
+        }
+        self.blocking(move |inner| {
+            if inner.keys.get().is_some() {
+                return Ok(());
+            }
+            let (_fence, _syncing, _seal, mut log) =
+                inner.lock_for_cut(|log| log.sealing().is_some())?;
+            if log.sealing().is_some() {
+                inner.poison_on("beginning encryption", log.finish_pending_seal())?;
+                inner.moved(&log);
+            }
+            log.set_keys(keys.clone());
+            inner.producers.lock().set_keys(keys.clone());
+            inner.head.lock().set_keys(keys.clone());
+            let _ = inner.keys.set(keys);
+            Ok(())
+        })
+        .await
     }
 
     /// Drive a pending seal through its sync and rename until settled.
@@ -2099,7 +2140,7 @@ impl RaftStore for FrameStore {
     type Pending = FramePending;
 
     fn seals(&self) -> bool {
-        self.inner.config.frames.keys.is_some()
+        self.inner.keys.get().is_some()
     }
 
     fn base_index(&self) -> Index {
@@ -2397,7 +2438,7 @@ impl RaftStore for FrameStore {
                     let Some(purged) = before.prev() else {
                         return Ok(());
                     };
-                    let (dropped, last_under_a_key) = {
+                    let (dropped, prune_keys) = {
                         let _seal = inner.seal.lock();
                         let mut log = inner.log.write();
                         // The forgotten batches are saved first: once the
@@ -2407,10 +2448,15 @@ impl RaftStore for FrameStore {
                             .lock()
                             .prune(log.oldest_after_purge(purged).offset)?;
                         let keys_before = log.segment_key_ids();
+                        let plaintext_before = log.plaintext_segments();
                         let dropped = inner.poison_on("a purge", log.drop_through(purged))?;
                         inner.moved(&log);
                         inner.poison_on("a purge", inner.keep_head(&log))?;
-                        (dropped, !keys_before.is_subset(&log.segment_key_ids()))
+                        (
+                            dropped,
+                            !keys_before.is_subset(&log.segment_key_ids())
+                                || log.plaintext_segments() < plaintext_before,
+                        )
                     };
                     // Unlinked and synced off the log's lock, so appends and
                     // reads never wait on the device for a purge (#3263).
@@ -2419,9 +2465,10 @@ impl RaftStore for FrameStore {
                     // A failure stops the log: the segments are off its list,
                     // and a later reset would leave them beside its new base.
                     inner.poison_on("a purge", remove_segments(&inner.dir, &dropped))?;
-                    // The last segment under a key went: a key no file names
-                    // goes too.
-                    if last_under_a_key && let Some(keys) = &inner.config.frames.keys {
+                    // The last segment under a key went, or a plaintext segment
+                    // aged out: scan off the lock to drop unused keys and
+                    // refresh the plaintext segment gauge.
+                    if prune_keys && let Some(keys) = inner.keys.get() {
                         keys.prune_in_background();
                     }
                     Ok(())

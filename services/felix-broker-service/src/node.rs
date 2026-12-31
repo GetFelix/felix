@@ -923,6 +923,7 @@ where
         nodes: view.as_ref().map(from_view::nodes).unwrap_or_default(),
         engine_shards: raft_shards.engine_shards.clone(),
         raft_members: raft_shards.members.clone(),
+        tenant_key_status: Some(&tenant_key_status),
         sync_shutdown: &sync_shutdown,
     });
 

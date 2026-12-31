@@ -40,6 +40,20 @@ pub enum TenantStatus {
     NoRootKey,
 }
 
+/// What a broker does with a shard already open in the clear when it checks
+/// the shard's tenant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenPlaintextAction {
+    /// Leave the shard running in the clear: the tenant does not encrypt, its
+    /// key is not yet usable here, or the fleet has not finalized encrypted
+    /// storage.
+    Keep,
+    /// Make or open the shard's keyring and seal segments written from now on.
+    Seal,
+    /// Close the shard: the tenant encrypts and this broker has no root key.
+    CloseWithoutRootKey,
+}
+
 /// What a keyring may be wrapped to now, as [`TenantKeys::wrap_key`] answers.
 #[derive(Clone)]
 pub enum WrapKey {
@@ -73,6 +87,9 @@ pub trait TenantKeys: Send + Sync {
     /// Whether `tenant` encrypts. Answers [`TenantStatus::Unknown`] when the
     /// node cannot tell yet, so [`KeyringSource::open`] fails closed.
     fn status(&self, tenant: &str) -> TenantStatus;
+
+    /// What a broker should do with an open plaintext shard of `tenant`.
+    fn open_plaintext_action(&self, tenant: &str) -> OpenPlaintextAction;
 
     /// What a keyring of `tenant` may be wrapped to now. `from` is the
     /// version an existing keyring is on, `None` for a new keyring. The
@@ -238,6 +255,11 @@ impl KeyringSource {
     /// The tenant whose key has id `version`, when this node holds it.
     pub(crate) fn tenant_of(&self, version: KeyId) -> Option<String> {
         self.tenants.tenant_of(version)
+    }
+
+    /// What a broker should do with an open plaintext shard of `tenant`.
+    pub fn open_plaintext_action(&self, tenant: &str) -> OpenPlaintextAction {
+        self.tenants.open_plaintext_action(tenant)
     }
 
     /// Note a new keyring's open handle, under the creation lock.

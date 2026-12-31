@@ -147,7 +147,7 @@ struct Shared {
     covered: parking_lot::Mutex<Option<(SnapshotId, Option<CarriedEnd>)>>,
     ends: Option<SnapshotEnd>,
     /// The keyring the file is sealed under, when the log has one.
-    keys: Option<SegmentKeys>,
+    keys: std::sync::OnceLock<SegmentKeys>,
     /// Set under `stored`, so an install either finishes before the close
     /// or is refused.
     closed: std::sync::atomic::AtomicBool,
@@ -169,7 +169,7 @@ struct Shared {
 
 impl Shared {
     fn keyring(&self) -> Option<std::sync::Arc<OpenKeyring>> {
-        self.keys.as_ref().map(SegmentKeys::current)
+        self.keys.get().map(SegmentKeys::current)
     }
 
     /// What `covered` holds for a stored snapshot of `last` whose data
@@ -233,12 +233,16 @@ impl SnapshotStore {
         let stored = snapshot.map(|snapshot| snapshot.last);
         state_file::remove_temporary(&dir, FILE_NAME)?;
         staged::remove_leftover(&dir)?;
+        let locked_keys = std::sync::OnceLock::new();
+        if let Some(keys) = keys {
+            let _ = locked_keys.set(keys);
+        }
         Ok(Self {
             shared: Arc::new(Shared {
                 dir,
                 covered: parking_lot::Mutex::new(covered),
                 ends,
-                keys,
+                keys: locked_keys,
                 stored: parking_lot::Mutex::new(stored),
                 closed: std::sync::atomic::AtomicBool::new(false),
                 keep_alive: parking_lot::Mutex::new(None),
@@ -250,6 +254,12 @@ impl SnapshotStore {
                 fail_close: std::sync::atomic::AtomicBool::new(false),
             }),
         })
+    }
+
+    /// Seal snapshots installed from now on under `keys`. Snapshots already on
+    /// disk in the clear still open as they are.
+    pub fn set_keys(&self, keys: SegmentKeys) {
+        let _ = self.shared.keys.set(keys);
     }
 
     /// Hold `keep_alive` until [`Self::close`] or the last clone is dropped.

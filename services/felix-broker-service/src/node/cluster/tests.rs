@@ -548,6 +548,7 @@ async fn a_shard_assigned_after_a_tenants_first_key_is_refused_until_it_can_be_s
         nodes: Default::default(),
         engine_shards: Some(Arc::clone(&members) as Arc<dyn EngineShards>),
         raft_members: Some(Arc::clone(&members)),
+        tenant_key_status: Some(&status),
         sync_shutdown: &stop,
     })
     .expect("shard tasks");
@@ -785,6 +786,7 @@ async fn a_tenant_named_by_a_feed_is_taken_back_only_by_an_answer_as_new() {
         nodes: Default::default(),
         engine_shards: None,
         raft_members: None,
+        tenant_key_status: Some(&status),
         sync_shutdown: &stop,
     })
     .expect("shard tasks");
@@ -930,6 +932,7 @@ async fn a_broker_without_a_root_key_opens_no_shard_of_a_tenant_with_one() {
             nodes: Default::default(),
             engine_shards: Some(Arc::clone(&members) as Arc<dyn EngineShards>),
             raft_members: Some(Arc::clone(&members)),
+            tenant_key_status: Some(&status),
             sync_shutdown: &stop,
         })
         .expect("shard tasks");
@@ -939,10 +942,11 @@ async fn a_broker_without_a_root_key_opens_no_shard_of_a_tenant_with_one() {
             })
             .await;
             broker.tenant_encrypts("t1", Some(2));
-            assert!(
-                members.shard_for(&first).is_some(),
-                "a shard open in the clear was closed"
-            );
+            raft::until(
+                "the open plaintext shard to close without a root key",
+                || members.shard_for(&first).is_none(),
+            )
+            .await;
         } else {
             raft::until("the tenant to be refused", || {
                 status.report().tenants_without_root_key == Some(1)

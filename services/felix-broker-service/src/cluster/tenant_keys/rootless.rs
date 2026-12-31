@@ -4,8 +4,8 @@
 //! Such a broker opens no shard of an encrypting tenant: a new one gets no
 //! log, and one on disk, plaintext or sealed, stays as it is until a start
 //! with the root key. Every other tenant is served as on any broker. A shard
-//! that was open in the clear when its tenant got a key stays open, as it does
-//! on a broker with a root key.
+//! that was open in the clear when its tenant got a key is closed and refused
+//! until a start with the root key.
 //!
 //! The names come from the feeds, beside what they list, and from
 //! `GET /v1/encryption-keys`, asked at the catalog's interval. They are kept in
@@ -142,7 +142,8 @@ impl RootlessTenants {
     /// the next answer.
     fn change(&self, change: impl FnOnce(&mut Names, &HashSet<String>) -> bool) {
         let mut names = self.names.write();
-        if !change(&mut names, &self.deleted.lock()) && !self.unsaved.load(Ordering::Relaxed) {
+        let changed = change(&mut names, &self.deleted.lock());
+        if !changed && !self.unsaved.load(Ordering::Relaxed) {
             return;
         }
         self.status.without_root_key(names.tenants.len());
@@ -160,6 +161,10 @@ impl RootlessTenants {
                 "cannot keep which tenants encrypt; tried again. Until then a restart with the \
                  control plane down may write a tenant that got its key since in the clear"
             );
+        }
+        drop(names);
+        if changed {
+            self.status.notify_shards();
         }
     }
 }
@@ -224,6 +229,17 @@ impl TenantKeys for RootlessTenants {
             TenantStatus::Unknown
         } else {
             TenantStatus::Plaintext
+        }
+    }
+
+    fn open_plaintext_action(
+        &self,
+        tenant: &str,
+    ) -> felix_storage::encryption::OpenPlaintextAction {
+        if self.names.read().tenants.contains_key(tenant) {
+            felix_storage::encryption::OpenPlaintextAction::CloseWithoutRootKey
+        } else {
+            felix_storage::encryption::OpenPlaintextAction::Keep
         }
     }
 

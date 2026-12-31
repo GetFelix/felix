@@ -2285,6 +2285,11 @@ impl Group {
         self.base_pull.staged()
     }
 
+    /// Seal snapshots installed from now on under `keys`.
+    pub(crate) fn begin_sealing(&self, keys: felix_storage::encryption::SegmentKeys) {
+        self.snapshots.set_keys(keys);
+    }
+
     /// A chunk of this copy's re-form base for the learner `from`. Read
     /// from the log alone, so it waits on no apply, publish or flush.
     async fn serve_base(

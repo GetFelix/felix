@@ -1551,6 +1551,20 @@ impl GroupRuntime {
             .is_some_and(|group| group.base_staged())
     }
 
+    /// Seal snapshots installed from now on for `shard` under `keys`. Returns
+    /// whether the shard's member is open here.
+    pub fn begin_sealing(
+        &self,
+        shard: &ShardKey,
+        keys: felix_storage::encryption::SegmentKeys,
+    ) -> bool {
+        let Some(group) = self.inner.registry.get(shard) else {
+            return false;
+        };
+        group.begin_sealing(keys);
+        true
+    }
+
     /// The voter sets of the last membership in this broker's member of
     /// `shard`, committed or not (one, or two while a change is joint;
     /// learners are in none), with the entry that membership is from. Empty

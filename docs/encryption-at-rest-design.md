@@ -326,7 +326,9 @@ no longer lists that was left out at a start is tried the same way. A shard
 opens only when its tenant's status is known: a tenant with a held key is
 sealed, one the control plane says has no key is plaintext, and one the broker has not heard of is refused as unavailable
 until the control plane answers for it. A shard is sealed from the first segment it creates after its tenant has a
-key, so one opened before that stays in the clear until it opens again.
+key; one opened before that installs a keyring live once the key applies here
+and seals segments and snapshots written from then on, rolling the active
+plaintext segment on the next append.
 A cluster member makes no new keyring before its fleet has finalized
 `encrypted_storage` (`TenantKeyStore::seal_when`).
 
@@ -399,9 +401,12 @@ named its tenant since, it can still open in the clear until the broker's next
 successful refresh. That is one sync interval while refreshes succeed, and as
 long as the outage lasts on a broker cut off from the control plane.
 
-In both cases the shard stays plaintext until it is opened again by a
-broker that seals and knows the tenant has a key. Only segments written after
-that are sealed.
+In both cases, once the broker's refresh applies the tenant's first key and
+`encrypted_storage` is finalized, any shard that opened in the clear installs a
+keyring live without closing or interrupting writes, rolls its active plaintext
+segment on the next append, and seals every segment and snapshot written from
+then on. Segments written earlier remain readable in the clear until retention
+or offline `felix-broker reencrypt` removes them.
 
 The names are worked out as the page is answered. Nothing new is replicated,
 so this needs no metadata level. An older broker ignores the field and an
@@ -435,10 +440,10 @@ The code is in `cluster/tenant_keys/rootless.rs`.
   the broker was down before it ever saw encryption, cannot be told apart from
   a cluster that encrypts nothing.
 - **Shards it already has.** A plaintext shard that is open when its tenant
-  gets a key stays open and in the clear until it closes, as on a broker with a
-  root key (#4123). From then on it is refused. A sealed shard is refused, since its
-  key is not held. Nothing on disk is changed, dropped or moved, and a restart
-  with the root key opens both.
+  gets a key is closed once the broker hears of the encrypting tenant, and
+  refused from then on until a restart with the root key. A sealed shard is
+  refused, since its key is not held. Nothing on disk is changed, dropped or
+  moved, and a restart with the root key opens both.
 - **New shards go elsewhere.** A broker with a root key reports
   `encryption_root_key` in the features it registers, and placement gives a
   durable shard of a tenant that has a key only to brokers that report it. It

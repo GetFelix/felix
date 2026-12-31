@@ -113,6 +113,68 @@ impl Cluster {
         self.credentials.group_operator_token()
     }
 
+    /// Give `tenant_id` an encryption key sealed under this cluster's root key.
+    pub async fn enable_tenant_encryption(&self, tenant_id: &str) -> anyhow::Result<()> {
+        let key_file = self._root.path().join("encryption-root.key");
+        self.control_plane()
+            .enable_tenant_encryption(tenant_id, &key_file)
+            .await
+    }
+
+    /// Create another tenant, namespace, and stream on a running cluster and
+    /// return a client token for that tenant.
+    pub async fn seed_tenant_stream(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        spec: &crate::StreamSpec,
+    ) -> anyhow::Result<String> {
+        use anyhow::Context as _;
+        let cp = self.control_plane();
+        cp.seed_tenant(tenant_id).await?;
+        let creds = cp.credentials(tenant_id);
+        let admin = creds.admin_token();
+        let base = &cp.base_url;
+        self.http
+            .post(format!("{base}/v1/tenants/{tenant_id}/namespaces"))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({
+                "tenant_id": tenant_id,
+                "namespace": namespace,
+                "display_name": namespace,
+            }))
+            .send()
+            .await
+            .context("send create namespace")?
+            .error_for_status()
+            .context("create namespace")?;
+        self.http
+            .post(format!(
+                "{base}/v1/tenants/{tenant_id}/namespaces/{namespace}/streams"
+            ))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({
+                "tenant_id": tenant_id,
+                "namespace": namespace,
+                "stream": spec.name,
+                "kind": "Stream",
+                "shards": spec.shards,
+                "replication_factor": spec.replication_factor,
+                "retention": { "max_age_seconds": null, "max_size_bytes": null },
+                "consistency": spec.consistency,
+                "region": spec.region,
+                "delivery": "AtLeastOnce",
+                "durable": spec.durable,
+                "mount": spec.mount,
+            }))
+            .send()
+            .await
+            .context("send create stream")?
+            .error_for_status()
+            .context("create stream")?;
+        Ok(creds.client_token())
+    }
+
     /// Everything another process needs to talk to this cluster. Its tokens
     /// are fresh as of this call; see [`Credentials::renew_interval`].
     pub fn session(&self) -> session::Session {

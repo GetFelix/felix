@@ -36,8 +36,8 @@ pub use named::{Named, named_keys};
 pub use reencrypt::{Reencrypted, reencrypt_shard};
 pub use segment_keys::{RotationPolicy, SegmentKeys};
 pub use source::{
-    KeyringSource, Keyrings, Rewrapped, RewrappedAtRest, ShardKeyringError, TenantKeys,
-    TenantStatus, Wait, WrapKey, refused_keyring, scope,
+    KeyringSource, Keyrings, OpenPlaintextAction, Rewrapped, RewrappedAtRest, ShardKeyringError,
+    TenantKeys, TenantStatus, Wait, WrapKey, refused_keyring, scope,
 };
 
 use crate::error::{Corruption, CorruptionKind};

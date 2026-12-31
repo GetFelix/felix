@@ -44,6 +44,14 @@ impl FrameHead {
         })
     }
 
+    /// Seal `raft-floor` writes from now on under `keys`, when the log opened
+    /// without a keyring.
+    pub(crate) fn set_keys(&mut self, keys: SegmentKeys) {
+        if self.keys.is_none() {
+            self.keys = Some(keys);
+        }
+    }
+
     /// Note a single trim record read during open or rebuild at entry `index`.
     pub(crate) fn observe_record(&mut self, index: Index, record: &LogRecord) {
         if let Some(entry) = HeadEntry::of(record) {

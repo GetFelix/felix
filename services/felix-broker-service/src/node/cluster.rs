@@ -821,6 +821,8 @@ pub(super) struct ShardTaskDeps<'a, L> {
     /// The Raft engine's members, whose runtime runs the in-memory shards'
     /// memory groups.
     pub(super) raft_members: Option<Arc<crate::shards::raft::RaftShards>>,
+    /// Wakes the shard watch/feed when tenant encryption keys arrive or change.
+    pub(super) tenant_key_status: Option<&'a Arc<crate::cluster::tenant_keys::Status>>,
     pub(super) sync_shutdown: &'a CancellationToken,
 }
 
@@ -842,6 +844,7 @@ where
         nodes,
         engine_shards,
         raft_members,
+        tenant_key_status,
         sync_shutdown,
     } = deps;
     match (cluster, link) {
@@ -873,6 +876,9 @@ where
                         }
                     }
                 });
+            }
+            if let Some(status) = tenant_key_status {
+                status.wake_shards_with(Arc::clone(&assignments_changed));
             }
             if let Some(engine_shards) = &engine_shards {
                 engine_shards.wake_with(Arc::clone(&assignments_changed));
