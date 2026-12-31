@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798709393283,
+  "lastUpdate": 1798711161094,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92976,6 +92976,58 @@ window.BENCHMARK_DATA = {
             "range": "6796.83",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 829160.14\nmean: 829931.02\nstdev: 6796.83\ncv: 0.82%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3767c03e206aa2a2a41885146f6d72a1c16ef67c",
+          "message": "fix(client): report outcome_unknown on lost group writes and head trims (#4232)\n\nRoute group write, settle, and admin operations plus trim_before (and their stream-wide and ShardedGroup counterparts) through write_round_trip and answer::lost(...) so a dropped connection or lost answer surfaces as outcome_unknown. Keep group_poll, ShardedGroup::poll, group_describe, and group_dead_letters on group_round_trip so read-only calls remain plain errors.\n\nUpdate Rust, C ABI, Go, C#, TypeScript, and Python docs and regenerate felix.h (synced to Go). Add Rust client, C ABI stub-broker, and Go fake-library tests, and refresh the moved open_event_stream citation in docs/binary-cache-group-frames-design.md.\n\nCloses #4060\nSpec-Unaffected: client error classification and SDK bindings are not modelled in TLA+ specs\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T09:52:40Z",
+          "tree_id": "25b1997f723006504c7aff03c05fac9c2948913c",
+          "url": "https://github.com/GetFelix/felix/commit/3767c03e206aa2a2a41885146f6d72a1c16ef67c"
+        },
+        "date": 1798711160017,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 513175.15,
+            "range": "22665.18",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 513175.15\nmean: 515064.41\nstdev: 22665.18\ncv: 4.40%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 513175.15,
+            "range": "22665.18",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 513175.15\nmean: 515064.41\nstdev: 22665.18\ncv: 4.40%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 125873.68,
+            "range": "1452.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 125873.68\nmean: 125468.10\nstdev: 1452.35\ncv: 1.16%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1258736.75,
+            "range": "14523.50",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1258736.75\nmean: 1254681.00\nstdev: 14523.50\ncv: 1.16%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
