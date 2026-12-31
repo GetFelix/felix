@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798704317394,
+  "lastUpdate": 1798709389393,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -118008,6 +118008,72 @@ window.BENCHMARK_DATA = {
             "range": "83.15",
             "unit": "us",
             "extra": "trials: 5\nmedian: 692.00\nmean: 652.00\nstdev: 83.15\ncv: 12.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4b1e10b1cf66b1f27cbf791094006907980affb0",
+          "message": "feat(encryption): seal open plaintext shards live when a tenant gets its first key (#4230)\n\nAdd OpenPlaintextAction to TenantKeys and KeyringSource so open plaintext Raft shards either install a keyring live on keyed brokers (after marking encrypted_storage in the copy root) or close immediately on rootless brokers when a tenant gains its first encryption key. Install SegmentKeys across FrameLog, FrameStore (under cut locks after settling any pending seal), FrameProducers, FrameHead, and SnapshotStore so the next append rolls to a sealed segment and future snapshots and small state files are sealed. Trigger background key pruning when purges drop plaintext segments so the plaintext segment gauge refreshes. Update docs, shifted line citations, and add storage unit and RF=3 cluster live-sealing tests.\n\nCloses #4123\n\nSpec-Unaffected: live keyring installation and segment sealing on open shards do not alter modelled Raft consensus or state-machine transitions.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T09:19:18Z",
+          "tree_id": "60f1d91e028ff374b7ad0252391569bdf7998c54",
+          "url": "https://github.com/GetFelix/felix/commit/4b1e10b1cf66b1f27cbf791094006907980affb0"
+        },
+        "date": 1798709335797,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 146,
+            "range": "1.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 146.00\nmean: 146.00\nstdev: 1.22\ncv: 0.84%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 197,
+            "range": "3.49",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 197.00\nmean: 199.20\nstdev: 3.49\ncv: 1.75%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 287,
+            "range": "198.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 287.00\nmean: 410.40\nstdev: 198.55\ncv: 48.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 188,
+            "range": "8.76",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 188.00\nmean: 191.40\nstdev: 8.76\ncv: 4.58%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 375,
+            "range": "269.57",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 375.00\nmean: 494.80\nstdev: 269.57\ncv: 54.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 538,
+            "range": "886.06",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 538.00\nmean: 946.20\nstdev: 886.06\ncv: 93.64%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
