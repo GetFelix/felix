@@ -87,7 +87,7 @@ pub(crate) use reform::{
 #[cfg(test)]
 pub(crate) use reform::{read_copies, read_copy};
 pub use report::{MembershipReader, VoterSets, build_report, build_report_with_keys};
-pub use restore::{check_copy, restore_copy};
+pub use restore::{check_copy, has_sealed_files, restore_copy};
 #[allow(
     unused_imports,
     reason = "the re-form command, not built yet, uses them"

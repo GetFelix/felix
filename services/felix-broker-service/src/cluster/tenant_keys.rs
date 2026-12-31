@@ -97,7 +97,7 @@ pub(crate) mod rootless;
 
 #[cfg(test)]
 pub(crate) use answers::write;
-pub(crate) use answers::{Answers, Sealed, Snapshot, Tenant, read};
+pub(crate) use answers::{Answers, FILE_NAME, Sealed, Snapshot, Tenant, read};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

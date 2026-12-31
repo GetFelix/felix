@@ -13,6 +13,7 @@ use serial_test::serial;
 use super::{LOAD_WARMUP, Load, point_shard, take_point};
 
 mod busy_cache;
+mod encrypted;
 
 const STREAM: &str = "orders";
 const SHARDS: u32 = 2;

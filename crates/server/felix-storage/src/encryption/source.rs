@@ -467,6 +467,27 @@ impl KeyringSource {
         Ok(Some(keys))
     }
 
+    /// Open an existing `keyring` in `dir` for `tenant` without creating one,
+    /// tagging plaintext entries, registering it, or rewrapping it to the
+    /// current key. Strictly read-only.
+    pub fn open_existing_read_only(
+        &self,
+        dir: &Path,
+        tenant: &str,
+    ) -> Result<Option<SegmentKeys>, KeyringError> {
+        let Some(keyring) = Keyring::load(dir)? else {
+            return Ok(None);
+        };
+        let wrapped_to = keyring.tenant_key();
+        let key = self
+            .tenants
+            .by_id(tenant, wrapped_to)
+            .ok_or(KeyringError::MissingTenantKey(wrapped_to))?;
+        let scope = scope(&self.cluster, tenant);
+        let open = keyring.open(&scope, &key)?;
+        Ok(Some(self.rotating(open, &keyring, dir, scope, tenant, key)))
+    }
+
     /// A source that answers whether `tenant` encrypts as it does now for as
     /// long as it lives, so one decision (a marker, then the keyring) is made
     /// on one read. Only that is kept: a keyring it makes is wrapped to the
@@ -527,6 +548,15 @@ pub struct Keyrings(pub Arc<KeyringSource>);
 impl Keyrings {
     pub fn new(source: KeyringSource) -> Self {
         Self(Arc::new(source))
+    }
+
+    /// Open an existing `keyring` in `dir` for `tenant` read-only.
+    pub fn open_existing_read_only(
+        &self,
+        dir: &Path,
+        tenant: &str,
+    ) -> Result<Option<SegmentKeys>, KeyringError> {
+        self.0.open_existing_read_only(dir, tenant)
     }
 }
 

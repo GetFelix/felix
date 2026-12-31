@@ -17,6 +17,16 @@ impl BrokerConfig {
     /// for a shared port: a broker that will not do what its configuration says
     /// should say so while someone is watching.
     pub fn validate(&self) -> Result<()> {
+        self.validate_with(true)
+    }
+
+    /// [`Self::validate`] for offline tools that read encryption root keys and
+    /// a broker's local `tenant_keys` copy without contacting the control plane.
+    pub(crate) fn validate_offline(&self) -> Result<()> {
+        self.validate_with(false)
+    }
+
+    fn validate_with(&self, require_controlplane: bool) -> Result<()> {
         if self.event_batch_max_bytes > self.max_frame_bytes {
             anyhow::bail!(
                 "event_batch_max_bytes ({}) exceeds max_frame_bytes ({}): this \
@@ -66,7 +76,10 @@ impl BrokerConfig {
         self.validate_io_runtime_covers_every_listener()?;
         self.validate_credential_can_outlive_itself()?;
         self.validate_peers_are_authenticated()?;
-        self.validate_encryption_has_a_control_plane()?;
+        self.validate_encryption_root()?;
+        if require_controlplane {
+            self.validate_encryption_has_a_control_plane()?;
+        }
         self.client_tls.validate()?;
         super::tls::validate_controlplane_ca(
             self.controlplane_ca.as_deref(),
@@ -165,9 +178,8 @@ impl BrokerConfig {
         Ok(())
     }
 
-    /// A root key opens the tenant keys the control plane stores; with no
-    /// control plane there are none to open.
-    fn validate_encryption_has_a_control_plane(&self) -> Result<()> {
+    /// Refuse conflicting or incomplete encryption root key settings.
+    fn validate_encryption_root(&self) -> Result<()> {
         if self.encryption_root_key_file.is_some() && self.encryption_transit.is_some() {
             anyhow::bail!(
                 "FELIX_ENCRYPTION_ROOT_KEY_FILE and FELIX_ENCRYPTION_TRANSIT_ADDR are both set: \
@@ -181,6 +193,12 @@ impl BrokerConfig {
                  root the earlier ones are being replaced by"
             );
         }
+        Ok(())
+    }
+
+    /// A root key opens the tenant keys the control plane stores; with no
+    /// control plane there are none to open.
+    fn validate_encryption_has_a_control_plane(&self) -> Result<()> {
         if self.encrypts() && self.controlplane_url.is_none() {
             anyhow::bail!(
                 "an encryption root key is set but FELIX_CONTROLPLANE_URL is not: \

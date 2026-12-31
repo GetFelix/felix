@@ -52,7 +52,29 @@ pub async fn restore_copy(
     // between two reads would make a keyring before the marker.
     let status = config.tenant_status();
     super::judge::mark_sealing_if(root, LogConfig::may_seal_as(status.as_ref())).await?;
-    let config = config.keyed_in_as(dir, status)?;
+    let config = match config.keyed_in_as(dir, status) {
+        Ok(keyed) => keyed,
+        // Offline backup restores load keys from `tenant_keys` without a live
+        // control-plane answer: plaintext tenants absent from `tenant_keys`
+        // report `UnknownTenantKey`, and pre-key plaintext shards of encrypting
+        // tenants report `Unanswered`. Cut them in plaintext as they lie; any
+        // sealed files without a keyring are still refused by `judge` below.
+        Err(err)
+            if err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<crate::encryption::ShardKeyringError>())
+                .is_some_and(|e| {
+                    matches!(
+                        e.error,
+                        crate::encryption::KeyringError::Unanswered(_)
+                            | crate::encryption::KeyringError::UnknownTenantKey(_)
+                    )
+                }) =>
+        {
+            config.clone()
+        }
+        Err(err) => return Err(err.into()),
+    };
     let config = judged(&config);
     // Before the open, which can repair a torn tail and settle files: a
     // refused copy is left as it was found.
@@ -82,6 +104,24 @@ pub async fn restore_copy(
     done
 }
 
+/// Whether `dir` holds a `keyring` file or any sealed snapshot, carried floor,
+/// or segment frame. Strictly read-only.
+pub fn has_sealed_files(dir: &Path) -> io::Result<bool> {
+    if crate::encryption::Keyring::load(dir)
+        .map_err(|err| io::Error::other(err.to_string()))?
+        .is_some()
+        || snapshot::sealed_in(dir)?
+        || carried_floor::sealed_in(dir)?
+    {
+        return Ok(true);
+    }
+    let report = inspect_shard(dir, &LogConfig::default()).map_err(|err| match err {
+        StorageError::Io(io) => io,
+        other => io::Error::other(other),
+    })?;
+    Ok(!report.unchecked.is_empty())
+}
+
 /// Whether [`restore_copy`] would cut the copy in `dir` back to `point`,
 /// found by reading alone, for a copy just made. The two share one decision:
 /// a copy this passes is one the restore cuts, with the same `config`.
@@ -98,8 +138,10 @@ pub async fn restore_copy(
 /// or past it, a retention floor past it, or a re-form that started at or
 /// past it.
 ///
-/// It makes no keyring and reads none from `dir`: a sealed copy is refused as
-/// not checked unless `config` holds its keys.
+/// It makes no keyring and writes nothing to `dir`. When `config.keys` is
+/// unset and `config.keyrings` and `config.tenant` are set, it opens any
+/// existing `keyring` in `dir` read-only without rewrapping it; a sealed copy
+/// is refused unless its keys are available.
 ///
 /// `ends` reads the offset after a stored snapshot from its data, as the
 /// group's snapshot store does; `None` for data that carries none.
@@ -114,7 +156,8 @@ pub fn check_copy(
     config: &LogConfig,
     ends: Option<SnapshotEnd>,
 ) -> Result<()> {
-    judge(dir, label, point, term, &judged(config), ends).map(drop)
+    let config = config.keyed_read_only(dir)?;
+    judge(dir, label, point, term, &judged(&config), ends).map(drop)
 }
 
 /// `config` as the cut opens the copy: the judge has read every segment in
@@ -134,8 +177,9 @@ fn refused(dir: &Path, label: &str, point: Offset, why: String) -> StorageError 
 }
 
 /// Copying again or an earlier point does not help, so this says neither.
-const ENCRYPTED: &str = "it is encrypted, and restore-point cannot check or restore an encrypted \
-                         copy yet (#4039)";
+const ENCRYPTED: &str = "it is encrypted, and no encryption key was supplied (configure \
+                         FELIX_ENCRYPTION_ROOT_KEY_FILE or FELIX_ENCRYPTION_TRANSIT_ADDR, and \
+                         include tenant_keys and controlplane_group in the directory)";
 
 /// Where a copy is cut.
 struct Cut {

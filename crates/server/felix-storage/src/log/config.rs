@@ -518,6 +518,35 @@ impl LogConfig {
         }
     }
 
+    /// This configuration with an existing `keyring` in `dir` opened read-only
+    /// when `self.keys` is unset and both `self.tenant` and `self.keyrings` are
+    /// set. Writes nothing to `dir`.
+    #[cfg(feature = "raft")]
+    pub(crate) fn keyed_read_only(&self, dir: &std::path::Path) -> Result<Self> {
+        let mut config = self.clone();
+        if config.keys.is_none()
+            && let (Some(tenant), Some(keyrings)) = (&config.tenant, &config.keyrings)
+        {
+            config.keys =
+                keyrings
+                    .open_existing_read_only(dir, tenant)
+                    .map_err(|err| match err {
+                        crate::encryption::KeyringError::Io(err) => StorageError::from(err),
+                        crate::encryption::KeyringError::Corrupt(corruption) => {
+                            StorageError::Corruption(corruption)
+                        }
+                        other => StorageError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            crate::encryption::ShardKeyringError {
+                                dir: dir.to_path_buf(),
+                                error: other,
+                            },
+                        )),
+                    })?;
+        }
+        Ok(config)
+    }
+
     /// Whether a Raft copy opened under this configuration may write a
     /// sealed segment: its tenant has a key in [`Self::keyrings`].
     #[cfg(feature = "raft")]
