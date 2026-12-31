@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798677198267,
+  "lastUpdate": 1798678833131,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -117546,6 +117546,72 @@ window.BENCHMARK_DATA = {
             "range": "1084.22",
             "unit": "us",
             "extra": "trials: 5\nmedian: 357.00\nmean: 914.00\nstdev: 1084.22\ncv: 118.62%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6acb991bf2769d379ac847bc3f7ce0aab24f009a",
+          "message": "feat(felixctl): add node undrain, conditional cache ops, and sharded watch resume (#4224)\n\nAdd operator-facing CLI improvements from #3538:\n- Add `felixctl node undrain <node>` to patch node lifecycle back to live.\n- Add `--with-version` to `cache get` (always emitting `version` in `--json`), `--if-absent` / `--if-version` to `cache put`, and `--if-version` to `cache del`, returning Exit::Server on condition mismatches.\n- Allow `cache watch --from` with `--prefix` using single offsets (1-shard caches) or `shard:offset` pairs validated against the cache's shard count, prefix plain lines with `offset` or `shard:offset`, and print `resume from <shard>:<offset>` when lagged.\n- Regenerate docs-site/src/content/docs/reference/felixctl.md and update unit, CLI, and live tests.\n\nFixes #3538\n\nSpec-Unaffected: CLI wrapper over existing control-plane node patch and cache conditional/watch RPCs; no wire or consensus protocol changes.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T00:55:05Z",
+          "tree_id": "d422c82eab62bc4fd328c5b678dc91aade5b8e2f",
+          "url": "https://github.com/GetFelix/felix/commit/6acb991bf2769d379ac847bc3f7ce0aab24f009a"
+        },
+        "date": 1798678802167,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 58,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 58.00\nmean: 58.20\nstdev: 0.45\ncv: 0.77%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 90,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 90.00\nmean: 89.40\nstdev: 1.52\ncv: 1.70%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 105,
+            "range": "232.23",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 105.00\nmean: 209.60\nstdev: 232.23\ncv: 110.80%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 75,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 75.00\nmean: 75.20\nstdev: 0.45\ncv: 0.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 161,
+            "range": "13.13",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 161.00\nmean: 163.60\nstdev: 13.13\ncv: 8.02%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 257,
+            "range": "182.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 257.00\nmean: 330.20\nstdev: 182.82\ncv: 55.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
