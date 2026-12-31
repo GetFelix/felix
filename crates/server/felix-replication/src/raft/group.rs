@@ -3706,6 +3706,39 @@ impl Group {
         live && metrics.current_leader.is_some()
     }
 
+    /// Fold this member's routing-relevant state into `hasher` from one borrow
+    /// of its metrics, with no clone or registry lookup. Returns `false` when
+    /// the member hears no leader so the routing feed runs a full pass to end
+    /// any subscribers served from its log.
+    pub(crate) fn fold_fingerprint(&self, hasher: &mut impl std::hash::Hasher) -> bool {
+        use openraft::async_runtime::watch::WatchReceiver;
+        use std::hash::Hash;
+
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        if !(self.leader_live(&metrics) && metrics.current_leader.is_some()) {
+            return false;
+        }
+        self.id.epoch.hash(hasher);
+        self.reform_epoch.hash(hasher);
+        self.member.hash(hasher);
+        metrics.current_term.hash(hasher);
+        self.open_term().hash(hasher);
+        std::mem::discriminant(&metrics.state).hash(hasher);
+        metrics.current_leader.hash(hasher);
+        metrics
+            .membership_config
+            .log_id()
+            .as_ref()
+            .map(|id| (**id.committed_leader_id(), id.index))
+            .hash(hasher);
+        metrics.last_log_index.is_none().hash(hasher);
+        metrics.running_state.is_err().hash(hasher);
+        self.base_staged().hash(hasher);
+        self.cold_read_damage().is_some().hash(hasher);
+        true
+    }
+
     /// [`GroupStatus::leader_hint`] and [`GroupStatus::term`], read from one
     /// borrow of the metrics without cloning them.
     pub(crate) fn leader_hint(&self) -> (Option<MemberId>, u64) {
@@ -3743,6 +3776,46 @@ impl Group {
                 .is_none_or(|id| id.index <= committed.index))
         .then(|| stored.membership().voter_ids().collect());
         Some((at, voters))
+    }
+
+    /// Visit this member's committed point and membership log id from one
+    /// borrow of its metrics, evaluating the voters closure only when the
+    /// caller decides it needs them.
+    pub(crate) fn visit_led(
+        &self,
+        visit: impl FnOnce(
+            &GroupId,
+            LogPoint,
+            Option<LogPoint>,
+            bool,
+            &dyn Fn() -> Option<BTreeSet<MemberId>>,
+        ),
+    ) {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        if metrics.running_state.is_err() || metrics.state != ServerState::Leader {
+            return;
+        }
+        let Some(committed) = metrics.local_committed.as_ref() else {
+            return;
+        };
+        let at = LogPoint {
+            term: **committed.committed_leader_id(),
+            index: Index::new(committed.index),
+        };
+        let stored = &metrics.membership_config;
+        let membership_at = stored.log_id().as_ref().map(|id| LogPoint {
+            term: **id.committed_leader_id(),
+            index: Index::new(id.index),
+        });
+        let committed_single = stored.membership().get_joint_config().len() == 1
+            && stored
+                .log_id()
+                .as_ref()
+                .is_none_or(|id| id.index <= committed.index);
+        let read_voters = || committed_single.then(|| stored.membership().voter_ids().collect());
+        visit(&self.id, at, membership_at, committed_single, &read_voters);
     }
 
     /// The furthest entry this member acknowledged while it leads, with

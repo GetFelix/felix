@@ -301,3 +301,27 @@ async fn an_unanswered_report_does_not_back_off() {
     }
     assert_eq!(sent(&link).len(), 5);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_versioned_tick_skips_unchanged_copies_until_due_or_changed() {
+    let link = accepting();
+    let mut ids = CopyIds::default();
+    let waiting = [held("a", 7, None)];
+    tick_versioned(&mut ids, Some(1), &waiting, (1, 1), &link, "n1", None).await;
+    assert_eq!(sent(&link).len(), 1);
+
+    // Same version before RESEND: skipped without sending.
+    tokio::time::advance(RESEND / 2).await;
+    tick_versioned(&mut ids, Some(1), &waiting, (1, 1), &link, "n1", None).await;
+    assert_eq!(sent(&link).len(), 1);
+
+    // Same version once RESEND elapses: fires automatically.
+    tokio::time::advance(RESEND / 2).await;
+    tick_versioned(&mut ids, Some(1), &waiting, (1, 1), &link, "n1", None).await;
+    assert_eq!(sent(&link).len(), 2);
+
+    // Version bump wakes immediately even before RESEND.
+    let updated = [held("a", 8, None)];
+    tick_versioned(&mut ids, Some(2), &updated, (1, 1), &link, "n1", None).await;
+    assert_eq!(sent(&link).len(), 3);
+}

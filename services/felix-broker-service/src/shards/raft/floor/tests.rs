@@ -405,3 +405,61 @@ fn only_owed_groups_read_their_next_offset() {
     );
     assert_eq!(*reads.lock().expect("reads"), ["busy"]);
 }
+
+#[test]
+fn incremental_observe_reuses_voters_until_commit_or_metadata_moves() {
+    let mut floors = Floors::default();
+    let shard = Arc::new(key("a"));
+    let mut calls = 0usize;
+    fn step(
+        floors: &mut Floors,
+        shard: &Arc<ShardKey>,
+        calls: &mut usize,
+        at_idx: u64,
+        membership_idx: u64,
+        meta_version: u64,
+    ) {
+        let generation = floors.begin_observe();
+        floors.observe_member(
+            generation,
+            shard,
+            1,
+            at(1, at_idx),
+            Some(at(1, membership_idx)),
+            true,
+            meta_version,
+            |need_voters, prev| {
+                *calls += 1;
+                let map = if need_voters {
+                    Some(BTreeMap::from([("n1".to_string(), 1u64)]))
+                } else {
+                    prev.cloned()
+                };
+                Some((0, map, true))
+            },
+        );
+        floors.finish_observe(generation);
+    }
+
+    step(&mut floors, &shard, &mut calls, 5, 1, 10);
+    assert_eq!(calls, 1);
+    let batch = floors.batch();
+    assert_eq!(batch.len(), 1);
+    floors.accepted(&batch);
+
+    // Idle tick: commit, membership, and meta_version unchanged -> no resolve call.
+    step(&mut floors, &shard, &mut calls, 5, 1, 10);
+    assert_eq!(calls, 1);
+    assert!(floors.batch().is_empty());
+
+    // Metadata version bump triggers resolve without cloning voters.
+    step(&mut floors, &shard, &mut calls, 5, 1, 11);
+    assert_eq!(calls, 2);
+
+    // Moved commit reports immediately.
+    step(&mut floors, &shard, &mut calls, 6, 1, 11);
+    assert_eq!(calls, 3);
+    let batch = floors.batch();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].index, 6);
+}

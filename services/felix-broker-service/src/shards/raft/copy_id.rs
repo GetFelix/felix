@@ -99,6 +99,8 @@ impl Sent {
 #[derive(Debug, Default)]
 pub(crate) struct CopyIds {
     sent: BTreeMap<(ShardKey, u64), Sent>,
+    last_version: Option<u64>,
+    next_due: Option<Instant>,
 }
 
 impl CopyIds {
@@ -136,6 +138,25 @@ impl CopyIds {
             .collect();
         owed.sort_by_key(|(at, _)| *at);
         owed.into_iter().map(|(_, held)| held.clone()).collect()
+    }
+
+    fn earliest_due(&self, held: &[Held], now: Instant) -> Option<Instant> {
+        held.iter()
+            .filter(|held| held.in_target != Some(held.copy))
+            .map(|held| {
+                let last = self
+                    .sent
+                    .get(&(held.key.clone(), held.incarnation))
+                    .filter(|sent| sent.same_as(held));
+                match last {
+                    None => now,
+                    Some(sent) if sent.taken => sent.at + RESEND,
+                    Some(sent) if sent.seen_withheld && !held.withheld => sent.at,
+                    Some(sent) if sent.unanswered => sent.at + RETRY,
+                    Some(sent) => sent.at + retry_after(sent.refused),
+                }
+            })
+            .min()
     }
 
     /// Records a report sent for `held`. Returns how many answered
@@ -193,6 +214,7 @@ pub(crate) type Registration = (u64, u64);
 /// a 200 leaves a report owed, to be sent again after a wait that grows from
 /// [`RETRY`]. The first refusal for a copy and set is logged; the rest are
 /// debug.
+#[cfg(test)]
 pub(crate) async fn tick<L: ControlPlaneLink>(
     ids: &mut CopyIds,
     held: &[Held],
@@ -201,10 +223,34 @@ pub(crate) async fn tick<L: ControlPlaneLink>(
     node_id: &str,
     bearer: Option<&str>,
 ) {
-    let (incarnation, registered_at_millis) = registration;
+    ids.last_version = None;
+    ids.next_due = None;
+    tick_versioned(ids, None, held, registration, link, node_id, bearer).await;
+}
+
+/// Like [`tick`], skipping the owed scan when `version` matches the last tick
+/// and no retry or resend is due yet.
+pub(crate) async fn tick_versioned<L: ControlPlaneLink>(
+    ids: &mut CopyIds,
+    version: Option<u64>,
+    held: &[Held],
+    registration: Registration,
+    link: &L,
+    node_id: &str,
+    bearer: Option<&str>,
+) {
     let started = Instant::now();
+    if let Some(version) = version
+        && ids.last_version == Some(version)
+        && ids.next_due.is_none_or(|due| started < due)
+    {
+        return;
+    }
+    let (incarnation, registered_at_millis) = registration;
+    let mut exhausted = false;
     for held in ids.owed(held, started) {
         if started.elapsed() >= TICK_BUDGET {
+            exhausted = true;
             break;
         }
         let report = RaftCopyId {
@@ -238,6 +284,12 @@ pub(crate) async fn tick<L: ControlPlaneLink>(
             }
         }
     }
+    ids.last_version = version;
+    ids.next_due = if exhausted {
+        Some(Instant::now())
+    } else {
+        ids.earliest_due(held, Instant::now())
+    };
 }
 
 /// Report `shards`' copy ids every [`INTERVAL`] until `stop`. Nothing is
@@ -271,9 +323,10 @@ pub(crate) async fn run<L: ControlPlaneLink>(
             continue;
         };
         let bearer = credential.as_ref().map(|credential| credential.bearer());
-        let held = shards.held_copies();
-        let report = tick(
+        let (version, held) = shards.held_copies_versioned();
+        let report = tick_versioned(
             &mut ids,
+            Some(version),
             &held,
             registered,
             &link,
