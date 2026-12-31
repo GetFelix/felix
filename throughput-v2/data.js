@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798739652340,
+  "lastUpdate": 1798748564007,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93444,6 +93444,58 @@ window.BENCHMARK_DATA = {
             "range": "4582.41",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 836644.12\nmean: 834494.46\nstdev: 4582.41\ncv: 0.55%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "152218a3b26ebea1b5c0e267d33f3a4c18a0a56d",
+          "message": "perf(raft): hold a shard's publish lane until its proposal is written (#4239)\n\nCarry the QUIC publish lane guard through propose_holding and\nacknowledged_holding inside the already-boxed Settling future, dropping\nit immediately once the proposal is reported written locally (or\nrefused, lost, or stopped) and before any local flush or quorum wait.\nThis adds no extra allocation, channel, task wakeup, or select poll,\nwhile letting concurrent plain publishes queue and merge into the next\nproposal just as they do on the hybrid path.\n\nCloses #3257\nSpec-Unaffected: holding the broker publish lane until local append only batches client writes before proposing and does not change the modelled Raft or replication protocol\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T20:12:40Z",
+          "tree_id": "9e3999e74bd950564917dce1832492722f9eda28",
+          "url": "https://github.com/GetFelix/felix/commit/152218a3b26ebea1b5c0e267d33f3a4c18a0a56d"
+        },
+        "date": 1798748563002,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 363601.99,
+            "range": "17913.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 363601.99\nmean: 361667.22\nstdev: 17913.21\ncv: 4.95%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 363601.99,
+            "range": "17913.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 363601.99\nmean: 361667.22\nstdev: 17913.21\ncv: 4.95%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83879.5,
+            "range": "820.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83879.50\nmean: 83989.51\nstdev: 820.56\ncv: 0.98%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 838795.03,
+            "range": "8205.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 838795.03\nmean: 839895.14\nstdev: 8205.56\ncv: 0.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
