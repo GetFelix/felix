@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798725317315,
+  "lastUpdate": 1798730845265,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93236,6 +93236,58 @@ window.BENCHMARK_DATA = {
             "range": "35400.06",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1244692.53\nmean: 1228902.27\nstdev: 35400.06\ncv: 2.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1456100d8f62c6d785c909590f0bff38bcd4f75c",
+          "message": "perf(raft): answer commit-level publishes at Raft commit instead of apply (#4237)\n\nRoute AnswerAt::Commit plain publishes (and AckAt::Flushed lease fallbacks) through Group::await_quorum watching openraft's watch_commit_progress() instead of waiting behind Machine::apply_entries. Skip waiting for the local flush separately when answered at commit, do not enable written-position reports for AckAt::Flushed, record answered_point before returning so confirm_read waits for apply, and pass Broker::cursor_tail through the read barrier on durable engine logs. Update docs/per-shard-raft.md and shifted line citations.\n\nCloses #3453\n\nSpec-Unaffected: answering commit-level publishes from Raft commit progress while recording answered_point for read barriers preserves read-your-write and modelled consensus semantics\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T15:19:36Z",
+          "tree_id": "753e27caa0f8fab0dcb5f6856adf81adb3a46c5d",
+          "url": "https://github.com/GetFelix/felix/commit/1456100d8f62c6d785c909590f0bff38bcd4f75c"
+        },
+        "date": 1798730844591,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 631432.83,
+            "range": "40859.19",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 631432.83\nmean: 616831.02\nstdev: 40859.19\ncv: 6.62%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 631432.83,
+            "range": "40859.19",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 631432.83\nmean: 616831.02\nstdev: 40859.19\ncv: 6.62%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 155884.44,
+            "range": "3358.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 155884.44\nmean: 155317.47\nstdev: 3358.35\ncv: 2.16%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1558844.37,
+            "range": "33583.51",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1558844.37\nmean: 1553174.74\nstdev: 33583.51\ncv: 2.16%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
