@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798677202418,
+  "lastUpdate": 1798678836886,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92560,6 +92560,58 @@ window.BENCHMARK_DATA = {
             "range": "78272.63",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1639732.31\nmean: 1623917.05\nstdev: 78272.63\ncv: 4.82%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6acb991bf2769d379ac847bc3f7ce0aab24f009a",
+          "message": "feat(felixctl): add node undrain, conditional cache ops, and sharded watch resume (#4224)\n\nAdd operator-facing CLI improvements from #3538:\n- Add `felixctl node undrain <node>` to patch node lifecycle back to live.\n- Add `--with-version` to `cache get` (always emitting `version` in `--json`), `--if-absent` / `--if-version` to `cache put`, and `--if-version` to `cache del`, returning Exit::Server on condition mismatches.\n- Allow `cache watch --from` with `--prefix` using single offsets (1-shard caches) or `shard:offset` pairs validated against the cache's shard count, prefix plain lines with `offset` or `shard:offset`, and print `resume from <shard>:<offset>` when lagged.\n- Regenerate docs-site/src/content/docs/reference/felixctl.md and update unit, CLI, and live tests.\n\nFixes #3538\n\nSpec-Unaffected: CLI wrapper over existing control-plane node patch and cache conditional/watch RPCs; no wire or consensus protocol changes.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T00:55:05Z",
+          "tree_id": "d422c82eab62bc4fd328c5b678dc91aade5b8e2f",
+          "url": "https://github.com/GetFelix/felix/commit/6acb991bf2769d379ac847bc3f7ce0aab24f009a"
+        },
+        "date": 1798678836241,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 810844.77,
+            "range": "65561.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 810844.77\nmean: 796173.22\nstdev: 65561.48\ncv: 8.23%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 810844.77,
+            "range": "65561.48",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 810844.77\nmean: 796173.22\nstdev: 65561.48\ncv: 8.23%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 179623.61,
+            "range": "1763.62",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 179623.61\nmean: 179895.73\nstdev: 1763.62\ncv: 0.98%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1796236.06,
+            "range": "17636.22",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1796236.06\nmean: 1798957.29\nstdev: 17636.22\ncv: 0.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
