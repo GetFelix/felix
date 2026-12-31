@@ -33,6 +33,10 @@ type Script = Arc<dyn Fn(u64) -> Message + Send + Sync>;
 /// it, as a broker does.
 type EventScript = Arc<dyn Fn(Option<u32>, Option<StartPosition>) -> Vec<Message> + Send + Sync>;
 
+/// Optional per-subscribe answer overriding the stub's default script.
+type SubscribeReply =
+    Arc<dyn Fn(Option<u32>, Option<StartPosition>) -> Option<Message> + Send + Sync>;
+
 /// The shard and start position a subscribe asked for.
 pub(super) type SubscribeStart = (Option<u32>, Option<StartPosition>);
 
@@ -203,6 +207,15 @@ impl StubBroker {
         events: impl Fn(Option<u32>, Option<StartPosition>) -> Vec<Message> + Send + Sync + 'static,
     ) {
         *self.seen.events.lock().unwrap() = Some(Arc::new(events));
+    }
+
+    /// Override the answer to each subscribe based on its shard and start.
+    /// Returning `None` falls back to the stub's default script.
+    pub(super) fn set_subscribe_reply(
+        &self,
+        reply: impl Fn(Option<u32>, Option<StartPosition>) -> Option<Message> + Send + Sync + 'static,
+    ) {
+        *self.seen.subscribe_reply.lock().unwrap() = Some(Arc::new(reply));
     }
 
     /// The shard and start position of each subscribe, in arrival order.
@@ -432,6 +445,7 @@ struct Seen {
     /// The shard and start of each subscribe.
     starts: Arc<Mutex<Vec<SubscribeStart>>>,
     events: Arc<Mutex<Option<EventScript>>>,
+    subscribe_reply: Arc<Mutex<Option<SubscribeReply>>>,
     /// The routing key of each idempotent batch and the QUIC stream it came on.
     batch_streams: Arc<Mutex<Vec<Sequenced>>>,
     sequences: Arc<Mutex<Vec<Sequenced>>>,
@@ -495,6 +509,7 @@ impl Default for Seen {
             shards: Arc::default(),
             starts: Arc::default(),
             events: Arc::default(),
+            subscribe_reply: Arc::default(),
             batch_streams: Arc::default(),
             sequences: Arc::default(),
             cache_requests: Arc::default(),
@@ -967,7 +982,13 @@ async fn serve_stream(
                     .unwrap()
                     .as_ref()
                     .map(|events| events(shard, start));
-                let answer = match script(0) {
+                let override_reply = seen
+                    .subscribe_reply
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|reply| reply(shard, start));
+                let answer = match override_reply.unwrap_or_else(|| script(0)) {
                     Message::Subscribed {
                         start_offset,
                         live_offset,

@@ -253,9 +253,15 @@ impl ClusterCacheWatch {
         let retained = self.progress.in_state_phase();
         let (cluster, target) = (&self.cluster, &self.target);
         let (client, watch) = cluster
-            .reopen_after_loss(&self.client, || async {
+            .reopen_after_loss(&self.client, |entry_failed| async move {
                 cluster
-                    .watch_via(cluster.client().await, target, Some(from), retained)
+                    .watch_via_tracking(
+                        cluster.client().await,
+                        Some(&entry_failed),
+                        target,
+                        Some(from),
+                        retained,
+                    )
                     .await
             })
             .await

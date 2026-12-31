@@ -2,6 +2,7 @@
 //! broker that owns it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -136,6 +137,20 @@ impl Client {
         from_offset: Option<u64>,
         retained: bool,
     ) -> Result<(Arc<Connection>, CacheWatch)> {
+        self.watch_via_tracking(first, None, target, from_offset, retained)
+            .await
+    }
+
+    /// [`Self::watch_via`], flagging `entry_failed` when the active entry
+    /// connection itself fails on the first hop.
+    pub(crate) async fn watch_via_tracking(
+        &self,
+        first: Arc<Connection>,
+        entry_failed: Option<&AtomicBool>,
+        target: &WatchTarget,
+        from_offset: Option<u64>,
+        retained: bool,
+    ) -> Result<(Arc<Connection>, CacheWatch)> {
         let WatchTarget {
             tenant_id,
             namespace,
@@ -181,6 +196,15 @@ impl Client {
                 continue;
             }
             let Some(redirect) = error.downcast_ref::<crate::NotLeaderError>().cloned() else {
+                if visited.is_empty()
+                    && !went_back
+                    && !error.is::<crate::SubscribeCursorError>()
+                    && super::wants_reconnect(&error)
+                    && Arc::ptr_eq(&client, &*self.client.read().await)
+                    && let Some(flag) = entry_failed
+                {
+                    flag.store(true, Ordering::Relaxed);
+                }
                 return Err(error);
             };
             if visited.iter().any(|seen| seen == &redirect.node_id) {

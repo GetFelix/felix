@@ -1,15 +1,16 @@
 //! A sharded subscription whose entry broker dies under every shard's feed.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use felix_wire::{Message, StartPosition};
+use felix_wire::{CursorErrorReason, Message, StartPosition};
 
 use super::stub_broker::{STREAM_SHARDS, StubBroker};
 use crate::Client;
 use crate::cluster::ReconnectPolicy;
-use crate::cluster::sharded::{ShardEvent, ShardedSubscription};
+use crate::cluster::sharded::{Missed, ShardEvent, ShardedSubscription};
 use crate::test_support::{build_client_config_with_overrides, build_server_config};
 
 /// Where every shard's subscription began.
@@ -127,5 +128,328 @@ async fn every_shard_resumes_after_its_last_record_when_the_entry_broker_dies() 
         .map(|shard| (shard, STARTED + 1))
         .collect();
     assert_eq!(entry_dies(true).await?, want);
+    Ok(())
+}
+
+/// **A refused redirect during failover keeps a healthy entry connection.**
+/// Reconnecting the entry broker just because a redirect target refused the
+/// connection tears down a healthy shared connection unnecessarily.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_refused_redirect_during_failover_keeps_a_healthy_entry_connection() -> Result<()> {
+    let (server_config, cert) = build_server_config()?;
+    let entry = broker(server_config.clone(), false)?;
+    let owner = broker(server_config, false)?;
+    let owner_addr = owner.addr.to_string();
+    let initial_redirect = Arc::new(AtomicUsize::new(0));
+    let failover_redirects = Arc::new(AtomicUsize::new(0));
+    let entry_initial = Arc::clone(&initial_redirect);
+    let entry_failover = Arc::clone(&failover_redirects);
+    let owner_is_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entry_sees_down = Arc::clone(&owner_is_down);
+    entry.set_subscribe_reply(move |shard, _| {
+        if shard.unwrap_or(0) != 0 {
+            return None;
+        }
+        if !entry_sees_down.load(Ordering::SeqCst) {
+            entry_initial.fetch_add(1, Ordering::SeqCst);
+            return Some(Message::NotLeader {
+                node_id: "owner".into(),
+                addr: Some(owner_addr.clone()),
+                generation: 1,
+            });
+        }
+        if entry_failover.fetch_add(1, Ordering::SeqCst) < 2 {
+            return Some(Message::NotLeader {
+                node_id: "owner".into(),
+                addr: Some(owner_addr.clone()),
+                generation: 1,
+            });
+        }
+        None
+    });
+
+    let policy = ReconnectPolicy {
+        attempts: Some(5),
+        backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(20),
+        deadline: Some(Duration::from_secs(5)),
+    };
+    let cluster = Arc::new(
+        Client::connect_with_policy(
+            &[entry.addr, owner.addr],
+            "localhost",
+            build_client_config_with_overrides(cert, 0)?,
+            policy,
+        )
+        .await?,
+    );
+    let entry_before = cluster.client().await;
+    assert_eq!(entry_before.dialled(), entry.addr);
+
+    let mut subscription = cluster
+        .subscribe_sharded("t1", "default", "orders", Some(StartPosition::Latest))
+        .await?;
+    assert_eq!(owner.subscribes(), 1, "shard 0 should open on owner");
+    let accepted_before = entry.accepted_connections();
+
+    owner_is_down.store(true, Ordering::SeqCst);
+    owner.shut_down();
+
+    let mut recovered = false;
+    let mut got_record = false;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !(recovered && got_record) {
+            match subscription
+                .next()
+                .await
+                .context("the subscription ended")?
+            {
+                ShardEvent::ShardRecovered { shard: 0 } => recovered = true,
+                ShardEvent::Record { shard: 0, event } if event.offset == Some(STARTED) => {
+                    got_record = true;
+                }
+                _ => {}
+            }
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("shard 0 never recovered after refused redirects")??;
+
+    assert!(
+        failover_redirects.load(Ordering::SeqCst) >= 2,
+        "entry should have issued at least two redirects to the dead owner"
+    );
+    let entry_after = cluster.client().await;
+    assert_eq!(entry_after.dialled(), entry.addr);
+    assert!(
+        Arc::ptr_eq(&entry_before, &entry_after),
+        "healthy entry connection was replaced on a refused redirect"
+    );
+    assert_eq!(
+        entry.accepted_connections(),
+        accepted_before,
+        "healthy entry broker received a new connection during redirect failover"
+    );
+    Ok(())
+}
+
+/// **With every broker down, retries stay bounded and do not leak tasks.**
+#[test]
+#[serial_test::serial]
+fn every_broker_down_retries_boundedly_without_growing_tasks() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let (server_config, cert) = build_server_config()?;
+        let entry = broker(server_config.clone(), false)?;
+        let other = broker(server_config, false)?;
+        let policy = ReconnectPolicy {
+            attempts: Some(2),
+            backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            deadline: Some(Duration::from_millis(50)),
+        };
+        let cluster = Arc::new(
+            Client::connect_with_policy(
+                &[entry.addr, other.addr],
+                "localhost",
+                build_client_config_with_overrides(cert, 0)?,
+                policy,
+            )
+            .await?,
+        );
+        let mut subscription = cluster
+            .subscribe_sharded("t1", "default", "orders", Some(StartPosition::Latest))
+            .await?;
+
+        entry.shut_down();
+        other.shut_down();
+
+        let mut lost = std::collections::BTreeSet::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while lost.len() < STREAM_SHARDS as usize {
+                if let ShardEvent::ShardLost { shard, .. } = subscription
+                    .next()
+                    .await
+                    .context("the subscription ended")?
+                {
+                    lost.insert(shard);
+                }
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("not every shard reported loss")??;
+
+        let handle = tokio::runtime::Handle::current();
+        // Quinn holds each refused client dial's EndpointDriver and
+        // ConnectionDriver in RFC 9000's 3 * PTO (~3.3s) draining state.
+        // Sample the peak across one 300ms backoff period once steady state
+        // is reached, then repeat after several more retry cycles.
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let mut first_peak = 0;
+        for _ in 0..5 {
+            first_peak = first_peak.max(handle.metrics().num_alive_tasks());
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let mut later_peak = 0;
+        for _ in 0..5 {
+            later_peak = later_peak.max(handle.metrics().num_alive_tasks());
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        assert!(
+            later_peak <= first_peak + 16 && later_peak < 100,
+            "alive tasks grew across retry cycles: {first_peak} -> {later_peak}"
+        );
+        Ok(())
+    })
+}
+
+/// **Dropping a sharded subscription mid-reconnect leaves no leaked tasks.**
+#[test]
+#[serial_test::serial]
+fn dropping_a_sharded_subscription_mid_reconnect_leaves_no_tasks() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let (server_config, cert) = build_server_config()?;
+        let entry = broker(server_config.clone(), false)?;
+        let other = broker(server_config, false)?;
+        let policy = ReconnectPolicy {
+            attempts: Some(2),
+            backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            deadline: Some(Duration::from_millis(50)),
+        };
+        let cluster = Arc::new(
+            Client::connect_with_policy(
+                &[entry.addr, other.addr],
+                "localhost",
+                build_client_config_with_overrides(cert, 0)?,
+                policy,
+            )
+            .await?,
+        );
+        let handle = tokio::runtime::Handle::current();
+        let baseline = handle.metrics().num_alive_tasks();
+
+        let mut subscription = cluster
+            .subscribe_sharded("t1", "default", "orders", Some(StartPosition::Latest))
+            .await?;
+
+        entry.shut_down();
+        other.shut_down();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if matches!(
+                    subscription
+                        .next()
+                        .await
+                        .context("the subscription ended")?,
+                    ShardEvent::ShardLost { .. }
+                ) {
+                    return anyhow::Ok(());
+                }
+            }
+        })
+        .await
+        .context("never observed ShardLost before dropping")??;
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        drop(subscription);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handle.metrics().num_alive_tasks() > baseline {
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "tasks remained alive after dropping subscription: {} > baseline {}",
+                    handle.metrics().num_alive_tasks(),
+                    baseline
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+}
+
+/// **Resuming below the retained floor after switching brokers reports the gap.**
+#[tokio::test]
+#[serial_test::serial]
+async fn resuming_below_the_retained_floor_after_switching_brokers_reports_the_gap() -> Result<()> {
+    let (server_config, cert) = build_server_config()?;
+    let entry = broker(server_config.clone(), false)?;
+    let other = StubBroker::start_with(server_config, |_| Message::Subscribed {
+        subscription_id: 0,
+        start_offset: Some(12),
+        live_offset: Some(12),
+        queue_capacity: None,
+    })?;
+    other.set_subscribe_reply(|shard, start| {
+        if shard.unwrap_or(0) == 0 && start == Some(StartPosition::Offset(STARTED)) {
+            return Some(Message::SubscribeCursorError {
+                reason: CursorErrorReason::TooOld,
+                requested: STARTED,
+                available: 12,
+                trim_headers: None,
+            });
+        }
+        None
+    });
+    other.set_events(|_, start| match start {
+        Some(StartPosition::Offset(at)) => vec![event(at)],
+        _ => Vec::new(),
+    });
+
+    let cluster = Arc::new(
+        Client::connect_with_policy(
+            &[entry.addr, other.addr],
+            "localhost",
+            build_client_config_with_overrides(cert, 0)?,
+            ReconnectPolicy::default(),
+        )
+        .await?,
+    );
+    let mut subscription = cluster
+        .subscribe_sharded("t1", "default", "orders", Some(StartPosition::Latest))
+        .await?;
+    assert_eq!(cluster.client().await.dialled(), entry.addr);
+
+    entry.shut_down();
+
+    let mut saw_gap = false;
+    let mut recovered = false;
+    let mut saw_12 = false;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !(saw_gap && recovered && saw_12) {
+            match subscription
+                .next()
+                .await
+                .context("the subscription ended")?
+            {
+                ShardEvent::ShardLost { shard: 0, error }
+                    if error.missed() == Some(&Missed::Range(STARTED..12)) =>
+                {
+                    assert!(error.is::<crate::SubscribeCursorError>(), "{error}");
+                    saw_gap = true;
+                }
+                ShardEvent::ShardRecovered { shard: 0 } => recovered = true,
+                ShardEvent::Record { shard: 0, event } if event.offset == Some(12) => {
+                    saw_12 = true;
+                }
+                _ => {}
+            }
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("never observed floor gap, recovery, and record 12 on shard 0")??;
+    assert_eq!(cluster.client().await.dialled(), other.addr);
     Ok(())
 }
