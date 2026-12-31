@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798748564007,
+  "lastUpdate": 1798749349063,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93496,6 +93496,58 @@ window.BENCHMARK_DATA = {
             "range": "8205.56",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 838795.03\nmean: 839895.14\nstdev: 8205.56\ncv: 0.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6670d326fb3e145d4c27e26890b23361523c9329",
+          "message": "fix(raft): hold election candidacy on view-started brokers until serving (#4242)\n\nSeparate RaftShards::stand_after from vote_unchecked_until so starting from a saved control-plane view holds candidacy until the clients token cancels (seeded and registered) without bypassing FleetWait. Update shifted shards/raft.rs doc citations and add unit and cluster regression tests.\n\nCloses #3436\n\nSpec-Unaffected: startup candidacy gating before registration does not alter modelled Raft consensus rules.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T20:28:58Z",
+          "tree_id": "3e69a542dc69148fac98bb1febe588f4bb7f12ac",
+          "url": "https://github.com/GetFelix/felix/commit/6670d326fb3e145d4c27e26890b23361523c9329"
+        },
+        "date": 1798749348105,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 502443.95,
+            "range": "26750.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 502443.95\nmean: 507983.83\nstdev: 26750.35\ncv: 5.27%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 502443.95,
+            "range": "26750.35",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 502443.95\nmean: 507983.83\nstdev: 26750.35\ncv: 5.27%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 128006.76,
+            "range": "1040.18",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 128006.76\nmean: 127432.65\nstdev: 1040.18\ncv: 0.82%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1280067.59,
+            "range": "10401.86",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1280067.59\nmean: 1274326.50\nstdev: 10401.86\ncv: 0.82%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
