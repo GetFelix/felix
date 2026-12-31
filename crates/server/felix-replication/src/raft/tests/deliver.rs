@@ -956,6 +956,41 @@ async fn a_followers_subscriber_gets_what_its_member_applied() {
     led.cluster.stop().await;
 }
 
+/// **Follower subscriber fanout serves newly committed records from the
+/// Raft tail cache rather than re-reading segment files.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followers_subscriber_reads_committed_records_from_the_tail_cache() {
+    let mut led = led().await;
+    let follower = led.followers().next().expect("a follower");
+    let log = led.cluster.logs[&(follower.clone(), 0)].clone();
+    let (broker, _handle) = broker_on_log_of(&led, &follower).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+
+    let tail_before = log.tail_reads_for_tests();
+    let disk_before = log.segment_page_reads_for_tests();
+
+    let one = led.cluster.write(0, b"cached-one").await;
+    let two = led.cluster.write(0, b"cached-two").await;
+    assert_eq!(
+        records(&mut receiver, 2).await,
+        [
+            (one, Bytes::from_static(b"cached-one")),
+            (two, Bytes::from_static(b"cached-two")),
+        ]
+    );
+
+    assert!(
+        log.tail_reads_for_tests() > tail_before,
+        "expected follower fanout to hit the tail cache"
+    );
+    assert_eq!(
+        log.segment_page_reads_for_tests(),
+        disk_before,
+        "follower fanout should not re-read committed records from disk"
+    );
+    led.cluster.stop().await;
+}
+
 /// **A follower's fanout runs on the broker runtime, not its group's
 /// thread.** A pass can hand a page of records to many subscribers without
 /// yielding, and every group on the thread would wait behind it.

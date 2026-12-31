@@ -56,7 +56,7 @@ Four terms used below:
 - Retention removes old data if the stream has a bound. It is off unless
   configured.
 - Nothing looks at free disk space. A write that fails with `ENOSPC` is retried
-  for 60 seconds (`raft_log/writer.rs:826` `REFUSED_WRITE_RETRY`) and then the
+  for 60 seconds (`raft_log/writer.rs:839` `REFUSED_WRITE_RETRY`) and then the
   member stops.
 - Nothing caps a stream's shard count or a tenant's stream count
   ([#2948](https://github.com/GetFelix/felix/issues/2948)).
@@ -727,7 +727,7 @@ does not cost a snapshot on every tick.
 
 **Store the floor before the entry that set it goes.** Today's bound never
 reaches the trim entry behind the floor. The new one does. After that purge the
-log forgets the trim (`raft_log/frame_store.rs:1907` `keep_head`,
+log forgets the trim (`raft_log/frame_store.rs:1916` `keep_head`,
 `disk_log/head.rs:289` `prune_below`). The floor is rebuilt at open only from
 trim entries and the `raft-floor` file (`disk_log/head/frames.rs:33`
 `open`), and that file is written today only by a snapshot install
@@ -824,7 +824,7 @@ data. The tenant can write again within one or two retention ticks and a
 report, about 65 to 125 seconds.
 
 Retention does not get this. It weighs sealed segments only
-(`raft_log/frame_store.rs:774` `retention_cut`), so each shard can keep a
+(`raft_log/frame_store.rs:783` `retention_cut`), so each shard can keep a
 segment beyond its bound, and `docs/durable-storage.md` says that a small
 `retention_bytes` does not empty the log. A tenant that relies on retention
 needs a limit of at least `(retention_bytes + 256 MiB) x shards x replicas` for

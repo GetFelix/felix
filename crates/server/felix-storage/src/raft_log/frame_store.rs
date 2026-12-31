@@ -298,6 +298,12 @@ struct Inner {
     /// Syncs that reached the disk.
     syncs: AtomicU64,
     inline: InlineWrites,
+    /// Shared Raft tail cache for serving stream offset reads from memory.
+    tail: OnceLock<Arc<super::tail_cache::Tail>>,
+    /// Stream reads served from the in-memory Raft tail cache.
+    tail_reads: AtomicU64,
+    /// Stream reads that fell through to segment files.
+    segment_page_reads: AtomicU64,
     /// Appends written on their caller's thread.
     #[cfg(test)]
     inline_appends: AtomicU64,
@@ -444,6 +450,9 @@ impl FrameStore {
             head_pending: AtomicBool::new(true),
             syncs: AtomicU64::new(0),
             inline: InlineWrites::default(),
+            tail: OnceLock::new(),
+            tail_reads: AtomicU64::new(0),
+            segment_page_reads: AtomicU64::new(0),
             #[cfg(test)]
             inline_appends: AtomicU64::new(0),
             #[cfg(test)]
@@ -2201,6 +2210,10 @@ impl RaftStore for FrameStore {
         self.inner.cuts.load(Ordering::Acquire)
     }
 
+    fn attach_tail(&self, tail: Arc<super::tail_cache::Tail>) {
+        let _ = self.inner.tail.set(tail);
+    }
+
     fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::Acquire)
     }
@@ -2514,6 +2527,67 @@ impl RaftStore for FrameStore {
     }
 }
 
+impl FrameStore {
+    /// Serve `range` from the attached Raft tail cache when the entire
+    /// covered span is still held in memory and no cut, purge, trim floor
+    /// change, or concurrent append moved the log underneath it.
+    fn try_read_tail(&self, range: &ReadRange) -> Result<Option<ReadPage>> {
+        let Some(tail) = self.inner.tail.get() else {
+            return Ok(None);
+        };
+        self.inner.check_open()?;
+        let cuts = self.cuts();
+        let base_index = RaftStore::base_index(self);
+        if range.start < self.readable_base() {
+            return Ok(None);
+        }
+        let Some(hit) = tail.read_records(
+            cuts,
+            range.start,
+            range.max_bytes,
+            self.inner.config.max_records_per_read,
+        ) else {
+            return Ok(None);
+        };
+        self.inner.check_open()?;
+        if self.cuts() != cuts
+            || RaftStore::base_index(self) != base_index
+            || range.start < self.readable_base()
+        {
+            return Ok(None);
+        }
+        if !hit.full && hit.next_index != self.tail_index_now() {
+            return Ok(None);
+        }
+        self.inner.tail_reads.fetch_add(1, Ordering::Relaxed);
+        let next = hit
+            .records
+            .last()
+            .map_or(hit.seen.max(range.start), |record| record.offset + 1);
+        Ok(Some(ReadPage {
+            records: hit.records,
+            next,
+        }))
+    }
+
+    #[doc(hidden)]
+    pub fn tail_reads_for_tests(&self) -> u64 {
+        self.inner.tail_reads.load(Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn segment_page_reads_for_tests(&self) -> u64 {
+        self.inner.segment_page_reads.load(Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn clear_tail_for_tests(&self) {
+        if let Some(tail) = self.inner.tail.get() {
+            tail.clear();
+        }
+    }
+}
+
 /// A frame log read as a stream's log, with a record log's read rules.
 /// Entries are written and cut only through the Raft log, so the calls
 /// that would write or cut one are refused.
@@ -2525,9 +2599,15 @@ impl crate::log::AppendOnlyLog for FrameStore {
     }
 
     fn read_range(&self, range: ReadRange) -> BoxFuture<'_, Result<ReadPage>> {
+        match self.try_read_tail(&range) {
+            Ok(Some(page)) => return Box::pin(async move { Ok(page) }),
+            Err(err) => return Box::pin(async move { Err(err) }),
+            Ok(None) => {}
+        }
         let start = range.start;
         let read = self.blocking(move |inner| {
             inner.check_open()?;
+            inner.segment_page_reads.fetch_add(1, Ordering::Relaxed);
             inner.read_records(range, TrimRecords::Skip)
         });
         Box::pin(async move {

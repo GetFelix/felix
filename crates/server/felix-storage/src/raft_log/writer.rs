@@ -292,7 +292,8 @@ where
                 None => shared.append_rule(index)?,
             };
             let (record, generation) = record_from_entry::<C, K>(&shared.codec, &entry, at, now)?;
-            base = Some(log.offset_after_record(index, at, &record, rule)?);
+            let end = log.offset_after_record(index, at, &record, rule)?;
+            base = Some(end);
             switched = Some(rule || record.mark.is_offset_rule());
             let bytes = record_header
                 + record.payload.len() as u64
@@ -317,6 +318,7 @@ where
                     start_offset: index.get(),
                 });
             }
+            batch.offsets.push((at, end));
             batch.records.push(record);
         }
         if batch.records.is_empty() {
@@ -467,7 +469,7 @@ where
                 ))
             })?;
             batch.records = records;
-            shared.tail.extend(cuts, batch.into_log_records());
+            shared.tail.extend(cuts, batch.into_cached_entries());
             pending = Some(appended);
         }
         if let (Some(last), Some(derived)) = (last, base) {
@@ -745,6 +747,7 @@ impl Drop for Timing {
 struct Batch {
     first: Index,
     records: Vec<AppendRecord>,
+    offsets: Vec<(Offset, Offset)>,
     writers: Vec<Epoch>,
     bytes: u64,
 }
@@ -757,31 +760,41 @@ impl Batch {
         }
     }
 
-    /// The records as a read of the log returns them, but for the
-    /// checksum, which only the segment holds. Each sits at its entry's
-    /// index, which the tail cache keys by.
-    fn into_log_records(self) -> impl Iterator<Item = LogRecord> {
-        let Self { first, writers, .. } = self;
+    /// The entries as a read of the log returns them, but for the checksum,
+    /// which only the segment holds. Each record's `offset` stays its entry's
+    /// index for the index-keyed tail cache, paired with its stream offset
+    /// span `(base_offset, next_offset)`.
+    fn into_cached_entries(self) -> impl Iterator<Item = super::tail_cache::CachedEntry> {
+        let Self {
+            first,
+            records,
+            offsets,
+            writers,
+            ..
+        } = self;
         let mut runs = writers.into_iter().peekable();
         let mut generation = UNKNOWN_WRITER;
-        self.records
-            .into_iter()
-            .zip(first.get()..)
-            .map(move |(record, offset)| {
+        records.into_iter().zip(offsets).zip(first.get()..).map(
+            move |((record, (base_offset, next_offset)), offset)| {
                 while let Some(run) = runs.next_if(|run| run.start_offset <= offset) {
                     generation = run.generation;
                 }
-                LogRecord {
-                    offset,
-                    timestamp_micros: record.timestamp_micros,
-                    checksum: 0,
-                    payload: record.payload,
-                    mark: record.mark,
-                    publisher: record.publisher,
-                    headers: record.headers,
-                    generation,
+                super::tail_cache::CachedEntry {
+                    record: LogRecord {
+                        offset,
+                        timestamp_micros: record.timestamp_micros,
+                        checksum: 0,
+                        payload: record.payload,
+                        mark: record.mark,
+                        publisher: record.publisher,
+                        headers: record.headers,
+                        generation,
+                    },
+                    base_offset,
+                    next_offset,
                 }
-            })
+            },
+        )
     }
 }
 

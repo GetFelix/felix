@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
-use crate::log::{Index, LogRecord, Offset};
+use crate::log::{Index, LogRecord, Offset, ProducerBatch, RecordMark};
 use crate::metrics_names::RAFT_TAIL_CACHE_BYTES;
 
 /// Record bytes kept per log. A read below them goes to the segments.
@@ -152,8 +152,27 @@ impl TailBudget {
     }
 }
 
+/// An entry stored in [`TailCache`] along with its stream offset span.
+/// `record.offset` holds the entry's Raft index so [`Tail::range`] stays
+/// indexed by Raft entry index, while `base_offset..next_offset` lets
+/// [`Tail::read_records`] serve stream reads by offset.
+pub(crate) struct CachedEntry {
+    pub(crate) record: LogRecord,
+    pub(crate) base_offset: Offset,
+    pub(crate) next_offset: Offset,
+}
+
+/// The result of serving a stream offset read from [`Tail`].
+pub(crate) struct TailRecords {
+    pub(crate) records: Vec<LogRecord>,
+    pub(crate) seen: Offset,
+    pub(crate) full: bool,
+    pub(crate) next_index: Index,
+}
+
 /// One log's cache and its place in a [`TailBudget`].
-pub(super) struct Tail {
+#[doc(hidden)]
+pub struct Tail {
     budget: Arc<TailBudget>,
     cache: parking_lot::Mutex<TailCache>,
     /// The cache's bytes, readable without its lock.
@@ -188,12 +207,12 @@ impl Tail {
         self.bytes.load(Ordering::Relaxed)
     }
 
-    /// Take records just written. See [`TailCache::extend`].
-    pub(super) fn extend(&self, cuts: u64, records: impl IntoIterator<Item = LogRecord>) {
+    /// Take entries just written. See [`TailCache::extend`].
+    pub(super) fn extend(&self, cuts: u64, entries: impl IntoIterator<Item = CachedEntry>) {
         {
             let mut cache = self.cache.lock();
             let before = cache.bytes;
-            cache.extend(cuts, records, self.unapplied.load(Ordering::Relaxed));
+            cache.extend(cuts, entries, self.unapplied.load(Ordering::Relaxed));
             self.bytes.store(cache.bytes, Ordering::Relaxed);
             self.budget.moved(before, cache.bytes);
         }
@@ -250,6 +269,17 @@ impl Tail {
             .lock()
             .range(cuts, start.get(), end.get(), max_bytes)
     }
+
+    /// See [`TailCache::read_records`].
+    pub(crate) fn read_records(
+        &self,
+        cuts: u64,
+        start: Offset,
+        max_bytes: usize,
+        cap: usize,
+    ) -> Option<TailRecords> {
+        self.cache.lock().read_records(cuts, start, max_bytes, cap)
+    }
 }
 
 impl Drop for Tail {
@@ -265,33 +295,33 @@ pub(super) struct TailCache {
     /// While the log still reports it, nothing has been cut since, so the
     /// log still holds every record here.
     cuts: u64,
-    records: VecDeque<LogRecord>,
+    records: VecDeque<CachedEntry>,
     bytes: u64,
 }
 
 impl TailCache {
-    /// Take records just written, keeping at most [`CAPACITY_BYTES`] of
+    /// Take entries just written, keeping at most [`CAPACITY_BYTES`] of
     /// those below `unapplied` and at most [`UNAPPLIED_BYTES`] in all.
     /// `cuts` is the log's count from before the write. Anything held from
     /// before a cut, or not directly below these, is dropped.
     fn extend(
         &mut self,
         cuts: u64,
-        records: impl IntoIterator<Item = LogRecord>,
+        entries: impl IntoIterator<Item = CachedEntry>,
         unapplied: Offset,
     ) {
-        for record in records {
+        for entry in entries {
             let follows = self
                 .records
                 .back()
-                .is_some_and(|last| last.offset + 1 == record.offset);
+                .is_some_and(|last| last.record.offset + 1 == entry.record.offset);
             if self.cuts != cuts || !follows {
                 self.clear();
                 self.cuts = cuts;
             }
-            let size = size_of_record(&record);
+            let size = size_of_record(&entry.record);
             self.bytes += size;
-            self.records.push_back(record);
+            self.records.push_back(entry);
         }
         self.shed(unapplied);
     }
@@ -305,14 +335,14 @@ impl TailCache {
         };
         while self.records.len() > 1 {
             match self.records.front() {
-                Some(oldest) if over(self, oldest.offset) => self.pop_oldest(),
+                Some(oldest) if over(self, oldest.record.offset) => self.pop_oldest(),
                 _ => break,
             }
         }
         if self
             .records
             .back()
-            .is_some_and(|newest| over(self, newest.offset))
+            .is_some_and(|newest| over(self, newest.record.offset))
         {
             self.clear();
         }
@@ -328,7 +358,7 @@ impl TailCache {
 
     fn pop_oldest(&mut self) {
         if let Some(oldest) = self.records.pop_front() {
-            self.bytes -= size_of_record(&oldest);
+            self.bytes -= size_of_record(&oldest.record);
         }
     }
 
@@ -351,7 +381,7 @@ impl TailCache {
         if self.cuts != cuts {
             return None;
         }
-        let skip = start.checked_sub(self.records.front()?.offset)?;
+        let skip = start.checked_sub(self.records.front()?.record.offset)?;
         let skip = usize::try_from(skip).ok()?;
         if skip >= self.records.len() {
             return None;
@@ -359,14 +389,120 @@ impl TailCache {
         let take = usize::try_from(end.saturating_sub(start)).unwrap_or(usize::MAX);
         let mut records = Vec::new();
         let mut bytes = 0;
-        for record in self.records.iter().skip(skip).take(take) {
-            bytes += size_of_record(record);
+        for entry in self.records.iter().skip(skip).take(take) {
+            bytes += size_of_record(&entry.record);
             if !records.is_empty() && bytes > max_bytes {
                 break;
             }
-            records.push(record.clone());
+            records.push(entry.record.clone());
         }
         Some(records)
+    }
+
+    /// Stream records from offset `start`, skipping trims, mirroring
+    /// `FrameStore`'s `read_records_into` for the retained tail. Returns
+    /// `None` if `cuts` moved, the cache is empty, `start` is below the
+    /// oldest retained entry, or a packed batch cannot be decoded.
+    fn read_records(
+        &self,
+        cuts: u64,
+        start: Offset,
+        max_bytes: usize,
+        cap: usize,
+    ) -> Option<TailRecords> {
+        if self.cuts != cuts || self.records.is_empty() {
+            return None;
+        }
+        let front = self.records.front()?;
+        let back = self.records.back()?;
+        if start < front.base_offset {
+            return None;
+        }
+        let next_index = Index::new(back.record.offset + 1);
+        let from = self.records.partition_point(|e| e.next_offset <= start);
+        let mut read = Vec::new();
+        let mut bytes = 0usize;
+        let mut seen = start;
+        let mut full = false;
+        'entries: for entry in self.records.iter().skip(from) {
+            if entry.next_offset == entry.base_offset {
+                seen = seen.max(entry.next_offset);
+                continue;
+            }
+            match &entry.record.mark {
+                RecordMark::Batch(batch) => {
+                    let unpacked =
+                        crate::segment::frame::unpack_records(&entry.record.payload, batch.count)
+                            .ok()?;
+                    for (pos, rec) in (0..batch.count).zip(unpacked) {
+                        let offset = entry.base_offset + u64::from(pos);
+                        if offset < start {
+                            continue;
+                        }
+                        seen = seen.max(offset.saturating_add(1));
+                        let mark = if !batch.sequenced {
+                            RecordMark::None
+                        } else if pos == 0 {
+                            RecordMark::Opens(ProducerBatch {
+                                producer_id: batch.producer_id,
+                                sequence: batch.sequence,
+                                len: batch.count,
+                            })
+                        } else {
+                            RecordMark::Continues
+                        };
+                        bytes += rec.payload.len();
+                        read.push(LogRecord {
+                            offset,
+                            timestamp_micros: rec.timestamp_micros,
+                            checksum: 0,
+                            payload: rec.payload,
+                            mark,
+                            publisher: rec.publisher,
+                            headers: rec.headers.map(Box::new),
+                            generation: entry.record.generation,
+                        });
+                        if bytes >= max_bytes || read.len() >= cap {
+                            full = true;
+                            break 'entries;
+                        }
+                    }
+                }
+                mark => {
+                    let offset = entry.base_offset;
+                    if offset >= start {
+                        seen = seen.max(offset.saturating_add(1));
+                        if !mark.is_trim() {
+                            let mut rec = entry.record.clone();
+                            rec.offset = offset;
+                            rec.checksum = 0;
+                            if matches!(
+                                mark,
+                                RecordMark::GenerationStart
+                                    | RecordMark::Membership
+                                    | RecordMark::Group
+                                    | RecordMark::OffsetRule
+                            ) {
+                                rec.timestamp_micros = 0;
+                            }
+                            bytes += rec.payload.len();
+                            read.push(rec);
+                            if bytes >= max_bytes || read.len() >= cap {
+                                full = true;
+                                break 'entries;
+                            }
+                        }
+                    }
+                }
+            }
+            seen = seen.max(entry.next_offset);
+        }
+        Some(TailRecords {
+            records: read,
+            seen,
+            full,
+            next_index,
+        })
     }
 }
 

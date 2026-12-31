@@ -26,6 +26,7 @@ fn batch() -> Batch {
             publisher: None,
             headers: None,
         }],
+        offsets: vec![(0, 1)],
         writers: vec![Epoch {
             generation: 1,
             start_offset: 0,

@@ -426,3 +426,160 @@ async fn offsets_older_than_memory_keeps_are_read_from_frames() {
     .expect("read");
     assert_eq!(offsets(&page.records), [5, 6]);
 }
+
+/// **Tail-cache reads match cold segment reads across single records, packed
+/// batches, offset-rule zero-offset entries, and tail-end reads, while head
+/// trims and cuts fall back cleanly.**
+#[tokio::test]
+async fn tail_cache_reads_match_segment_reads_and_fall_back_on_trim_or_cut() {
+    let dir = tempdir().expect("dir");
+    let store = open_store_unrolled(dir.path(), FsyncMode::OnCommit);
+    let mut raft = RaftLog::on_frames(store, Codec, crate::raft_log::TailBudget::process())
+        .expect("a Raft log");
+    let store = raft.frame_store().clone();
+
+    append_flushed(
+        &mut raft,
+        &[
+            blank(1, 0),
+            normal(1, 1, "one"),
+            normal(1, 2, "rule"),
+            blank(1, 3),
+            normal(1, 4, "batch:3"),
+            normal(1, 5, "trim:2"),
+            normal(1, 6, "after"),
+        ],
+    )
+    .await;
+    store
+        .save_committed(Index::new(6), 1)
+        .await
+        .expect("commit");
+    RaftStore::sync(&store).await.expect("sync");
+
+    // Probe full range, mid-batch start, post-trim start, and tail-end empty read.
+    let mut cached_pages = Vec::new();
+    for start in [2, 3, 4, 5, 6, store.tail_offset_now()] {
+        let tail_before = store.tail_reads_for_tests();
+        let disk_before = store.segment_page_reads_for_tests();
+        let from_tail = AppendOnlyLog::read_range(
+            &store,
+            ReadRange {
+                start,
+                max_bytes: 1 << 20,
+            },
+        )
+        .await
+        .expect("tail read");
+        assert_eq!(
+            store.tail_reads_for_tests(),
+            tail_before + 1,
+            "start={start}"
+        );
+        assert_eq!(
+            store.segment_page_reads_for_tests(),
+            disk_before,
+            "start={start}"
+        );
+        cached_pages.push((start, from_tail));
+    }
+
+    // Below the head trim floor must fall back to segments so `trim_headers` is preserved.
+    let disk_before = store.segment_page_reads_for_tests();
+    match AppendOnlyLog::read_range(
+        &store,
+        ReadRange {
+            start: 1,
+            max_bytes: 1 << 20,
+        },
+    )
+    .await
+    {
+        Err(StorageError::Trimmed {
+            requested: 1,
+            oldest: 2,
+            trim_headers: Some(headers),
+        }) => assert_eq!(&headers[..], b"trim:2"),
+        other => panic!("expected Trimmed fallback with headers, got {other:?}"),
+    }
+    assert_eq!(store.segment_page_reads_for_tests(), disk_before + 1);
+
+    // Compare every cached result record-by-record against cold segment reads.
+    store.clear_tail_for_tests();
+    for (start, expected) in cached_pages {
+        let disk_before = store.segment_page_reads_for_tests();
+        let actual = AppendOnlyLog::read_range(
+            &store,
+            ReadRange {
+                start,
+                max_bytes: 1 << 20,
+            },
+        )
+        .await
+        .expect("disk read");
+        assert_eq!(store.segment_page_reads_for_tests(), disk_before + 1);
+        assert_eq!(
+            actual.next, expected.next,
+            "next mismatch for start={start}"
+        );
+        assert_eq!(
+            actual.records.len(),
+            expected.records.len(),
+            "record count mismatch for start={start}"
+        );
+        for (a, b) in actual.records.iter().zip(&expected.records) {
+            assert_eq!(a.offset, b.offset, "offset mismatch for start={start}");
+            assert_eq!(
+                a.timestamp_micros, b.timestamp_micros,
+                "timestamp mismatch for start={start}"
+            );
+            assert_eq!(
+                a.checksum, b.checksum,
+                "checksum mismatch for start={start}"
+            );
+            assert_eq!(a.payload, b.payload, "payload mismatch for start={start}");
+            assert_eq!(a.mark, b.mark, "mark mismatch for start={start}");
+            assert_eq!(
+                a.publisher, b.publisher,
+                "publisher mismatch for start={start}"
+            );
+            assert_eq!(a.headers, b.headers, "headers mismatch for start={start}");
+            assert_eq!(
+                a.generation, b.generation,
+                "generation mismatch for start={start}"
+            );
+        }
+    }
+
+    // Appending after clearing repopulates the tail, and truncating invalidates it.
+    append_flushed(&mut raft, &[normal(1, 7, "tail-two")]).await;
+    let tail_before = store.tail_reads_for_tests();
+    let end = store.tail_offset_now();
+    let page = AppendOnlyLog::read_range(
+        &store,
+        ReadRange {
+            start: end - 1,
+            max_bytes: 1 << 20,
+        },
+    )
+    .await
+    .expect("tail read");
+    assert_eq!(store.tail_reads_for_tests(), tail_before + 1);
+    assert_eq!(page.records[0].payload.as_ref(), b"tail-two");
+
+    RaftStore::truncate(&store, Index::new(7))
+        .await
+        .expect("truncate");
+    let disk_before = store.segment_page_reads_for_tests();
+    let after_cut = AppendOnlyLog::read_range(
+        &store,
+        ReadRange {
+            start: end - 1,
+            max_bytes: 1 << 20,
+        },
+    )
+    .await
+    .expect("read after cut");
+    assert_eq!(store.segment_page_reads_for_tests(), disk_before + 1);
+    assert!(after_cut.records.is_empty());
+}
