@@ -742,7 +742,7 @@ async fn crashes_right_after_a_restore_re_form_and_a_second_restore_waits() {
 
     // Once the clock passes the bound, the pass re-forms it on the line.
     let ahead = MARGIN_MILLIS + 1000;
-    crate::raft_copy::alone::CLOCK_AHEAD_MILLIS.with(|clock| clock.set(ahead));
+    crate::raft_copy::alone::CLOCK_AHEAD_MILLIS.with(|clock| clock.set(ahead as i64));
     let copies = root.open();
     let done = reform(&copies, &dir).await;
     crate::raft_copy::alone::CLOCK_AHEAD_MILLIS.with(|clock| clock.set(0));
@@ -752,4 +752,143 @@ async fn crashes_right_after_a_restore_re_form_and_a_second_restore_waits() {
         firsts[3] > firsts[2] + crate::raft_copy::MIN_OFFSET_GAP,
         "the retry starts on the line past the earlier epochs: {firsts:?}"
     );
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("mkdir");
+    for entry in std::fs::read_dir(src).expect("read_dir") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_all(&path, &target);
+        } else {
+            std::fs::copy(&path, &target).expect("copy");
+        }
+    }
+}
+
+fn replace_dir_from(dst: &Path, backup: &Path) {
+    for entry in std::fs::read_dir(dst).expect("read_dir") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).expect("remove_dir_all");
+        } else {
+            std::fs::remove_file(&path).expect("remove_file");
+        }
+    }
+    copy_dir_all(backup, dst);
+}
+
+/// **Restoring an epoch-0 backup taken before an earlier restore epoch still
+/// waits when the clock goes backward within the same boot (#3308).** The
+/// directory holds no record of the lost epoch 1, but `.restore` beside the
+/// run witness recorded its `first_index`, so a backward-clock plan is refused
+/// until the time line clears it.
+#[tokio::test]
+async fn a_restore_of_a_backup_older_than_a_previous_restore_epoch_waits_for_the_witnessed_line() {
+    let root = Root::new();
+    run_state::begin(root.path(), true, None, boot(1), || false, || [9; 16]).expect("begin");
+    let dir = root.shard_dir();
+    written_copy(&root.open(), &dir, 3).await;
+    let backup = tempfile::tempdir().expect("backup");
+    copy_dir_all(root.path(), backup.path());
+
+    // First restore plans epoch 1 on the time line and witnesses it.
+    restore_again(&root, 5);
+    let copies = root.open();
+    assert_eq!(
+        reform(&copies, &dir).await.expect("first restore"),
+        Aloned::Reformed { epoch: 1 }
+    );
+    let lost_epoch_first = first_indexes(&dir)[0];
+    assert!(lost_epoch_first > GAP);
+
+    // Overwrite the data directory from the epoch-0 backup taken before the
+    // first restore, then rotate for restore.
+    replace_dir_from(root.path(), backup.path());
+    assert_eq!(group_epoch(&dir).expect("epoch"), None);
+    restore_again(&root, 6);
+
+    for shift in [-60_000i64, 0] {
+        crate::raft_copy::alone::CLOCK_AHEAD_MILLIS.with(|clock| clock.set(shift));
+        let copies = root.open();
+        let err = reform(&copies, &dir).await.expect_err("behind witness");
+        crate::raft_copy::alone::CLOCK_AHEAD_MILLIS.with(|clock| clock.set(0));
+        assert!(err.to_string().contains("clears in about"), "{err}");
+        assert_eq!(group_epoch(&dir).expect("epoch"), None);
+        assert!(
+            crate::raft_copy::stopped(&dir).expect("stop").is_none(),
+            "a refused plan leaves the copy unstopped"
+        );
+    }
+
+    let ahead = (MARGIN_MILLIS + 1000) as i64;
+    crate::raft_copy::alone::CLOCK_AHEAD_MILLIS.with(|clock| clock.set(ahead));
+    let copies = root.open();
+    let done = reform(&copies, &dir).await;
+    crate::raft_copy::alone::CLOCK_AHEAD_MILLIS.with(|clock| clock.set(0));
+    assert_eq!(done.expect("re-form"), Aloned::Reformed { epoch: 1 });
+    let new_first = first_indexes(&dir)[0];
+    assert!(
+        new_first > lost_epoch_first + crate::raft_copy::MIN_OFFSET_GAP,
+        "new epoch {new_first} must clear lost epoch {lost_epoch_first}"
+    );
+}
+
+/// **A witnessed batch offset from a newer run holds a restore of an older
+/// non-batch backup in the same boot (#3308).**
+#[tokio::test]
+async fn a_witnessed_batch_offset_holds_an_older_non_batch_backup_restore() {
+    let root = Root::new();
+    run_state::begin(root.path(), true, None, boot(1), || false, || [9; 16]).expect("begin");
+    let dir = root.shard_dir();
+    written_copy(&root.open(), &dir, 2).await;
+    let backup = tempfile::tempdir().expect("backup");
+    copy_dir_all(root.path(), backup.path());
+
+    // Write batch entries on a fresh copy (simulating a newer run that wrote
+    // batches) and reopen so judge.rs witnesses the real log offset.
+    std::fs::remove_dir_all(&dir).expect("remove non-batch copy");
+    written_copy_of(&root.open(), &dir, 2, 2, &format!("batch:{BATCH}")).await;
+    let reopened = root
+        .open()
+        .open_copy(SHARD, &dir, LABEL, config())
+        .await
+        .expect("reopen");
+    reopened.log.close().await.expect("close");
+    let real_bound =
+        run_state::witness::recorded_restore_bound(root.path(), Some(root.shm_path()), SHARD)
+            .expect("real bound recorded");
+    assert_eq!(real_bound.index, 1);
+    assert!(
+        real_bound
+            .offset
+            .is_some_and(|offset| offset >= 2 * BATCH - 1),
+        "expected batch offset recorded: {real_bound:?}"
+    );
+
+    // Witness a high batch offset beyond the time line as a newer run on the
+    // same boot would have written and opened.
+    let high_offset = u64::MAX / 2;
+    run_state::witness::record_restore_bound(
+        root.path(),
+        Some(root.shm_path()),
+        SHARD,
+        run_state::witness::RestoreBound {
+            index: 2,
+            offset: Some(high_offset),
+        },
+    );
+
+    replace_dir_from(root.path(), backup.path());
+    restore_again(&root, 7);
+    let copies = root.open();
+    let err = reform(&copies, &dir)
+        .await
+        .expect_err("witnessed batch offset must hold the restore");
+    assert!(err.to_string().contains("not re-forming"), "{err}");
+    assert_eq!(group_epoch(&dir).expect("epoch"), None);
+    assert!(crate::raft_copy::stopped(&dir).expect("stop").is_none());
 }
