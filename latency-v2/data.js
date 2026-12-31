@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798748559162,
+  "lastUpdate": 1798749344747,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -118734,6 +118734,72 @@ window.BENCHMARK_DATA = {
             "range": "969.89",
             "unit": "us",
             "extra": "trials: 5\nmedian: 659.00\nmean: 1257.20\nstdev: 969.89\ncv: 77.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6670d326fb3e145d4c27e26890b23361523c9329",
+          "message": "fix(raft): hold election candidacy on view-started brokers until serving (#4242)\n\nSeparate RaftShards::stand_after from vote_unchecked_until so starting from a saved control-plane view holds candidacy until the clients token cancels (seeded and registered) without bypassing FleetWait. Update shifted shards/raft.rs doc citations and add unit and cluster regression tests.\n\nCloses #3436\n\nSpec-Unaffected: startup candidacy gating before registration does not alter modelled Raft consensus rules.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T20:28:58Z",
+          "tree_id": "3e69a542dc69148fac98bb1febe588f4bb7f12ac",
+          "url": "https://github.com/GetFelix/felix/commit/6670d326fb3e145d4c27e26890b23361523c9329"
+        },
+        "date": 1798749301313,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 91,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 91.00\nmean: 91.40\nstdev: 1.52\ncv: 1.66%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 130,
+            "range": "58.80",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 130.00\nmean: 155.00\nstdev: 58.80\ncv: 37.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 198,
+            "range": "656.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 198.00\nmean: 639.60\nstdev: 656.71\ncv: 102.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 124,
+            "range": "6.43",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 124.00\nmean: 126.60\nstdev: 6.43\ncv: 5.08%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 253,
+            "range": "109.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 253.00\nmean: 299.00\nstdev: 109.07\ncv: 36.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 368,
+            "range": "536.37",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 368.00\nmean: 601.60\nstdev: 536.37\ncv: 89.16%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
