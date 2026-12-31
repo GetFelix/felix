@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798751075075,
+  "lastUpdate": 1798760260240,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93600,6 +93600,58 @@ window.BENCHMARK_DATA = {
             "range": "21762.90",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1690809.31\nmean: 1700004.16\nstdev: 21762.90\ncv: 1.28%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ad977d9c1e71b5c2edfcab14fa21d79597e22dfe",
+          "message": "fix(raft): guard vouched copy-id writes with if_unreported at metadata level 71 (#4245)\n\nAdd an optional if_unreported flag on MetaCommand::RecordRaftCopyId at metadata Raft level 71 and route placement's down-voter vouch through MetadataStore::vouch_raft_copy_id. When a broker already holds a copy id on the shard (for example a rotated copy reported between the placement plan and the write), the store refuses the vouch with Conflict instead of overwriting it with the older voted id.\n\nCloses #3322\n\nSpec-Unaffected: vouched copy-id writes already require unreported seats in placement; this enforces the precondition atomically in the metadata state machine without changing FelixRaftPlacement actions or invariants\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T23:24:40Z",
+          "tree_id": "61474878d458ae880057495c440ea48aad53c851",
+          "url": "https://github.com/GetFelix/felix/commit/ad977d9c1e71b5c2edfcab14fa21d79597e22dfe"
+        },
+        "date": 1798760259336,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 430249.24,
+            "range": "21385.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 430249.24\nmean: 432159.69\nstdev: 21385.08\ncv: 4.95%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 430249.24,
+            "range": "21385.08",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 430249.24\nmean: 432159.69\nstdev: 21385.08\ncv: 4.95%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 102708.13,
+            "range": "352.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 102708.13\nmean: 102645.81\nstdev: 352.67\ncv: 0.34%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1027081.32,
+            "range": "3526.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1027081.32\nmean: 1026458.13\nstdev: 3526.68\ncv: 0.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
