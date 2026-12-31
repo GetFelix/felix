@@ -100,12 +100,16 @@ impl Broker {
             .await?;
 
         let next_seq = match &handle.state.durable {
-            Some(log) => committed_tail(
-                handle.state.read_bound(),
-                log.settled_tail_offset().await?,
-                stream,
-                shard,
-            )?,
+            Some(log) => {
+                let at = (tenant_id, namespace, stream, shard);
+                self.before_floor_read(&handle.state, at, false).await?;
+                committed_tail(
+                    handle.state.read_bound(),
+                    log.settled_tail_offset().await?,
+                    stream,
+                    shard,
+                )?
+            }
             None => handle.state.tail_seq(),
         };
         Ok(Cursor { next_seq })

@@ -2671,3 +2671,69 @@ async fn a_publish_to_a_closed_or_replaced_group_is_refused_as_with_no_group() {
     );
     cluster.stop().await;
 }
+
+/// **A publish with `AnswerAt::Commit` returns as soon as Raft commits the
+/// entry, even while the state machine's apply is held, and a confirmed read
+/// waits for apply so it observes the write** (#3453).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_answered_publish_returns_while_apply_is_held_and_a_confirmed_read_sees_it() {
+    let mut led = led().await;
+    let (broker, handle) = broker_on(&led.engine).await;
+    let offset = primed(&led, &broker, &handle).await + 1;
+    // `primed` returns on a written majority, so wait for it to apply before
+    // holding apply for the commit-answered write under test.
+    eventually(|| (led.engine.shard(&shard(0))?.read_bound() >= offset).then_some(())).await;
+    let runtime = led.cluster.runtime(&led.leader.broker);
+    let member = runtime.group(&shard(0)).expect("group");
+
+    let held = Arc::clone(&member.apply_hold).lock_owned().await;
+    let published = publish(&led, &broker, &handle, Bytes::from_static(b"committed"));
+    let outcome = tokio::time::timeout(PATIENCE, published)
+        .await
+        .expect("commit-answered publish waited behind apply_hold")
+        .expect("joined")
+        .expect("committed");
+    assert_eq!(outcome.offsets, Some((offset, offset)));
+    assert_eq!(
+        led.engine
+            .shard(&shard(0))
+            .expect("a member here")
+            .read_bound(),
+        offset,
+        "read_bound moved before apply"
+    );
+
+    let term = led
+        .engine
+        .shard(&shard(0))
+        .expect("a member here")
+        .open_term()
+        .expect("open");
+    let reading = {
+        let engine = led.engine.clone();
+        tokio::spawn(async move {
+            engine
+                .shard(&shard(0))
+                .expect("a member here")
+                .confirm_read(term)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let still_waiting = !reading.is_finished();
+    drop(held);
+    assert!(
+        still_waiting,
+        "confirm_read returned before apply of a commit-answered publish"
+    );
+    let confirmed = tokio::time::timeout(PATIENCE, reading)
+        .await
+        .expect("confirm_read hung after apply resumed")
+        .expect("joined");
+    assert_eq!(confirmed, Ok(()));
+    assert!(
+        led.engine.shard(&shard(0)).expect("bound").read_bound() > offset,
+        "read_bound did not advance past the commit-answered write"
+    );
+    led.cluster.stop().await;
+}

@@ -2537,10 +2537,12 @@ impl Group {
     }
 
     /// Wait until a `Quorum` write may be acknowledged. With `AckAt::Flushed`
-    /// that is its commit. With `AckAt::Written` it is the commit or a
+    /// that is its commit in Raft (`watch_commit_progress`), before the state
+    /// machine applies it. With `AckAt::Written` it is the commit or a
     /// majority of the voters having written it, whichever is first. The
     /// written count acknowledges and does nothing else: the commit index
-    /// and the read bound do not move on it.
+    /// and the read bound do not move on it. Both record `answered` before
+    /// returning so read barriers wait for the apply.
     pub(crate) fn await_quorum(
         &self,
         written: Written,
@@ -2548,14 +2550,11 @@ impl Group {
         timeout: Duration,
     ) -> impl Future<Output = Result<(), CommitError>> + Send + use<> {
         let commit = self.await_commit(written, timeout);
-        // The majority is counted at the entry's index, which a write
-        // rebuilt from an offset does not know: that one waits for the
-        // commit.
-        let early = (ack == AckAt::Written)
-            .then(|| Acked::of(written))
-            .flatten();
+        // Either early answer is tracked by entry index; a write rebuilt from
+        // an offset does not know its index and waits for apply.
+        let early = Acked::of(written);
         let reports = Arc::clone(&self.reports);
-        if early.is_some() {
+        if ack == AckAt::Written && early.is_some() {
             // Here, not in the arm below: the commit is polled first and
             // can win before that arm ever runs.
             reports.want();
@@ -2568,21 +2567,43 @@ impl Group {
             let Some(early) = early else {
                 return commit.await;
             };
-            // The written count includes this leader's own unsynced write,
-            // so the marker syncs before the count is read. In this arm, so
-            // a slow sync holds up neither the commit nor the timeout.
             let majority = async {
-                if let Some(root) = &root
-                    && root.vouch_unsynced().await.is_err()
-                {
-                    std::future::pending::<()>().await;
+                match ack {
+                    AckAt::Written => {
+                        // The written count includes this leader's own unsynced write,
+                        // so the marker syncs before the count is read. In this arm, so
+                        // a slow sync holds up neither the commit nor the timeout.
+                        if let Some(root) = &root
+                            && root.vouch_unsynced().await.is_err()
+                        {
+                            std::future::pending::<()>().await;
+                        }
+                        reports.majority(&raft, &me, early.at).await;
+                    }
+                    AckAt::Flushed => {
+                        let mut progress = raft.watch_commit_progress();
+                        let reached = progress
+                            .wait_until(|at| {
+                                at.as_ref().is_some_and(|id| {
+                                    id.index >= early.at.index.get()
+                                        || **id.committed_leader_id() > early.at.term
+                                })
+                            })
+                            .await;
+                        let committed_in_term = reached.ok().flatten().is_some_and(|id| {
+                            id.index >= early.at.index.get()
+                                && **id.committed_leader_id() == early.at.term
+                        });
+                        if !committed_in_term {
+                            std::future::pending::<()>().await;
+                        }
+                    }
                 }
-                reports.majority(&raft, &me, early.at).await;
             };
             tokio::select! {
                 biased;
                 // First, so a member that no longer leads is refused even
-                // with a majority's reports in hand.
+                // with a majority's reports or a commit in hand.
                 committed = commit => committed,
                 () = majority => {
                     // Before the caller is told, so a read that starts

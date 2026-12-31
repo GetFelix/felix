@@ -138,7 +138,7 @@ impl RaftShard {
         let records = payloads.clone();
         let (on_lease, answered) = oneshot::channel();
         let (on_lease, on_majority) = match answer {
-            AnswerAt::Commit => (None, None),
+            AnswerAt::Commit => (None, Some((AckAt::Flushed, on_lease))),
             AnswerAt::Lease => (Some((ack, on_lease)), None),
             AnswerAt::Majority => (None, Some((ack, on_lease))),
         };
@@ -165,12 +165,10 @@ impl RaftShard {
             ),
         )?;
         // The early answers share `answer_at`'s pacing: a publisher answered
-        // before the commit comes back for more, and is slowed to the
-        // commit's pace once too many batches, or too old a one, wait for it.
-        let proposed = match answer {
-            AnswerAt::Lease | AnswerAt::Majority => proposed.answer_at(answered),
-            AnswerAt::Commit => proposed,
-        };
+        // before the apply (on lease, written majority, or Raft commit) comes
+        // back for more, and is slowed to the apply's pace once too many
+        // batches, or too old a one, wait for it.
+        let proposed = proposed.answer_at(answered);
         Ok(
             proposed.answer_within(timeout, move || CommitError::TimedOut {
                 what: "batch",
@@ -415,12 +413,12 @@ impl RaftShard {
         move |timestamp_micros| {
             let Attribution { publisher, headers } = attribution;
             let records = with_headers(records, headers, timestamp_micros);
-            // Answered at the commit, which covers the flush
-            // ([`AckAt::Flushed`]), the publisher is woken once, by
-            // openraft's answer at the apply. A wait for the write or the
-            // flush first is one more wake each.
+            // Answered at the apply, or at Raft commit (`watch_commit_progress`),
+            // which covers the flush (`AckAt::Flushed`), skip waiting for the
+            // local flush separately so there is no extra wake in between.
             let (ack, heard) = match (&on_lease, &on_majority) {
                 (None, None) => (AckAt::Written, Heard::Applied),
+                (None, Some((AckAt::Flushed, _))) => (AckAt::Written, Heard::Written),
                 _ => (ack, Heard::Written),
             };
             let batch = Batch {
@@ -867,8 +865,8 @@ pub(super) async fn settled(
             let _ = on_lease.send(written.end);
             None
         }
-        Some((AckAt::Written, on_lease)) => Some((AckAt::Written, on_lease)),
-        Some((AckAt::Flushed, _)) | None => on_majority,
+        Some((ack, on_lease)) => Some((ack, on_lease)),
+        None => on_majority,
     };
     // Beside the commit, never in front of it: delivery still waits for
     // the commit. A batch of this term on a majority is in every later
