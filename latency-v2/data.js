@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798749344747,
+  "lastUpdate": 1798751070954,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -118800,6 +118800,72 @@ window.BENCHMARK_DATA = {
             "range": "536.37",
             "unit": "us",
             "extra": "trials: 5\nmedian: 368.00\nmean: 601.60\nstdev: 536.37\ncv: 89.16%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "693411ad93d60b42f500ee0e24216cc16fb692ee",
+          "message": "fix(placement): guard RF 1 move undo on missing voter reports and flag outside voters (#4243)\n\nAllow RF 1 single-copy Raft move undo when the destination never joined the voter set while the target never named the destination or the formed-set guard holds back the undone set, and report down voters outside a settled RF 1 set as MoveStranded instead of Ok.\n\nCloses #3049\n\nSpec-Unaffected: control-plane RF 1 move undo and stranded-voter status reporting do not change FelixRaftPlacement actions or invariants\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T20:58:12Z",
+          "tree_id": "aee599db2e2df5541d95a3cd5414d4a458f9fbd3",
+          "url": "https://github.com/GetFelix/felix/commit/693411ad93d60b42f500ee0e24216cc16fb692ee"
+        },
+        "date": 1798751038128,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 63,
+            "range": "1.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 63.00\nmean: 63.00\nstdev: 1.00\ncv: 1.59%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 87,
+            "range": "1.95",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 87.00\nmean: 88.40\nstdev: 1.95\ncv: 2.21%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 110,
+            "range": "284.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 110.00\nmean: 237.80\nstdev: 284.66\ncv: 119.71%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 79,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 79.00\nmean: 79.20\nstdev: 0.45\ncv: 0.56%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 189,
+            "range": "11.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 189.00\nmean: 191.00\nstdev: 11.51\ncv: 6.03%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 528,
+            "range": "661.20",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 528.00\nmean: 908.60\nstdev: 661.20\ncv: 72.77%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
