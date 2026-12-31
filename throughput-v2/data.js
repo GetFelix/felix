@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798717295794,
+  "lastUpdate": 1798718050622,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93080,6 +93080,58 @@ window.BENCHMARK_DATA = {
             "range": "24245.26",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1655606.73\nmean: 1657137.57\nstdev: 24245.26\ncv: 1.46%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d9f5f64e01328af36a7d2492aabf978c59fd5e95",
+          "message": "perf(broker): cache verified tokens on forwarded requests (#4234)\n\nCache verified AuthContext entries in BrokerAuth keyed by (tenant_id, token)\nfor authenticate_forwarded so repeated forwarded publishes skip Ed25519\nsignature verification and permission-matcher parsing. Reuse is gated by a\nlive non-stale JWKS generation (preserved across unchanged renewals and bumped\non key changes) or the active LeaseTokens instance, and every hit still checks\nexpiry, revocation, seeded tenant removal, and the forwarded certificate\nchain's expiry and subject binding.\n\nCloses #3249\nSpec-Unaffected: broker-side caching of verified JWT claims does not alter modelled consensus or storage state\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T11:46:14Z",
+          "tree_id": "b5688dd39fc587baff706eca2cb0c2e723811063",
+          "url": "https://github.com/GetFelix/felix/commit/d9f5f64e01328af36a7d2492aabf978c59fd5e95"
+        },
+        "date": 1798718049726,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 358543.97,
+            "range": "15616.51",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 358543.97\nmean: 366358.34\nstdev: 15616.51\ncv: 4.26%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 358543.97,
+            "range": "15616.51",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 358543.97\nmean: 366358.34\nstdev: 15616.51\ncv: 4.26%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 82524.62,
+            "range": "6017.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 82524.62\nmean: 78538.22\nstdev: 6017.58\ncv: 7.66%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 825246.2,
+            "range": "60175.85",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 825246.20\nmean: 785382.21\nstdev: 60175.85\ncv: 7.66%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
