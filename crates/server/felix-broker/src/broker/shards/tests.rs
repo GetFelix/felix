@@ -2160,6 +2160,72 @@ mod engine_log {
         assert!(receiver.recv().await.is_none(), "ended");
         assert_eq!(receiver.lag_ended(), Some(2), "resumes where it stood");
     }
+
+    /// **A leader's commit hold release gives a keeping-up reader every
+    /// record without delaying another subscriber (#3585).** When a long hold
+    /// releases all at once, a `DropNew` subscriber with a small queue leaves
+    /// the release fanout, catches up from the log on its own task, and
+    /// rejoins at the tail with no drops.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_hold_release_gives_a_reader_that_keeps_up_every_record() {
+        const RECORDS: u64 = 40;
+        let dir = tempfile::tempdir().expect("dir");
+        let (_broker, handle, log, bound, mut subscriptions) =
+            backlog_for(dir.path(), RECORDS, &[4, 64]).await;
+        let live = subscriptions.pop().expect("live");
+        let keeping_up = subscriptions.pop().expect("keeping_up");
+        let (mut live, _live_guard) = live.into_parts();
+        let (receiver, guard) = keeping_up.into_parts();
+
+        // Act as a Raft leader whose committed batches waited in the hold.
+        handle
+            .state
+            .leads_engine_log
+            .store(true, std::sync::atomic::Ordering::Release);
+        *bound.0.lock() = ReadBound::Committed(0);
+        for n in 0..RECORDS {
+            handle.state.held.push(crate::stream::HeldBatch {
+                payloads: vec![Bytes::from(n.to_string())],
+                publisher: None,
+                record_headers: None,
+                timestamp_micros: Some(1_700_000_000),
+                first_offset: n,
+                commit: None,
+                trim: None,
+                ring_applied: None,
+                skipped_before: 0,
+                skip_reason: felix_wire::SkipReason::Removed,
+                gap: false,
+                gap_end: None,
+                blanks: 0,
+                refused: false,
+            });
+        }
+        *bound.0.lock() = ReadBound::Committed(RECORDS);
+        crate::broker::publish::spawn_release(&handle);
+
+        // Wait for the release task to empty the hold; it must not block on
+        // the small-queue subscriber, so the large-queue subscriber gets all
+        // records immediately.
+        while handle.state.held.is_busy() {
+            tokio::task::yield_now().await;
+        }
+        let mut queued = Vec::new();
+        while let Ok(envelope) = live.try_recv() {
+            let base = envelope.base_offset().expect("offset");
+            queued.extend(base..base + envelope.len() as u64);
+        }
+        assert_eq!(queued, (0..RECORDS).collect::<Vec<_>>());
+        assert!(!all_on_the_pass(&handle), "small-queue reader catching up");
+
+        let reader = drain(receiver, RECORDS, Duration::from_millis(5));
+        let (_receiver, seen) = reader.await.expect("reader");
+        assert_eq!(seen, numbered(0..RECORDS));
+        let drops = guard.drop_account().expect("subscribed");
+        assert_eq!(drops.resume_from(), None);
+        assert!(all_on_the_pass(&handle), "back on the live fanout");
+        drop(log);
+    }
 }
 
 /// **A shard still opening when its stream is created again is not installed

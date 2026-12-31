@@ -1,17 +1,18 @@
-//! A follower's subscriber reading its own way back to the live tail.
+//! A subscriber reading its own way back to the live tail.
 //!
-//! The pass over an engine's log hands every subscriber a batch without
-//! waiting on any of them. A `DropNew` or `DropOld` subscriber with no room
-//! leaves the pass instead of losing the batch: from the offset it missed, a
-//! task of its own reads the log and queues what it reads, waiting only on
-//! that subscriber's queue. Once it has queued everything below the ring's
-//! sequence it rejoins the pass, under the ring lock, so each offset reaches
-//! it from exactly one of the two. See "Delivering committed records" in
-//! `docs/per-shard-raft.md`.
+//! The pass over an engine's log, and a leader's release of held batches, hand
+//! every subscriber a backlog without waiting on any of them. A `DropNew` or
+//! `DropOld` subscriber with no room leaves the shared fanout instead of
+//! losing the batch: from the offset it missed, a task of its own reads the
+//! log and queues what it reads, waiting only on that subscriber's queue. Once
+//! it has queued everything below the ring's sequence it rejoins the fanout,
+//! under the ring lock, so each offset reaches it from exactly one of the
+//! two. See "Delivering committed records" in `docs/per-shard-raft.md`.
 //!
-//! It never reads past the ring's sequence, which on a follower only the
-//! pass moves, up to the read bound. So a catch-up delivers only records the
-//! engine committed, and holds nothing the pass or a history reader waits on.
+//! It never reads past the ring's sequence, which only moves past batches
+//! covered by the read bound (and already durable in the log). So a catch-up
+//! delivers only committed records, and holds nothing the fanout or a history
+//! reader waits on.
 
 use std::sync::Arc;
 use std::time::Duration;

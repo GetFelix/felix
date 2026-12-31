@@ -765,6 +765,12 @@ async fn release_one(handle: &StreamHandle, batch: HeldBatch, log_capacity: usiz
         if in_view {
             tokio::task::yield_now().await;
         }
+        if state.durable.is_some()
+            && state.subscriber_queue_policy != SubQueuePolicy::Block
+            && let Some(delivery) = completion.delivery.as_mut()
+        {
+            delivery.catch_up = true;
+        }
         let _ = completion.deliver().await;
     }
 }

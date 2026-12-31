@@ -4474,9 +4474,9 @@ been had it waited for the write.
   across a rebuild of the log, gives up the same way. A subscriber that
   moves or is ended while catching up resumes where its catch-up stood, not
   at the sequence (#2946).
-- A leader's subscribers do not catch up this way. Its batches reach them
-  as publishes commit rather than as a backlog, and a full queue there
-  drops the batch, as on any stream.
+- A leader's subscribers catch up the same way when a commit hold releases
+  a backlog (#3585). Unheld live batches reach them as publishes commit, and
+  a full queue there drops the batch, as on any stream.
 - A pass that keeps failing (a read error on the member's log) backs off,
   and on the fifth failure in a row ends the stream's subscribers so they
   resubscribe instead of waiting.
@@ -4496,8 +4496,9 @@ been had it waited for the write.
 > `a_follower_catching_up_gives_a_reader_that_keeps_up_every_record`,
 > `a_stuck_subscriber_does_not_delay_another`,
 > `a_subscriber_switching_back_to_the_pass_sees_each_offset_once`,
-> `a_subscriber_stuck_past_its_bound_ends_where_it_stopped` and
-> `a_move_during_a_catch_up_resumes_where_it_stood`;
+> `a_subscriber_stuck_past_its_bound_ends_where_it_stopped`,
+> `a_move_during_a_catch_up_resumes_where_it_stood` and
+> `a_leader_hold_release_gives_a_reader_that_keeps_up_every_record`;
 > `crates/server/felix-replication/src/raft/tests/deliver.rs`,
 > `a_record_a_later_leader_replaced_reaches_no_subscriber`,
 > `a_record_is_delivered_only_once_a_majority_holds_it`,
