@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798703847039,
+  "lastUpdate": 1798704321740,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92872,6 +92872,58 @@ window.BENCHMARK_DATA = {
             "range": "103275.96",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1634933.92\nmean: 1582854.56\nstdev: 103275.96\ncv: 6.52%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7dd49f33d6a9c2851aab915642bdc4cc337037dc",
+          "message": "fix(client): retain healthy shard owners and share owner connects (#4229)\n\nKeep cached shard owners on non-reroute refusals such as Overloaded via owner_in_doubt, guard forget_owner and forget_owner_if_same with Arc::ptr_eq so late failures from older owners cannot evict fresher entries, insert Owner with an empty Once before connecting in remember_owner_by so racing publishes share one handshake, and hold self.owners.write() across state.finish in Discovery::install. Remove the now-unused Client::nodes_prefetch helper and update the shifted replaces citation in docs/memory-groups-design.md.\n\nCloses #3474\n\nSpec-Unaffected: client-side cluster shard-owner cache retention and lazy connection sharing do not alter modelled Raft or broker state transitions.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T07:52:43Z",
+          "tree_id": "a8beb1e795219957c9f64abd2a3ab32a6d66ca04",
+          "url": "https://github.com/GetFelix/felix/commit/7dd49f33d6a9c2851aab915642bdc4cc337037dc"
+        },
+        "date": 1798704320875,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 368388.79,
+            "range": "13464.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 368388.79\nmean: 365021.10\nstdev: 13464.21\ncv: 3.69%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 368388.79,
+            "range": "13464.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 368388.79\nmean: 365021.10\nstdev: 13464.21\ncv: 3.69%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83675.22,
+            "range": "5580.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83675.22\nmean: 81534.39\nstdev: 5580.67\ncv: 6.84%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 836752.21,
+            "range": "55806.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 836752.21\nmean: 815343.89\nstdev: 55806.69\ncv: 6.84%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
