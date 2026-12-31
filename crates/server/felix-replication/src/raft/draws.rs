@@ -22,6 +22,8 @@ use rand::rngs::SmallRng;
 
 use super::sleep::ShardSleep;
 
+mod mpsc;
+
 #[cfg(test)]
 mod tests;
 
@@ -82,7 +84,7 @@ impl AsyncRuntime for ShardRuntime {
     type Timeout<R, T: Future<Output = R> + OptionalSend> =
         <TokioRuntime as AsyncRuntime>::Timeout<R, T>;
     type ThreadLocalRng = SmallRng;
-    type Mpsc = <TokioRuntime as AsyncRuntime>::Mpsc;
+    type Mpsc = mpsc::ShardMpsc;
     type Watch = <TokioRuntime as AsyncRuntime>::Watch;
     type Oneshot = <TokioRuntime as AsyncRuntime>::Oneshot;
     type Mutex<T: OptionalSend + 'static> = <TokioRuntime as AsyncRuntime>::Mutex<T>;

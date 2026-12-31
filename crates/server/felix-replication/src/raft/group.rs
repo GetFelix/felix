@@ -1118,28 +1118,9 @@ impl Group {
             self.target.subscribe(),
             self.leadership.changes(),
             self.preferred.subscribe(),
+            self.log.watch_replication_damage(),
             self.stop.clone(),
         ));
-        let group = Arc::clone(self);
-        let mut damage = self.log.watch_replication_damage();
-        let stop = self.stop.clone();
-        self.runtime.spawn(async move {
-            loop {
-                let current = damage.borrow_and_update().clone();
-                if let Some(hit) = current {
-                    group.on_cold_read_damage(&hit).await;
-                }
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => break,
-                    changed = damage.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
     }
 
     /// Log cold-frame corruption seen during replication catch-up and, when
