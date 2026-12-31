@@ -798,6 +798,43 @@ pub(crate) async fn record_raft_copy_id(
             hold_target: false,
             group_epoch,
             keep_seed: false,
+            if_unreported: false,
+        })
+        .await?
+    {
+        MetaResponse::Count { count } => Ok(count > 0),
+        _ => Err(unexpected_shape("count")),
+    }
+}
+
+/// Like [`record_raft_copy_id`], but requires metadata level 71 and refuses
+/// when `node_id` already has a recorded copy id on the shard (#3322).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn vouch_raft_copy_id(
+    port: &dyn Propose,
+    key: &ShardKey,
+    node_id: &str,
+    node_registered_at_millis: u64,
+    node_incarnation: u64,
+    copy_id: u64,
+    shard_incarnation: Option<u64>,
+    group_epoch: Option<u64>,
+) -> StoreResult<bool> {
+    let group_epoch = group_epoch.filter(|&epoch| epoch != 0);
+    require_members_at(port, crate::store::raft::VOUCH_COPY_ID_LEVEL).await?;
+    match port
+        .propose(MetaCommand::RecordRaftCopyId {
+            key: key.clone(),
+            node_id: node_id.to_string(),
+            node_registered_at_millis,
+            node_incarnation,
+            copy_id,
+            keep_ordered: false,
+            shard_incarnation,
+            hold_target: false,
+            group_epoch,
+            keep_seed: false,
+            if_unreported: true,
         })
         .await?
     {

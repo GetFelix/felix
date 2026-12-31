@@ -3973,6 +3973,7 @@ async fn a_raft_copy_id_waits_for_every_member_known_at_level_36() {
             hold_target: false,
             group_epoch: None,
             keep_seed: false,
+            if_unreported: false,
         });
         let answer = store.member().handle.write(raw).await.expect("answered");
         let result = crate::store::raft::command::decode_result(&answer).expect("decodes");
@@ -4332,6 +4333,74 @@ async fn a_reform_writes_its_epochs_target_only_at_level_64() {
                 .target()
                 .and_then(|target| target.members.get("broker-x").copied());
             assert_eq!(named, Some(if settled { 51 } else { 41 }), "at {level}");
+        })
+        .await;
+    }
+}
+
+/// A placement vouch sets `if_unreported`, which is refused below level 71
+/// and at level 71 records only when the broker has no copy id recorded yet.
+#[tokio::test]
+async fn a_vouched_copy_id_waits_for_level_71_and_refuses_an_already_reported_seat() {
+    for (level, allowed) in [
+        (super::VOUCH_COPY_ID_LEVEL - 1, false),
+        (super::VOUCH_COPY_ID_LEVEL, true),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (store, _version) = raft_store_with_member_at(dir.path(), level).await;
+        let shared: &MetadataStore = store.as_ref();
+        crate::store::contract::shards::on_streams_of_its_own(shared, async {
+            let held = crate::store::contract::raft_targets::held_set(shared).await;
+            let mut formed = crate::store::contract::raft_floors::entry(&held, 1, 1);
+            let mut voters = held.raft.target().cloned().expect("target").members;
+            voters.insert("broker-z".to_string(), 43);
+            formed.voters = Some(voters);
+            shared
+                .record_raft_floors("broker-x", vec![formed])
+                .await
+                .expect("floors");
+            let mut moved = held.clone();
+            moved.replicas = vec!["broker-z".to_string()];
+            shared.put_shard_assignment(moved).await.expect("move");
+            let process = shared.get_node("broker-z").await.expect("node").status;
+            let result = shared
+                .vouch_raft_copy_id(
+                    &held.key,
+                    "broker-z",
+                    process.registered_at_millis,
+                    process.incarnation,
+                    43,
+                    Some(held.incarnation),
+                    Some(held.group_epoch()),
+                )
+                .await;
+            if allowed {
+                assert_eq!(result.ok(), Some(true), "at {level}");
+                let repeat = shared
+                    .vouch_raft_copy_id(
+                        &held.key,
+                        "broker-z",
+                        process.registered_at_millis,
+                        process.incarnation,
+                        44,
+                        Some(held.incarnation),
+                        Some(held.group_epoch()),
+                    )
+                    .await;
+                assert!(
+                    matches!(repeat, Err(StoreError::Conflict(ref why)) if why.contains("already reported")),
+                    "at {level}: {repeat:?}"
+                );
+                let after = shared.get_shard_assignment(&held.key).await.expect("shard");
+                assert_eq!(after.raft.copy_ids().get("broker-z"), Some(&43));
+            } else {
+                assert!(
+                    matches!(result, Err(StoreError::Conflict(ref why)) if why.contains("metadata version 71")),
+                    "at {level}: {result:?}"
+                );
+                let after = shared.get_shard_assignment(&held.key).await.expect("shard");
+                assert!(!after.raft.copy_ids().contains_key("broker-z"));
+            }
         })
         .await;
     }

@@ -155,6 +155,7 @@ pub(super) async fn record_raft_copy_id(
     hold_formed: bool,
     group_epoch: Option<u64>,
     epochs: bool,
+    if_unreported: bool,
 ) -> StoreResult<bool> {
     // The stream or cache the shard belongs to, read before the locks below,
     // which no stream or cache write takes. A stream's durability never
@@ -261,6 +262,11 @@ pub(super) async fn record_raft_copy_id(
         return Err(StoreError::Conflict(format!(
             "the report is for group epoch {}, the shard is at {epoch}",
             group_epoch.unwrap_or(0)
+        )));
+    }
+    if if_unreported && existing.raft.copy_ids().contains_key(node_id) {
+        return Err(StoreError::Conflict(format!(
+            "{node_id} already reported a Raft copy id"
         )));
     }
     if existing.raft.copy_ids().get(node_id) == Some(&copy_id) {
@@ -622,6 +628,7 @@ impl InMemoryStore {
         hold_formed: bool,
         group_epoch: Option<u64>,
         epochs: bool,
+        if_unreported: bool,
     ) -> StoreResult<bool> {
         // A group decides the engine from its recorded identity alone, so
         // every member applies the same; one with none recorded holds no
@@ -646,6 +653,7 @@ impl InMemoryStore {
             hold_formed,
             group_epoch,
             epochs,
+            if_unreported,
         )
         .await
     }

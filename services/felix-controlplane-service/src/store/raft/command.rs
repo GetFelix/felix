@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 70;
+pub const METADATA_VERSION: u16 = 71;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -626,6 +626,11 @@ pub enum MetaCommand {
         /// every member does both. Set by `settle_for_level`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_seed: bool,
+        /// Level 71: refuse the write when `node_id` already has a recorded
+        /// copy id on the shard, so a placement vouch for a down voter never
+        /// overwrites a newer copy id the broker just reported (#3322).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        if_unreported: bool,
     },
     /// Raise the offset floor of each shard a leader reports, where the
     /// report is above it; the others are skipped one by one

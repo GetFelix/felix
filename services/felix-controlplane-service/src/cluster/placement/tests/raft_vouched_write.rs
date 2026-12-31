@@ -71,7 +71,7 @@ async fn vouch(store: &MetadataStore, shard: &ShardAssignment, copy_id: u64) -> 
 
 async fn write(store: &MetadataStore, vouched: &VouchedCopy) -> Result<bool, StoreError> {
     store
-        .record_raft_copy_id(
+        .vouch_raft_copy_id(
             &vouched.key,
             &vouched.node_id,
             vouched.registered_at_millis,
@@ -222,15 +222,11 @@ async fn a_fenced_pass_does_not_vouch() {
     .await;
 }
 
-/// **A known limit** (#3322). `broker-z` reports a rotated copy between the
-/// plan and the vouched write, and the write puts the voted id back over
-/// it. The formed-target check does not hold the target back: the voted id
-/// is the one the voters name, so the target is stored naming a copy
-/// `broker-z` no longer runs, until `broker-z` reports again and its own id
-/// replaces it. A copy answers only for its own member id, so that target
-/// forms nothing in the meantime.
+/// A vouched write refuses once `broker-z` already holds a copy id (#3322),
+/// so a rotated copy reported between the plan and the write is never
+/// overwritten by the older voted id.
 #[tokio::test]
-async fn known_limit_a_vouch_overwrites_a_rotated_copy_reported_after_the_plan() {
+async fn a_vouch_does_not_overwrite_a_rotated_copy_reported_after_the_plan() {
     let store = raft_store();
     on_streams_of_its_own(&store, async {
         let shard = z_unreported(&store).await;
@@ -246,22 +242,29 @@ async fn known_limit_a_vouch_overwrites_a_rotated_copy_reported_after_the_plan()
         let own_target = own.raft.target().expect("one voter of two still matches");
         assert_eq!(own_target.members.get("broker-z"), Some(&ROTATED_Z));
 
-        assert!(write(&store, &planned).await.expect("vouch lands"));
+        assert!(is_conflict(write(&store, &planned).await));
         let after = stored(&store, &shard).await;
-        assert_eq!(after.raft.copy_ids().get("broker-z"), Some(&VOTED_Z));
+        assert_eq!(after.raft.copy_ids().get("broker-z"), Some(&ROTATED_Z));
         let target = after.raft.target().expect("target");
-        assert_eq!(target.members.get("broker-z"), Some(&VOTED_Z));
-        assert!(target.counter > own_target.counter);
+        assert_eq!(target.members.get("broker-z"), Some(&ROTATED_Z));
+        assert_eq!(target.counter, own_target.counter);
+        clear(&store).await;
+    })
+    .await;
+}
 
-        // The broker's report is not refused as a repeat: it puts its copy
-        // back.
-        assert!(
-            try_native_report(&store, &shard, "broker-z", ROTATED_Z, at)
-                .await
-                .expect("z again")
+#[tokio::test]
+async fn a_second_vouch_for_an_already_recorded_copy_is_refused() {
+    let store = raft_store();
+    on_streams_of_its_own(&store, async {
+        let shard = z_unreported(&store).await;
+        let planned = vouch(&store, &shard, VOTED_Z).await;
+        assert_eq!(write(&store, &planned).await.ok(), Some(true));
+        assert!(is_conflict(write(&store, &planned).await));
+        assert_eq!(
+            stored(&store, &shard).await.raft.copy_ids().get("broker-z"),
+            Some(&VOTED_Z)
         );
-        let healed = stored(&store, &shard).await;
-        assert_eq!(healed.raft.copy_ids().get("broker-z"), Some(&ROTATED_Z));
         clear(&store).await;
     })
     .await;
