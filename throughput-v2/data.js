@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798723891238,
+  "lastUpdate": 1798725317315,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93184,6 +93184,58 @@ window.BENCHMARK_DATA = {
             "range": "13446.89",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1319312.66\nmean: 1317034.08\nstdev: 13446.89\ncv: 1.02%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0f988392695ad832c8ec1f2d6896d5e6c33fe81d",
+          "message": "storage(raft): bound active segment growth behind a pending seal (#4236)\n\nAdd HARD_CEILING_SEGMENTS = 4 and track pending seal and active segment byte size in Ceiling with Release/Acquire ordering so leaders seeing a newly rolled seal observe the rolled active segment size. FrameStore::admit requests a flush and waits past SEAL_HOLD until the pending seal settles (or the store stops) once active_bytes reaches the hard ceiling, and admission_due reports it. Add storage_sources_do_not_call_sync_file_range to guard against reintroducing Linux-only sync_file_range calls, plus a unit test verifying the hard ceiling wait.\n\nCloses #3748\n\nSpec-Unaffected: bounding active segment growth behind an unsettled seal and guarding against sync_file_range does not alter modelled consensus or storage semantics\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T13:48:09Z",
+          "tree_id": "6f9190911e796f4130995096f79ace42346451ca",
+          "url": "https://github.com/GetFelix/felix/commit/0f988392695ad832c8ec1f2d6896d5e6c33fe81d"
+        },
+        "date": 1798725316443,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 542808.52,
+            "range": "57010.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 542808.52\nmean: 524903.41\nstdev: 57010.13\ncv: 10.86%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 542808.52,
+            "range": "57010.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 542808.52\nmean: 524903.41\nstdev: 57010.13\ncv: 10.86%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 124469.25,
+            "range": "3540.01",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 124469.25\nmean: 122890.22\nstdev: 3540.01\ncv: 2.88%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1244692.53,
+            "range": "35400.06",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1244692.53\nmean: 1228902.27\nstdev: 35400.06\ncv: 2.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
