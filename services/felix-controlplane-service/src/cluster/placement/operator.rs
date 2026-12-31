@@ -445,7 +445,10 @@ fn raft_move_back(
     }
     // The grow cleared the copy ids, so until they and a voter report are
     // back the store refuses the old leader alone (#2905).
-    if existing.holds_formed_set(&assignment.nodes().cloned().collect()) {
+    if existing.holds_formed_set_with(
+        &assignment.nodes().cloned().collect(),
+        catalog.policy.joint_top_up,
+    ) {
         return Err(Refused::SetUnsettled);
     }
     Ok(OperatorStep {

@@ -292,6 +292,7 @@ fn a_shard_switch_needs_level_34() {
         group_epoch: None,
         keep_seed: false,
         if_unreported: false,
+        joint_top_up: false,
     });
     // Matched by name too.
     assert_eq!(op_of(&copy_id).as_deref(), Some(COPY_ID_OP));
@@ -545,6 +546,7 @@ fn a_copy_id_report_keeps_the_seed_from_level_47() {
         group_epoch: None,
         keep_seed: false,
         if_unreported: false,
+        joint_top_up: false,
     });
     let settled = settle_for_level(&raw, level)
         .expect("settled")
@@ -604,6 +606,7 @@ fn a_copy_id_report_at_epoch_zero_is_the_old_wire_form() {
             group_epoch,
             keep_seed: false,
             if_unreported: false,
+            joint_top_up: false,
         })
     };
     assert_eq!(report(Some(0)), report(None));

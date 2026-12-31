@@ -5865,23 +5865,17 @@ move from an older control plane added:
   copy. A dropped broker does not count toward the brokers the fill needs.
   With too few live brokers the shard waits, counted as under-replicated,
   and the control plane logs why at info about once a minute.
-- A set with fewer members than the replication factor whose group formed
-  is topped up (`raft_top_up`). An abandon leaves a set like this, since it
-  places the leader alone.
-  Each write adds one live broker from outside the set, under the same
-  checks as a follower replacement and from the same budget. The new member
-  joins as a learner and votes once it has caught up, and the next is added
-  only after that, so the voters the leader reported always hold at least
-  half of the next set. Until the set is full, a `Quorum` write is
-  acknowledged by a majority of the voters it has, not of its factor. With
-  no broker outside the set the shard stays short and shows as
-  under-replicated.
-- On the way from one copy to three the group has two voters and needs
-  both. If the second copy's broker goes down before the third votes, the
-  shard takes no writes until that broker is back or an operator re-forms
-  the group without it ("Re-forming a group"): replacing the down member is
-  a joint change that needs its vote as well. Two voters are never less
-  durable than one, so the top-up still adds one copy at a time.
+- A formed set shorter than its replication factor is topped up
+  (`raft_top_up`), e.g. after an abandon places the leader alone. From metadata
+  level 72, one write adds every missing live broker when no member is leaving
+  (same checks and budget as follower replacement); newcomers join as learners
+  and promote in one joint change once caught up, avoiding a two-voter stage
+  and keeping existing voters serving if a newcomer stalls (#3296). Below 72,
+  or while a member is leaving, one broker is added at a time. Until full,
+  `Quorum` uses the current voter majority; with no extra broker it stays short.
+- Below 72, moving from one copy to three passes through two voters, so losing
+  the second stalls writes until it returns or is re-formed; level 72+ avoids
+  that stage.
 - The replication count counts copies the group reports voting. A stream
   learner a re-form started counts once it has pulled the base and been
   promoted ("A new member of a re-formed group"). Until then the shard
@@ -5979,12 +5973,13 @@ moved off the set never reports voters, so it cannot name itself back into
 the voters a blank copy admits, or freeze the record with a report at a
 huge index. Any broker can raise the floor, so from metadata level 48 the
 floor does not decide whose voters count; below 48 voters count only from a
-report the floor takes. It then refuses a set change on a formed group unless those
-voters hold at least half of the new set, rounded up. With the bound on
-empty voters below, the new set keeps a copy that holds the group's log, and
-the first form, which needs every member empty, never runs on it. A chain of swaps waits at each step until the group reports
-the last one applied; replacing a broker the group never added still goes
-ahead, since the rest of the set is unchanged.
+report the floor takes. From metadata level 72, it refuses a set change on a
+formed group unless those voters keep at least half of the smaller of the new
+set and the reported voters (rounded up, at least one); below 72, half of the
+new set. Since at most a minority of reported voters can be empty, this keeps
+a copy holding the log and avoids the two-voter stage during top-up (#3296).
+A chain of swaps waits at each step for the group's report; replacing a broker
+the group never added still goes ahead.
 
 A broker counts only under the copy id the report names. A voter whose
 directory was wiped reopens under a new copy id, and the old copy, the one
@@ -5994,12 +5989,15 @@ again when the new set's target is stored, against the copy ids it would
 name: a voter wiped after the move but before the target is stored is
 caught there. A reported voter can still be empty under its id only if it
 was in the minority the group's first membership committed without, so at
-most a minority of the voters are empty, fewer than the half a target of
-the same size must keep. A shorter set never forms: a broker forms only a set
+most a minority of the voters are empty, fewer than the half a target must
+keep. A shorter set never forms: a broker forms only a set
 as large as the replica count. A copy that has held the group's log is never empty under the same id.
 So no target names a set of empty copies, and none of its brokers can form
 it. A single wiped copy of three
-still gets its target, and the leader replaces it.
+still gets its target, and the leader replaces it. From metadata level 72,
+copy id reports are also taken for an already-formed native Raft set shrunk
+below the replication factor and for epochs past 0 (such as an abandoned
+shard placed on one leader), since neither forms a shorter group at epoch 0.
 
 At replication factor 1 the set is one broker, so any re-placement
 replaces every member and is refused. An RF 1 Raft shard's set does not

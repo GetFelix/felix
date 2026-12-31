@@ -76,11 +76,22 @@ impl ShardAssignment {
         &mut self,
         hold_formed: bool,
     ) -> Result<bool, RaftTargetError> {
+        self.settle_raft_target_with(hold_formed, true)
+    }
+
+    /// [`Self::settle_raft_target`], choosing whether a formed group's target
+    /// keeps at least half of the reported voters (`joint_top_up = true`,
+    /// metadata level 72, #3296) or at least half of the target set (`false`).
+    pub(crate) fn settle_raft_target_with(
+        &mut self,
+        hold_formed: bool,
+        joint_top_up: bool,
+    ) -> Result<bool, RaftTargetError> {
         let set = self.raft_set();
         self.raft.copy_ids.retain(|node, _| set.contains(node));
         let complete = set.iter().all(|node| self.raft.copy_ids.contains_key(node));
         if !complete
-            || (hold_formed && self.holds_formed_target(&self.raft.copy_ids))
+            || (hold_formed && self.holds_formed_target_with(&self.raft.copy_ids, joint_top_up))
             || self
                 .raft
                 .target
@@ -297,11 +308,24 @@ impl ShardAssignment {
     /// only if it is in the current set under the copy the report names: a
     /// broker that reopened empty has a new copy id and votes for nothing.
     /// No report at this incarnation and epoch holds every change.
+    #[cfg(test)]
     pub(crate) fn holds_formed_set(&self, next: &BTreeSet<String>) -> bool {
+        self.holds_formed_set_with(next, true)
+    }
+
+    /// [`Self::holds_formed_set`], choosing whether reported voters must keep
+    /// at least half of the smaller of `next` and themselves (and at least one,
+    /// `joint_top_up = true`, metadata level 72, #3296) or at least half of
+    /// `next` (`false`).
+    pub(crate) fn holds_formed_set_with(
+        &self,
+        next: &BTreeSet<String>,
+        joint_top_up: bool,
+    ) -> bool {
         *next != self.raft_set()
             && self.formed_voters().is_some_and(|voters| match voters {
                 None => true,
-                Some(voters) => !keeps_majority(voters, &self.raft.copy_ids, next),
+                Some(voters) => !keeps_majority(voters, &self.raft.copy_ids, next, joint_top_up),
             })
     }
 
@@ -312,9 +336,23 @@ impl ShardAssignment {
     /// of it can form a second group. No report holds nothing here, since the
     /// set is the current one and [`Self::holds_formed_set`] already held
     /// the move to it.
+    #[cfg(test)]
     pub(crate) fn holds_formed_target(&self, copies: &BTreeMap<String, u64>) -> bool {
+        self.holds_formed_target_with(copies, true)
+    }
+
+    /// [`Self::holds_formed_target`], parameterized by `joint_top_up`
+    /// (metadata level 72, #3296).
+    pub(crate) fn holds_formed_target_with(
+        &self,
+        copies: &BTreeMap<String, u64>,
+        joint_top_up: bool,
+    ) -> bool {
         let set = copies.keys().cloned().collect();
-        matches!(self.formed_voters(), Some(Some(voters)) if !keeps_majority(voters, copies, &set))
+        matches!(
+            self.formed_voters(),
+            Some(Some(voters)) if !keeps_majority(voters, copies, &set, joint_top_up)
+        )
     }
 
     /// Whether the voters a leader of this record's formed group last
@@ -436,6 +474,12 @@ impl ShardAssignment {
         })
     }
 
+    /// Whether this record's group has already formed at its current stream
+    /// incarnation and reform epoch.
+    pub(crate) fn is_raft_formed(&self) -> bool {
+        self.formed_voters().is_some()
+    }
+
     /// The mark a leader of this record's group would set.
     fn formed_key(&self) -> RaftFormed {
         RaftFormed {
@@ -466,18 +510,37 @@ impl ShardAssignment {
     /// Whether `next` changes this record's formed group's set by a step
     /// [`Self::holds_formed_set`] refuses. A write at another incarnation is
     /// a new group and holds nothing.
+    #[cfg(test)]
     pub(crate) fn moves_formed_set(&self, next: &ShardAssignment, incarnation: u64) -> bool {
-        self.incarnation == incarnation && self.holds_formed_set(&next.raft_set())
+        self.moves_formed_set_with(next, incarnation, true)
+    }
+
+    /// [`Self::moves_formed_set`], parameterized by `joint_top_up`
+    /// (metadata level 72, #3296).
+    pub(crate) fn moves_formed_set_with(
+        &self,
+        next: &ShardAssignment,
+        incarnation: u64,
+        joint_top_up: bool,
+    ) -> bool {
+        self.incarnation == incarnation
+            && self.holds_formed_set_with(&next.raft_set(), joint_top_up)
     }
 
     /// [`Self::holds_set_from`] for a formed group: see
-    /// [`Self::holds_formed_set`].
-    pub(crate) fn holds_formed_set_from(&self, leader: &str, replicas: &[String]) -> bool {
-        self.holds_formed_set(
+    /// [`Self::holds_formed_set_with`].
+    pub(crate) fn holds_formed_set_from_with(
+        &self,
+        leader: &str,
+        replicas: &[String],
+        joint_top_up: bool,
+    ) -> bool {
+        self.holds_formed_set_with(
             &std::iter::once(leader)
                 .chain(replicas.iter().map(String::as_str))
                 .map(str::to_string)
                 .collect(),
+            joint_top_up,
         )
     }
 
@@ -503,12 +566,14 @@ impl ShardAssignment {
 #[cfg(test)]
 mod tests;
 
-/// Whether `voters` name at least half of `set` under the copy id `copies`
-/// gives each.
+/// Whether `voters` keep at least half of the smaller of `set` and themselves
+/// (and at least one) when `joint_top_up` is true (#3296), or at least half of
+/// `set` otherwise, under the copy id `copies` gives each.
 fn keeps_majority(
     voters: &RaftVoters,
     copies: &BTreeMap<String, u64>,
     set: &BTreeSet<String>,
+    joint_top_up: bool,
 ) -> bool {
     let kept = set
         .iter()
@@ -518,5 +583,10 @@ fn keeps_majority(
                 .is_some_and(|copy| voters.members.get(*node) == Some(copy))
         })
         .count();
-    kept >= set.len().div_ceil(2)
+    let needed = if joint_top_up {
+        set.len().min(voters.members.len()).div_ceil(2).max(1)
+    } else {
+        set.len().div_ceil(2)
+    };
+    kept >= needed
 }

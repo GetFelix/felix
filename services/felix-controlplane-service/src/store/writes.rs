@@ -19,12 +19,12 @@ use crate::store::propose::{
 use crate::store::raft::command::{CHAIN_END_LEVEL, MetaCommand, MetaResponse};
 use crate::store::raft::{
     ABANDON_EPOCH_LEVEL, ASSERTION_CUTOFF_LEVEL, AUDIT_LEVEL, DECLARE_DEAD_LEVEL,
-    DELETED_NAMES_LEVEL, FIRST_FORM_LEVEL, FORMED_SET_LEVEL, PATCH_FENCE_LEVEL, PLACED_LEVEL,
-    PREVIOUS_GENERATION_LEVEL, RAFT_EPOCH_OFFSETS_LEVEL, RAFT_FLOOR_LEVEL, RAFT_LEADER_LEVEL,
-    RAFT_NATIVE_FLOOR_LEVEL, RAFT_NATIVE_LEVEL, RAFT_OFFSET_FLOOR_LEVEL, RAFT_TARGET_LEVEL,
-    REFORM_ALONE_LEVEL, REFORM_EPOCH_LEVEL, REFORM_RECORD_LEVEL, REFORM_TARGET_LEVEL,
-    SHARD_RENEWAL_LEVEL, STORAGE_IDENTITY_LEVEL, SWITCH_LEVEL, TARGET_COUNTER_LEVEL,
-    VOUCHED_VOTERS_LEVEL,
+    DELETED_NAMES_LEVEL, FIRST_FORM_LEVEL, FORMED_SET_LEVEL, JOINT_TOP_UP_LEVEL, PATCH_FENCE_LEVEL,
+    PLACED_LEVEL, PREVIOUS_GENERATION_LEVEL, RAFT_EPOCH_OFFSETS_LEVEL, RAFT_FLOOR_LEVEL,
+    RAFT_LEADER_LEVEL, RAFT_NATIVE_FLOOR_LEVEL, RAFT_NATIVE_LEVEL, RAFT_OFFSET_FLOOR_LEVEL,
+    RAFT_TARGET_LEVEL, REFORM_ALONE_LEVEL, REFORM_EPOCH_LEVEL, REFORM_RECORD_LEVEL,
+    REFORM_TARGET_LEVEL, SHARD_RENEWAL_LEVEL, STORAGE_IDENTITY_LEVEL, SWITCH_LEVEL,
+    TARGET_COUNTER_LEVEL, VOUCHED_VOTERS_LEVEL,
 };
 use crate::store::{
     AssignmentWrite, AuthChange, Revocation, StoreError, StoreResult, TenantAuthSeed,
@@ -664,6 +664,7 @@ pub(crate) async fn put_shard_assignment(
                 start_placed: level >= PLACED_LEVEL,
                 hold_unformed: level >= FIRST_FORM_LEVEL,
                 keep_counter: level >= TARGET_COUNTER_LEVEL,
+                joint_top_up: level >= JOINT_TOP_UP_LEVEL,
             },
         )
         .await?
@@ -705,6 +706,7 @@ pub(crate) async fn put_shard_assignment_at_least(
                 start_placed: expected_generation.is_none() && level >= PLACED_LEVEL,
                 hold_unformed: level >= FIRST_FORM_LEVEL,
                 keep_counter: level >= TARGET_COUNTER_LEVEL,
+                joint_top_up: level >= JOINT_TOP_UP_LEVEL,
             },
         )
         .await?
@@ -822,6 +824,7 @@ pub(crate) async fn record_raft_copy_id(
             group_epoch,
             keep_seed: false,
             if_unreported: false,
+            joint_top_up: false,
         })
         .await?
     {
@@ -858,6 +861,7 @@ pub(crate) async fn vouch_raft_copy_id(
             group_epoch,
             keep_seed: false,
             if_unreported: true,
+            joint_top_up: false,
         })
         .await?
     {

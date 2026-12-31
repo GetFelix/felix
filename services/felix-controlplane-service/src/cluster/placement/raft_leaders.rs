@@ -563,7 +563,7 @@ fn balanced_outside<'a>(
         }
     };
     // The store refuses the write on the same check (#2905).
-    if existing.holds_formed_set(&next.nodes().cloned().collect()) {
+    if existing.holds_formed_set_with(&next.nodes().cloned().collect(), moves.joint_top_up()) {
         return Some(Decision::Waiting(Blocked::Unapplied));
     }
     let step = MoveStep::RaftReplace {
@@ -608,7 +608,7 @@ fn finish_single_move(
             }));
         }
         let (node, undone) = single_move_undone(existing, replication_factor)?;
-        if existing.holds_formed_set(&undone.raft_set()) {
+        if existing.holds_formed_set_with(&undone.raft_set(), moves.joint_top_up()) {
             return Some(Decision::Waiting(Blocked::Unapplied));
         }
         let step = MoveStep::RaftMoveUndone {
@@ -623,7 +623,7 @@ fn finish_single_move(
     // destination alone, before its copy votes, would let that empty copy
     // form a second group (#2905).
     let next = BTreeSet::from([to.to_string()]);
-    if existing.holds_formed_set(&next) {
+    if existing.holds_formed_set_with(&next, moves.joint_top_up()) {
         return Some(Decision::Waiting(Blocked::Unapplied));
     }
     Some(spend_replacement(
@@ -751,7 +751,7 @@ fn leave_without_member<'a>(
     };
     let next = grown(existing, to);
     // The store refuses the write on the same check (#2905).
-    if existing.holds_formed_set(&next.nodes().cloned().collect()) {
+    if existing.holds_formed_set_with(&next.nodes().cloned().collect(), moves.joint_top_up()) {
         return Some(Decision::Waiting(Blocked::Unapplied));
     }
     let step = MoveStep::RaftReplace {
@@ -904,6 +904,7 @@ fn dead_seat(existing: &ShardAssignment, node: &str, is_serving: &dyn Fn(&str) -
 pub(super) fn vouched_copy<'e>(
     existing: &'e ShardAssignment,
     is_serving: &dyn Fn(&str) -> bool,
+    joint_top_up: bool,
 ) -> Option<(&'e str, u64)> {
     if existing.raft.target().is_some() {
         return None;
@@ -923,7 +924,7 @@ pub(super) fn vouched_copy<'e>(
     let copy = existing.voted_copy(node)?;
     let mut copies = existing.raft.copy_ids().clone();
     copies.insert(node.clone(), copy);
-    (!existing.holds_formed_target(&copies)).then_some((node.as_str(), copy))
+    (!existing.holds_formed_target_with(&copies, joint_top_up)).then_some((node.as_str(), copy))
 }
 
 /// The live node outside the set that joins it, `from` leaving: the one
@@ -979,19 +980,22 @@ fn newcomer_beside<'a>(
         })
 }
 
-/// Grows a set short of its replication factor by one live node outside
-/// it. Nothing else adds a copy to a formed Raft set: a swap keeps the
-/// size, and an abandoned shard would otherwise acknowledge
-/// `Quorum` writes on fewer copies than its factor for good.
+/// Grows a set short of its replication factor by live nodes outside it.
+/// Nothing else adds a copy to a formed Raft set: a swap keeps the size, and
+/// an abandoned shard would otherwise acknowledge `Quorum` writes on fewer
+/// copies than its factor for good.
 ///
-/// One member a write, so the voters the leader reported always hold at
-/// least half of the next set and the store takes it (#2905); the group
-/// adds the member as a learner before it votes. Decided only with every
-/// member serving and the target stored and formed for the current set,
-/// from the same budget as a replacement, and held by a pause. `None` when
-/// the set is full or no node outside it is live: the shard then shows as
-/// under-replicated. `leaving`: a member that will leave the set, whose
-/// zone the newcomer does not count as covered.
+/// From metadata level 72 (`moves.joint_top_up()`, #3296), a normal top-up
+/// (`leaving.is_none()`) adds all missing live members in one write so the
+/// group promotes them together in one joint change without a two-voter
+/// stage. Below level 72, or when growing a draining sole leader
+/// (`leaving.is_some()`), it adds one member per write. Decided only with
+/// every member serving and the target stored and formed for the current set
+/// (and all current members reported voting), from the same budget as a
+/// replacement, and held by a pause. `None` when the set is full or no node
+/// outside it is live: the shard then shows as under-replicated. `leaving`:
+/// a member that will leave the set, whose zone the newcomer does not count
+/// as covered.
 fn top_up<'a>(
     existing: &'a ShardAssignment,
     replication_factor: u32,
@@ -1001,7 +1005,8 @@ fn top_up<'a>(
     load: &mut HashMap<&'a str, u32>,
     moves: &mut Moves,
 ) -> Option<Decision> {
-    if existing.nodes().count() >= replication_factor.max(1) as usize {
+    let needed = replication_factor.max(1) as usize;
+    if existing.nodes().count() >= needed {
         return None;
     }
     // A joint change needs a majority of both sets; a down member only
@@ -1009,25 +1014,55 @@ fn top_up<'a>(
     if existing.nodes().any(|node| !is_serving(node)) {
         return None;
     }
-    let to = newcomer(existing, leaving, eligible, load)?;
+    let first = newcomer(existing, leaving, eligible, load)?;
     if let Err(blocked) = seat_open(existing) {
         return Some(Decision::Waiting(blocked));
+    }
+    // Wait if an earlier newcomer in a formed group is still catching up as a
+    // learner and has not reported voting yet.
+    if existing.raft.formed().is_some()
+        && existing.nodes().any(|node| !existing.reports_voting(node))
+    {
+        return Some(Decision::Waiting(Blocked::Unapplied));
+    }
+    let mut added: Vec<&'a str> = vec![first];
+    if leaving.is_none() && moves.joint_top_up() {
+        let mut staying: Vec<&str> = existing.nodes().map(String::as_str).collect();
+        staying.push(first);
+        while staying.len() < needed {
+            let Some(next) = newcomer_beside(
+                &existing.key,
+                &staying,
+                &|id| staying.contains(&id),
+                eligible,
+                load,
+            ) else {
+                break;
+            };
+            staying.push(next);
+            added.push(next);
+        }
     }
     let next = ShardAssignment {
         replicas: existing
             .replicas
             .iter()
             .cloned()
-            .chain(std::iter::once(to.to_string()))
+            .chain(added.iter().map(|node| (*node).to_string()))
             .collect(),
         ..existing.renamed()
     };
-    if existing.holds_formed_set(&next.nodes().cloned().collect()) {
+    if existing.holds_formed_set_with(&next.nodes().cloned().collect(), moves.joint_top_up()) {
         return Some(Decision::Waiting(Blocked::Unapplied));
     }
-    let decision = spend_replacement(moves, MoveStep::RaftTopUp { to: to.to_string() }, next);
+    let step = MoveStep::RaftTopUp {
+        to: added.iter().map(|node| (*node).to_string()).collect(),
+    };
+    let decision = spend_replacement(moves, step, next);
     if matches!(decision, Decision::Move(..)) {
-        *load.entry(to).or_default() += 1;
+        for to in added {
+            *load.entry(to).or_default() += 1;
+        }
     }
     Some(decision)
 }

@@ -580,7 +580,7 @@ fn a_cancelled_short_drain_tops_up_around_the_leader() {
     assert_eq!(
         step,
         MoveStep::RaftTopUp {
-            to: "broker-c".to_string()
+            to: vec!["broker-c".to_string()]
         }
     );
     assert_eq!(grown.leader, "broker-a");
@@ -619,7 +619,7 @@ fn a_short_drain_waits_for_a_live_broker_then_proceeds() {
     assert_eq!(
         step,
         MoveStep::RaftTopUp {
-            to: "broker-b".to_string()
+            to: vec!["broker-b".to_string()]
         }
     );
     assert_eq!(grown.leader, "broker-a");
@@ -844,7 +844,7 @@ fn a_raft_replacement_and_top_up_respect_max_shards() {
     assert_eq!(
         step,
         MoveStep::RaftTopUp {
-            to: "broker-e".to_string(),
+            to: vec!["broker-e".to_string()],
         }
     );
     assert!(!topped_up.nodes().any(|n| n == "broker-d"), "{topped_up:?}");

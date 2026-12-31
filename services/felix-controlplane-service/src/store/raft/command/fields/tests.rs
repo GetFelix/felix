@@ -701,6 +701,7 @@ fn commands() -> Vec<MetaCommand> {
             start_placed: true,
             hold_unformed: true,
             keep_counter: true,
+            joint_top_up: true,
         },
         MetaCommand::PutShardAssignmentIf {
             seq_generation: true,
@@ -717,6 +718,7 @@ fn commands() -> Vec<MetaCommand> {
             start_placed: true,
             hold_unformed: true,
             keep_counter: true,
+            joint_top_up: true,
         },
         MetaCommand::TakePlacementLease { holder: s("h") },
         MetaCommand::DeleteShardAssignment { key: shard_key() },
@@ -745,6 +747,7 @@ fn commands() -> Vec<MetaCommand> {
             group_epoch: Some(1),
             keep_seed: true,
             if_unreported: true,
+            joint_top_up: true,
         },
         MetaCommand::DeclareNodeDead {
             node_id: s("b"),

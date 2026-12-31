@@ -98,11 +98,17 @@ fn settles_target(floor: u16, carried: bool) -> bool {
 /// once the join floor is at the level that knows it. The target counter
 /// is kept when the entry says so or the floor knows it. Every member
 /// reads the same floor at each entry, so all apply the same hold.
-fn set_hold(floor: u16, carried: bool, keep_counter: bool) -> crate::store::memory::SetHold {
+fn set_hold(
+    floor: u16,
+    carried: bool,
+    keep_counter: bool,
+    joint_top_up: bool,
+) -> crate::store::memory::SetHold {
     crate::store::memory::SetHold {
         unformed: holds_unformed(floor, carried),
         formed: floor >= crate::store::raft::FORMED_SET_LEVEL,
         counter: keep_counter || floor >= crate::store::raft::TARGET_COUNTER_LEVEL,
+        joint_top_up: joint_top_up || floor >= crate::store::raft::JOINT_TOP_UP_LEVEL,
     }
 }
 
@@ -354,12 +360,18 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             start_placed,
             hold_unformed,
             keep_counter,
+            joint_top_up,
         } => store
             .apply_put_shard_assignment(
                 assignment,
                 seq_generation,
                 start_placed,
-                set_hold(hooks.join_floor(), hold_unformed, keep_counter),
+                set_hold(
+                    hooks.join_floor(),
+                    hold_unformed,
+                    keep_counter,
+                    joint_top_up,
+                ),
             )
             .await
             .map(|assignment| MetaResponse::Assignment { assignment })
@@ -373,7 +385,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
                 assignment,
                 expected_generation,
                 seq_generation,
-                set_hold(hooks.join_floor(), false, false),
+                set_hold(hooks.join_floor(), false, false, false),
             )
             .await
             .map(assignment_written)
@@ -388,6 +400,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             start_placed,
             hold_unformed,
             keep_counter,
+            joint_top_up,
         } => store
             .apply_put_shard_assignment_if(
                 assignment,
@@ -397,7 +410,12 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
                 at_least,
                 record_previous,
                 start_placed,
-                set_hold(hooks.join_floor(), hold_unformed, keep_counter),
+                set_hold(
+                    hooks.join_floor(),
+                    hold_unformed,
+                    keep_counter,
+                    joint_top_up,
+                ),
             )
             .await
             .map(assignment_written)
@@ -541,26 +559,31 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             group_epoch,
             keep_seed,
             if_unreported,
-        } => store
-            .apply_record_raft_copy_id(
-                &key,
-                &node_id,
-                node_registered_at_millis,
-                node_incarnation,
-                copy_id,
-                keep_ordered,
-                shard_incarnation,
-                hooks.in_group(),
-                set_hold(hooks.join_floor(), false, false).formed,
-                group_epoch,
-                keeps_epochs(hooks.join_floor(), keep_seed),
-                if_unreported,
-            )
-            .await
-            .map(|changed| MetaResponse::Count {
-                count: u64::from(changed),
-            })
-            .map_err(Into::into),
+            joint_top_up,
+        } => {
+            let hold = set_hold(hooks.join_floor(), false, false, joint_top_up);
+            store
+                .apply_record_raft_copy_id(
+                    &key,
+                    &node_id,
+                    node_registered_at_millis,
+                    node_incarnation,
+                    copy_id,
+                    keep_ordered,
+                    shard_incarnation,
+                    hooks.in_group(),
+                    hold.formed,
+                    group_epoch,
+                    keeps_epochs(hooks.join_floor(), keep_seed),
+                    if_unreported,
+                    hold.joint_top_up,
+                )
+                .await
+                .map(|changed| MetaResponse::Count {
+                    count: u64::from(changed),
+                })
+                .map_err(Into::into)
+        }
         MetaCommand::RecordPlacementAck { node_id, heard } => store
             .record_placement_ack(&node_id, heard)
             .await

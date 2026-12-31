@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 71;
+pub const METADATA_VERSION: u16 = 72;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -291,6 +291,10 @@ pub enum MetaCommand {
         /// (`ShardAssignment::carry_raft_target`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_counter: bool,
+        /// Level 72: formed-set changes keep at least half of the reported
+        /// voters (and at least one) instead of half of the next set (#3296).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        joint_top_up: bool,
     },
     /// Write only if the shard is at `expected_generation` (`None`: has no
     /// assignment), checked as the command applies.
@@ -337,6 +341,9 @@ pub enum MetaCommand {
         /// Level 50: as for `PutShardAssignment`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_counter: bool,
+        /// Level 72: as for `PutShardAssignment`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        joint_top_up: bool,
     },
     /// The placement lease goes to `holder`, advancing the token if it
     /// changes hands. Proposed only by a confirmed leader, so no expiry.
@@ -631,6 +638,11 @@ pub enum MetaCommand {
         /// overwrites a newer copy id the broker just reported (#3322).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         if_unreported: bool,
+        /// Level 72: a target settled by this report keeps at least half of
+        /// the reported voters (and at least one) instead of half of the next
+        /// set (#3296). Set by `settle_for_level`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        joint_top_up: bool,
     },
     /// Raise the offset floor of each shard a leader reports, where the
     /// report is above it; the others are skipped one by one
@@ -1412,6 +1424,7 @@ pub fn settle_for_level(command: &[u8], level: u16) -> Result<Option<Vec<u8>>, V
                 let keep = level >= super::RAFT_ORDERED_LEVEL;
                 let hold = gated == COPY_ID_OP && level >= super::FIRST_FORM_LEVEL;
                 let seed = gated == COPY_ID_OP && level >= super::REFORM_RECORD_LEVEL;
+                let top_up = gated == COPY_ID_OP && level >= super::JOINT_TOP_UP_LEVEL;
                 Ok(edit_command_json(command, |object| {
                     let mut edited = if keep {
                         object.insert("keep_ordered".to_string(), true.into()) != Some(true.into())
@@ -1428,6 +1441,7 @@ pub fn settle_for_level(command: &[u8], level: u16) -> Result<Option<Vec<u8>>, V
                     } else {
                         object.remove("keep_seed").is_some()
                     };
+                    edited |= flag_edit(object, "joint_top_up", top_up);
                     edited
                 }))
             }

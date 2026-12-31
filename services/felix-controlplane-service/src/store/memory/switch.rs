@@ -156,6 +156,7 @@ pub(super) async fn record_raft_copy_id(
     group_epoch: Option<u64>,
     epochs: bool,
     if_unreported: bool,
+    joint_top_up: bool,
 ) -> StoreResult<bool> {
     // The stream or cache the shard belongs to, read before the locks below,
     // which no stream or cache write takes. A stream's durability never
@@ -219,8 +220,13 @@ pub(super) async fn record_raft_copy_id(
     });
     // A target names only the set it was written from, so one from a set
     // placement has not filled yet would form a group short of the
-    // replica count. Decided here, not by the reporting broker.
-    if started_on_raft {
+    // replica count. Decided here, not by the reporting broker. Once the
+    // group has already formed at this incarnation and epoch, or moved past
+    // epoch 0 (for example after an abandon), a short set is not an epoch-0
+    // first form, so level 72 lets its members report and settle the target.
+    if started_on_raft
+        && !(joint_top_up && (existing.group_epoch() > 0 || existing.is_raft_formed()))
+    {
         let wanted = owner.map_or(0, |(_, _, factor)| factor as usize);
         let placed = 1 + existing.replicas.len();
         if placed < wanted {
@@ -278,7 +284,7 @@ pub(super) async fn record_raft_copy_id(
     }
     stored.record_raft_copy_id(node_id, copy_id);
     let moved = stored
-        .settle_raft_target(hold_formed)
+        .settle_raft_target_with(hold_formed, joint_top_up)
         .map_err(|err| StoreError::Conflict(err.to_string()))?;
     // In the same write as the target, so the list holds it before any
     // broker can read it.
@@ -629,6 +635,7 @@ impl InMemoryStore {
         group_epoch: Option<u64>,
         epochs: bool,
         if_unreported: bool,
+        joint_top_up: bool,
     ) -> StoreResult<bool> {
         // A group decides the engine from its recorded identity alone, so
         // every member applies the same; one with none recorded holds no
@@ -654,6 +661,7 @@ impl InMemoryStore {
             group_epoch,
             epochs,
             if_unreported,
+            joint_top_up,
         )
         .await
     }

@@ -239,6 +239,12 @@ pub(crate) const RAFT_LEADER_LEVEL: u16 = 52;
 /// (`ShardAssignment::raft_target_counter`).
 pub(crate) const TARGET_COUNTER_LEVEL: u16 = 50;
 
+/// The metadata level whose members allow a formed Raft group's set and target
+/// changes to keep at least half of the reported voters (and at least one)
+/// instead of half of the next set, letting a short set top up in one joint
+/// change (#3296).
+pub(crate) const JOINT_TOP_UP_LEVEL: u16 = 72;
+
 use crate::store::memory::InMemoryStore;
 use crate::store::propose::{Propose, unexpected_shape};
 use crate::store::raft::command::{

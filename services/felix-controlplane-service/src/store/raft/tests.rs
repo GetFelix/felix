@@ -1582,9 +1582,9 @@ async fn the_placed_record_waits_for_every_member_and_survives_a_snapshot() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // Every assignment write at the current level carries the hold and
-    // the counter flag.
-    assert_eq!(store.member().machine.join_floor(), TARGET_COUNTER_LEVEL);
+    // Every assignment write at the current level carries the hold,
+    // the counter flag, and the joint top-up flag.
+    assert_eq!(store.member().machine.join_floor(), JOINT_TOP_UP_LEVEL);
 
     let moved = store
         .put_shard_assignment(set(shard, &["broker-z"]))
@@ -1621,7 +1621,7 @@ async fn the_placed_record_waits_for_every_member_and_survives_a_snapshot() {
             .brokers,
         brokers
     );
-    assert_eq!(restored.join_floor(), TARGET_COUNTER_LEVEL);
+    assert_eq!(restored.join_floor(), JOINT_TOP_UP_LEVEL);
 }
 
 /// An import marks the streams and caches it restores, so every member
@@ -2100,16 +2100,17 @@ async fn pending_sets_wait_for_every_member() {
     );
 
     // The log now holds the finalize, a level 26 entry, and assignment
-    // writes that carry the level 45 hold, and the finalize lifts the
-    // floor to 50, which a member below refuses.
+    // writes that carry the level 72 joint top-up flag, lifting the
+    // floor to JOINT_TOP_UP_LEVEL, which a member below refuses.
     let old = stub_member(Arc::new(std::sync::atomic::AtomicU16::new(20))).await;
     let refused = store
         .member()
         .handle
         .add_learner_without_waiting(3, old)
         .await;
+    let expected = format!("the group is at {JOINT_TOP_UP_LEVEL}");
     assert!(
-        matches!(&refused, Err(err) if err.to_string().contains("the group is at 50")),
+        matches!(&refused, Err(err) if err.to_string().contains(&expected)),
         "a member below level 21 joined: {refused:?}"
     );
 }
@@ -3974,6 +3975,7 @@ async fn a_raft_copy_id_waits_for_every_member_known_at_level_36() {
             group_epoch: None,
             keep_seed: false,
             if_unreported: false,
+            joint_top_up: false,
         });
         let answer = store.member().handle.write(raw).await.expect("answered");
         let result = crate::store::raft::command::decode_result(&answer).expect("decodes");
@@ -4461,6 +4463,169 @@ async fn a_vouched_copy_id_waits_for_level_71_and_refuses_an_already_reported_se
                 );
                 let after = shared.get_shard_assignment(&held.key).await.expect("shard");
                 assert!(!after.raft.copy_ids().contains_key("broker-z"));
+            }
+        })
+        .await;
+    }
+}
+
+/// A 1-voter to 3-member joint top-up is refused below level 72 (half of
+/// next set) and accepted at level 72 (half of reported voters), settling the
+/// three-member target (#3296).
+#[tokio::test]
+async fn a_joint_top_up_from_one_voter_to_three_waits_for_level_72() {
+    for (level, allowed) in [
+        (super::JOINT_TOP_UP_LEVEL - 1, false),
+        (super::JOINT_TOP_UP_LEVEL, true),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (store, _version) = raft_store_with_member_at(dir.path(), level).await;
+        let shared: &MetadataStore = store.as_ref();
+        crate::store::contract::shards::on_streams_of_its_own(shared, async {
+            let held = crate::store::contract::raft_targets::held_set(shared).await;
+            let mut formed = crate::store::contract::raft_floors::entry(&held, 1, 1);
+            // Report only broker-x voting (matching a 1-voter RF 3 shard).
+            formed.voters = Some(std::collections::BTreeMap::from([(
+                "broker-x".to_string(),
+                41,
+            )]));
+            shared
+                .record_raft_floors("broker-x", vec![formed])
+                .await
+                .expect("floors");
+            let mut grown = held.clone();
+            grown.replicas = vec!["broker-y".to_string(), "broker-z".to_string()];
+            let move_result = shared.put_shard_assignment(grown).await;
+            if allowed {
+                let written = move_result.expect("1 -> 3 allowed at level 72");
+                assert_eq!(written.replicas.len(), 2);
+                for (node, copy_id) in [("broker-x", 41), ("broker-y", 42), ("broker-z", 43)] {
+                    let process = shared.get_node(node).await.expect("node").status;
+                    shared
+                        .record_raft_copy_id(
+                            &held.key,
+                            node,
+                            process.registered_at_millis,
+                            process.incarnation,
+                            copy_id,
+                            Some(held.incarnation),
+                            Some(held.group_epoch()),
+                        )
+                        .await
+                        .expect("copy id");
+                }
+                let after = shared.get_shard_assignment(&held.key).await.expect("shard");
+                let target = after.raft.target().expect("three-member target settled");
+                assert_eq!(target.members.len(), 3, "{target:?}");
+            } else {
+                assert!(
+                    matches!(move_result, Err(StoreError::Conflict(_))),
+                    "at {level}: {move_result:?}"
+                );
+            }
+        })
+        .await;
+    }
+}
+
+/// An unformed epoch-0 RF 3 shard with one broker stays refused at both level
+/// 71 and 72, while an abandoned epoch-1 shard placed on one leader accepts
+/// its copy id report at level 72 and refuses it below level 72 (#3296).
+#[tokio::test]
+async fn a_short_set_reports_copy_id_past_epoch_zero_at_level_72() {
+    use crate::model::{AbandonEpochStart, NodeLifecycle, PlacementAck};
+    for (level, allowed) in [
+        (super::JOINT_TOP_UP_LEVEL - 1, false),
+        (super::JOINT_TOP_UP_LEVEL, true),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (store, _version) = raft_store_with_member_at(dir.path(), level).await;
+        let shared: &MetadataStore = store.as_ref();
+        crate::store::contract::shards::on_streams_of_its_own(shared, async {
+            crate::store::contract::shards::next_stream();
+            crate::store::contract::shards::seed_with_replicas(shared, 3).await;
+            let inc = shared.placement_incarnation().await.expect("incarnation");
+            for node in ["broker-x", "broker-y"] {
+                let heard = PlacementAck {
+                    incarnation: inc,
+                    node_incarnation: shared
+                        .get_node(node)
+                        .await
+                        .expect("node")
+                        .status
+                        .incarnation,
+                };
+                shared.record_placement_ack(node, heard).await.expect("ack");
+            }
+            let shard = shared
+                .put_shard_assignment(crate::store::contract::shards::assignment(0, "broker-x"))
+                .await
+                .expect("assign");
+
+            // Unformed epoch-0 short set: always refused.
+            let bx = shared.get_node("broker-x").await.expect("node").status;
+            let unformed = shared
+                .record_raft_copy_id(
+                    &shard.key,
+                    "broker-x",
+                    bx.registered_at_millis,
+                    bx.incarnation,
+                    11,
+                    Some(shard.incarnation),
+                    None,
+                )
+                .await;
+            assert!(
+                matches!(unformed, Err(StoreError::Conflict(_))),
+                "at {level}: {unformed:?}"
+            );
+
+            // Abandon onto broker-y at epoch 1 (placed = 1 < RF 3, formed = None).
+            shared
+                .set_node_lifecycle("broker-x", NodeLifecycle::Down)
+                .await
+                .expect("down");
+            shared.declare_node_dead("broker-x").await.expect("dead");
+            let abandoned = shared
+                .abandon_raft_epoch(
+                    &shard.key,
+                    AbandonEpochStart {
+                        incarnation: shard.incarnation,
+                        expected_epoch: shard.group_epoch(),
+                        expected_generation: shard.generation,
+                        leader: "broker-y".to_string(),
+                        planned_at_millis: 1_800_000_000_000,
+                        offset_gap: felix_storage::raft_copy::DEFAULT_OFFSET_GAP,
+                        offsets: false,
+                    },
+                )
+                .await
+                .expect("abandon");
+            let by = shared.get_node("broker-y").await.expect("node").status;
+            let report = shared
+                .record_raft_copy_id(
+                    &abandoned.key,
+                    "broker-y",
+                    by.registered_at_millis,
+                    by.incarnation,
+                    99,
+                    Some(abandoned.incarnation),
+                    Some(1),
+                )
+                .await;
+            if allowed {
+                assert!(report.expect("epoch 1 accepted at 72"));
+                let after = shared
+                    .get_shard_assignment(&abandoned.key)
+                    .await
+                    .expect("shard");
+                let target = after.raft.target().expect("seed target settled");
+                assert_eq!(target.members.get("broker-y"), Some(&99));
+            } else {
+                assert!(
+                    matches!(report, Err(StoreError::Conflict(_))),
+                    "at {level}: {report:?}"
+                );
             }
         })
         .await;
