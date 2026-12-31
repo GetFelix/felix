@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798678836886,
+  "lastUpdate": 1798680319375,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -92612,6 +92612,58 @@ window.BENCHMARK_DATA = {
             "range": "17636.22",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1796236.06\nmean: 1798957.29\nstdev: 17636.22\ncv: 0.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e46e4f51e199dedd66f1883c218daa35332bb8b0",
+          "message": "perf(publish): answer MQTT and forwarded publishes via callback and release inline (#4222)\n\n* perf(publish): answer MQTT and forwarded publishes via callback and release inline\n\nForwarded publishes and MQTT writes previously awaited Proposed::complete(),\nso dropping ProposedPublish after an idle commit spawned a background task per\npublish to run the fanout release. ProposedPublish::complete_then also bailed\nout to a spawned task on Ok early-write acks whenever answer_within was set.\n\nAdd ProposedPublish::complete_then_async (and matching wrappers on\nProposedIdempotent and Proposed), only bail out to Drop on bounded Err outcomes\n(timeouts and refusals), wire PeerRequestHandler::handle_from_answering with\nPeerAnswer for ForwardingHandler, and wire Writes::write_then with WriteAnswer\nand inline release driving in felix-mqtt. Add single-thread tests verifying\nthat both forwarded and MQTT Raft writes invoke their answer callback before\nfanout and deliver inline without spawning a release task when the hold is idle.\n\nFixes #3456\n\nSpec-Unaffected: broker publish completion and fanout scheduling only; no wire, storage, or modelled protocol changes\n\n* fix(broker): restore complete_then early return and bound complete_then_async\n\nRestore ProposedPublish::complete_then to match main so bounded callers such as publish_direct still return immediately on early Ok(Early::Written) acknowledgements instead of blocking on commit.\n\nBound the post-early-ack finishing wait in ProposedPublish::complete_then_async with timeout_at(deadline) so healthy forwarded plain publishes still finish and release inline while partitioned leaders hand off to Drop at the deadline without leaking PeerServer forward permits.\n\nAdd a unit test covering prompt inline delivery and deadline fallback to Drop, and update the shifted line citations in docs/raft-conditional-precondition-design.md.\n\nSpec-Unaffected: only adjusts local future completion and task handoff inside ProposedPublish; no wire, storage, or modelled protocol changes.\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T01:16:57Z",
+          "tree_id": "8c84db4e86d5d8e657228620cfde683e50ab3ac5",
+          "url": "https://github.com/GetFelix/felix/commit/e46e4f51e199dedd66f1883c218daa35332bb8b0"
+        },
+        "date": 1798680318384,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 357127,
+            "range": "16081.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 357127.00\nmean: 354009.63\nstdev: 16081.67\ncv: 4.54%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 357127,
+            "range": "16081.67",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 357127.00\nmean: 354009.63\nstdev: 16081.67\ncv: 4.54%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83353.73,
+            "range": "3987.96",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83353.73\nmean: 81657.69\nstdev: 3987.96\ncv: 4.88%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 833537.26,
+            "range": "39879.56",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 833537.26\nmean: 816576.89\nstdev: 39879.56\ncv: 4.88%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
