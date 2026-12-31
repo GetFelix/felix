@@ -4309,8 +4309,57 @@ async fn a_reform_base_keeps_its_offsets_only_at_level_61() {
     }
 }
 
-/// A re-form's start writes its epoch's target only from level 64. Below it
-/// a member would start the epoch and leave the target, so no member does.
+/// A re-form base whose `first_offset` differs from `first_index` is refused
+/// below level 61, because dropping it would start the epoch at `first_index`.
+#[tokio::test]
+async fn a_reform_base_with_divergent_first_offset_is_refused_below_level_61() {
+    for (level, ok) in [
+        (RAFT_EPOCH_OFFSETS_LEVEL - 1, false),
+        (RAFT_EPOCH_OFFSETS_LEVEL, true),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (store, _version) = raft_store_with_member_at(dir.path(), level).await;
+        let shared: &MetadataStore = store.as_ref();
+        crate::store::contract::shards::on_streams_of_its_own(shared, async {
+            let shard = crate::store::contract::raft_targets::held_set(shared).await;
+            shared.delete_node("broker-z").await.expect("deregister");
+            if ok {
+                let offsets = felix_common::fleet::RAFT_REFORM_OFFSETS.name();
+                for (id, port) in [("broker-x", 7596), ("broker-y", 7597)] {
+                    let mut n = shared.get_node(id).await.expect("node");
+                    n.status.features.insert(offsets.to_string());
+                    let _ = port;
+                    shared.register_node(n).await.expect("re-register");
+                }
+                shared
+                    .finalize_fleet_feature(offsets)
+                    .await
+                    .expect("finalize offsets");
+            }
+            let mut start = crate::store::contract::reform_epochs::start(&shard, 0, 10);
+            start.base.first_offset = Some(25);
+            start.base.lost_end = Some(20);
+            let result = shared.start_reformed_epoch(&shard.key, start).await;
+            if ok {
+                let written = result.expect("epoch 1");
+                let base = written.raft.bases().expect("bases").bases[0];
+                assert_eq!((base.first_offset, base.lost_end), (Some(25), Some(20)));
+            } else {
+                assert!(
+                    matches!(result, Err(StoreError::Conflict(ref why)) if why.contains("metadata version 61")),
+                    "at {level}: {result:?}"
+                );
+                let after = shared.get_shard_assignment(&shard.key).await.expect("shard");
+                assert_eq!(after.group_epoch(), 0, "epoch was not written at {level}");
+            }
+        })
+        .await;
+    }
+}
+
+/// A re-form's start that needs a new epoch target is refused below level 64
+/// (leaving the epoch unwritten), while one whose target already names the
+/// copies held succeeds. At level 64 the new target is written.
 #[tokio::test]
 async fn a_reform_writes_its_epochs_target_only_at_level_64() {
     for (level, settled) in [
@@ -4323,15 +4372,27 @@ async fn a_reform_writes_its_epochs_target_only_at_level_64() {
         crate::store::contract::shards::on_streams_of_its_own(shared, async {
             let (held, plan) =
                 crate::store::contract::reform_epochs::reopened_under_new_copy_ids(shared).await;
-            let written = shared
-                .start_reformed_epoch(&held.key, plan)
-                .await
-                .expect("epoch 1");
-            let named = written
-                .raft
-                .target()
-                .and_then(|target| target.members.get("broker-x").copied());
-            assert_eq!(named, Some(if settled { 51 } else { 41 }), "at {level}");
+            let result = shared.start_reformed_epoch(&held.key, plan).await;
+            if settled {
+                let written = result.expect("epoch 1");
+                let named = written
+                    .raft
+                    .target()
+                    .and_then(|target| target.members.get("broker-x").copied());
+                assert_eq!(named, Some(51), "at {level}");
+            } else {
+                assert!(
+                    matches!(result, Err(StoreError::Conflict(ref why)) if why.contains("metadata version 64")),
+                    "at {level}: {result:?}"
+                );
+                let after = shared.get_shard_assignment(&held.key).await.expect("shard");
+                assert_eq!(after.group_epoch(), 0, "epoch was not written at {level}");
+                let named = after
+                    .raft
+                    .target()
+                    .and_then(|target| target.members.get("broker-x").copied());
+                assert_eq!(named, Some(41), "old target stayed at {level}");
+            }
         })
         .await;
     }

@@ -46,6 +46,7 @@ fn report() -> WireReport {
             ends: Default::default(),
         },
         kept: Vec::new(),
+        unreadable: None,
     }
 }
 
@@ -102,6 +103,48 @@ async fn a_refused_report_is_returned() {
     let refused = tick(&taking, "b1", None, &features(), read, no_stop()).await;
     assert_eq!(refused, None);
     assert_eq!(taking.reform_reports().len(), 1);
+}
+
+#[test]
+fn transient_report_failures_do_not_claim_plans_will_block() {
+    for status in [
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        assert!(is_transient_report_failure(status), "{status}");
+        let msg = report_refusal_message(status);
+        assert!(!msg.contains("will block"), "{status}: {msg}");
+        assert!(msg.contains("retrying"), "{status}: {msg}");
+    }
+    for status in [
+        StatusCode::CONFLICT,
+        StatusCode::FORBIDDEN,
+        StatusCode::BAD_REQUEST,
+    ] {
+        assert!(!is_transient_report_failure(status), "{status}");
+        let msg = report_refusal_message(status);
+        assert!(msg.contains("will block"), "{status}: {msg}");
+    }
+}
+
+#[test]
+fn copy_errors_strip_host_paths_before_sending() {
+    let dir = std::path::Path::new("/var/lib/felix/streams/orders-0");
+    let sanitized = sanitize_copy_error(
+        dir,
+        &"failed to open /var/lib/felix/streams/orders-0/seg.log under /var/lib/felix/streams",
+    );
+    assert!(!sanitized.contains("/var/lib/felix"), "{sanitized}");
+    assert!(sanitized.contains("<copy>/seg.log"), "{sanitized}");
+    assert!(sanitized.contains("<data-dir>"), "{sanitized}");
+
+    let wire = WireReport::unreadable(sanitized);
+    assert_eq!(wire.version, 0);
+    assert_eq!(
+        felix_storage::raft_copy::BrokerReport::try_from(wire).unwrap_err(),
+        felix_storage::raft_copy::VersionMismatch(0)
+    );
 }
 
 /// A control plane without surveys, or with none for this broker, is sent

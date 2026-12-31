@@ -115,7 +115,7 @@ impl RaftShards {
             }
         };
         if answer.status != reqwest::StatusCode::OK {
-            tracing::warn!(shard = ?key, status = %answer.status, reason = answer.text(), "the control plane refused to re-form this shard; it stays not ready until an operator re-forms it");
+            tracing::warn!(shard = ?key, status = %answer.status, reason = answer.text(), "the control plane refused to re-form this shard; the next pass will try again while the copy stays stopped");
             return Ok(AloneReform::Done);
         }
         tracing::warn!(shard = ?key, epoch, "a relaxed crash rotated this shard's only copy; the control plane recorded its next epoch");

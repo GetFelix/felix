@@ -402,78 +402,101 @@ pub(crate) async fn epoch_start_level(port: &dyn Propose, needs: u16) -> StoreRe
 }
 
 pub(crate) async fn start_reformed_epoch(
+    store: &crate::store::memory::InMemoryStore,
     port: &dyn Propose,
     key: &ShardKey,
     start: ReformEpochStart,
 ) -> StoreResult<crate::model::ShardAssignment> {
     let level = epoch_start_level(port, REFORM_EPOCH_LEVEL).await?;
+    require_target_level_if_due(store, level, key, &start).await?;
+    let start = base_offsets_at_level(level, start)?;
     let written = assignment_of(
         port,
         MetaCommand::StartReformedEpoch {
             key: key.clone(),
-            start: base_offsets_at_level(level, start),
+            start,
             settle_target: level >= REFORM_TARGET_LEVEL,
         },
     )
     .await?;
-    warn_target_left(level, &written);
+    warn_target_left(&written);
     Ok(written)
 }
 
 pub(crate) async fn start_alone_epoch(
+    store: &crate::store::memory::InMemoryStore,
     port: &dyn Propose,
     key: &ShardKey,
     node_id: &str,
     start: ReformEpochStart,
 ) -> StoreResult<crate::model::ShardAssignment> {
     let level = epoch_start_level(port, REFORM_ALONE_LEVEL).await?;
+    require_target_level_if_due(store, level, key, &start).await?;
+    let start = base_offsets_at_level(level, start)?;
     let written = assignment_of(
         port,
         MetaCommand::StartAloneEpoch {
             key: key.clone(),
             node_id: node_id.to_string(),
-            start: base_offsets_at_level(level, start),
+            start,
             settle_target: level >= REFORM_TARGET_LEVEL,
         },
     )
     .await?;
-    warn_target_left(level, &written);
+    warn_target_left(&written);
     Ok(written)
+}
+
+/// Refuse an epoch write below [`REFORM_TARGET_LEVEL`] when the shard needs a
+/// new Raft target, including when the level dropped after an earlier check.
+async fn require_target_level_if_due(
+    store: &crate::store::memory::InMemoryStore,
+    level: u16,
+    key: &ShardKey,
+    start: &ReformEpochStart,
+) -> StoreResult<()> {
+    if level >= REFORM_TARGET_LEVEL {
+        return Ok(());
+    }
+    if let Ok(held) = store.get_shard_assignment(key).await
+        && held.incarnation == start.incarnation
+        && held.group_epoch() == start.expected_epoch
+        && held.epoch_target_due(&start.voters)
+    {
+        return Err(below_level(REFORM_TARGET_LEVEL));
+    }
+    Ok(())
 }
 
 /// Say so when an epoch started with a target that does not name the copies
 /// its brokers hold.
-fn warn_target_left(level: u16, written: &crate::model::ShardAssignment) {
+fn warn_target_left(written: &crate::model::ShardAssignment) {
     if !written.target_outdated() {
         return;
     }
-    if level < REFORM_TARGET_LEVEL {
-        tracing::warn!(
-            shard = ?written.key,
-            level,
-            needs = REFORM_TARGET_LEVEL,
-            "a re-formed epoch started with the old group's Raft target, so the shard may stay \
-             on the copies it started with; finish upgrading every control-plane member before \
-             re-forming another shard"
-        );
-    } else {
-        tracing::info!(
-            shard = ?written.key,
-            "a re-formed epoch started before any of its voters reported the copy it starts \
-             from; the target is written when one does"
-        );
-    }
+    tracing::info!(
+        shard = ?written.key,
+        "a re-formed epoch started before any of its voters reported the copy it starts \
+         from; the target is written when one does"
+    );
 }
 
 /// `start` with its base's offsets left out below the level that keeps
-/// them, where a member would refuse the entry. The base then reads as
-/// starting its offsets at its first index, which is what every re-form
-/// does until the bounds move to offsets.
-fn base_offsets_at_level(level: u16, start: ReformEpochStart) -> ReformEpochStart {
+/// them, where a member would refuse the entry. Refuses when `first_offset`
+/// differs from `first_index`, because starting at the first index could
+/// hand out offsets the base lost or end below the base.
+fn base_offsets_at_level(level: u16, start: ReformEpochStart) -> StoreResult<ReformEpochStart> {
     if level < RAFT_EPOCH_OFFSETS_LEVEL {
-        return without_base_offsets(start);
+        if start
+            .base
+            .first_offset
+            .is_some_and(|first_offset| first_offset != start.base.first_index)
+        {
+            return Err(below_level(RAFT_EPOCH_OFFSETS_LEVEL));
+        }
+        return Ok(without_base_offsets(start));
     }
-    start
+    Ok(start)
 }
 
 /// `start` as [`start_reformed_epoch`] writes it below the level that keeps

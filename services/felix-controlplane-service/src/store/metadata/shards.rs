@@ -321,7 +321,7 @@ impl MetadataStore {
         key: &ShardKey,
         start: crate::model::ReformEpochStart,
     ) -> StoreResult<ShardAssignment> {
-        writes::start_reformed_epoch(self.port(), key, start).await
+        writes::start_reformed_epoch(self.applied_state(), self.port(), key, start).await
     }
 
     /// Start the next epoch of `key`'s Raft group for a group of one, on the
@@ -345,7 +345,7 @@ impl MetadataStore {
         node_id: &str,
         start: crate::model::ReformEpochStart,
     ) -> StoreResult<ShardAssignment> {
-        writes::start_alone_epoch(self.port(), key, node_id, start).await
+        writes::start_alone_epoch(self.applied_state(), self.port(), key, node_id, start).await
     }
 
     /// Give up the log of `key`'s Raft group and start its next epoch empty
