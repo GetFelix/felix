@@ -406,3 +406,64 @@ async fn a_write_after_a_cut_is_not_held_for_what_it_dropped() {
     assert!(admitted_while_held(&store).await, "held for dropped bytes");
     store.close().await.expect("close");
 }
+
+/// **Once an active segment reaches the hard ceiling behind a pending seal,
+/// a leader waits past `SEAL_HOLD` until the seal settles** (#3748).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_segment_at_hard_ceiling_waits_past_seal_hold_until_seal_settles() {
+    let dir = tempdir().expect("dir");
+    let mut config = frame_config(FsyncMode::Periodic {
+        interval: Duration::from_secs(3600),
+    });
+    config.frames.segment_bytes = 2 << 20;
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", config).expect("open");
+    store.set_seal_hold_for_tests(Duration::from_millis(50));
+    // Keep the hard ceiling above the first append into the new active
+    // segment, then cross it with a second append while the seal is held.
+    store.set_hard_ceiling_for_tests(3 << 20);
+    store.hold_fsyncs();
+
+    let mut at = 0;
+    while store.inner.log.read().sealing().is_none() {
+        put_big(&store, at).await;
+        at += 4;
+    }
+    assert!(
+        store.inner.ceiling.over_hard_limit().is_none(),
+        "hard ceiling fired immediately after rolling"
+    );
+    while store.inner.ceiling.over_hard_limit().is_none() {
+        put_big(&store, at).await;
+        at += 4;
+    }
+    assert!(
+        store.admission_due(),
+        "hard ceiling did not mark admission due"
+    );
+
+    let admitting = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            store.admit(WRITE, tokio::time::Instant::now(), false).await;
+        })
+    };
+    // Sleep well past SEAL_HOLD (50 ms) while fsyncs remain held.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let still_held = !admitting.is_finished();
+    // Release before asserting so a failure cannot hang runtime shutdown.
+    store.release_fsyncs();
+    assert!(
+        still_held,
+        "hard ceiling returned at SEAL_HOLD before seal settled"
+    );
+
+    tokio::time::timeout(BOUND, admitting)
+        .await
+        .expect("hard ceiling remained blocked after the seal settled")
+        .expect("join");
+    assert!(
+        store.inner.ceiling.over_hard_limit().is_none(),
+        "seal still appeared over the hard limit after admit returned"
+    );
+    store.close().await.expect("close");
+}

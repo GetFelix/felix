@@ -94,7 +94,7 @@ say how much disk it protects.
 
 The log's size is what retention already weighs: sealed segments plus the
 active one (`disk_log/segments.rs:284` `retention_plan`,
-`raft_log/frame_log.rs:1645` `sealed_sizes`). So everything in the log counts
+`raft_log/frame_log.rs:1649` `sealed_sizes`). So everything in the log counts
 without a rule of its own:
 
 | Counted | Why |
@@ -684,7 +684,7 @@ nothing by itself. Felix keeps records until retention or a trim takes them.
 Today that can leave a full tenant stuck. A trim hides records, and members
 then purge whole sealed segments below the floor on the retention tick, 60 s by
 default (`shards/raft/retention.rs:106`). The active segment is never removed
-(`raft_log/frame_log.rs:1711` `purge_through`), and it can hold 256 MiB. A
+(`raft_log/frame_log.rs:1715` `purge_through`), and it can hold 256 MiB. A
 64-shard stream at replication factor 3 can keep 48 GiB in active segments that
 no trim reaches. Refused writes also mean the segments never fill and roll. A
 cache's log is cut only every 16,384 entries
@@ -727,7 +727,7 @@ does not cost a snapshot on every tick.
 
 **Store the floor before the entry that set it goes.** Today's bound never
 reaches the trim entry behind the floor. The new one does. After that purge the
-log forgets the trim (`raft_log/frame_store.rs:1906` `keep_head`,
+log forgets the trim (`raft_log/frame_store.rs:1907` `keep_head`,
 `disk_log/head.rs:289` `prune_below`). The floor is rebuilt at open only from
 trim entries and the `raft-floor` file (`disk_log/head/frames.rs:33`
 `open`), and that file is written today only by a snapshot install

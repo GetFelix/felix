@@ -102,7 +102,7 @@ async fn paced_writes_queue_their_shares() {
 /// **Appends go past the ceiling only for the seal one passed it for.**
 #[test]
 fn the_ceiling_is_passed_for_one_seal() {
-    let ceiling = Ceiling::new();
+    let ceiling = Ceiling::new(MIB);
     assert!(!ceiling.is_passed(None));
     assert!(!ceiling.is_passed(Some(5)));
     ceiling.pass(5);

@@ -26,6 +26,12 @@ use crate::{StorageError, metrics_names};
 /// has time to commit.
 pub(super) const SEAL_HOLD: Duration = Duration::from_millis(2500);
 
+/// The most an active segment may grow while a seal is pending before a
+/// leader holds new writes until that seal settles, in multiples of
+/// `segment_bytes`. Keeps a slow disk from turning an overdue seal into
+/// gigabytes to flush (#3748).
+pub(super) const HARD_CEILING_SEGMENTS: u64 = 4;
+
 /// The least [`Pacing::limit`], so that with small segments a write under
 /// `Periodic` does not wait for a sync each time.
 const LIMIT_LEAST: u64 = 16 << 20;
@@ -281,6 +287,15 @@ pub(super) struct Ceiling {
     hold: AtomicU64,
     /// The log's settled seal, as [`FrameLog::settled`] last said.
     settled: AtomicU64,
+    /// The log's pending seal, as [`FrameLog::sealing`] last said, or
+    /// `u64::MAX` when no seal is pending.
+    sealing: AtomicU64,
+    /// The active segment's size in bytes, as [`FrameLog::active_size_bytes`]
+    /// last said. Updated before `sealing` so a reader observing a new seal
+    /// after `sealing` (Acquire) sees the rolled active segment's size.
+    active_bytes: AtomicU64,
+    /// Hard cap on the active segment while a seal is pending.
+    hard_limit: AtomicU64,
     /// The pending seal an append has written past the ceiling for, or
     /// `u64::MAX`. Later appends go past it inline until that seal settles:
     /// stopping each at the ceiling cost every one a flush request and a
@@ -296,10 +311,13 @@ pub(super) struct Ceiling {
 }
 
 impl Ceiling {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(segment_bytes: u64) -> Self {
         Self {
             hold: AtomicU64::new(SEAL_HOLD.as_nanos() as u64),
             settled: AtomicU64::new(0),
+            sealing: AtomicU64::new(u64::MAX),
+            active_bytes: AtomicU64::new(0),
+            hard_limit: AtomicU64::new(segment_bytes.saturating_mul(HARD_CEILING_SEGMENTS).max(1)),
             passed: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             stops: AtomicU64::new(0),
@@ -313,6 +331,11 @@ impl Ceiling {
         self.hold.store(hold.as_nanos() as u64, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(super) fn set_hard_limit(&self, bytes: u64) {
+        self.hard_limit.store(bytes.max(1), Ordering::Relaxed);
+    }
+
     /// A seal appends have written past the ceiling for that has not
     /// settled. Two atomic loads.
     pub(super) fn overdue(&self) -> Option<u64> {
@@ -320,14 +343,28 @@ impl Ceiling {
         (passed != u64::MAX && passed > self.settled.load(Ordering::Acquire)).then_some(passed)
     }
 
+    /// A pending seal whose active segment has reached the hard ceiling.
+    /// A leader waits for this seal to settle without the `SEAL_HOLD` cap.
+    pub(super) fn over_hard_limit(&self) -> Option<u64> {
+        let sealing = self.sealing.load(Ordering::Acquire);
+        if sealing == u64::MAX || sealing <= self.settled.load(Ordering::Acquire) {
+            return None;
+        }
+        (self.active_bytes.load(Ordering::Acquire) >= self.hard_limit.load(Ordering::Relaxed))
+            .then_some(sealing)
+    }
+
     /// How long after it was queued a write may be held for an overdue seal.
     pub(super) fn hold(&self) -> Duration {
         Duration::from_nanos(self.hold.load(Ordering::Relaxed))
     }
 
-    /// The log's seals up to `seal` have settled.
-    pub(super) fn settled(&self, seal: u64) {
-        self.settled.fetch_max(seal, Ordering::AcqRel);
+    /// Record the log's settled seal, pending seal, and active segment size.
+    pub(super) fn note_log(&self, settled: u64, sealing: Option<u64>, active_bytes: u64) {
+        self.active_bytes.store(active_bytes, Ordering::Release);
+        self.sealing
+            .store(sealing.unwrap_or(u64::MAX), Ordering::Release);
+        self.settled.fetch_max(settled, Ordering::AcqRel);
     }
 
     /// Whether appends go past the ceiling for `sealing`, the log's pending
@@ -359,7 +396,13 @@ impl FrameStore {
     /// at the disk's pace and each pays a little instead of a few paying a
     /// seal. Not on the Raft core, where a wait would hold up heartbeats.
     ///
-    /// First the leader holds the write while a segment's worth is unsynced,
+    /// First, if the active segment has reached the hard ceiling
+    /// (`HARD_CEILING_SEGMENTS` times `segment_bytes`) while a seal is still
+    /// pending, the leader asks for a flush and waits past [`SEAL_HOLD`] until
+    /// that seal settles (or the store stops), keeping a slow disk from
+    /// turning one overdue seal into gigabytes to flush.
+    ///
+    /// Next the leader holds the write while a segment's worth is unsynced,
     /// until all that was written by then is synced, or while its appends
     /// are past a pending seal's ceiling, until that seal lands. Either hold
     /// ends [`SEAL_HOLD`] after the write was `queued`. Waiting for all of
@@ -372,9 +415,20 @@ impl FrameStore {
     /// its writes.
     pub async fn admit(&self, bytes: u64, queued: tokio::time::Instant, pace: bool) {
         let inner = &self.inner;
-        let durable = inner.durable.bytes();
+        let mut durable = inner.durable.bytes();
         if inner.pacing.flush_due(durable) && inner.pacing.ask_flush() {
             self.request_flush();
+        }
+        if let Some(seal) = inner.ceiling.over_hard_limit() {
+            let began = tokio::time::Instant::now();
+            self.request_flush();
+            self.wait_settled(seal).await;
+            metrics::histogram!(metrics_names::RAFT_LOG_ADMIT_WAIT_SECONDS)
+                .record(began.elapsed().as_secs_f64());
+            if inner.ceiling.over_hard_limit() == Some(seal) {
+                return;
+            }
+            durable = inner.durable.bytes();
         }
         let overdue = inner.ceiling.overdue();
         // After a cut, bytes it dropped count as unsynced until the next
@@ -429,7 +483,8 @@ impl FrameStore {
     pub fn admission_due(&self) -> bool {
         let inner = &self.inner;
         let durable = inner.durable.bytes();
-        inner.ceiling.overdue().is_some()
+        inner.ceiling.over_hard_limit().is_some()
+            || inner.ceiling.overdue().is_some()
             || inner.pacing.flush_due(durable)
             || inner.pacing.paces(durable)
     }
@@ -452,6 +507,13 @@ impl FrameStore {
     #[cfg(test)]
     pub(crate) fn set_seal_hold_for_tests(&self, hold: Duration) {
         self.inner.ceiling.set_hold(hold);
+    }
+
+    /// Set the active segment size at which a pending seal blocks writes past
+    /// `SEAL_HOLD`.
+    #[cfg(test)]
+    pub(crate) fn set_hard_ceiling_for_tests(&self, bytes: u64) {
+        self.inner.ceiling.set_hard_limit(bytes);
     }
 
     /// Set how many unsynced bytes make [`Self::admit`] hold a write.
