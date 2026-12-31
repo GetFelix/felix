@@ -16,13 +16,15 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use felix_broker::LogKind;
 use felix_storage::disk_log::engine_marker;
 use felix_storage::disk_log::layout::incarnation_dir;
+use felix_storage::encryption::{Keyring, KeyringSource, Keyrings, SegmentKeys};
 use felix_storage::log::LogConfig;
-use felix_storage::raft_copy::{check_copy, restore_copy};
+use felix_storage::raft_copy::{check_copy, has_sealed_files, restore_copy};
 use felix_storage::raft_log::SnapshotEnd;
 use serde::Deserialize;
 
@@ -39,11 +41,61 @@ Cuts every shard log in the broker's durable storage back to the backup
 point in FILE. Run it with the broker stopped. With --node, only the shards
 the point names NODE as leader of; without it, every shard in the point
 whose data is present here. A backup of 0.7 is refused and left as it was.
+For encrypted shards, set FELIX_ENCRYPTION_ROOT_KEY_FILE (or
+FELIX_ENCRYPTION_TRANSIT_ADDR) and keep tenant_keys and controlplane_group
+in the data directory.
 
 --check changes nothing. It reads the copy of a broker's data directory in DIR
 and says which shards could not be cut back to the point, so a copy made too
 late or damaged is found when it is made. Exits 1 when any could not, or when
 DIR holds none of the point's shards.";
+
+/// Encryption keys opened offline from a broker's data directory.
+#[derive(Default)]
+pub(crate) struct RestoreKeys {
+    has_root_key: bool,
+    keyrings: Option<Keyrings>,
+    unopened: Vec<String>,
+}
+
+impl RestoreKeys {
+    /// Load offline tenant keys from `root` when `config` configures an
+    /// encryption root key. Missing `tenant_keys` is tolerated here so
+    /// plaintext-only backups still succeed without it; an encrypted shard
+    /// without `tenant_keys` is refused during planning or checking.
+    pub(crate) fn load(config: &BrokerConfig, root: &Path) -> Result<Self> {
+        if !config.encrypts() {
+            return Ok(Self::default());
+        }
+        if !root.join(crate::cluster::tenant_keys::FILE_NAME).exists() {
+            return Ok(Self {
+                has_root_key: true,
+                keyrings: None,
+                unopened: Vec::new(),
+            });
+        }
+        let Some(offline) = crate::node::encryption::offline_keys(config, root).context(
+            "open tenant encryption keys from the data directory (ensure controlplane_group and \
+             tenant_keys were copied from the broker's data directory)",
+        )?
+        else {
+            return Ok(Self {
+                has_root_key: true,
+                keyrings: None,
+                unopened: Vec::new(),
+            });
+        };
+        let keyrings = Keyrings::new(KeyringSource::new(
+            offline.store.cluster(),
+            Arc::clone(&offline.store) as _,
+        ));
+        Ok(Self {
+            has_root_key: true,
+            keyrings: Some(keyrings),
+            unopened: offline.unopened,
+        })
+    }
+}
 
 /// Run `restore-point`; `args` starts after the subcommand.
 pub async fn run(args: Vec<String>) -> Result<()> {
@@ -71,10 +123,13 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         bail!("{USAGE}");
     };
     let manifest = Manifest::read(&point)?;
+    let broker_config =
+        BrokerConfig::from_env_or_yaml_offline().context("load broker configuration")?;
     if let Some(copy) = check {
         // The settings a restore on this broker would open the copy with.
         let config = DurableStorageConfig::from_env()?.map_or_else(LogConfig::default, |d| d.log);
-        let checked = check_copies(&manifest, node.as_deref(), &copy, &config)?;
+        let keys = RestoreKeys::load(&broker_config, &copy)?;
+        let checked = check_copies_with_keys(&manifest, node.as_deref(), &copy, &config, &keys)?;
         println!(
             "all {checked} logs in {} can be restored to point {:?}",
             copy.display(),
@@ -84,8 +139,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     }
     let durable = DurableStorageConfig::from_env()?
         .context("FELIX_DURABLE_STORAGE_DIR is not set, so this broker keeps no logs to restore")?;
-    let config = BrokerConfig::from_env_or_yaml().context("load broker configuration")?;
-    let restored = restore_root(&manifest, node.as_deref(), &config, durable).await?;
+    let restored = restore_root(&manifest, node.as_deref(), &broker_config, durable).await?;
     println!(
         "restored {restored} logs to point {:?}; start this broker, and start its followers \
          without these shards' directories once restore-point has run on them too",
@@ -99,33 +153,97 @@ async fn restore_root(
     manifest: &Manifest,
     node: Option<&str>,
     config: &BrokerConfig,
-    durable: DurableStorageConfig,
+    mut durable: DurableStorageConfig,
 ) -> Result<usize> {
     let root = durable.root.clone();
     // Held to the end, so a broker started meanwhile is refused.
     let lock = crate::node::storage::lock_root(&root)?;
+    let keys = RestoreKeys::load(config, &root)?;
     // Opening storage records a run and can rotate the storage id, so a root
-    // that will be refused is refused before that.
-    raft_plan(manifest, node, &root)?;
+    // that will be refused (including any encrypted shard without its key) is
+    // refused before that.
+    raft_plan_with_keys(manifest, node, &root, &keys)?;
+    durable.log.keyrings = keys.keyrings.clone();
     let (broker, storage, _, _, _, _) =
         crate::node::storage::open_with(config, Some((durable, &lock)), None)?;
-    restore(manifest, node, &root, &broker, storage).await
+    restore_with_keys(manifest, node, &root, &broker, storage, &keys).await
 }
 
-/// What [`restore`] cuts under `root`, refusing a root this broker could not
-/// start on afterwards: one where any of those logs, or any other, is not a
-/// Raft copy. Reads only.
-fn raft_plan(manifest: &Manifest, node: Option<&str>, root: &Path) -> Result<Vec<Cut>> {
+/// What [`restore_with_keys`] cuts under `root`, refusing a root this broker
+/// could not start on afterwards: one where any of those logs, or any other, is
+/// not a Raft copy, or where any encrypted shard in the plan cannot be opened
+/// read-only under `keys`. Reads only and modifies nothing under `root`.
+fn raft_plan_with_keys(
+    manifest: &Manifest,
+    node: Option<&str>,
+    root: &Path,
+    keys: &RestoreKeys,
+) -> Result<Vec<Cut>> {
     let plan = manifest.plan(node, root)?;
     let mut refused = unservable_logs(root)?;
     for cut in &plan {
         let dir = log_dir(root, cut.kind, &cut.shard);
         if let Err(err) = ensure_raft_copy(&dir, &cut.shard.label()) {
             refused.insert(dir, format!("{err:#}"));
+        } else if let Err(err) = key_for_copy(&dir, &cut.shard, root, keys) {
+            refused.insert(dir, format!("{err:#}"));
         }
     }
     ensure_servable(root, &refused)?;
     Ok(plan)
+}
+
+/// Open `dir`'s existing `keyring` read-only if `dir` holds encrypted data.
+/// Returns `Ok(None)` for a plaintext shard.
+fn key_for_copy(
+    dir: &Path,
+    shard: &PointShard,
+    root: &Path,
+    keys: &RestoreKeys,
+) -> Result<Option<SegmentKeys>> {
+    let keyring_on_disk =
+        Keyring::load(dir).with_context(|| format!("read keyring in {}", dir.display()))?;
+    let is_encrypted = keyring_on_disk.is_some()
+        || has_sealed_files(dir).with_context(|| format!("inspect {}", dir.display()))?;
+    if !is_encrypted {
+        return Ok(None);
+    }
+    if !keys.has_root_key {
+        return Err(anyhow::Error::new(
+            felix_storage::StorageError::Unsupported(
+                "it is encrypted, and no encryption root key is configured (set \
+             FELIX_ENCRYPTION_ROOT_KEY_FILE or FELIX_ENCRYPTION_TRANSIT_ADDR)",
+            ),
+        ));
+    }
+    if keys.unopened.iter().any(|t| t == &shard.tenant_id) {
+        bail!(
+            "{} is encrypted, and tenant {}'s key in {} could not be opened under the configured \
+             root key",
+            shard.label(),
+            shard.tenant_id,
+            root.join(crate::cluster::tenant_keys::FILE_NAME).display()
+        );
+    }
+    let Some(keyrings) = &keys.keyrings else {
+        bail!(
+            "{} is encrypted, and {} has no {} file; copy it and controlplane_group from the \
+             broker's data directory",
+            shard.label(),
+            root.display(),
+            crate::cluster::tenant_keys::FILE_NAME
+        );
+    };
+    if keyring_on_disk.is_none() {
+        bail!(
+            "{} holds sealed files in {} without a keyring file; copy the shard directory again",
+            shard.label(),
+            dir.display()
+        );
+    }
+    keyrings
+        .open_existing_read_only(dir, &shard.tenant_id)
+        .with_context(|| format!("open the keyring of {} in {}", shard.label(), dir.display()))
 }
 
 /// The logs under `root` that a start refuses the whole root for, named by
@@ -176,11 +294,23 @@ fn ensure_raft_copy(dir: &Path, label: &str) -> Result<()> {
 
 /// Check that every log [`restore`] would cut under `root` can be cut, writing
 /// nothing. Returns how many there are; the error names each that cannot.
+#[cfg(test)]
 pub(crate) fn check_copies(
     manifest: &Manifest,
     node: Option<&str>,
     root: &Path,
     config: &LogConfig,
+) -> Result<usize> {
+    check_copies_with_keys(manifest, node, root, config, &RestoreKeys::default())
+}
+
+/// [`check_copies`] opening encrypted shards read-only under `keys`.
+pub(crate) fn check_copies_with_keys(
+    manifest: &Manifest,
+    node: Option<&str>,
+    root: &Path,
+    config: &LogConfig,
+    keys: &RestoreKeys,
 ) -> Result<usize> {
     let plan = manifest.plan(node, root)?;
     if plan.is_empty() {
@@ -193,7 +323,7 @@ pub(crate) fn check_copies(
     let mut encrypted = 0;
     for cut in &plan {
         let shard = &cut.shard;
-        if let Err(err) = check_one(cut, root, config) {
+        if let Err(err) = check_one_with_keys(cut, root, config, keys) {
             failed += 1;
             encrypted += usize::from(is_encrypted(&err));
             println!("{} {:?}: {err:#}", shard.label(), cut.kind);
@@ -216,11 +346,14 @@ fn advice(failed: usize, encrypted: usize) -> String {
     match encrypted {
         0 => "copy them again, or take a new point".to_string(),
         _ if encrypted == failed => {
-            "encrypted copies cannot be checked or restored yet".to_string()
+            "configure the broker's encryption root key (FELIX_ENCRYPTION_ROOT_KEY_FILE or \
+             FELIX_ENCRYPTION_TRANSIT_ADDR) and include tenant_keys and controlplane_group in the \
+             directory"
+                .to_string()
         }
         _ => format!(
-            "{encrypted} are encrypted, and cannot be checked or restored yet; copy the others \
-             again, or take a new point"
+            "{encrypted} are encrypted and need the broker's encryption root key plus tenant_keys \
+             and controlplane_group; copy the others again, or take a new point"
         ),
     }
 }
@@ -233,16 +366,28 @@ fn is_encrypted(err: &anyhow::Error) -> bool {
     )
 }
 
-fn check_one(cut: &Cut, root: &Path, config: &LogConfig) -> Result<()> {
+fn check_one_with_keys(
+    cut: &Cut,
+    root: &Path,
+    config: &LogConfig,
+    keys: &RestoreKeys,
+) -> Result<()> {
     let shard = &cut.shard;
     let dir = log_dir(root, cut.kind, shard);
     ensure_raft_copy(&dir, &shard.label())?;
+    let segment_keys = key_for_copy(&dir, shard, root, keys)?;
+    let config = LogConfig {
+        keys: segment_keys,
+        keyrings: keys.keyrings.clone(),
+        tenant: Some(Arc::from(shard.tenant_id.as_str())),
+        ..config.clone()
+    };
     check_copy(
         &dir,
         &shard.label(),
         cut.offset,
         records_term(cut),
-        config,
+        &config,
         Some(snapshot_end_reader(shard.kind)),
     )?;
     Ok(())
@@ -258,8 +403,9 @@ fn records_term(cut: &Cut) -> Option<u64> {
 }
 
 /// Cut the logs under `root` back to `manifest` and give the directory a new
-/// storage id. Returns how many logs were cut. A root [`raft_plan`] refuses is
+/// storage id. Returns how many logs were cut. A root [`raft_plan_with_keys`] refuses is
 /// left as it was.
+#[cfg(test)]
 pub(crate) async fn restore(
     manifest: &Manifest,
     node: Option<&str>,
@@ -267,7 +413,26 @@ pub(crate) async fn restore(
     broker: &felix_broker::Broker,
     storage: Option<felix_broker::DurableStorage>,
 ) -> Result<usize> {
-    let plan = raft_plan(manifest, node, root)?;
+    restore_with_keys(
+        manifest,
+        node,
+        root,
+        broker,
+        storage,
+        &RestoreKeys::default(),
+    )
+    .await
+}
+
+async fn restore_with_keys(
+    manifest: &Manifest,
+    node: Option<&str>,
+    root: &Path,
+    broker: &felix_broker::Broker,
+    storage: Option<felix_broker::DurableStorage>,
+    keys: &RestoreKeys,
+) -> Result<usize> {
+    let plan = raft_plan_with_keys(manifest, node, root, keys)?;
     // Before the first cut: a restore that fails or crashes part way must not
     // leave older data under the id peers know. A rotation with nothing cut
     // only makes peers resync.
@@ -281,11 +446,13 @@ pub(crate) async fn restore(
         // Cut where it lies and never opened as a plain log, so a re-form at
         // the point reads it as the base.
         let dir = log_dir(root, cut.kind, shard);
-        let config = storage
+        let mut config = storage
             .as_ref()
             .context("a Raft copy needs durable storage")?
             .config()
             .clone();
+        config.keyrings = keys.keyrings.clone().or(config.keyrings);
+        config.tenant = Some(Arc::from(shard.tenant_id.as_str()));
         restore_copy(
             root,
             &dir,

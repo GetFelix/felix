@@ -549,10 +549,22 @@ async fn a_sealed_copy_checked_without_its_key_is_refused() {
     };
     let err = check(&plain, 4).expect_err("no key");
     assert!(matches!(err, crate::StorageError::Unsupported(_)), "{err}");
-    assert!(err.to_string().contains("#4039"), "{err}");
+    assert!(
+        err.to_string().contains("FELIX_ENCRYPTION_ROOT_KEY_FILE"),
+        "{err}"
+    );
     crate::raft_copy::restore_copy(root.path(), &dir, "t/ns/orders/0", 4, Some(1), plain, None)
         .await
         .expect_err("a restore without the key");
+
+    // Read-only check via `keyrings` + `tenant` (with `keys: None`) works and
+    // leaves the shard directory untouched.
+    let before = std::fs::read(dir.join("keyring")).expect("read keyring");
+    check(&config, 4).expect("check with keyrings source");
+    assert_eq!(
+        std::fs::read(dir.join("keyring")).expect("read keyring"),
+        before
+    );
 
     let keyed = config.keyed_in(&dir).expect("the copy's keys");
     check(&keyed, 4).expect("a sound copy");

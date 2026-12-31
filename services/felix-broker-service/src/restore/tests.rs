@@ -491,3 +491,296 @@ fn an_encrypted_copy_is_not_said_to_need_another() {
     assert!(!advice(2, 2).contains("again"));
     assert!(advice(2, 1).contains("copy the others again"));
 }
+
+fn open_copy_root(root: &Path) -> felix_storage::raft_copy::CopyRoot {
+    let storage_id = crate::node::storage::storage_id(Some(root)).expect("storage id");
+    let gate = felix_storage::raft_copy::check(
+        root,
+        felix_storage::raft_copy::Evidence {
+            witness_dir: None,
+            control_plane: Some(felix_storage::raft_copy::ControlPlaneCopy {
+                storage_id,
+                sequence: 0,
+            }),
+            restored: false,
+        },
+    )
+    .expect("gate");
+    let felix_storage::raft_copy::Gate::Passed(passed) = gate else {
+        panic!("the root did not pass the gate: {gate:?}");
+    };
+    let next_id = std::sync::atomic::AtomicU64::new(1);
+    felix_storage::raft_copy::CopyRoot::open(root, passed, move || {
+        next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    })
+}
+
+/// Write a Raft copy with `records` entries, encrypted when `config.keyrings`
+/// names a key for `tenant`.
+async fn write_raft_copy(
+    copies: &felix_storage::raft_copy::CopyRoot,
+    dir: &Path,
+    shard_name: &str,
+    tenant: &str,
+    config: LogConfig,
+    records: usize,
+) {
+    use felix_storage::log::{AppendRecord, FsyncMode, Index};
+    engine_marker::claim_for_raft(dir, shard_name).expect("claim");
+    let config = LogConfig {
+        raft_log: true,
+        fsync_mode: FsyncMode::None,
+        tenant: Some(Arc::from(tenant)),
+        ..config
+    };
+    let opened = copies
+        .open_copy(shard_name, dir, shard_name, config)
+        .await
+        .expect("open copy");
+    let generation = felix_storage::raft_log::generation_of(1).expect("generation");
+    for i in 0..records {
+        opened
+            .log
+            .append_for_tests(
+                Index::new(i as u64),
+                vec![AppendRecord {
+                    payload: bytes::Bytes::from(format!("r-{i}")),
+                    timestamp_micros: 1,
+                    mark: Default::default(),
+                    publisher: None,
+                    headers: None,
+                }],
+                generation,
+            )
+            .await
+            .expect("append");
+    }
+    opened
+        .log
+        .save_committed_for_tests(Index::new(records as u64 - 1), generation)
+        .await
+        .expect("commit");
+    opened.log.sync().await.expect("sync");
+    opened.log.close().await.expect("close");
+}
+
+fn setup_tenant_keys(root: &Path, tenant: &str) -> (PathBuf, BrokerConfig, Keyrings) {
+    use base64::Engine as _;
+    let key_path = root.join("root.key");
+    let custody = felix_keys::LocalCustody::generate().expect("generate root");
+    custody.save(&key_path).expect("save root");
+    crate::cluster::controlplane_group::write(root, "group-a").expect("write group");
+    let private = felix_keys::HybridPrivateKey::generate().expect("generate tenant key");
+    let sealed = felix_keys::SealedTenantKey::seal(
+        &private,
+        &custody,
+        &felix_keys::SealedTenantKey::context("group-a", tenant),
+    )
+    .expect("seal tenant key");
+    let kid = sealed.id().to_string();
+    crate::cluster::tenant_keys::write(
+        root,
+        &crate::cluster::tenant_keys::Snapshot {
+            tenants: [(
+                tenant.to_string(),
+                crate::cluster::tenant_keys::Tenant {
+                    current: kid.clone(),
+                    keys: vec![crate::cluster::tenant_keys::Sealed {
+                        kid,
+                        sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
+                    }],
+                    retired: Vec::new(),
+                },
+            )]
+            .into(),
+        },
+    )
+    .expect("write tenant_keys");
+    let config = BrokerConfig {
+        encryption_root_key_file: Some(key_path.clone()),
+        ..BrokerConfig::default()
+    };
+    let store = crate::node::encryption::offline_keys(&config, root)
+        .expect("load keys")
+        .expect("some keys")
+        .store;
+    // Mark answered so the test fixture can mint the shard's keyring.
+    store
+        .apply(
+            &crate::cluster::tenant_keys::read(root)
+                .expect("read")
+                .expect("some"),
+        )
+        .expect("apply");
+    let keyrings = Keyrings::new(KeyringSource::new("group-a", store as _));
+    (key_path, config, keyrings)
+}
+
+/// **An encrypted backup is checked read-only and restored with the right root
+/// key, and refused cleanly without touching a single byte when the key is
+/// missing, wrong, or metadata is absent.**
+#[tokio::test]
+async fn encrypted_and_mixed_backups_are_refused_atomically_or_restored() {
+    let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "format_version": 1,
+        "name": "nightly",
+        "shards": [
+            {
+                "tenant_id": "plain", "namespace": "ns", "name": "a", "shard": 0,
+                "kind": "stream", "leader": "broker-0", "generation": 1, "end_term": 1,
+                "logs": { "records": 2 }
+            },
+            {
+                "tenant_id": "enc", "namespace": "ns", "name": "b", "shard": 0,
+                "kind": "stream", "leader": "broker-0", "generation": 1, "end_term": 1,
+                "logs": { "records": 2 }
+            }
+        ]
+    }))
+    .expect("manifest");
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let copies = open_copy_root(root.path());
+    let (key_path, right_config, keyrings) = setup_tenant_keys(root.path(), "enc");
+    let plain_dir = log_dir(root.path(), LogKind::Stream, &manifest.shards[0]);
+    let enc_dir = log_dir(root.path(), LogKind::Stream, &manifest.shards[1]);
+
+    // Write both shards past offset 2 so any partial restore would cut shard A.
+    write_raft_copy(
+        &copies,
+        &plain_dir,
+        "plain/ns/a/0/Stream",
+        "plain",
+        LogConfig::default(),
+        5,
+    )
+    .await;
+    write_raft_copy(
+        &copies,
+        &enc_dir,
+        "enc/ns/b/0/Stream",
+        "enc",
+        LogConfig {
+            keyrings: Some(keyrings),
+            ..LogConfig::default()
+        },
+        5,
+    )
+    .await;
+    drop(copies);
+
+    let wrong_path = root.path().join("wrong.key");
+    felix_keys::LocalCustody::generate()
+        .expect("wrong key")
+        .save(&wrong_path)
+        .expect("save wrong");
+    let wrong_config = BrokerConfig {
+        encryption_root_key_file: Some(wrong_path),
+        ..BrokerConfig::default()
+    };
+
+    let before = tree(root.path());
+
+    // 1. Missing root key refuses before rotating storage_id or cutting plain shard A.
+    let err = restore_root(
+        &manifest,
+        Some("broker-0"),
+        &BrokerConfig::default(),
+        DurableStorageConfig {
+            root: root.path().to_path_buf(),
+            log: LogConfig::default(),
+        },
+    )
+    .await
+    .expect_err("missing key");
+    assert!(
+        format!("{err:#}").contains("FELIX_ENCRYPTION_ROOT_KEY_FILE"),
+        "{err:#}"
+    );
+    assert_untouched(root.path(), &before);
+
+    // 2. Wrong root key refuses before rotating storage_id or cutting plain shard A.
+    let err = restore_root(
+        &manifest,
+        Some("broker-0"),
+        &wrong_config,
+        DurableStorageConfig {
+            root: root.path().to_path_buf(),
+            log: LogConfig::default(),
+        },
+    )
+    .await
+    .expect_err("wrong key");
+    assert!(format!("{err:#}").contains("enc"), "{err:#}");
+    assert_untouched(root.path(), &before);
+
+    // 3. Missing tenant_keys refuses atomically.
+    let tk_path = root.path().join(crate::cluster::tenant_keys::FILE_NAME);
+    let tk_bytes = std::fs::read(&tk_path).expect("read tenant_keys");
+    std::fs::remove_file(&tk_path).expect("remove tenant_keys");
+    let without_tk = tree(root.path());
+    let err = restore_root(
+        &manifest,
+        Some("broker-0"),
+        &right_config,
+        DurableStorageConfig {
+            root: root.path().to_path_buf(),
+            log: LogConfig::default(),
+        },
+    )
+    .await
+    .expect_err("missing tenant_keys");
+    assert!(format!("{err:#}").contains("tenant_keys"), "{err:#}");
+    assert_untouched(root.path(), &without_tk);
+    std::fs::write(&tk_path, tk_bytes).expect("restore tenant_keys");
+
+    // 4. Missing controlplane_group refuses atomically.
+    let cg_path = root
+        .path()
+        .join(crate::cluster::controlplane_group::FILE_NAME);
+    let cg_bytes = std::fs::read(&cg_path).expect("read group");
+    std::fs::remove_file(&cg_path).expect("remove group");
+    let without_cg = tree(root.path());
+    let err = restore_root(
+        &manifest,
+        Some("broker-0"),
+        &right_config,
+        DurableStorageConfig {
+            root: root.path().to_path_buf(),
+            log: LogConfig::default(),
+        },
+    )
+    .await
+    .expect_err("missing group");
+    assert!(format!("{err:#}").contains("controlplane_group"), "{err:#}");
+    assert_untouched(root.path(), &without_cg);
+    std::fs::write(&cg_path, cg_bytes).expect("restore group");
+
+    // 5. `--check` with the right root key succeeds and changes nothing.
+    let right_keys = RestoreKeys::load(&right_config, root.path()).expect("load right keys");
+    let checked = check_copies_with_keys(
+        &manifest,
+        Some("broker-0"),
+        root.path(),
+        &LogConfig::default(),
+        &right_keys,
+    )
+    .expect("check ok");
+    assert_eq!(checked, 2);
+    assert_untouched(root.path(), &before);
+
+    // 6. `restore_root` with the right root key cuts both shards back to offset 2.
+    let restored = restore_root(
+        &manifest,
+        Some("broker-0"),
+        &right_config,
+        DurableStorageConfig {
+            root: root.path().to_path_buf(),
+            log: LogConfig::default(),
+        },
+    )
+    .await
+    .expect("restore ok");
+    assert_eq!(restored, 2);
+    assert!(key_path.exists());
+}

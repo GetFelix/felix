@@ -16,6 +16,23 @@ impl BrokerConfig {
     /// file at `FELIX_BROKER_CONFIG` (or the default path, when it exists)
     /// folded over it, then validated as a whole.
     pub fn from_env_or_yaml() -> Result<Self> {
+        let config = Self::load_env_or_yaml()?;
+        // After both sources, because a combination is only wrong once it is
+        // whole: an override may fix what the environment set, or break what it
+        // had right.
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// [`Self::from_env_or_yaml`] for offline tools that do not require
+    /// `FELIX_CONTROLPLANE_URL` when an encryption root key is configured.
+    pub(crate) fn from_env_or_yaml_offline() -> Result<Self> {
+        let config = Self::load_env_or_yaml()?;
+        config.validate_offline()?;
+        Ok(config)
+    }
+
+    fn load_env_or_yaml() -> Result<Self> {
         let mut config = Self::from_env()?;
         let override_path = std::env::var("FELIX_BROKER_CONFIG").ok();
         let config_path = override_path
@@ -46,10 +63,6 @@ impl BrokerConfig {
         }
         // After the file, which may move `quic_bind`.
         config.derive_quic_listeners();
-        // After both sources, because a combination is only wrong once it is
-        // whole: an override may fix what the environment set, or break what it
-        // had right.
-        config.validate()?;
         Ok(config)
     }
 

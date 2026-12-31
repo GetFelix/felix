@@ -181,12 +181,17 @@ the leader's log. See
    copy_shard "$root/caches/t1_ns_prices_0-<hash>" "$backup/caches/t1_ns_prices_0-<hash>"
    copy_shard "$root/t1_ns_orders_0-<hash>" "$backup/t1_ns_orders_0-<hash>"
    cp -p "$root/controlplane_group" "$backup/controlplane_group"
+   [ ! -e "$root/tenant_keys" ] || cp -p "$root/tenant_keys" "$backup/tenant_keys"
    ```
 
-   The last line copies a file at the top of the data directory, which names
-   the control plane's metadata group the broker's data was written under.
-   Run it once for each broker you copy from. A broker restored with shard
-   directories and without this file refuses to start.
+   The last two lines copy files at the top of the data directory:
+   `controlplane_group`, which names the control plane's metadata group the
+   broker's data was written under, and (on an encrypted cluster)
+   `tenant_keys`, which holds the broker's sealed copy of the tenant keys
+   opened by its root key. Run them once for each broker you copy from. A
+   broker restored with shard directories and without `controlplane_group`
+   refuses to start, and an encrypted shard cannot be checked or restored
+   without `tenant_keys` and `controlplane_group`.
 
    If it fails, run it again for that shard: the broker dropped or renamed a
    file while it was being copied. If it fails every time, the message says
@@ -251,10 +256,12 @@ the leader's log. See
    error poisoned is refused too: copy it again once the broker has replaced
    its own.
 
-   `restore-point` holds no tenant key. On a cluster with an encryption root
-   key ([`FELIX_ENCRYPTION_ROOT_KEY_FILE`](/reference/environment-variables/#felix_encryption_root_key_file))
-   it cannot check or restore an encrypted copy yet, and says so. Copying the
-   shard again does not help.
+   For an encrypted cluster, pass the broker's root key settings
+   ([`FELIX_ENCRYPTION_ROOT_KEY_FILE`](/reference/environment-variables/#felix_encryption_root_key_file),
+   plus `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES` during a root rotation, or
+   `FELIX_ENCRYPTION_TRANSIT_*` for a transit KMS) and keep `tenant_keys` and
+   `controlplane_group` in `DIR`. `--check` opens each shard's `keyring`
+   read-only and changes nothing in `DIR`.
 
 5. **Back up the control plane's metadata** from a state taken at or after the
    point, so every stream and assignment the point names exists in it. That is
@@ -326,9 +333,11 @@ restore. Do not roll one back while it is under way. Run these in order.
    `FELIX_DURABLE_STORAGE_DIR`. Keep the old directory until the restore is
    verified. Copy in the shard directories the
    manifest names that broker as `leader` of, from the backup in step 2 of
-   [Taking a backup](#taking-a-backup), and that broker's `controlplane_group`
-   file, at the top of the data directory. If the backup lacks the file, take
-   it from the broker's old data directory. Without it the broker refuses to
+   [Taking a backup](#taking-a-backup), that broker's `controlplane_group`
+   file, and its `tenant_keys` file if any tenant uses encryption at rest, at
+   the top of the data directory. If the backup lacks `controlplane_group` or
+   `tenant_keys`, take it from the broker's old data directory. Without
+   `controlplane_group` the broker refuses to
    start in step 4. Its error says the data directory "holds data but records
    no control-plane metadata group" and goes on to suggest wiping the
    directory. Do not wipe it here: copy the file in and start the broker
@@ -341,6 +350,11 @@ restore. Do not roll one back while it is under way. Run these in order.
 
 3. **Cut each leader's copy to the point**, on the broker that holds it, with
    the broker stopped. `--node` takes the broker's own id from the manifest.
+   If any copy is encrypted at rest, set the broker's encryption root key
+   configuration (`FELIX_ENCRYPTION_ROOT_KEY_FILE`, plus
+   `FELIX_ENCRYPTION_PREVIOUS_ROOT_KEY_FILES` during a rotation, or
+   `FELIX_ENCRYPTION_TRANSIT_*`) and keep `tenant_keys` and
+   `controlplane_group` at the top of `FELIX_DURABLE_STORAGE_DIR`.
 
    ```bash
    felixctl data restore-point --point nightly-2026-09-27.backup-point.json --node broker-1
@@ -358,9 +372,13 @@ restore. Do not roll one back while it is under way. Run these in order.
    The line marked `(raft)` is a Raft copy cut at the point, at the entry
    whose first record is at that offset. The command
    first checks that every stream, cache and counter log in the data directory
-   is a Raft copy. If one is not, or a log the point needs is missing, it
-   changes nothing at all. This check does not read the records, so run
-   `restore-point --check` on the copies first to find a damaged one. It also
+   is a Raft copy, and verifies that it can open every sealed copy with the
+   configured root key and `tenant_keys`. If one is not a Raft copy, a log the
+   point needs is missing, a required key or `tenant_keys` file is missing or
+   wrong, or a sealed record fails authentication, it changes nothing at all
+   and leaves the storage id untouched. Run `restore-point --check` on the
+   copies first to find a damaged or unreadable copy before stopping to
+   restore. It also
    refuses, and writes nothing to that copy, when the point falls inside an
    entry, when the copy holds a snapshot,
    a purge or a floor at or past the point: a copy taken after the point
