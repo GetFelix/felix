@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798694939683,
+  "lastUpdate": 1798695864711,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -117744,6 +117744,72 @@ window.BENCHMARK_DATA = {
             "range": "508.76",
             "unit": "us",
             "extra": "trials: 5\nmedian: 684.00\nmean: 919.60\nstdev: 508.76\ncv: 55.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ca36be0f997556e6def751d27efbe93c14a81165",
+          "message": "fix(client): keep healthy entry connection on refused redirect (#4225)\n\n* fix(client): keep healthy entry connection on refused redirect\n\nFixes #3079\n\nStop Client::reopen_after_loss from blindly reconnecting the shared entry connection on attempt > 0 when a redirect target fails during failover. Track hop-0 failures on the active entry connection in subscribe_shard_from and watch_via_tracking so only a lost, unusable, or failing entry connection is replaced. Add four tests in sharded_entry_loss covering refused redirects keeping a healthy entry connection, bounded task counts when all brokers are down, dropping a sharded subscription mid-reconnect, and reporting a retention floor gap after switching brokers.\n\nSpec-Unaffected: client-side cluster reader failover and entry-connection reuse are outside the TLA+ protocol specifications.\n\n* test(client): check bounded dial rate and teardown drain in every-broker-down test\n\nReplace the tight hardcoded task peak check in `every_broker_down_retries_boundedly_without_growing_tasks` with a direct check on refused dial rate, a bounded task plateau across ~25 retry cycles that tolerates Quinn RFC 9000 `3 * PTO` RTT jitter, and an exact drain back to zero tasks on teardown.\n\nSpec-Unaffected: client unit test assertion refinement; no protocol transitions changed.\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T05:35:56Z",
+          "tree_id": "0a1b8bb2621c35339010286499cdb91b97cbff68",
+          "url": "https://github.com/GetFelix/felix/commit/ca36be0f997556e6def751d27efbe93c14a81165"
+        },
+        "date": 1798695814832,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 94,
+            "range": "3.27",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 94.00\nmean: 95.20\nstdev: 3.27\ncv: 3.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 140,
+            "range": "6.91",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 140.00\nmean: 142.20\nstdev: 6.91\ncv: 4.86%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 185,
+            "range": "520.12",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 185.00\nmean: 447.00\nstdev: 520.12\ncv: 116.36%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 118,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 118.00\nmean: 118.60\nstdev: 1.52\ncv: 1.28%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 266,
+            "range": "8.53",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 266.00\nmean: 265.20\nstdev: 8.53\ncv: 3.22%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 394,
+            "range": "91.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 394.00\nmean: 437.00\nstdev: 91.51\ncv: 20.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
