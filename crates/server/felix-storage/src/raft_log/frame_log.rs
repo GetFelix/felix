@@ -1346,6 +1346,10 @@ impl FrameLog {
         self.active.header().first_index
     }
 
+    pub(crate) fn active_size_bytes(&self) -> u64 {
+        self.active.size_bytes()
+    }
+
     #[cfg(test)]
     pub(crate) fn spare_path(&self) -> Option<&Path> {
         self.spare.as_ref().map(BlankSegment::path)

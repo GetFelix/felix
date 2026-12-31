@@ -422,7 +422,7 @@ impl FrameStore {
             records_written: AtomicU64::new(0),
             records_flushed: AtomicU64::new(0),
             pacing: Pacing::new(fsync_mode, overshoot, segment_bytes),
-            ceiling: Ceiling::new(),
+            ceiling: Ceiling::new(segment_bytes),
             #[cfg(test)]
             extensions_applied: AtomicU64::new(0),
             failed: parking_lot::Mutex::new(None),
@@ -1518,7 +1518,8 @@ impl Inner {
         self.positions
             .moved(log.oldest_index(), log.offset_runs(), log.oldest_offset());
         let settled = log.settled();
-        self.ceiling.settled(settled);
+        self.ceiling
+            .note_log(settled, log.sealing(), log.active_size_bytes());
         self.sealed.send_if_modified(|at| {
             let raised = settled > *at;
             *at = (*at).max(settled);
