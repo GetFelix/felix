@@ -129,11 +129,23 @@ pub(crate) trait Member: Send + Sync {
         to: MemberId,
         within: Duration,
     ) -> impl Future<Output = Option<u64>> + Send;
+
+    /// Handle cold-frame corruption reported by the Raft log reader (#4019).
+    fn on_cold_damage(
+        &self,
+        _hit: &felix_storage::raft_log::ReplicationDamage,
+    ) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
 impl Member for Arc<Group> {
     fn me(&self) -> &MemberId {
         &self.member
+    }
+
+    async fn on_cold_damage(&self, hit: &felix_storage::raft_log::ReplicationDamage) {
+        Group::on_cold_read_damage(self, hit).await;
     }
 
     async fn look(&self) -> Option<Look> {
@@ -667,8 +679,18 @@ pub(crate) async fn run<M: Member>(
     mut target: watch::Receiver<Option<Told>>,
     mut lead: watch::Receiver<Lead>,
     mut preferred: watch::Receiver<Option<super::placed::Preferred>>,
+    mut damage: watch::Receiver<Option<felix_storage::raft_log::ReplicationDamage>>,
     stop: CancellationToken,
 ) {
+    let mut damage_open = true;
+    let initial_damage = damage.borrow_and_update().clone();
+    if let Some(hit) = initial_damage {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            () = Box::pin(driver.member.on_cold_damage(&hit)) => {}
+        }
+    }
     // Logged when it changes, so a stalled change says why without a line
     // per look.
     let mut last: Option<Pass> = None;
@@ -712,33 +734,58 @@ pub(crate) async fn run<M: Member>(
                 None => std::future::pending().await,
             }
         };
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => break,
-            changed = target.changed() => {
-                if changed.is_err() {
+        tokio::pin!(waited);
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                changed = target.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    // The same target told again for a new term must not reset
+                    // the pacing of transfers that keep failing.
+                    let version = |told: Option<&Told>| {
+                        told.and_then(|told| told.target.as_ref())
+                            .map(|target| target.version)
+                    };
+                    if version(target.borrow().as_ref()) != version(goal.as_ref()) {
+                        driver.retargeted();
+                    }
                     break;
                 }
-                // The same target told again for a new term must not reset
-                // the pacing of transfers that keep failing.
-                let version =
-                    |told: Option<&Told>| told.and_then(|told| told.target.as_ref()).map(|target| target.version);
-                if version(target.borrow().as_ref()) != version(goal.as_ref()) {
-                    driver.retargeted();
-                }
-            }
-            changed = lead.changed() => {
-                if changed.is_err() {
+                changed = lead.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    driver.led();
                     break;
                 }
-                driver.led();
+                // A preference that went away leaves the driver as it was.
+                Ok(()) = preferred.changed() => break,
+                // Handle cold-frame corruption inline without spawning a
+                // second idle watcher task per member or forcing a pass.
+                changed = damage.changed(), if damage_open => match changed {
+                    Ok(()) => {
+                        let hit = damage.borrow_and_update().clone();
+                        if let Some(hit) = hit {
+                            tokio::select! {
+                                biased;
+                                () = stop.cancelled() => return,
+                                () = Box::pin(driver.member.on_cold_damage(&hit)) => {}
+                            }
+                        }
+                    }
+                    Err(_) => damage_open = false,
+                },
+                // In the select, so a group waiting its turn still takes a new
+                // target or term at once. It gives up its place then.
+                permit = budget.take(), if queued => {
+                    driver.placing.ready = Some(permit);
+                    break;
+                }
+                () = &mut waited => break,
             }
-            // A preference that went away leaves the driver as it was.
-            Ok(()) = preferred.changed() => {}
-            // In the select, so a group waiting its turn still takes a new
-            // target or term at once. It gives up its place then.
-            permit = budget.take(), if queued => driver.placing.ready = Some(permit),
-            () = waited => {}
         }
     }
 }

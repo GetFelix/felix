@@ -372,7 +372,7 @@ from run to run:
 - openraft's election timeouts. openraft draws them from its runtime's
   random generator. The shard groups use tokio's runtime with that one
   generator swapped: while the simulation thread holds a seed
-  (`crates/server/felix-replication/src/raft/draws.rs:48` `seed_timers`),
+  (`crates/server/felix-replication/src/raft/draws.rs:50` `seed_timers`),
   every draw comes from a stream derived from it. `seed_timers` exists only in
   test builds (the `testing` feature), so a broker cannot set one and draws
   as before.

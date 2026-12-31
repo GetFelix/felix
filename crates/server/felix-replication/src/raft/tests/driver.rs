@@ -582,7 +582,14 @@ async fn a_target_told_again_keeps_the_transfer_pacing() {
     let (_lead, leads) = watch::channel(Lead::default());
     let (_preferred, preference) = watch::channel(None);
     let stop = CancellationToken::new();
-    let running = tokio::spawn(driver::run(driver, goals, leads, preference, stop.clone()));
+    let running = tokio::spawn(driver::run(
+        driver,
+        goals,
+        leads,
+        preference,
+        watch::channel(None).1,
+        stop.clone(),
+    ));
     let retry = Retry::default();
     let term = || fake.log.lock().term;
     let asked = || fake.log.lock().transfers.len();
@@ -626,7 +633,14 @@ async fn a_deposed_leader_writes_nothing_more() {
     let (lead, leads) = watch::channel(Lead::default());
     let stop = CancellationToken::new();
     let (_preferred, preference) = watch::channel(None);
-    let running = tokio::spawn(driver::run(driver, goals, leads, preference, stop.clone()));
+    let running = tokio::spawn(driver::run(
+        driver,
+        goals,
+        leads,
+        preference,
+        watch::channel(None).1,
+        stop.clone(),
+    ));
 
     // A member that does not lead takes no step for a target.
     goal.send_replace(Some(told(&["a", "b", "c"], 2, 1)));
@@ -1065,7 +1079,14 @@ async fn a_group_waiting_for_a_permit_takes_a_target() {
     let (_lead, leads) = watch::channel(leading(2));
     let (_preferred, preference) = watch::channel(Some("b".into()));
     let stop = CancellationToken::new();
-    let running = tokio::spawn(driver::run(driver, goals, leads, preference, stop.clone()));
+    let running = tokio::spawn(driver::run(
+        driver,
+        goals,
+        leads,
+        preference,
+        watch::channel(None).1,
+        stop.clone(),
+    ));
 
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(fake.log.lock().placed, []);
@@ -1439,7 +1460,14 @@ async fn a_cut_off_leader_with_a_step_transfer_backs_off_without_closing_its_ter
     let (_lead, leads) = watch::channel(Lead::default());
     let (_preferred, preference) = watch::channel(None);
     let stop = CancellationToken::new();
-    let running = tokio::spawn(driver::run(driver, goals, leads, preference, stop.clone()));
+    let running = tokio::spawn(driver::run(
+        driver,
+        goals,
+        leads,
+        preference,
+        watch::channel(None).1,
+        stop.clone(),
+    ));
 
     tokio::time::sleep(Duration::from_secs(120)).await;
     assert!(
@@ -1476,7 +1504,14 @@ async fn an_unopened_term_holds_a_step_transfer_without_counting_stuck() {
     let (_lead, leads) = watch::channel(Lead::default());
     let (_preferred, preference) = watch::channel(None);
     let stop = CancellationToken::new();
-    let running = tokio::spawn(driver::run(driver, goals, leads, preference, stop.clone()));
+    let running = tokio::spawn(driver::run(
+        driver,
+        goals,
+        leads,
+        preference,
+        watch::channel(None).1,
+        stop.clone(),
+    ));
 
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert!(fake.log.lock().transfers.is_empty());

@@ -7,7 +7,7 @@ fn size4<A, B, C, D, R>(_: impl Fn(A, B, C, D) -> R) -> usize {
     std::mem::size_of::<R>()
 }
 
-fn size5<A, B, C, D, E, R>(_: impl Fn(A, B, C, D, E) -> R) -> usize {
+fn size6<A, B, C, D, E, F, R>(_: impl Fn(A, B, C, D, E, F) -> R) -> usize {
     std::mem::size_of::<R>()
 }
 
@@ -18,7 +18,7 @@ fn size8<A, B, C, D, E, F, G, H, R>(_: impl Fn(A, B, C, D, E, F, G, H) -> R) -> 
 #[test]
 fn per_group_futures_stay_small() {
     let lead = size4(crate::raft::lead::run);
-    let driver = size5(crate::raft::group::driver::run::<Arc<crate::raft::group::Group>>);
+    let driver = size6(crate::raft::group::driver::run::<Arc<crate::raft::group::Group>>);
     let propose = size8(crate::raft::propose::run);
     eprintln!("per-group futures: lead {lead} B, driver {driver} B, propose {propose} B");
     // Boxing a membership pass took the driver from 12.5 KB to 2.4 KB, and
