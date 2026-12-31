@@ -398,6 +398,7 @@ async fn stopped_group() -> Stopped {
     next.raft_seed = Some(RaftVoters {
         incarnation: INCARNATION,
         epoch: 1,
+        index: 0,
         members: [("broker-a".to_string(), copy)].into(),
         starts: Default::default(),
     });

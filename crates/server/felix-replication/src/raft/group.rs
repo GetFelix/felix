@@ -1289,7 +1289,9 @@ impl Group {
         // instead. A leader's only election is the one openraft starts when
         // its transfer is not taken, and that one must not wait for a place
         // (`ticker::Elections` only queues followers and candidates).
-        if self.pace.timers.max_elections_at_once == 0 || self.leads() {
+        if !self.leads() && self.excluded_from_voters() {
+            self.hold_elections();
+        } else if self.pace.timers.max_elections_at_once == 0 || self.leads() {
             self.allow_elections();
         }
         let mut dropped = Dropped(Some(&self.dropped_ticks));
@@ -1369,6 +1371,7 @@ impl Group {
             || *self.elections.lock()
             || self.pace.heard.load(Ordering::Relaxed) >= since
             || self.waits_to_stand()
+            || self.excluded_from_voters()
         {
             return false;
         }
@@ -4128,6 +4131,64 @@ impl Group {
     #[cfg(test)]
     pub(crate) fn slow_calls(&self) -> Vec<felix_storage::raft_log::SlowCall> {
         self.log.slow_calls()
+    }
+
+    /// True when this member's metrics hold a non-empty membership that omits
+    /// `self.member` from its voting sets.
+    fn excluded_from_voters(&self) -> bool {
+        use openraft::async_runtime::watch::WatchReceiver;
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let membership = metrics.membership_config.membership();
+        let has_any =
+            membership.voter_ids().next().is_some() || membership.learner_ids().next().is_some();
+        has_any && !membership.voter_ids().any(|id| id == self.member)
+    }
+
+    /// Return `(locally_removed, local_voter_membership_index)` from openraft's
+    /// core state, or `None` if the core has stopped (#3195).
+    ///
+    /// `locally_removed` is `true` when both committed and effective
+    /// memberships are non-empty and neither lists `self.member` as a voter or
+    /// learner. `local_voter_membership_index` is the highest log index among
+    /// effective/committed memberships that name `self.member` as a voter, or
+    /// `None` if neither does.
+    pub(crate) async fn removal_basis(&self) -> Option<(bool, Option<u64>)> {
+        let member = self.member.clone();
+        self.raft
+            .with_raft_state(move |state| {
+                let sets = &state.membership_state;
+                let effective = sets.effective();
+                let committed = sets.committed();
+                let eff_m = effective.membership();
+                let com_m = committed.membership();
+                let eff_non_empty =
+                    eff_m.voter_ids().next().is_some() || eff_m.learner_ids().next().is_some();
+                let com_non_empty =
+                    com_m.voter_ids().next().is_some() || com_m.learner_ids().next().is_some();
+                let has_member = |m: &crate::raft::types::Membership| {
+                    m.voter_ids().chain(m.learner_ids()).any(|id| id == member)
+                };
+                let locally_removed =
+                    eff_non_empty && com_non_empty && !has_member(eff_m) && !has_member(com_m);
+                let eff_voter = eff_m.voter_ids().any(|id| id == member);
+                let com_voter = com_m.voter_ids().any(|id| id == member);
+                let voter_index = if eff_voter || com_voter {
+                    let mut max_idx = 0u64;
+                    if eff_voter && let Some(id) = effective.log_id() {
+                        max_idx = max_idx.max(id.index);
+                    }
+                    if com_voter && let Some(id) = committed.log_id() {
+                        max_idx = max_idx.max(id.index);
+                    }
+                    Some(max_idx)
+                } else {
+                    None
+                };
+                (locally_removed, voter_index)
+            })
+            .await
+            .ok()
     }
 }
 

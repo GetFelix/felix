@@ -885,6 +885,15 @@ where
                 if let Some(lease) = ingress.lease() {
                     engine_shards.follow_lease(Arc::clone(lease));
                 }
+                if let Some(unplaced) = engine_shards.unplaced_shards() {
+                    if let Ok(mut owned) = ownership.try_write() {
+                        owned.set_unplaced(unplaced);
+                    } else {
+                        tracing::warn!(
+                            "could not register unplaced Raft shard handle on shard watch"
+                        );
+                    }
+                }
             }
             let watch = tokio::spawn(shard_watch::run(
                 link.clone(),

@@ -2993,6 +2993,27 @@ async fn a_drained_brokers_follower_copy_is_replaced_so_the_broker_can_go() {
         .chain(std::iter::once(outsider.clone()))
         .collect();
     voters_become(&cluster, &want, converged_within).await;
+    felix_cluster::wait::until(
+        converged_within,
+        "the drained broker to close its removed member",
+        || async {
+            metric(&cluster, &drained, "felix_broker_raft_shards_off_placement").await == 0.0
+        },
+    )
+    .await
+    .expect("drained member closed");
+    for node in &want {
+        let log_path = cluster
+            .node(node)
+            .expect("node")
+            .data_dir
+            .join("broker.log");
+        let log = std::fs::read_to_string(&log_path).expect("read broker log");
+        assert!(
+            !log.contains("refusing a Raft message from a broker outside the group's membership"),
+            "{node} logged an outsider Raft message from drained broker:\n{log}"
+        );
+    }
 
     cluster
         .kill_node(&drained)

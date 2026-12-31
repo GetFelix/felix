@@ -340,6 +340,7 @@ fn a_marked_group_is_settled_only_with_its_voters_shown() {
     let fed = |incarnation, epoch, copy| RaftVoters {
         incarnation,
         epoch,
+        index: 0,
         members: [("broker-a".to_string(), copy)].into(),
         starts: Default::default(),
     };

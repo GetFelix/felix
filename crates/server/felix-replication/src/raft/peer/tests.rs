@@ -1113,6 +1113,154 @@ async fn joint_add(off_placement: bool) {
     }
 }
 
+/// **A member removed from the group's voters holds its election timer and
+/// never raises its term even after its old leader stops (#3195).**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_member_never_stands_for_election() {
+    let root = tempfile::tempdir().expect("dir");
+    let book = Book::default();
+    let mut brokers = Vec::new();
+    for name in BROKERS {
+        brokers.push(Broker::start(name, &book, true).await);
+    }
+    for broker in &brokers {
+        broker.admit(&shard(), &BROKERS, &BROKERS);
+    }
+    let set: BTreeSet<MemberId> = BROKERS.map(|b| MemberId::new(b, 1)).into();
+    for (name, broker) in BROKERS.iter().zip(&brokers) {
+        broker
+            .runtime
+            .open(GroupId::new(shard(), 0), 1, open_log(&root, name))
+            .await
+            .expect("open");
+    }
+    for broker in &brokers {
+        broker
+            .runtime
+            .initialize(&shard(), set.clone())
+            .await
+            .expect("initialize");
+    }
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    let leader_idx = loop {
+        if let Some(idx) = brokers
+            .iter()
+            .position(|b| b.runtime.led_term(&shard()).is_some())
+        {
+            break idx;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no leader");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let removed_idx = (leader_idx + 1) % brokers.len();
+    let kept: BTreeSet<MemberId> = BROKERS
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != removed_idx)
+        .map(|(_, b)| MemberId::new(*b, 1))
+        .collect();
+    let leader_group = brokers[leader_idx].runtime.group(&shard()).expect("group");
+    leader_group
+        .raft()
+        .change_membership(
+            crate::raft::types::MembershipEdit::voters(
+                kept,
+                crate::raft::TargetVersion {
+                    incarnation: 0,
+                    counter: 1,
+                },
+            ),
+            true,
+        )
+        .await
+        .expect("change membership");
+    let (leader_vote, committed_membership) = leader_group
+        .raft()
+        .with_raft_state(|state| {
+            (
+                state.vote_ref().clone(),
+                state.membership_state.committed().membership().clone(),
+            )
+        })
+        .await
+        .expect("leader state");
+    let removed_group = brokers[removed_idx].runtime.group(&shard()).expect("group");
+    // Stop the remaining brokers so the removed member hears no more heartbeats
+    // and cannot race with our delivery of the committed C_new entry.
+    let mut kept_brokers = Vec::new();
+    let mut removed_broker = None;
+    for (idx, broker) in brokers.into_iter().enumerate() {
+        if idx == removed_idx {
+            removed_broker = Some(broker);
+        } else {
+            kept_brokers.push(broker);
+        }
+    }
+    for broker in kept_brokers {
+        broker.stop().await;
+    }
+    let removed_broker = removed_broker.expect("removed broker");
+    // Because MembershipEdit::apply drops removed voters immediately rather
+    // than retaining them as learners, openraft stops replicating to the
+    // departed follower before C_new reaches it. Deliver the committed C_new
+    // entry directly to verify that a member observing its own exclusion never
+    // stands for election.
+    let prev_log_id = removed_group
+        .raft()
+        .with_raft_state(|state| state.log_ids.last().cloned())
+        .await
+        .expect("removed state");
+    let next_index = prev_log_id.as_ref().map_or(0, |id| id.index + 1);
+    let next_log_id = openraft::type_config::alias::LogIdOf::<ShardTypes>::new(
+        leader_vote.leader_id().to_committed(),
+        next_index,
+    );
+    use openraft::entry::RaftEntry;
+    let entry = openraft::type_config::alias::EntryOf::<ShardTypes>::new_membership(
+        next_log_id,
+        committed_membership,
+    );
+    let appended = removed_group
+        .raft()
+        .append_entries(openraft::raft::AppendEntriesRequest {
+            vote: leader_vote,
+            prev_log_id,
+            entries: vec![entry],
+            leader_commit: Some(next_log_id),
+        })
+        .await
+        .expect("append C_new");
+    assert!(appended.is_ok(), "C_new append rejected: {appended:?}");
+    let wait_removed = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let basis = removed_group.removal_basis().await;
+        if basis == Some((true, None)) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_removed,
+            "removed member never observed its removal from voters: basis={basis:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let term_before = removed_broker.runtime.status(&shard()).expect("open").term;
+    assert!(
+        !removed_group.may_stand(u64::MAX),
+        "removed member must not be eligible to stand"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let status = removed_broker.runtime.status(&shard()).expect("open");
+    assert_eq!(
+        status.term, term_before,
+        "removed member must not raise its term"
+    );
+    assert!(
+        !removed_group.elections_on(),
+        "removed member must keep election timer off"
+    );
+    removed_broker.stop().await;
+}
+
 fn heartbeat_for(shard: u32, to: &str) -> RaftRequest {
     let leader = openraft::impls::leader_id_std::LeaderId::new(1, MemberId::new("a", 1));
     let mut key = self::shard();

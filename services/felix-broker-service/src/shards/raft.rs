@@ -138,7 +138,11 @@ pub(crate) struct RaftShards {
     off_placement: parking_lot::Mutex<HashSet<ShardKey>>,
     /// Shards with a member open here whose placement names only other
     /// brokers. See [`EngineShards::placed_elsewhere`].
-    unplaced: parking_lot::Mutex<HashSet<ShardKey>>,
+    unplaced: Arc<parking_lot::Mutex<HashSet<ShardKey>>>,
+    /// Off-placement shards whose member was proven removed and closed, mapped
+    /// to `(incarnation, group_epoch)` so a claimed directory is not reopened
+    /// (#3195).
+    removed: parking_lot::Mutex<HashMap<ShardKey, (u64, u64)>>,
     /// The placement generation each held-back short shard was last warned
     /// for, so a placement version warns once.
     short_warned: parking_lot::Mutex<HashMap<ShardKey, u64>>,
@@ -427,7 +431,8 @@ impl RaftShards {
             unclaimed: parking_lot::Mutex::default(),
             claims: AtomicU64::new(0),
             off_placement: parking_lot::Mutex::default(),
-            unplaced: parking_lot::Mutex::default(),
+            unplaced: Arc::default(),
+            removed: parking_lot::Mutex::default(),
             #[cfg(test)]
             stall_reads: tokio::sync::watch::Sender::new(false),
             #[cfg(test)]
@@ -2098,6 +2103,13 @@ impl EngineShards for RaftShards {
                 .lock()
                 .retain(|key| fed.contains_key(key));
             self.carried_over.lock().retain(|key| fed.contains_key(key));
+            self.removed.lock().retain(|key, &mut (inc, epoch)| {
+                fed.get(key).is_some_and(|(a, _)| {
+                    a.incarnation == inc
+                        && a.group_epoch() == epoch
+                        && !brokers_of(a).contains(self.local.as_str())
+                })
+            });
             // A member whose placement dropped this broker stays open: it
             // is still a voter of its group. Only a stream that is gone, or
             // made again, closes one.
@@ -2217,6 +2229,63 @@ impl EngineShards for RaftShards {
             for key in left {
                 if let Some(member) = open.remove(&key) {
                     tracing::warn!(shard = ?key, "closing a Raft member of a group epoch the shard's record has left");
+                    let handoff = self.handoff_for(&key, fed.get(&key).map(|(a, _)| a));
+                    self.close_with_stream(&key, member, Some(handoff)).await;
+                }
+            }
+            // A member whose placement moved off this broker and whose removal
+            // is proven (either locally or by reported voters past its local
+            // voter membership index) is closed and remembered so its claimed
+            // directory is not reopened (#3195).
+            let mut removed_now = Vec::new();
+            for (key, member) in open.iter() {
+                let Some((assignment, _)) = fed.get(key) else {
+                    continue;
+                };
+                if member.incarnation != assignment.incarnation {
+                    continue;
+                }
+                let brokers = brokers_of(assignment);
+                if brokers.contains(self.local.as_str())
+                    || assignment.successor.as_deref() == Some(self.local.as_str())
+                    || assignment
+                        .pending_set
+                        .as_ref()
+                        .is_some_and(|pending| pending.replicas.iter().any(|r| r == &self.local))
+                    || assignment
+                        .target
+                        .as_ref()
+                        .filter(|_| !assignment.targets_withheld)
+                        .is_some_and(|target| target.members.contains_key(&self.local))
+                {
+                    continue;
+                }
+                let Some((locally_removed, voter_index)) = self.runtime.removal_basis(key).await
+                else {
+                    continue;
+                };
+                let reported_removed = assignment.reported_voters().is_some_and(|voters| {
+                    !voters.members.is_empty()
+                        && !voters.members.contains_key(&self.local)
+                        && voter_index.is_none_or(|at| voters.index > at)
+                });
+                if locally_removed || reported_removed {
+                    removed_now.push((
+                        key.clone(),
+                        (assignment.incarnation, assignment.group_epoch()),
+                    ));
+                }
+            }
+            churned |= !removed_now.is_empty();
+            for (key, mark) in removed_now {
+                self.removed.lock().insert(key.clone(), mark);
+                self.off_placement.lock().remove(&key);
+                self.alone_later.lock().remove(&key);
+                if let Some(member) = open.remove(&key) {
+                    tracing::info!(
+                        shard = ?key,
+                        "closing a Raft member removed from its group after placement moved off this broker"
+                    );
                     let handoff = self.handoff_for(&key, fed.get(&key).map(|(a, _)| a));
                     self.close_with_stream(&key, member, Some(handoff)).await;
                 }
@@ -2418,7 +2487,9 @@ impl EngineShards for RaftShards {
                         continue;
                     }
                     if !brokers.contains(self.local.as_str())
-                        && !self.claimed(key, assignment.incarnation, &mut reads).await
+                        && (self.removed.lock().get(key)
+                            == Some(&(assignment.incarnation, assignment.group_epoch()))
+                            || !self.claimed(key, assignment.incarnation, &mut reads).await)
                     {
                         if keep {
                             short.push(held());
@@ -2737,12 +2808,18 @@ impl EngineShards for RaftShards {
             metrics::gauge!(LED).set(led.len() as f64);
             let all_fed_settled = {
                 let unclaimed = self.unclaimed.lock();
+                let removed = self.removed.lock();
                 fed.iter()
                     .all(|(key, (assignment, _))| match open.get(key) {
                         Some(member) => member.incarnation == assignment.incarnation,
                         None => {
                             !brokers_of(assignment).contains(self.local.as_str())
-                                && unclaimed.get(key) == Some(&assignment.incarnation)
+                                && (unclaimed.get(key) == Some(&assignment.incarnation)
+                                    || removed.get(key)
+                                        == Some(&(
+                                            assignment.incarnation,
+                                            assignment.group_epoch(),
+                                        )))
                         }
                     })
             } && open.keys().all(|key| fed.contains_key(key))
@@ -2974,6 +3051,10 @@ impl EngineShards for RaftShards {
             claims: self.claims.load(Ordering::Acquire),
             reform_starts_version: self.reform_starts_version.load(Ordering::Acquire),
         });
+    }
+
+    fn unplaced_shards(&self) -> Option<Arc<parking_lot::Mutex<HashSet<ShardKey>>>> {
+        Some(Arc::clone(&self.unplaced))
     }
 
     fn memory_reads(
