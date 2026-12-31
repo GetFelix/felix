@@ -363,13 +363,25 @@ func TestFixtureAShardThatRefusesWrites(t *testing.T) {
 	}
 	refused(send(t, stream, "during the move"))
 
+	boundedRefused := func(err error) {
+		t.Helper()
+		var e *Error
+		if !errors.As(err, &e) || (e.Code != ErrShardUnavailable && e.Code != ErrOutcomeUnknown) {
+			t.Fatalf("a bounded call on a fenced shard: got %v", err)
+		}
+		if e.Code == ErrShardUnavailable {
+			if class, _ := e.Retry(); class != RetryNow && class != RetryAfterPause {
+				t.Errorf("a refusal that wrote nothing is of class %v", class)
+			}
+		}
+	}
 	const deadline = 6 * time.Second
 	patient, _ := f.connectWith(t, func(cfg *Config) {
 		cfg.Addrs, cfg.Reconnect = []string{owner}, ReconnectConfig{Attempts: 40, Deadline: deadline}
 	})
 	slow := patient.Stream(f.Tenant, f.Namespace, f.MovableStream)
 	began := time.Now()
-	refused(bounded(t, func(ctx context.Context) error { return second(slow.Publish(ctx, nil, WithAtLeastOnce())) }))
+	boundedRefused(bounded(t, func(ctx context.Context) error { return second(slow.Publish(ctx, nil, WithAtLeastOnce())) }))
 	if took := time.Since(began); took > 14*time.Second {
 		t.Errorf("a publish bounded by %v took %v", deadline, took)
 	}
@@ -378,7 +390,7 @@ func TestFixtureAShardThatRefusesWrites(t *testing.T) {
 	// The longest pause between two tries is 2 s: a client that gives up earlier
 	// than that before its deadline did not keep trying.
 	began = time.Now()
-	refused(bounded(t, func(ctx context.Context) error { return slow.Group("none").Ack(ctx, GroupRecord{}) }))
+	boundedRefused(bounded(t, func(ctx context.Context) error { return slow.Group("none").Ack(ctx, GroupRecord{}) }))
 	if took := time.Since(began); took < deadline-2250*time.Millisecond || took >= deadline+2*time.Second {
 		t.Errorf("an ack bounded by %v took %v", deadline, took)
 	}
