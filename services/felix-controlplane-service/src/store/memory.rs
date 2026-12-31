@@ -153,6 +153,12 @@ pub struct InMemoryStore {
     tenant_signing_keys: Arc<RwLock<HashMap<String, TenantSigningKeys>>>,
     /// Per-tenant encryption keys for storage at rest, sealed.
     tenant_encryption_keys: Arc<RwLock<HashMap<String, crate::model::TenantEncryptionKeys>>>,
+    /// Key ids of tenants deleted at metadata level 70 or above, so brokers
+    /// can drop them without mistaking the absence for a shrunken snapshot
+    /// (#3956). Lock order: after `tenant_encryption_keys`, before
+    /// `tenant_key_counter`.
+    deleted_tenant_encryption_keys:
+        Arc<RwLock<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>>,
     /// The tenant key counter and the report floor (level 67). Taken after
     /// the tenant keys and after the nodes, never before either.
     tenant_key_counter: Arc<RwLock<KeyCounter>>,
@@ -392,8 +398,18 @@ impl InMemoryStore {
         decide: Decide,
         fence: bool,
         fence_memory: bool,
+        retire_keys: bool,
     ) -> StoreResult<()> {
-        tenants::delete_tenant(self, tenant_id, cleanup, decide, fence, fence_memory).await
+        tenants::delete_tenant(
+            self,
+            tenant_id,
+            cleanup,
+            decide,
+            fence,
+            fence_memory,
+            retire_keys,
+        )
+        .await
     }
 
     /// [`MetadataStore::delete_namespace`], taking `cleanup` of its shards.
@@ -622,6 +638,7 @@ impl InMemoryStore {
             idp_issuers: Arc::new(RwLock::new(HashMap::default())),
             tenant_signing_keys: Arc::new(RwLock::new(HashMap::default())),
             tenant_encryption_keys: Arc::new(RwLock::new(HashMap::default())),
+            deleted_tenant_encryption_keys: Default::default(),
             tenant_key_counter: Default::default(),
             rbac_policies: Arc::new(RwLock::new(HashMap::default())),
             rbac_groupings: Arc::new(RwLock::new(HashMap::default())),
@@ -1385,9 +1402,14 @@ impl InMemoryStore {
         &self,
     ) -> (
         std::collections::BTreeMap<String, crate::model::TenantEncryptionKeys>,
+        std::collections::BTreeMap<String, Vec<String>>,
         u64,
     ) {
         encryption_keys::all(self).await
+    }
+
+    pub(crate) async fn deleted_tenant_encryption_keys(&self) -> Vec<(String, Vec<String>)> {
+        encryption_keys::deleted(self).await
     }
 
     pub(crate) async fn encrypting_tenants(

@@ -88,6 +88,7 @@ pub(crate) struct DeleteFlags {
     pub(crate) names: bool,
     pub(crate) fence: bool,
     pub(crate) fence_memory: bool,
+    pub(crate) retire_keys: bool,
 }
 
 impl DeleteFlags {
@@ -99,6 +100,7 @@ impl DeleteFlags {
             names: level >= DELETED_NAMES_LEVEL,
             fence: level >= STREAM_FENCE_LEVEL,
             fence_memory: level >= super::raft::MEMORY_STREAM_FENCE_LEVEL,
+            retire_keys: level >= super::raft::DELETED_TENANT_KEYS_LEVEL,
         }
     }
 }
@@ -117,6 +119,7 @@ pub(crate) fn takes_shards_at(level: u16) -> bool {
         names: false,
         fence: false,
         fence_memory: false,
+        retire_keys: false,
     }
     .version();
     level >= needs

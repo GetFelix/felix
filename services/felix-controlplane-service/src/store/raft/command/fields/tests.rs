@@ -591,6 +591,7 @@ fn exported() -> ExportedState {
             cache: s("c"),
             incarnation: 1,
         }],
+        deleted_tenant_encryption_keys: vec![(s("t"), vec![s("k")])],
     }
 }
 
@@ -618,6 +619,7 @@ fn commands() -> Vec<MetaCommand> {
             incarnations: true,
             fence: true,
             fence_memory: true,
+            retire_keys: true,
         },
         MetaCommand::CreateNamespace {
             namespace: namespace(),

@@ -268,6 +268,7 @@ async fn a_level_10_field_raises_the_mark_and_survives_a_snapshot() {
         incarnations: false,
         fence: false,
         fence_memory: false,
+        retire_keys: false,
     };
     assert_eq!(flagged.version(), 10);
     original.apply(&encode_command(&flagged)).await;
@@ -936,6 +937,7 @@ async fn floor_of_is_the_floor_apply_raises() {
         incarnations: false,
         fence: false,
         fence_memory: false,
+        retire_keys: false,
     };
 
     let importing = machine();

@@ -34,6 +34,11 @@ fn is_zero(value: &u64) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EncryptionKeysSnapshot {
     pub tenants: std::collections::BTreeMap<String, TenantEncryptionKeys>,
+    /// Key ids of tenants deleted at metadata level 70 or above, by tenant id.
+    /// Absent while empty. A broker uses these to distinguish a deleted tenant
+    /// from one omitted by an older or damaged snapshot (#3956).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub deleted_tenants: std::collections::BTreeMap<String, Vec<String>>,
     /// The id of the root key the answering member seals new keys under,
     /// absent when it has none. A root rotation checks it before and after.
     #[serde(default, skip_serializing_if = "Option::is_none")]

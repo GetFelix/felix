@@ -40,7 +40,7 @@ async fn a_tenant_has_none_until_one_is_added(store: &MetadataStore) {
     tenant(store, &tenant_id).await;
     let none = store.get_tenant_encryption_keys(&tenant_id).await;
     assert!(matches!(none, Err(StoreError::NotFound(_))), "{none:?}");
-    let (all, _) = store.all_tenant_encryption_keys().await.expect("all keys");
+    let (all, _, _) = store.all_tenant_encryption_keys().await.expect("all keys");
     assert!(!all.contains_key(&tenant_id), "{all:?}");
 }
 
@@ -74,7 +74,7 @@ async fn each_added_key_becomes_current_and_the_old_ones_stay(store: &MetadataSt
             .expect("read back"),
         second
     );
-    let (all, _) = store.all_tenant_encryption_keys().await.expect("all keys");
+    let (all, _, _) = store.all_tenant_encryption_keys().await.expect("all keys");
     assert_eq!(all.get(&tenant_id), Some(&second));
 }
 
@@ -139,13 +139,64 @@ async fn deleting_the_tenant_drops_its_keys(store: &MetadataStore) {
         .add_tenant_encryption_key(&tenant_id, key("gone", 1))
         .await
         .expect("add");
+    let seq_before = store.tenant_keys_seq().await.expect("seq before");
     store.delete_tenant(&tenant_id).await.expect("delete");
+    let seq_after = store.tenant_keys_seq().await.expect("seq after");
+    assert!(
+        seq_after > seq_before,
+        "deleting an encrypting tenant raises the key counter"
+    );
+    let (all, deleted, all_seq) = store.all_tenant_encryption_keys().await.expect("all keys");
+    assert!(!all.contains_key(&tenant_id), "{all:?}");
+    assert_eq!(deleted.get(&tenant_id), Some(&vec!["gone".to_string()]));
+    assert_eq!(all_seq, seq_after);
+
+    let exported = crate::store::export::export_state_from(store)
+        .await
+        .expect("export");
+    assert_eq!(
+        exported.deleted_tenant_encryption_keys,
+        vec![(tenant_id.clone(), vec!["gone".to_string()])]
+    );
+    let restored = crate::store::MetadataStore::in_memory(crate::store::StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    });
+    restored
+        .import_state(exported, false)
+        .await
+        .expect("import");
+    assert_eq!(
+        restored
+            .all_tenant_encryption_keys()
+            .await
+            .expect("restored")
+            .1
+            .get(&tenant_id),
+        Some(&vec!["gone".to_string()])
+    );
+
     tenant(store, &tenant_id).await;
     let none = store.get_tenant_encryption_keys(&tenant_id).await;
     assert!(
         matches!(none, Err(StoreError::NotFound(_))),
         "a recreated tenant inherited the old keys: {none:?}"
     );
+    let reuse = store
+        .add_tenant_encryption_key(&tenant_id, key("gone", 2))
+        .await;
+    assert!(
+        matches!(reuse, Err(StoreError::Conflict(_))),
+        "a recreated tenant reused a deleted key id: {reuse:?}"
+    );
+    let fresh = store
+        .add_tenant_encryption_key(&tenant_id, key("k2", 3))
+        .await
+        .expect("fresh key");
+    assert_eq!(fresh.current, "k2");
+    let (all, deleted, _) = store.all_tenant_encryption_keys().await.expect("all keys");
+    assert_eq!(all.get(&tenant_id), Some(&fresh));
+    assert_eq!(deleted.get(&tenant_id), Some(&vec!["gone".to_string()]));
 }
 
 async fn a_reseal_replaces_only_the_sealed_form(store: &MetadataStore) {

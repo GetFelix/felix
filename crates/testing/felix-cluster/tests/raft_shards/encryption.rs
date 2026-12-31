@@ -445,3 +445,172 @@ async fn open_plaintext_shard_seals_new_segments_when_tenant_gets_first_key() {
     assert_eq!(got, owed, "{restart} replay mismatch after restart");
     cluster.shutdown().await;
 }
+
+/// Deleting a tenant that encrypts removes its active and retired keys on
+/// every broker once its shard directories are gone and a census finishes,
+/// without counting the disappearance as an unexpected snapshot drop, while
+/// neighboring encrypting tenants keep serving.
+#[tokio::test]
+#[serial]
+async fn deleting_an_encrypting_tenant_drops_its_keys_on_every_broker_without_warning() {
+    if !opted_in() {
+        return;
+    }
+    let cluster = Cluster::start(ClusterConfig {
+        encrypted: true,
+        ..raft_cluster()
+    })
+    .await
+    .expect("start cluster");
+    let nodes = cluster.node_ids();
+    let leader = leader_among(&cluster, &nodes).await;
+
+    publish_acked(&cluster, &leader, b"t1-before").await;
+
+    let t2_creds = cluster
+        .seed_encrypted_tenant("t2", "default", &StreamSpec::quorum("orders", 1, 3))
+        .await
+        .expect("seed t2");
+
+    const MARKER: &[u8] = b"delete-tenant-keys-";
+    for index in 0..8 {
+        let payload = [MARKER, format!("{index:04}").as_bytes()].concat();
+        let last = std::sync::Mutex::new(None);
+        let addr = cluster.node(&nodes[0]).expect("node").client_addr;
+        let token = t2_creds.client_token();
+        felix_cluster::wait::until_some(ELECTED_WITHIN, "t2/orders to take a publish", || async {
+            cluster.place_shards().await;
+            let result = async {
+                let client = felix_cluster::client::connect(addr, "t2", &token).await?;
+                let publisher = client.publisher().await?;
+                publisher
+                    .publish(
+                        "t2",
+                        "default",
+                        "orders",
+                        payload.clone(),
+                        AckMode::PerMessage,
+                    )
+                    .await?;
+                anyhow::Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => Some(()),
+                Err(err) => {
+                    *last.lock().expect("last error") = Some(format!("{err:#}"));
+                    None
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|err| {
+            let last = last.into_inner().expect("last error");
+            panic!("{err}\nlast t2 publish error: {last:?}");
+        });
+    }
+
+    let copy_contains = |node: &str, tenant: &str| {
+        let path = cluster
+            .node(node)
+            .expect("node")
+            .storage_dir()
+            .join("tenant_keys");
+        let Ok(bytes) = std::fs::read(&path) else {
+            return None;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return None;
+        };
+        let tenants = value.get("tenants")?.as_object()?;
+        Some(tenants.contains_key(tenant))
+    };
+
+    let t2_active_dirs = |node: &str| {
+        let dir = cluster.node(node).expect("node").storage_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.path().is_dir() && name.starts_with("t2_") {
+                    Some(entry.path())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
+    felix_cluster::wait::until_some(ELECTED_WITHIN, "every broker to seal t2", || async {
+        for node in &nodes {
+            let dirs = t2_active_dirs(node);
+            if dirs.is_empty() {
+                return None;
+            }
+            if !dirs.iter().any(|dir| dir.join("keyring").exists()) {
+                return None;
+            }
+            if copy_contains(node, &cluster.tenant_id) != Some(true)
+                || copy_contains(node, "t2") != Some(true)
+            {
+                return None;
+            }
+        }
+        Some(())
+    })
+    .await
+    .expect("every broker sealed t2");
+
+    for node in &nodes {
+        let (_, _, plaintext) = on_disk(&cluster, node, MARKER);
+        assert!(
+            plaintext.is_empty(),
+            "{node} wrote plaintext: {plaintext:?}"
+        );
+    }
+
+    cluster.delete_tenant("t2").await.expect("delete t2");
+
+    felix_cluster::wait::until_some(ELECTED_WITHIN, "every broker to drop t2's keys", || async {
+        for node in &nodes {
+            if !t2_active_dirs(node).is_empty() {
+                return None;
+            }
+            if copy_contains(node, "t2") != Some(false)
+                || copy_contains(node, &cluster.tenant_id) != Some(true)
+            {
+                return None;
+            }
+        }
+        Some(())
+    })
+    .await
+    .expect("every broker dropped t2's keys");
+
+    for node in &nodes {
+        assert_eq!(
+            cluster
+                .metric(node, "felix_tenant_keys_dropped_by_snapshot_total")
+                .await
+                .expect("metric")
+                .unwrap_or(0.0),
+            0.0,
+            "{node} warned about an unexpected snapshot drop"
+        );
+        assert_eq!(
+            cluster
+                .metric(node, "felix_tenant_keys_retired_still_held")
+                .await
+                .expect("metric")
+                .unwrap_or(0.0),
+            0.0,
+            "{node} reported retired keys still held"
+        );
+    }
+
+    publish_acked(&cluster, &leader, b"t1-after").await;
+    cluster.shutdown().await;
+}

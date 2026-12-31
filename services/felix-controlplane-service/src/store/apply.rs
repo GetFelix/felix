@@ -146,6 +146,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             names,
             fence,
             fence_memory,
+            retire_keys,
         } => store
             .apply_delete_tenant(
                 &tenant_id,
@@ -153,6 +154,7 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
                 hooks.decide(incarnations, names),
                 fence,
                 fence_memory,
+                retire_keys,
             )
             .await
             .map(|()| MetaResponse::Unit)

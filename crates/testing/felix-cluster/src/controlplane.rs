@@ -495,6 +495,40 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// Give `tenant_id` a key sealed under the existing root key at `root_key_path`.
+    pub(crate) async fn seal_tenant_key_under(
+        &self,
+        tenant_id: &str,
+        root_key_path: &std::path::Path,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.memory.is_some(),
+            "an encrypted cluster needs the in-memory control plane"
+        );
+        let root = felix_keys::LocalCustody::load(root_key_path).context("load the root key")?;
+        let private = felix_keys::HybridPrivateKey::generate().context("generate a tenant key")?;
+        let sealed = felix_keys::SealedTenantKey::seal(
+            &private,
+            &root,
+            &felix_keys::SealedTenantKey::context("", tenant_id),
+        )
+        .context("seal the tenant key")?;
+        use base64::Engine as _;
+        self.store
+            .add_tenant_encryption_key(
+                tenant_id,
+                felix_controlplane_service::model::TenantEncryptionKey {
+                    kid: sealed.id().to_string(),
+                    sealed: base64::engine::general_purpose::STANDARD.encode(sealed.encode()),
+                    created_at_secs: 0,
+                    superseded_seq: 0,
+                },
+            )
+            .await
+            .context("store the tenant key")?;
+        Ok(())
+    }
+
     pub fn credentials(&self, tenant_id: &str) -> Credentials {
         Credentials::new(self.keys.clone(), tenant_id, TOKEN_TTL)
     }

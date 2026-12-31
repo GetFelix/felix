@@ -105,7 +105,7 @@ pub async fn all_encryption_keys(
 ) -> Result<Json<EncryptionKeysSnapshot>, ApiError> {
     require_cluster_action(&state, &headers, ACTION_NODE_VIEW).await?;
     // One read: a broker takes the keys to be exactly as fresh as the counter.
-    let (tenants, seq) = state
+    let (tenants, deleted_tenants, seq) = state
         .store
         .all_tenant_encryption_keys()
         .await
@@ -116,6 +116,7 @@ pub async fn all_encryption_keys(
         .map(|root| root.root_id().to_string());
     Ok(Json(EncryptionKeysSnapshot {
         tenants,
+        deleted_tenants,
         root,
         seq: (seq > 0).then_some(seq),
     }))

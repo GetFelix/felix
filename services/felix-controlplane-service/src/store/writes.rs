@@ -50,6 +50,7 @@ pub(crate) async fn delete_tenant(port: &dyn Propose, tenant_id: &str) -> StoreR
             names: flags.names,
             fence: flags.fence,
             fence_memory: flags.fence_memory,
+            retire_keys: flags.retire_keys,
         },
     )
     .await
