@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798751070954,
+  "lastUpdate": 1798760255458,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -118866,6 +118866,72 @@ window.BENCHMARK_DATA = {
             "range": "661.20",
             "unit": "us",
             "extra": "trials: 5\nmedian: 528.00\nmean: 908.60\nstdev: 661.20\ncv: 72.77%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ad977d9c1e71b5c2edfcab14fa21d79597e22dfe",
+          "message": "fix(raft): guard vouched copy-id writes with if_unreported at metadata level 71 (#4245)\n\nAdd an optional if_unreported flag on MetaCommand::RecordRaftCopyId at metadata Raft level 71 and route placement's down-voter vouch through MetadataStore::vouch_raft_copy_id. When a broker already holds a copy id on the shard (for example a rotated copy reported between the placement plan and the write), the store refuses the vouch with Conflict instead of overwriting it with the older voted id.\n\nCloses #3322\n\nSpec-Unaffected: vouched copy-id writes already require unreported seats in placement; this enforces the precondition atomically in the metadata state machine without changing FelixRaftPlacement actions or invariants\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T23:24:40Z",
+          "tree_id": "61474878d458ae880057495c440ea48aad53c851",
+          "url": "https://github.com/GetFelix/felix/commit/ad977d9c1e71b5c2edfcab14fa21d79597e22dfe"
+        },
+        "date": 1798760228175,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 91,
+            "range": "2.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 91.00\nmean: 91.60\nstdev: 2.07\ncv: 2.26%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 129,
+            "range": "6.91",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 129.00\nmean: 133.80\nstdev: 6.91\ncv: 5.16%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 169,
+            "range": "70.16",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 169.00\nmean: 195.20\nstdev: 70.16\ncv: 35.94%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 115,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 115.40\nstdev: 0.55\ncv: 0.47%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 252,
+            "range": "12.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 252.00\nmean: 255.80\nstdev: 12.79\ncv: 5.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 422,
+            "range": "378.49",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 422.00\nmean: 571.20\nstdev: 378.49\ncv: 66.26%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
