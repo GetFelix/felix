@@ -1644,8 +1644,26 @@ fn unled(why: Lost, unwritten: bool) -> CommitError {
 /// error means the outcome is unknown, never that the batch is absent: it
 /// may be in the log and may commit. Once the batch is known written, the
 /// error says how far.
+#[cfg(test)]
 pub(crate) async fn acknowledged<W: Future<Output = Option<WrittenPoint>> + Send>(
     waiting: Waiting<W>,
+    positions: watch::Receiver<LogPositions>,
+    flush_waiters: Waiters<(u64, Index)>,
+    leading: impl Leading,
+    stop: CancellationToken,
+) -> Result<Written, Unacknowledged> {
+    acknowledged_holding(waiting, (), positions, flush_waiters, leading, stop).await
+}
+
+/// [`acknowledged`], dropping `hold` as soon as the batch is reported written
+/// on this leader's log (or refused, lost, or stopped), before waiting for a
+/// local flush.
+pub(crate) async fn acknowledged_holding<
+    W: Future<Output = Option<WrittenPoint>> + Send,
+    H: Send,
+>(
+    waiting: Waiting<W>,
+    hold: H,
     positions: watch::Receiver<LogPositions>,
     flush_waiters: Waiters<(u64, Index)>,
     mut leading: impl Leading,
@@ -1694,6 +1712,9 @@ pub(crate) async fn acknowledged<W: Future<Output = Option<WrittenPoint>> + Send
         why = leading.lost(None) => return Err(unled(why, true).into()),
         () = stop.cancelled() => return Err(stopped().into()),
     };
+    // Release the caller's hold (such as a publish lane) as soon as the batch
+    // is written locally or openraft answered, before any local flush wait.
+    drop(hold);
     let Some(span) = span else {
         // No append reported the batch: refused, dropped, or its append
         // failed. openraft says which, through the batch's responders.

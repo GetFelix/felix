@@ -339,9 +339,13 @@ impl LaneWork {
     }
 
     /// A publish to a shard a Raft group runs. Proposed on the lane, so the
-    /// group's order is the lane's, and answered off the lane: at its commit
-    /// (a written majority on a relaxed `Quorum` stream), or for a `Leader` stream once it is on the leader's log inside the
-    /// group's leader lease.
+    /// group's order is the lane's. A plain publish keeps the lane until the
+    /// proposal is written on this leader's log (or refused, lost, or
+    /// stopped), never waiting for local flush or quorum commit, so concurrent
+    /// plain publishes merge into the next proposal as they do on the hybrid.
+    /// It is answered off the lane: at its commit (a written majority on a
+    /// relaxed `Quorum` stream), or for a `Leader` stream once it is on the
+    /// leader's log inside the group's leader lease.
     /// It never touches the shard's log.
     ///
     /// An idempotent batch whose producer's turn is taken cannot be
@@ -353,15 +357,15 @@ impl LaneWork {
     /// publishes to a shard are committed in the order they were read.
     fn publish_on_raft(self: &Arc<Self>, job: PublishJob, lane: LaneGuard, raft: RaftShard) {
         let place = place_of(&job);
-        let job = match place {
+        let Some(job) = (match place {
             Some(place) => self.waiting.join(place, job),
             None => Some(job),
+        }) else {
+            return;
         };
         // A job that goes now uses the group `run` found. One queued behind
         // its connection's earlier publish looks it up again at its turn.
-        let Some((job, turn)) =
-            job.and_then(|job| self.propose_on_raft(job, Some(&lane), Some(&raft)))
-        else {
+        let Some((job, turn, lane)) = self.propose_on_raft(job, Some(lane), Some(&raft)) else {
             return;
         };
         let this = Arc::clone(self);
@@ -392,14 +396,16 @@ impl LaneWork {
     /// The turn's place in the producer's line is already taken.
     ///
     /// Proposed on its `lane`, a plain publish takes the plain publishes
-    /// queued behind it into its proposal (`take_queued_on_raft`). `raft`
-    /// is the group `run` found, held for the whole proposal.
+    /// queued behind it into its proposal (`take_queued_on_raft`), and passes
+    /// `lane` into `write_holding` so it stays held until the proposal is
+    /// written locally. `raft` is the group `run` found, held for the whole
+    /// proposal.
     fn propose_on_raft(
         self: &Arc<Self>,
         mut job: PublishJob,
-        lane: Option<&LaneGuard>,
+        lane: Option<LaneGuard>,
         raft: Option<&RaftShard>,
-    ) -> Option<(PublishJob, Turn)> {
+    ) -> Option<(PublishJob, Turn, Option<LaneGuard>)> {
         let (handle, shard, term) = match &job.target {
             PublishTarget::Resolved {
                 handle,
@@ -422,9 +428,10 @@ impl LaneWork {
                 return match futures::FutureExt::now_or_never(turn.as_mut()) {
                     Some(turn) => {
                         self.propose_at_turn(job, turn);
+                        drop(lane);
                         None
                     }
-                    None => Some((job, turn)),
+                    None => Some((job, turn, lane)),
                 };
             }
             _ => unreachable!("only local publishes with a shard are proposed"),
@@ -437,7 +444,7 @@ impl LaneWork {
         }];
         let mut permits = Vec::new();
         // As on the hybrid, a publish with headers is proposed alone.
-        if let Some(lane) = lane
+        if let Some(lane) = lane.as_ref()
             && job.headers.is_none()
             && !payloads.is_empty()
         {
@@ -468,8 +475,8 @@ impl LaneWork {
             attribution,
         };
         let proposed = match raft {
-            Some(raft) => raft.write(at, write),
-            None => self.engine.write(shard, at, write),
+            Some(raft) => raft.write_holding(at, write, lane),
+            None => self.engine.write_holding(shard, at, write, lane),
         };
         match proposed {
             Ok(proposed) => {
@@ -657,8 +664,8 @@ impl LaneWork {
                 let Some(next) = line.next() else {
                     return;
                 };
-                if let Some(waits) = self.propose_on_raft(next, None, None) {
-                    (job, turn) = waits;
+                if let Some((next_job, next_turn, _)) = self.propose_on_raft(next, None, None) {
+                    (job, turn) = (next_job, next_turn);
                     break;
                 }
             }

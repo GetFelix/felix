@@ -174,7 +174,7 @@ offset, and the existing paths would treat it wrongly in two places, so both
 change:
 
 - `settled` sends only `NotAppended` to `ProposalFailed::refused`
-  (`crates/server/felix-replication/src/raft/deliver.rs:848` `NotAppended`).
+  (`crates/server/felix-replication/src/raft/deliver.rs:910` `NotAppended`).
   An `OffsetMismatch` with no written end would fall to `unwritten` and be
   answered after its turn, behind earlier batches. It gets its own arm next
   to `NotAppended`, so it is answered before its turn
@@ -237,7 +237,7 @@ today, but for no entry of its own.
 The wait can also end in neither outcome: a leader cut off from its
 majority keeps term `T` and never commits `actual`. The publish's deadline
 (`answer_within`,
-`crates/server/felix-replication/src/raft/deliver.rs:234` `answer_within`)
+`crates/server/felix-replication/src/raft/deliver.rs:264` `answer_within`)
 would then answer `TimedOut`, which the client reads as "maybe appended",
 and that is false for a write RaftCore refused. So the engine marks the
 batch refused the moment RaftCore refuses it, and a deadline that fires

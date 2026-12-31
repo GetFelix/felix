@@ -1537,6 +1537,77 @@ mod on_raft {
             Ok(())
         }
 
+        /// **Plain publishes arriving while an earlier proposal is not yet
+        /// written hold behind its lane and merge into the next proposal.**
+        #[tokio::test]
+        async fn publishes_arriving_while_a_proposal_is_unwritten_merge_into_the_next() -> Result<()>
+        {
+            let at = Leading::new().await?;
+            let before = at.counts();
+            let held = felix_replication::raft::hold_writes(&at.orders);
+
+            let (first_job, first_answer) = at.job_of(1);
+            at.publish_ctx.scheduler.send(first_job).await;
+            fixture::until("first batch proposed", || at.counts().0 == before.0 + 1).await;
+
+            let mut answers = Vec::new();
+            for _ in 0..4 {
+                let (job, answer) = at.job_of(1);
+                at.publish_ctx.scheduler.send(job).await;
+                answers.push(answer);
+                // Give the executor a chance to pop each job if the lane were free.
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert_eq!(
+                at.counts().0,
+                before.0 + 1,
+                "later publishes bypassed the held lane before the first was written"
+            );
+
+            drop(held);
+            let first = offset(first_answer.await);
+            for (i, answer) in answers.into_iter().enumerate() {
+                assert_eq!(offset(answer.await), first + 1 + i as u64, "publish {i}");
+            }
+            assert_eq!(
+                at.counts().0 - before.0,
+                2,
+                "expected one proposal for the first publish and one merged proposal for the four queued publishes"
+            );
+            at.stop().await;
+            Ok(())
+        }
+
+        /// **A synchronously refused proposal releases its lane immediately**
+        /// so the next valid publish proceeds without stalling.
+        #[tokio::test]
+        async fn a_refused_proposal_releases_the_lane_for_the_next_publish() -> Result<()> {
+            let at = Leading::new().await?;
+            let (mut stale_job, stale_answer) = at.job_of(1);
+            if let PublishTarget::Resolved { generation, .. } = &mut stale_job.target {
+                *generation = at.term + 1;
+            }
+            at.publish_ctx.scheduler.send(stale_job).await;
+            let err = stale_answer
+                .await
+                .expect("answered")
+                .expect_err("wrong generation refused");
+            assert_eq!(
+                ClientError::from_anyhow(&err).retry(),
+                felix_wire::RetryClass::Retry,
+                "unexpected refusal: {err:?}"
+            );
+
+            let (ok_job, ok_answer) = at.job_of(1);
+            at.publish_ctx.scheduler.send(ok_job).await;
+            let ok = tokio::time::timeout(Duration::from_secs(5), ok_answer)
+                .await
+                .expect("lane was not stalled by the refusal");
+            let _ = offset(ok);
+            at.stop().await;
+            Ok(())
+        }
+
         /// **A merged proposal looks its group up once**, as a lone publish
         /// does, not once per member: the members taken from the lane use
         /// the group the first one found.

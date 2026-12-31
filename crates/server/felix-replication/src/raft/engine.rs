@@ -180,7 +180,20 @@ impl RaftShard {
         batch: Batch,
         heard: Heard,
     ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<> {
-        let proposed = self.held().map(|group| group.propose(batch, heard));
+        self.propose_reaching_holding(batch, heard, ())
+    }
+
+    /// [`Self::propose_reaching`], dropping `hold` once the batch is written
+    /// on this leader's log, refused, lost, or stopped.
+    pub(crate) fn propose_reaching_holding<H: Send + 'static>(
+        &self,
+        batch: Batch,
+        heard: Heard,
+        hold: H,
+    ) -> impl Future<Output = Result<Written, Unacknowledged>> + Send + use<H> {
+        let proposed = self
+            .held()
+            .map(|group| group.propose_holding(batch, heard, hold));
         async move { proposed?.await }
     }
 
