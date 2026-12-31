@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798678833131,
+  "lastUpdate": 1798680314048,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -117612,6 +117612,72 @@ window.BENCHMARK_DATA = {
             "range": "182.82",
             "unit": "us",
             "extra": "trials: 5\nmedian: 257.00\nmean: 330.20\nstdev: 182.82\ncv: 55.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e46e4f51e199dedd66f1883c218daa35332bb8b0",
+          "message": "perf(publish): answer MQTT and forwarded publishes via callback and release inline (#4222)\n\n* perf(publish): answer MQTT and forwarded publishes via callback and release inline\n\nForwarded publishes and MQTT writes previously awaited Proposed::complete(),\nso dropping ProposedPublish after an idle commit spawned a background task per\npublish to run the fanout release. ProposedPublish::complete_then also bailed\nout to a spawned task on Ok early-write acks whenever answer_within was set.\n\nAdd ProposedPublish::complete_then_async (and matching wrappers on\nProposedIdempotent and Proposed), only bail out to Drop on bounded Err outcomes\n(timeouts and refusals), wire PeerRequestHandler::handle_from_answering with\nPeerAnswer for ForwardingHandler, and wire Writes::write_then with WriteAnswer\nand inline release driving in felix-mqtt. Add single-thread tests verifying\nthat both forwarded and MQTT Raft writes invoke their answer callback before\nfanout and deliver inline without spawning a release task when the hold is idle.\n\nFixes #3456\n\nSpec-Unaffected: broker publish completion and fanout scheduling only; no wire, storage, or modelled protocol changes\n\n* fix(broker): restore complete_then early return and bound complete_then_async\n\nRestore ProposedPublish::complete_then to match main so bounded callers such as publish_direct still return immediately on early Ok(Early::Written) acknowledgements instead of blocking on commit.\n\nBound the post-early-ack finishing wait in ProposedPublish::complete_then_async with timeout_at(deadline) so healthy forwarded plain publishes still finish and release inline while partitioned leaders hand off to Drop at the deadline without leaking PeerServer forward permits.\n\nAdd a unit test covering prompt inline delivery and deadline fallback to Drop, and update the shifted line citations in docs/raft-conditional-precondition-design.md.\n\nSpec-Unaffected: only adjusts local future completion and task handoff inside ProposedPublish; no wire, storage, or modelled protocol changes.\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T01:16:57Z",
+          "tree_id": "8c84db4e86d5d8e657228620cfde683e50ab3ac5",
+          "url": "https://github.com/GetFelix/felix/commit/e46e4f51e199dedd66f1883c218daa35332bb8b0"
+        },
+        "date": 1798680261113,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 147,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 147.00\nmean: 147.20\nstdev: 0.84\ncv: 0.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 201,
+            "range": "7.82",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 201.00\nmean: 203.20\nstdev: 7.82\ncv: 3.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 269,
+            "range": "66.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 269.00\nmean: 293.80\nstdev: 66.22\ncv: 22.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 188,
+            "range": "1.58",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 188.00\nmean: 188.00\nstdev: 1.58\ncv: 0.84%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 391,
+            "range": "7.70",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 391.00\nmean: 389.40\nstdev: 7.70\ncv: 1.98%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 817,
+            "range": "804.27",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 817.00\nmean: 1114.00\nstdev: 804.27\ncv: 72.20%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
