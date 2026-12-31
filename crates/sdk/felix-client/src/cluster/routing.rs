@@ -8,7 +8,6 @@ use bytes::Bytes;
 use tokio::time::Instant;
 
 use super::{Client, Owner, ShardKey, StreamKey};
-use crate::once::Once;
 use crate::publish::Width;
 
 impl Client {
@@ -69,19 +68,35 @@ impl Client {
 
     /// Record where a shard's publishes should go next time.
     ///
-    /// Connecting is done here rather than on the publish path so the cost is
-    /// paid once, by the publish that learned it, instead of by the first one
-    /// that could have used it.
+    /// Inserts the owner before connecting so concurrent publishes share the
+    /// single connection attempt via `Owner.client` rather than continuing to
+    /// forward while the handshake runs.
     ///
-    /// A failure to connect is not an error: the owner is simply not cached,
-    /// and publishes keep forwarding. That is the whole safety property of
-    /// this cache -- it is an optimisation over a path that already works.
+    /// A failure to connect is not an error: `connect_owner` forgets the
+    /// unreachable owner, and publishes keep forwarding. That is the whole
+    /// safety property of this cache -- it is an optimisation over a path that
+    /// already works.
+    #[cfg(test)]
     pub(super) async fn remember_owner(
         &self,
         key: ShardKey,
         owner: felix_wire::binary::PublishOwner,
         // The width the shard number was worked out by, if keyed.
         width: Option<(u32, felix_wire::routing::ShardRouting)>,
+    ) {
+        self.remember_owner_by(key, owner, width, None).await;
+    }
+
+    /// Record where a shard's publishes should go next time, waiting for the
+    /// connection attempt at most until `deadline` (leaving it running for
+    /// later publishes if `deadline` passes first).
+    pub(super) async fn remember_owner_by(
+        &self,
+        key: ShardKey,
+        owner: felix_wire::binary::PublishOwner,
+        // The width the shard number was worked out by, if keyed.
+        width: Option<(u32, felix_wire::routing::ShardRouting)>,
+        deadline: Option<Instant>,
     ) {
         // Nowhere to route to. The cluster has not been told where clients
         // reach this broker, the same gap `NotLeader` has.
@@ -92,85 +107,95 @@ impl Client {
             return;
         };
 
-        // A stale answer must not replace a fresher one. Checked before
-        // connecting, so a late report does not even pay for the connection.
-        if let Some(existing) = self.owners.read().await.get(&key)
-            && !replaces(existing, &owner, width)
-        {
-            return;
-        }
-
-        // Learning an owner is an optimisation and runs before the publish's
-        // ack is returned, so the token fetch is inside the timer too: a slow
-        // provider costs this route, not the publish. The fetch itself keeps
-        // running for the next caller.
-        let connected = tokio::time::timeout(super::discovery::CONNECT_TIMEOUT, async {
-            self.nodes_prefetch().await?;
-            self.connect_to(addr).await
-        })
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("connecting timed out")));
-        match connected {
-            Ok(client) => {
-                let mut owners = self.owners.write().await;
-                // Re-checked under the write lock: another publish may have
-                // learned a newer owner while this one was connecting.
-                if owners
-                    .get(&key)
-                    .is_some_and(|existing| !replaces(existing, &owner, width))
+        let cached = {
+            let mut owners = self.owners.write().await;
+            if let Some(existing) = owners.get(&key) {
+                if existing.node_id == owner.node_id
+                    && existing.addr == addr
+                    && existing.generation == owner.generation
+                    && existing.width == width
                 {
+                    // Same owner already cached (possibly still connecting):
+                    // share its `Once` instead of replacing it.
+                    Arc::clone(existing)
+                } else if !replaces(existing, &owner, width) {
+                    // A stale answer must not replace a fresher one.
                     return;
+                } else {
+                    tracing::debug!(
+                        owner = %owner.node_id,
+                        %addr,
+                        generation = owner.generation,
+                        "routing this stream's publishes to the shard owner",
+                    );
+                    let entry = Arc::new(Owner {
+                        node_id: owner.node_id,
+                        generation: owner.generation,
+                        addr,
+                        client: Arc::default(),
+                        width,
+                    });
+                    owners.insert(key.clone(), Arc::clone(&entry));
+                    entry
                 }
+            } else {
                 tracing::debug!(
                     owner = %owner.node_id,
                     %addr,
                     generation = owner.generation,
                     "routing this stream's publishes to the shard owner",
                 );
-                owners.insert(
-                    key,
-                    Arc::new(Owner {
-                        node_id: owner.node_id,
-                        generation: owner.generation,
-                        addr,
-                        client: Arc::new(Once::made(Some(client))),
-                        width,
-                    }),
-                );
+                let entry = Arc::new(Owner {
+                    node_id: owner.node_id,
+                    generation: owner.generation,
+                    addr,
+                    client: Arc::default(),
+                    width,
+                });
+                owners.insert(key.clone(), Arc::clone(&entry));
+                entry
             }
-            Err(err) => {
-                tracing::debug!(
-                    owner = %owner.node_id,
-                    %addr,
-                    error = %err,
-                    "could not connect to the shard owner; still forwarding",
-                );
-            }
-        }
+        };
+
+        let _ = self.discovery.connect_owner(&key, &cached, deadline).await;
     }
 
-    /// The owner a publish routed to did not answer. Forget it and say which
-    /// broker and shard failed -- the caller never chose that broker and would
-    /// otherwise have no way to identify it.
-    ///
-    /// Only called when the publish that failed actually went to a cached
-    /// owner. Forgetting it here is what makes the next publish for this shard
-    /// forward instead of repeating the failure against a broker that may have
-    /// lost the shard or gone away.
+    /// The owner a publish routed to did not answer or may no longer own the
+    /// shard. Forget it only if it is still the cached entry so a late failure
+    /// from an older owner cannot evict a fresher one learned meanwhile.
     pub(super) async fn forget_owner(
         &self,
         key: &ShardKey,
-        node_id: String,
+        owner: &Arc<Owner>,
         err: anyhow::Error,
     ) -> anyhow::Error {
-        self.owners.write().await.remove(key);
-        self.discovery
-            .mark_stale(&(key.0.clone(), key.1.clone(), key.2.clone()));
+        self.forget_owner_if_same(key, owner).await;
         err.context(format!(
-            "publish to shard {}'s owner {node_id} failed; forgetting it and \
+            "publish to shard {}'s owner {} failed; forgetting it and \
              forwarding the next one",
-            key.3
+            key.3, owner.node_id
         ))
+    }
+
+    /// Remove `owner` from `self.owners` only if it is still the entry stored
+    /// for `key`, marking the stream's discovery snapshot stale when removed.
+    pub(super) async fn forget_owner_if_same(&self, key: &ShardKey, owner: &Arc<Owner>) {
+        let removed = {
+            let mut owners = self.owners.write().await;
+            if owners
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(current, owner))
+            {
+                owners.remove(key);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.discovery
+                .mark_stale(&(key.0.clone(), key.1.clone(), key.2.clone()));
+        }
     }
 }
 
@@ -180,7 +205,9 @@ impl Client {
 /// answers were worked out under the same width, or one of them under none.
 /// Under two different known widths the shard number names different shards,
 /// the generations say nothing about each other, and the newer report wins: an
-/// entry from a stale width must not keep out the fresh owner.
+/// entry from a stale width must not keep out the fresh owner. A keyed report
+/// at the same generation for the same node upgrades a widthless entry, and
+/// when neither side carries a generation (0) a different node wins.
 fn replaces(
     existing: &super::Owner,
     owner: &felix_wire::binary::PublishOwner,
@@ -188,6 +215,12 @@ fn replaces(
 ) -> bool {
     match (existing.width, width) {
         (Some(known), Some(now)) if known != now => true,
+        (None, Some(_))
+            if existing.generation == owner.generation && existing.node_id == owner.node_id =>
+        {
+            true
+        }
+        _ if existing.generation == 0 && owner.generation == 0 => existing.node_id != owner.node_id,
         _ => existing.generation < owner.generation,
     }
 }

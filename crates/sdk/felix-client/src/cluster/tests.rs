@@ -25,6 +25,7 @@ mod lost_hello;
 mod not_leader_retry;
 mod not_ready_rotation;
 mod offsets;
+mod owner_routing;
 mod policy_bounds;
 mod publish_deadline;
 mod read_dead_entry;

@@ -222,15 +222,18 @@ impl Discovery {
     }
 
     async fn install(&self, key: &StreamKey, state: &StreamState, snapshot: Option<Snapshot>) {
-        // Owners cached from an older answer that this one replaces go, so the
-        // next publish for those shards takes the new owner.
+        // Hold `owners` across `state.finish` so no concurrent `route` sees
+        // the old snapshot after stale entries were removed. Lock order is
+        // always `owners` -> `state.meta`; `route` drops `state.meta` before
+        // taking `owners`.
+        let mut owners = self.owners.write().await;
         if let Some(snapshot) = &snapshot {
-            self.owners.write().await.retain(|shard, owner| {
+            owners.retain(|shard, owner| {
                 (&shard.0, &shard.1, &shard.2) != (&key.0, &key.1, &key.2)
                     || snapshot
                         .owners
                         .get(&shard.3)
-                        .is_none_or(|new| new.generation <= owner.generation)
+                        .is_none_or(|new| !snapshot_replaces(owner, snapshot.width, new))
             });
         }
         state.finish(snapshot);
@@ -363,6 +366,9 @@ impl Discovery {
         // still waiting for it.
         if client.is_none() {
             self.forget_unreachable(shard, owner).await;
+        } else {
+            let stream: StreamKey = (shard.0.clone(), shard.1.clone(), shard.2.clone());
+            self.clear_unreachable(&stream, &owner.node_id);
         }
         Some(client)
     }
@@ -404,6 +410,36 @@ impl Discovery {
                 .insert(node_id.to_string(), Instant::now());
         }
     }
+
+    /// An owner connected again: stop skipping it in discovery snapshots.
+    fn clear_unreachable(&self, key: &StreamKey, node_id: &str) {
+        let state = self.streams.lock().unwrap().get(key).cloned();
+        if let Some(state) = state {
+            state.meta.lock().unwrap().unreachable.remove(node_id);
+        }
+    }
+}
+
+/// Whether a discovered owner `new` under `snapshot_width` should replace the
+/// cached `existing` entry.
+fn snapshot_replaces(
+    existing: &Owner,
+    snapshot_width: (u32, ShardRouting),
+    new: &Advertised,
+) -> bool {
+    if existing.width.is_some_and(|known| known != snapshot_width) {
+        return true;
+    }
+    if existing.generation == 0 && new.generation == 0 {
+        return existing.node_id != new.node_id || existing.width.is_none();
+    }
+    if existing.generation == new.generation
+        && existing.node_id == new.node_id
+        && existing.width.is_none()
+    {
+        return true;
+    }
+    existing.generation < new.generation
 }
 
 /// Drop streams idle for `idle`, then the least recently used until at most

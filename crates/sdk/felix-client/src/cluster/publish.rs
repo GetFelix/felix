@@ -1,7 +1,6 @@
 //! Publishing through a [`Client`]: once, at least once, or
 //! idempotently. See the parent module for why the first two differ.
 
-use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +9,7 @@ use bytes::Bytes;
 use felix_wire::{AckMode, RecordHeaders};
 use tokio::time::Instant;
 
-use super::retry::{Pace, expired, too_late, until};
+use super::retry::{Pace, expired, too_late};
 use super::{
     Attempt, Client, Doubts, Next, Retrying, ShardKey, lost_only_a_listener, next_step,
     wants_reconnect,
@@ -395,21 +394,20 @@ impl Client {
                     .connect_owner(shard, &owner, deadline)
                     .await
                     .ok_or_else(|| too_late("connecting to the shard's owner"))?;
-                connected.map(|client| (client, owner.node_id.clone(), owner.width))
+                connected.map(|client| (client, owner))
             }
         };
         // An owner learned under another width, or under none, owns a shard of
         // the stream as it was or as nobody checked: dropped, and the batch
         // goes through the entry broker.
         let routed = match (routed, width) {
-            (Some((_, _, learned)), Some(width))
-                if learned != Some((width.shards, width.routing)) =>
+            (Some((_, owner)), Some(width))
+                if owner.width != Some((width.shards, width.routing)) =>
             {
-                self.owners.write().await.remove(shard);
-                self.discovery.mark_stale(&stream_key);
+                self.forget_owner_if_same(shard, &owner).await;
                 None
             }
-            (routed, _) => routed.map(|(client, node_id, _)| (client, node_id)),
+            (routed, _) => routed,
         };
         // An unkeyed publish learns shard 0's owner under the stream's width too
         // when it is known, so keyed and unkeyed publishes share one entry.
@@ -426,8 +424,8 @@ impl Client {
         if expired(deadline) {
             return Err(too_late("finding where to send the batch"));
         }
-        if let Some((owner, node_id)) = routed {
-            let publisher = self.publisher(&owner, deadline);
+        if let Some((owner_client, owner)) = routed {
+            let publisher = self.publisher(&owner_client, deadline);
             let sent = publish_once_to(
                 &publisher,
                 shard,
@@ -439,8 +437,8 @@ impl Client {
             let err = match sent.await {
                 Ok(acked) => {
                     if let Some(owner) = acked.forwarded_to {
-                        let remember = pin!(self.remember_owner(shard.clone(), owner, learned));
-                        until(deadline, remember).await;
+                        self.remember_owner_by(shard.clone(), owner, learned, deadline)
+                            .await;
                     }
                     return Ok(acked.offset);
                 }
@@ -451,7 +449,10 @@ impl Client {
                 ..Attempt::default()
             };
             let reroute = next_step(&err, attempt) == Next::Reroute;
-            let err = self.forget_owner(shard, node_id, err).await;
+            if !owner_in_doubt(&err, reroute) {
+                return Err(err);
+            }
+            let err = self.forget_owner(shard, &owner, err).await;
             if !reroute || expired(deadline) {
                 return Err(err);
             }
@@ -474,8 +475,8 @@ impl Client {
         match sent.await {
             Ok(acked) => {
                 if let Some(owner) = acked.forwarded_to {
-                    let remember = pin!(self.remember_owner(shard.clone(), owner, learned));
-                    until(deadline, remember).await;
+                    self.remember_owner_by(shard.clone(), owner, learned, deadline)
+                        .await;
                 }
                 Ok(acked.offset)
             }
@@ -515,6 +516,30 @@ pub(super) fn ended_publish_stream(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::BrokerError>()
         .is_some_and(|refusal| refusal.reason() == Some(felix_wire::limit_reason::FRAME_TOO_LARGE))
+}
+
+/// Whether `err` from a cached shard owner puts that owner in doubt and
+/// warrants forgetting it. Overloaded, caller, and non-routing refusals leave
+/// the owner cached so retries go straight back to the leader instead of
+/// forwarding through the entry broker.
+fn owner_in_doubt(err: &anyhow::Error, reroute: bool) -> bool {
+    if reroute || ended_publish_stream(err) {
+        return true;
+    }
+    if err.is::<super::CutShort>()
+        || err.is::<crate::RecordHeadersError>()
+        || err.is::<crate::AuthError>()
+        || err.is::<super::ClientFinished>()
+    {
+        return false;
+    }
+    match err.downcast_ref::<crate::BrokerError>() {
+        Some(broker) => {
+            broker.retry == felix_wire::RetryClass::OutcomeUnknown
+                || broker.code == felix_wire::ErrorCode::NotFound
+        }
+        None => true,
+    }
 }
 
 /// How long to wait before sending a refused publish again, or `None` when
