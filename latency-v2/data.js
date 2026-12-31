@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798701795166,
+  "lastUpdate": 1798703843370,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -117876,6 +117876,72 @@ window.BENCHMARK_DATA = {
             "range": "167.34",
             "unit": "us",
             "extra": "trials: 5\nmedian: 617.00\nmean: 675.40\nstdev: 167.34\ncv: 24.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7e254a3dc2c9b6b328508527ce56d5ad2a35f3d0",
+          "message": "fix(broker): stop waiting group_poll once its request stream is abandoned (#4228)\n\nDetect peer abandonment on bidirectional control streams via both `RecvStream::received_reset()` (`RESET_STREAM` or connection loss, ignoring clean `finish()` EOF) and `SendStream::stopped()` (`STOP_SENDING` or connection loss), combined with stream cancellation.\n\nPass the abandonment future through `group::group_poll` and `group_ops::poll_until_abandoned` into `Served::poll` and `Served::wait_out`, checking before each `poll_below` pass and selecting while parked between passes so in-flight claims stay consistent and abandoned polls never claim later records.\n\n- Add `FrameSource::wait_abandoned` and `ControlStreamSource` in `serving/quic/streams/frame_source.rs`.\n- Wire `ControlStreamSource` in `serving/quic/streams.rs` without changing `run_control_loop` or `run_writer_loop` signatures.\n- Add broker QUIC tests for cancelled Rust client polls, `RESET_STREAM`, `STOP_SENDING`, and clean `finish()`.\n- Strengthen Python interrupt/asyncio tests and C# `ACancelledPollEndsAsCancelled`, and update `docs-site/src/content/docs/clients/python.md` and `docs/binary-cache-group-frames-design.md` line citations.\n\nFixes #4140\nSpec-Unaffected: QUIC stream abandonment detection for long-polling consumer group reads does not alter TLA+ protocol transitions.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T07:51:07Z",
+          "tree_id": "619e42fea2a16a8450814de40de2ee62c49d9e56",
+          "url": "https://github.com/GetFelix/felix/commit/7e254a3dc2c9b6b328508527ce56d5ad2a35f3d0"
+        },
+        "date": 1798703826545,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 62,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 62.00\nmean: 62.20\nstdev: 0.45\ncv: 0.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 94,
+            "range": "3.96",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 94.00\nmean: 94.80\nstdev: 3.96\ncv: 4.18%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 119,
+            "range": "303.85",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 119.00\nmean: 256.60\nstdev: 303.85\ncv: 118.41%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 76,
+            "range": "2.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 76.00\nmean: 77.40\nstdev: 2.51\ncv: 3.24%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 166,
+            "range": "35.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 166.00\nmean: 181.00\nstdev: 35.92\ncv: 19.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 262,
+            "range": "59.93",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 262.00\nmean: 275.60\nstdev: 59.93\ncv: 21.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
