@@ -51,7 +51,7 @@ use crate::shards::routing::{Dispatch, IngressRouter, RaftShard, StreamEngine};
 use crate::shards::write::{ShardWrite, WriteAt};
 use crate::shards::{ShardKey, ShardKind};
 use felix_replication::peer::metrics;
-use felix_replication::peer::server::PeerRequestHandler;
+use felix_replication::peer::server::{PeerAnswer, PeerRequestHandler};
 
 /// Applies forwarded publishes against the local broker.
 pub struct ForwardingHandler {
@@ -107,7 +107,9 @@ impl ForwardingHandler {
 
     /// A forward that came without its client's certificate chain.
     pub(crate) async fn apply(&self, publish: ForwardPublish) -> InternalMessage {
-        self.apply_publish(publish, None).await
+        self.apply_publish(publish, None, &mut None)
+            .await
+            .expect("answered")
     }
 
     /// A forward with the certificate chain its client presented to the
@@ -115,7 +117,10 @@ impl ForwardingHandler {
     pub(crate) async fn apply_certified(&self, certified: ClientCertified) -> InternalMessage {
         let chain = Some(certified.client_chain.as_slice());
         match *certified.message {
-            InternalMessage::ForwardPublish(publish) => self.apply_publish(publish, chain).await,
+            InternalMessage::ForwardPublish(publish) => self
+                .apply_publish(publish, chain, &mut None)
+                .await
+                .expect("answered"),
             InternalMessage::ForwardCacheOp(op) => self.apply_cache(op, false, chain).await,
             InternalMessage::LeaseForwardCacheOp(op) => self.apply_cache(op, true, chain).await,
             // The decoder admits nothing else inside the envelope.
@@ -131,7 +136,8 @@ impl ForwardingHandler {
         &self,
         publish: ForwardPublish,
         client_chain: Option<&[Bytes]>,
-    ) -> InternalMessage {
+        answer: &mut Option<PeerAnswer>,
+    ) -> Option<InternalMessage> {
         let correlation_id = publish.correlation_id;
         let key = ShardKey {
             tenant_id: publish.shard.tenant_id.clone(),
@@ -143,7 +149,7 @@ impl ForwardingHandler {
 
         let on_raft = match self.check_ownership(correlation_id, &key, &publish.shard) {
             Ok(on_raft) => on_raft,
-            Err(denial) => return denial.into_publish_answer(correlation_id),
+            Err(denial) => return Some(denial.into_publish_answer(correlation_id)),
         };
 
         let resource = stream_resource(
@@ -173,11 +179,11 @@ impl ForwardingHandler {
                 unchecked: true,
             }) if publish.producer.is_some() => {
                 metrics::record_served(metrics::OUTCOME_REFUSED);
-                return error(correlation_id, ErrorCode::Unavailable, detail);
+                return Some(error(correlation_id, ErrorCode::Unavailable, detail));
             }
             Err(Denied { detail, .. }) => {
                 metrics::record_served(metrics::OUTCOME_UNAUTHORIZED);
-                return error(correlation_id, ErrorCode::Unauthorized, detail);
+                return Some(error(correlation_id, ErrorCode::Unauthorized, detail));
             }
         };
 
@@ -189,18 +195,27 @@ impl ForwardingHandler {
             Ok(handle) => handle,
             Err(err) => {
                 metrics::record_served(metrics::OUTCOME_REFUSED);
-                return error(correlation_id, ErrorCode::Unavailable, err.to_string());
+                return Some(error(
+                    correlation_id,
+                    ErrorCode::Unavailable,
+                    err.to_string(),
+                ));
             }
         };
         // The stream registered here can be ahead of the routes and the
         // groups. The fanout below is through this very handle, so it
         // reaches only the subscribers of the stream the requester named.
         if let Some(denial) = other_incarnation(&key, &publish.shard, handle.incarnation()) {
-            return denial.into_publish_answer(correlation_id);
+            return Some(denial.into_publish_answer(correlation_id));
         }
 
         if let Some(raft) = on_raft {
-            return self.apply_on_raft(&raft, &handle, publish, publisher).await;
+            if let Some(answer) = answer.take() {
+                self.apply_on_raft_answering(&raft, &handle, publish, publisher, answer)
+                    .await;
+                return None;
+            }
+            return Some(self.apply_on_raft(&raft, &handle, publish, publisher).await);
         }
         // Off Raft a batch takes one sequence, so records that each take one
         // are refused before anything is written, and the requester sends
@@ -210,18 +225,19 @@ impl ForwardingHandler {
         {
             metrics::record_served(metrics::OUTCOME_REFUSED);
             let detail = "records that each take a sequence are taken only on Raft";
-            return error(
+            return Some(error(
                 correlation_id,
                 ErrorCode::UnsupportedKind,
                 detail.to_string(),
-            );
+            ));
         }
         // The Raft engine's memory group is the gate for an in-memory shard.
         if let Err(refused) = fence::enter(Some(&self.ingress), Some(&key)) {
-            return self
-                .fenced(correlation_id, &key, &publish.shard, refused)
-                .await
-                .into_publish_answer(correlation_id);
+            return Some(
+                self.fenced(correlation_id, &key, &publish.shard, refused)
+                    .await
+                    .into_publish_answer(correlation_id),
+            );
         }
         // Held through the fanout and asked before the answer, for an
         // in-memory stream.
@@ -260,21 +276,21 @@ impl ForwardingHandler {
                             ),
                         };
                         if let Some(denial) = denial {
-                            return denial.into_publish_answer(correlation_id);
+                            return Some(denial.into_publish_answer(correlation_id));
                         }
                     }
                     turn = Some(written);
                 }
                 Err(err) => {
                     metrics::record_served(metrics::OUTCOME_REFUSED);
-                    return match err {
+                    return Some(match err {
                         // Nothing written: refused as the fence refuses.
                         CommitError::NotAppended { .. } => self
                             .fenced(correlation_id, &key, &publish.shard, Fenced::NotServing)
                             .await
                             .into_publish_answer(correlation_id),
                         _ => error(correlation_id, ErrorCode::LeadershipLost, err.to_string()),
-                    };
+                    });
                 }
             }
         }
@@ -297,7 +313,7 @@ impl ForwardingHandler {
                     .await
             }
         };
-        match published {
+        Some(match published {
             Ok(outcome) => {
                 // The same wait the direct publish path makes. A forwarded
                 // publish is still a publish to this stream, and the client on
@@ -323,7 +339,7 @@ impl ForwardingHandler {
                     } else {
                         ErrorCode::StorageFailed
                     };
-                    return error(correlation_id, code, err.to_string());
+                    return Some(error(correlation_id, code, err.to_string()));
                 }
                 // The lease lapsed after the claim: a successor may own the
                 // shard without this write, so its outcome is unknown.
@@ -339,7 +355,7 @@ impl ForwardingHandler {
                     } else {
                         ErrorCode::StorageFailed
                     };
-                    return error(correlation_id, code, err.to_string());
+                    return Some(error(correlation_id, code, err.to_string()));
                 }
                 metrics::record_served(metrics::OUTCOME_OK);
                 InternalMessage::ForwardPublishOk(ForwardPublishOk::new(
@@ -366,7 +382,7 @@ impl ForwardingHandler {
                 metrics::record_served(metrics::OUTCOME_ERROR);
                 error(correlation_id, ErrorCode::StorageFailed, err.to_string())
             }
-        }
+        })
     }
 
     /// Propose a forwarded batch to `raft`, the shard's group the ownership
@@ -382,6 +398,28 @@ impl ForwardingHandler {
         publish: ForwardPublish,
         publisher: Option<bytes::Bytes>,
     ) -> InternalMessage {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.apply_on_raft_answering(
+            raft,
+            handle,
+            publish,
+            publisher,
+            PeerAnswer::callback(move |response| {
+                let _ = tx.send(response);
+            }),
+        )
+        .await;
+        rx.await.expect("apply_on_raft always sends an answer")
+    }
+
+    async fn apply_on_raft_answering(
+        &self,
+        raft: &RaftShard,
+        handle: &felix_broker::StreamHandle,
+        publish: ForwardPublish,
+        publisher: Option<bytes::Bytes>,
+        answer: PeerAnswer,
+    ) {
         let correlation_id = publish.correlation_id;
         let attribution = felix_broker::Attribution {
             publisher,
@@ -390,7 +428,14 @@ impl ForwardingHandler {
         let Some(term) = raft.open_term() else {
             metrics::record_served(metrics::OUTCOME_REFUSED);
             let detail = "this broker stopped leading the shard's Raft group";
-            return error(correlation_id, ErrorCode::Unavailable, detail.to_string());
+            answer
+                .send(error(
+                    correlation_id,
+                    ErrorCode::Unavailable,
+                    detail.to_string(),
+                ))
+                .await;
+            return;
         };
         let sequenced = publish.producer.is_some();
         let write = match publish.producer {
@@ -429,29 +474,31 @@ impl ForwardingHandler {
             term,
             timeout: self.quorum_timeout,
         };
-        let written = match raft.write(at, write) {
-            Ok(proposed) => proposed.complete().await,
-            Err(refused) => Err(refused),
-        };
-        match written {
-            Ok(written) => {
-                metrics::record_served(metrics::OUTCOME_OK);
-                InternalMessage::ForwardPublishOk(ForwardPublishOk::new(
-                    correlation_id,
-                    written.offsets,
-                ))
+        let storage_codes = self.storage_codes();
+        match raft.write(at, write) {
+            Ok(proposed) => {
+                proposed
+                    .complete_then_async(|written| async move {
+                        answer
+                            .send(raft_publish_answer(
+                                correlation_id,
+                                sequenced,
+                                storage_codes,
+                                written,
+                            ))
+                            .await;
+                    })
+                    .await;
             }
-            Err(failed) => {
-                let code = failed.peer_code(sequenced, self.storage_codes());
-                metrics::record_served(match code {
-                    // Nothing was written, so the requester may send it again.
-                    ErrorCode::Unavailable
-                    | ErrorCode::UnsupportedKind
-                    | ErrorCode::StorageQuota
-                    | ErrorCode::DiskLow => metrics::OUTCOME_REFUSED,
-                    _ => metrics::OUTCOME_ERROR,
-                });
-                error(correlation_id, code, failed.to_string())
+            Err(refused) => {
+                answer
+                    .send(raft_publish_answer(
+                        correlation_id,
+                        sequenced,
+                        storage_codes,
+                        Err(refused),
+                    ))
+                    .await;
             }
         }
     }
@@ -1182,6 +1229,74 @@ impl PeerRequestHandler for ForwardingHandler {
                 ErrorCode::Malformed,
                 format!("{:?} is not a request", other.kind()),
             ),
+        }
+    }
+
+    async fn handle_from_answering(
+        &self,
+        _peer: Option<Arc<str>>,
+        _caller: felix_wire::internal::PeerCapabilities,
+        request: InternalMessage,
+        answer: PeerAnswer,
+    ) {
+        let mut answer = Some(answer);
+        let response = match request {
+            InternalMessage::ForwardPublish(publish) => {
+                self.apply_publish(publish, None, &mut answer).await
+            }
+            InternalMessage::ClientCertified(certified) => {
+                let chain = certified.client_chain;
+                match *certified.message {
+                    InternalMessage::ForwardPublish(publish) => {
+                        self.apply_publish(publish, Some(chain.as_slice()), &mut answer)
+                            .await
+                    }
+                    InternalMessage::ForwardCacheOp(op) => {
+                        Some(self.apply_cache(op, false, Some(chain.as_slice())).await)
+                    }
+                    InternalMessage::LeaseForwardCacheOp(op) => {
+                        Some(self.apply_cache(op, true, Some(chain.as_slice())).await)
+                    }
+                    other => Some(error(
+                        other.correlation_id(),
+                        ErrorCode::Malformed,
+                        format!("{:?} carries no client certificate", other.kind()),
+                    )),
+                }
+            }
+            other => Some(self.handle(other).await),
+        };
+        if let (Some(response), Some(answer)) = (response, answer.take()) {
+            answer.send(response).await;
+        }
+    }
+}
+
+fn raft_publish_answer(
+    correlation_id: u64,
+    sequenced: bool,
+    storage_codes: bool,
+    written: Result<crate::shards::write::Written, crate::shards::write::WriteFailure>,
+) -> InternalMessage {
+    match written {
+        Ok(written) => {
+            metrics::record_served(metrics::OUTCOME_OK);
+            InternalMessage::ForwardPublishOk(ForwardPublishOk::new(
+                correlation_id,
+                written.offsets,
+            ))
+        }
+        Err(failed) => {
+            let code = failed.peer_code(sequenced, storage_codes);
+            metrics::record_served(match code {
+                // Nothing was written, so the requester may send it again.
+                ErrorCode::Unavailable
+                | ErrorCode::UnsupportedKind
+                | ErrorCode::StorageQuota
+                | ErrorCode::DiskLow => metrics::OUTCOME_REFUSED,
+                _ => metrics::OUTCOME_ERROR,
+            });
+            error(correlation_id, code, failed.to_string())
         }
     }
 }

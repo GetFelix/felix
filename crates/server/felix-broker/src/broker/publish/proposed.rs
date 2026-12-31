@@ -613,6 +613,44 @@ impl<E: Send + 'static> ProposedPublish<E> {
         }
     }
 
+    /// [`Self::complete_then`] with an async answer callback, so callers whose
+    /// reply is written asynchronously (such as a peer QUIC stream) can write
+    /// the acknowledgement before running the fanout release inline on this
+    /// task.
+    pub async fn complete_then_async<F, Fut>(mut self, answered: F)
+    where
+        F: FnOnce(std::result::Result<PublishOutcome, E>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let deadline = self
+            .answer_within
+            .as_ref()
+            .map(|(timeout, _)| tokio::time::Instant::now() + *timeout);
+        let outcome = self.answer().await;
+        let stop_on_err = deadline.is_some() && outcome.is_err();
+        answered(outcome).await;
+        if stop_on_err && self.finishing.is_some() {
+            return;
+        }
+        if let Some(finishing) = self.finishing.as_mut() {
+            let finished = match deadline {
+                Some(deadline) => match tokio::time::timeout_at(deadline, finishing).await {
+                    Ok(finished) => finished,
+                    // A partitioned leader answered early on its lease; free
+                    // the caller's task at the deadline and let `Drop` finish.
+                    Err(_) => return,
+                },
+                None => finishing.await,
+            };
+            self.finishing = None;
+            self.releasing = finished.release.map(releasing);
+        }
+        if let Some(releasing) = self.releasing.as_mut() {
+            releasing.await;
+            self.releasing = None;
+        }
+    }
+
     async fn answer(&mut self) -> std::result::Result<PublishOutcome, E> {
         if self.finishing.is_none() {
             return Ok(PublishOutcome {

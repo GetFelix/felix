@@ -32,13 +32,14 @@ use crate::auth::Credential;
 use crate::metrics;
 use crate::mount::MountedTopic;
 use crate::topic::check_topic_name;
-use crate::write::{Record, Refusal, Unwritten, WriteBatch, WriteError, Writes};
+use crate::write::{Record, Refusal, Unwritten, WriteAnswer, WriteBatch, WriteError, Writes};
 
 /// Longest the connection stops reading to keep a tenant within its publish
 /// quota.
 pub(super) const MAX_QUOTA_HOLD: Duration = Duration::from_secs(5);
 
 type ShardKey = (Arc<str>, Arc<str>, u32);
+type ReleaseFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 /// A connection's publishes between the socket and the broker.
 pub(super) struct Publishing<'a> {
@@ -56,6 +57,10 @@ pub(super) struct Publishing<'a> {
     owed_base: u64,
     queue: VecDeque<Queued>,
     in_flight: Option<InFlight<'a>>,
+    /// Post-answer fanout releases whose write already reported its outcome
+    /// through the callback and yielded before finishing, driven inline on
+    /// the connection task instead of spawning a release task.
+    releasing: VecDeque<ReleaseFuture<'a>>,
 }
 
 struct Owed {
@@ -76,7 +81,8 @@ struct Queued {
 }
 
 struct InFlight<'a> {
-    future: Pin<Box<dyn Future<Output = Result<(), WriteError>> + Send + 'a>>,
+    answer: tokio::sync::oneshot::Receiver<Result<(), WriteError>>,
+    future: ReleaseFuture<'a>,
     key: ShardKey,
     /// The owed position of each record, `None` for QoS 0.
     owed: Vec<Option<u64>>,
@@ -97,6 +103,7 @@ impl<'a> Publishing<'a> {
             owed_base: 0,
             queue: VecDeque::new(),
             in_flight: None,
+            releasing: VecDeque::new(),
         }
     }
 
@@ -105,17 +112,64 @@ impl<'a> Publishing<'a> {
         self.queue.len() + self.in_flight.as_ref().map_or(0, |batch| batch.owed.len())
     }
 
-    /// Whether the connection has a write at the broker.
-    pub(super) fn is_writing(&self) -> bool {
-        self.in_flight.is_some()
+    /// Whether the connection has a write at the broker or pending inline
+    /// release work.
+    pub(super) fn has_work(&self) -> bool {
+        self.in_flight.is_some() || !self.releasing.is_empty()
     }
 
-    /// Resolves when the batch at the broker returns; never, if there is none.
-    pub(super) async fn completed(&mut self) -> Result<(), WriteError> {
-        match &mut self.in_flight {
-            Some(batch) => batch.future.as_mut().await,
-            None => std::future::pending().await,
+    /// Drive any pending inline release work and the in-flight write, returning
+    /// `Some(result)` as soon as the in-flight write reports its outcome through
+    /// its callback, or `None` when only a queued inline release finished.
+    pub(super) async fn step(&mut self) -> Option<Result<(), WriteError>> {
+        if !self.has_work() {
+            return std::future::pending().await;
         }
+        let mut future_done = false;
+        let outcome = std::future::poll_fn(|cx| {
+            let mut released_any = false;
+            while let Some(release) = self.releasing.front_mut() {
+                if release.as_mut().poll(cx).is_ready() {
+                    self.releasing.pop_front();
+                    released_any = true;
+                } else {
+                    break;
+                }
+            }
+            if let Some(batch) = self.in_flight.as_mut() {
+                if let std::task::Poll::Ready(res) = Pin::new(&mut batch.answer).poll(cx) {
+                    return std::task::Poll::Ready(Some(
+                        res.unwrap_or(Err(WriteError::OutcomeUnknown("write_dropped"))),
+                    ));
+                }
+                if batch.future.as_mut().poll(cx).is_ready() {
+                    future_done = true;
+                    return std::task::Poll::Ready(Some(
+                        batch
+                            .answer
+                            .try_recv()
+                            .unwrap_or(Err(WriteError::OutcomeUnknown("write_unanswered"))),
+                    ));
+                }
+                if let std::task::Poll::Ready(res) = Pin::new(&mut batch.answer).poll(cx) {
+                    return std::task::Poll::Ready(Some(
+                        res.unwrap_or(Err(WriteError::OutcomeUnknown("write_dropped"))),
+                    ));
+                }
+            } else if released_any {
+                return std::task::Poll::Ready(None);
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        if outcome.is_some()
+            && !future_done
+            && let Some(batch) = self.in_flight.as_mut()
+        {
+            let pending = std::mem::replace(&mut batch.future, Box::pin(std::future::ready(())));
+            self.releasing.push_back(pending);
+        }
+        outcome
     }
 
     /// Send the next batch to the broker, if none is out and publishes wait.
@@ -157,8 +211,15 @@ impl<'a> Publishing<'a> {
         } else {
             1
         };
+        let (tx, rx) = tokio::sync::oneshot::channel();
         self.in_flight = Some(InFlight {
-            future: writes.write(batch),
+            answer: rx,
+            future: writes.write_then(
+                batch,
+                WriteAnswer::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+            ),
             key,
             owed,
             sequences,

@@ -1431,6 +1431,69 @@ mod on_raft {
         }
     }
 
+    /// **A forwarded Raft publish answers through its callback before fanout
+    /// and releases an idle hold inline on the same task without spawning.**
+    /// On a single-thread runtime, no newly spawned release task can run before
+    /// `handle_from_answering` returns, so finding the record already in the
+    /// subscriber's queue proves the release ran inline, while finding it absent
+    /// inside the callback proves the answer went out before fanout.
+    #[tokio::test]
+    async fn a_forwarded_raft_publish_answers_via_callback_and_releases_inline_when_idle() {
+        use felix_replication::peer::server::{PeerAnswer, PeerRequestHandler};
+        use felix_wire::internal::PeerCapabilities;
+
+        let owner = Owner::new().await;
+        let sub = Arc::new(parking_lot::Mutex::new(
+            owner
+                .broker
+                .subscribe(TENANT, NAMESPACE, STREAM, 0)
+                .await
+                .expect("subscribe"),
+        ));
+        let sub_in_callback = Arc::clone(&sub);
+        let answered = Arc::new(parking_lot::Mutex::new(None));
+        let answered_in_callback = Arc::clone(&answered);
+        let fanout_ran_after_answer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fanout_flag = Arc::clone(&fanout_ran_after_answer);
+
+        let publish = ForwardPublish {
+            payloads: vec![Bytes::from_static(b"inline-forward")],
+            ..forwarded()
+        };
+        owner
+            .handler
+            .handle_from_answering(
+                None,
+                PeerCapabilities::NONE,
+                InternalMessage::ForwardPublish(over_the_wire(publish)),
+                PeerAnswer::callback(move |response| {
+                    fanout_flag.store(
+                        sub_in_callback.lock().try_recv().is_err(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    *answered_in_callback.lock() = Some(response);
+                }),
+            )
+            .await;
+
+        assert!(
+            fanout_ran_after_answer.load(std::sync::atomic::Ordering::SeqCst),
+            "answer callback should fire before fanout delivers"
+        );
+        match answered.lock().take().expect("answered") {
+            InternalMessage::ForwardPublishOk(ok) => assert!(ok.offsets().is_some()),
+            other => panic!("expected ForwardPublishOk, got {other:?}"),
+        }
+        // Without yielding to any other task on this single-thread runtime,
+        // the subscriber already has the record because release ran inline.
+        let delivered = sub
+            .lock()
+            .try_recv()
+            .expect("delivered inline on the same task without spawning");
+        assert_eq!(delivered, Bytes::from_static(b"inline-forward"));
+        EngineShards::shutdown(&*owner.shards).await;
+    }
+
     /// **A forwarded batch of several records lands whole on the owner's
     /// group, and a re-send the log holds is answered as held** with the
     /// same offsets. Nothing is written again, and other payloads under

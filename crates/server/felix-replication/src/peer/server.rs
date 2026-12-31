@@ -43,6 +43,59 @@ const MAX_CONCURRENT_FORWARDS_PER_STREAM: usize = 256;
 /// one stream, each up to its window.
 const MAX_RAFT_PER_STREAM: usize = 1024 * super::RAFT_APPEND_WINDOW;
 
+/// Handle handed to [`PeerRequestHandler::handle_from_answering`] so a handler
+/// can send its reply as soon as a write commits and then finish post-answer
+/// work (such as releasing an idle publish hold) inline on the same task.
+pub struct PeerAnswer(PeerAnswerKind);
+
+enum PeerAnswerKind {
+    Stream {
+        send: Arc<tokio::sync::Mutex<quinn::SendStream>>,
+        caller: PeerCapabilities,
+        answered: Arc<std::sync::atomic::AtomicBool>,
+    },
+    Callback(Box<dyn FnOnce(InternalMessage) + Send>),
+}
+
+impl PeerAnswer {
+    fn stream(
+        send: Arc<tokio::sync::Mutex<quinn::SendStream>>,
+        caller: PeerCapabilities,
+        answered: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self(PeerAnswerKind::Stream {
+            send,
+            caller,
+            answered,
+        })
+    }
+
+    /// Build an answer sink that delivers the response to a callback, for
+    /// in-process callers and tests.
+    pub fn callback(answer: impl FnOnce(InternalMessage) + Send + 'static) -> Self {
+        Self(PeerAnswerKind::Callback(Box::new(answer)))
+    }
+
+    /// Send `response` to the caller.
+    pub async fn send(self, response: InternalMessage) {
+        match self.0 {
+            PeerAnswerKind::Stream {
+                send,
+                caller,
+                answered,
+            } => {
+                answered.store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut send = send.lock().await;
+                match write_frame(&mut send, &for_caller(response, caller)).await {
+                    Ok(()) => metrics::record_served(metrics::OUTCOME_OK),
+                    Err(_) => metrics::record_served(metrics::OUTCOME_ERROR),
+                }
+            }
+            PeerAnswerKind::Callback(callback) => callback(response),
+        }
+    }
+}
+
 /// What answers a peer's request.
 ///
 /// The broker implements it with `BrokerPeerHandler` (#106). A listener built
@@ -68,6 +121,20 @@ pub trait PeerRequestHandler: Send + Sync + 'static {
     ) -> InternalMessage {
         let _ = (peer, caller);
         self.handle(request).await
+    }
+
+    /// [`Self::handle_from`], delivering the response through `answer` as soon
+    /// as it is known so post-answer work (such as an idle fanout release) can
+    /// run inline on this task instead of spawning a release task.
+    async fn handle_from_answering(
+        &self,
+        peer: Option<Arc<str>>,
+        caller: PeerCapabilities,
+        request: InternalMessage,
+        answer: PeerAnswer,
+    ) {
+        let response = self.handle_from(peer, caller, request).await;
+        answer.send(response).await;
     }
 }
 
@@ -1045,7 +1112,22 @@ async fn serve_connection(
                         let send = Arc::clone(&send);
                         app.spawn(async move {
                             let _permit = permit;
-                            answer_out_of_order(&send, offered_by, handler.handle_from(peer, offered_by, request)).await;
+                            let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let answer = PeerAnswer::stream(
+                                Arc::clone(&send),
+                                offered_by,
+                                Arc::clone(&answered),
+                            );
+                            let ran = AssertUnwindSafe(
+                                handler.handle_from_answering(peer, offered_by, request, answer),
+                            )
+                            .catch_unwind()
+                            .await;
+                            if ran.is_err() && !answered.load(std::sync::atomic::Ordering::Relaxed) {
+                                tracing::warn!("internal request handler panicked");
+                                metrics::record_served(metrics::OUTCOME_ERROR);
+                                let _ = send.lock().await.finish();
+                            }
                         });
                         continue;
                     }

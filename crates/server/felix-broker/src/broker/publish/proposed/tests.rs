@@ -1599,3 +1599,66 @@ async fn a_publisher_dropped_waiting_on_the_view_still_releases_its_batch() {
     assert_eq!(next(&mut receiver).await.base_offset(), Some(1));
     until("the hold is idle", || !handle.state.held.is_busy()).await;
 }
+
+/// **`complete_then_async` under `answer_at` and `answer_within` answers early
+/// before commit, delivers inline when commit arrives within the deadline, and
+/// returns at the deadline while handing a late commit to `Drop`.**
+#[tokio::test]
+async fn complete_then_async_bounds_early_ack_wait_and_delivers_inline() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let engine = Arc::new(Engine::default());
+
+    // 1. Prompt commit: answered before commit, then delivered inline.
+    let proposer = Arc::clone(&engine);
+    let (written, answer) = oneshot::channel();
+    let proposed = broker
+        .propose_publish(
+            &handle,
+            vec![Bytes::from_static(b"prompt")],
+            Duration::MAX,
+            move |_| proposer.propose(1),
+        )
+        .expect("handed over")
+        .answer_at(answer)
+        .answer_within(Duration::from_secs(5), || "timed out");
+    let (told, heard) = oneshot::channel();
+    let finished = tokio::spawn(proposed.complete_then_async(move |outcome| async move {
+        let _ = told.send(outcome);
+    }));
+    written.send(1).expect("waiting");
+    let outcome = heard.await.expect("answered").expect("written");
+    assert_eq!(outcome.offsets, Some((0, 0)));
+    nothing(&mut receiver).await;
+    engine.commit(0, Ok(()));
+    finished.await.expect("finished");
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(0));
+
+    // 2. Late commit: answered immediately on written, returns at deadline,
+    //    and still delivers once the commit arrives later via `Drop`.
+    let proposer = Arc::clone(&engine);
+    let (written, answer) = oneshot::channel();
+    let proposed = broker
+        .propose_publish(
+            &handle,
+            vec![Bytes::from_static(b"late")],
+            Duration::MAX,
+            move |_| proposer.propose(1),
+        )
+        .expect("handed over")
+        .answer_at(answer)
+        .answer_within(Duration::from_millis(50), || "timed out");
+    let (told, heard) = oneshot::channel();
+    let finished = tokio::spawn(proposed.complete_then_async(move |outcome| async move {
+        let _ = told.send(outcome);
+    }));
+    written.send(2).expect("waiting");
+    let outcome = heard.await.expect("answered").expect("written");
+    assert_eq!(outcome.offsets, Some((1, 1)));
+    let returned = tokio::time::timeout(Duration::from_secs(5), finished).await;
+    assert!(returned.is_ok(), "held past its deadline");
+    returned.expect("joined").expect("finished cleanly");
+    nothing(&mut receiver).await;
+    engine.commit(1, Ok(()));
+    assert_eq!(next(&mut receiver).await.base_offset(), Some(1));
+}

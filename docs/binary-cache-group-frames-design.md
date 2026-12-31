@@ -422,7 +422,7 @@ The comparison is made on the group the operation then uses, found in one
 lookup:
 
 - A replicated cache. The owner of a forward already does this
-  (`forward/owner.rs:1225` `other_incarnation`, then
+  (`forward/owner.rs:1340` `other_incarnation`, then
   `cache_routing/raft.rs:123` `apply_to`). A local operation today checks only
   the term (`cache_routing/raft.rs:84` `apply`) and has to do the same.
 - A cache or stream in memory. Its group admits only a generation
@@ -531,7 +531,7 @@ straight to 0.9. It is rejected because it is a second path to build and test.
 
 In-memory caches do not depend on this. A broker refuses a forwarded cache
 operation when it has no Raft member for the shard, which is always so for a
-cache in memory (`forward/owner.rs:592` `runs_raft`).
+cache in memory (`forward/owner.rs:639` `runs_raft`).
 
 ## The client
 

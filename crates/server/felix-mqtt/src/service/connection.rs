@@ -212,8 +212,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 _ = &mut silent, if reading => {
                     return Err(End::Disconnect(ReasonCode::KeepAliveTimeout, Some("keepalive_timeout")));
                 }
-                result = publishing.completed(), if publishing.is_writing() => {
-                    self.settle(&mut publishing, version, result)?;
+                outcome = publishing.step(), if publishing.has_work() => {
+                    if let Some(result) = outcome {
+                        self.settle(&mut publishing, version, result)?;
+                    }
                 }
                 fetched = subs.recv(), if subs.can_take() => {
                     self.deliver(&mut subs, fetched)?;

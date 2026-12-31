@@ -390,6 +390,39 @@ impl Proposed {
             }
         }
     }
+
+    /// [`Self::complete_then`] with an async answer callback so callers whose
+    /// reply is written asynchronously can answer before releasing fanout
+    /// inline on the same task.
+    pub(crate) async fn complete_then_async<F, Fut>(self, answered: F)
+    where
+        F: FnOnce(Result<Written, WriteFailure>) -> Fut + Send,
+        Fut: Future<Output = ()> + Send,
+    {
+        match self.0 {
+            Pending::Nothing => answered(Ok(Written::NOTHING)).await,
+            Pending::Batch(proposed) => {
+                proposed
+                    .complete_then_async(|outcome| {
+                        answered(match outcome {
+                            Ok(outcome) => Ok(Written::once(outcome.offsets)),
+                            Err(err) => Err(err.into()),
+                        })
+                    })
+                    .await;
+            }
+            Pending::Idempotent(proposed) => {
+                proposed
+                    .complete_then_async(|outcome| {
+                        answered(match outcome {
+                            Ok(outcome) => Ok(outcome.into()),
+                            Err(err) => Err(err.into()),
+                        })
+                    })
+                    .await;
+            }
+        }
+    }
 }
 
 /// Where an acknowledged write landed.
