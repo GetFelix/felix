@@ -433,8 +433,12 @@ impl Deliver for ShardCount {
 ///
 /// A record neither settled nor handed back is redelivered after its claim
 /// lapses. A poll cancelled while it waits completes with
-/// `FELIX_STATUS_CANCELLED`; anything it claimed in the meantime comes back
-/// after the visibility timeout.
+/// `FELIX_STATUS_CANCELLED`; a lost stream completes with
+/// `FELIX_STATUS_CONNECTION` rather than `FELIX_STATUS_OUTCOME_UNKNOWN`
+/// because a consumer loop always recovers by polling again. Anything it
+/// claimed in the meantime comes back after the visibility timeout (or at
+/// once to a named consumer polling with `reclaim`), with `attempts`
+/// incremented.
 ///
 /// # Safety
 ///
@@ -485,9 +489,10 @@ pub unsafe extern "C" fn felix_client_group_poll(
 
 /// Finish a record: everything below the group's cursor stays finished.
 ///
-/// A settle is a write. Cancelled after it may have been sent it completes
-/// with `FELIX_STATUS_OUTCOME_UNKNOWN`; settling a record again is refused or
-/// harmless, so the caller can look at the group and retry.
+/// A settle is a write. Cancelled after it may have been sent, or when the
+/// broker's answer is lost, it completes with `FELIX_STATUS_OUTCOME_UNKNOWN`;
+/// settling a record again is refused or harmless, so the caller can look at
+/// the group and retry.
 ///
 /// # Safety
 ///

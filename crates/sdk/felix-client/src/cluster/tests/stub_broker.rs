@@ -266,6 +266,12 @@ impl StubBroker {
         self.seen.cache_unanswered.store(false, Ordering::SeqCst);
     }
 
+    /// Take each group request and head trim from now on and drop its stream
+    /// without an answer.
+    pub(super) fn leave_group_unanswered(&self) {
+        self.seen.group_unanswered.store(true, Ordering::SeqCst);
+    }
+
     /// While this is set, keep a stream that is to be dropped by
     /// [`Self::leave_cache_unanswered`].
     pub(super) fn hold_cache(&self, held: bool) {
@@ -489,6 +495,8 @@ struct Seen {
     record_headers: Arc<AtomicBool>,
     /// Take each cache request, then drop its stream without an answer.
     cache_unanswered: Arc<AtomicBool>,
+    /// Take each group request or head trim, then drop its stream without an answer.
+    group_unanswered: Arc<AtomicBool>,
     cache_held: Arc<tokio::sync::watch::Sender<bool>>,
     /// True while `Auth` answers are held back.
     auth_held: Arc<tokio::sync::watch::Sender<bool>>,
@@ -540,6 +548,7 @@ impl Default for Seen {
             ack_durability: Arc::default(),
             record_headers: Arc::default(),
             cache_unanswered: Arc::default(),
+            group_unanswered: Arc::default(),
             cache_held: Arc::new(tokio::sync::watch::channel(false).0),
             auth_held: Arc::new(tokio::sync::watch::channel(false).0),
             publishes_ended: Arc::default(),
@@ -815,6 +824,24 @@ async fn serve_stream(
                 };
                 write_message(&mut *send.lock().await, answer).await?;
             }
+            Message::TrimBefore { .. }
+            | Message::GroupPoll { .. }
+            | Message::GroupAck { .. }
+            | Message::GroupNack { .. }
+            | Message::GroupDeadLetter { .. }
+            | Message::GroupExtend { .. }
+            | Message::GroupDiscard { .. }
+            | Message::GroupRedrive { .. }
+            | Message::GroupSeek { .. }
+            | Message::GroupConfigure { .. }
+            | Message::GroupDelete { .. }
+            | Message::GroupDescribe { .. }
+            | Message::GroupDeadLetters { .. }
+                if seen.group_unanswered.load(Ordering::SeqCst) =>
+            {
+                seen.group_requests.fetch_add(1, Ordering::SeqCst);
+                return Err(anyhow::anyhow!("stub drops the group stream"));
+            }
             // The script's `not_leader`, error or refusal is the answer;
             // anything else trims to the floor asked for.
             Message::TrimBefore {
@@ -831,7 +858,8 @@ async fn serve_stream(
                     refusal @ (Message::NotLeader { .. }
                     | Message::Error { .. }
                     | Message::PublishError { .. }
-                    | Message::PublishRefused { .. }) => refusal,
+                    | Message::PublishRefused { .. }
+                    | Message::OffsetValue { .. }) => refusal,
                     _ => Message::TrimOk {
                         request_id,
                         offset: Some(7),
@@ -930,11 +958,44 @@ async fn serve_stream(
                 };
                 write_message(&mut *send.lock().await, answer).await?;
             }
-            Message::GroupAck { request_id, .. } => {
+            Message::GroupAck { request_id, .. }
+            | Message::GroupNack { request_id, .. }
+            | Message::GroupDeadLetter { request_id, .. }
+            | Message::GroupDiscard { request_id, .. }
+            | Message::GroupRedrive { request_id, .. } => {
                 seen.group_requests.fetch_add(1, Ordering::SeqCst);
                 let answer = match script(request_id) {
-                    refusal @ (Message::Error { .. } | Message::NotLeader { .. }) => refusal,
+                    refusal @ (Message::Error { .. }
+                    | Message::NotLeader { .. }
+                    | Message::OffsetValue { .. }) => refusal,
                     _ => Message::CacheOk { request_id },
+                };
+                write_message(&mut *send.lock().await, answer).await?;
+            }
+            Message::GroupExtend { request_id, .. } => {
+                seen.group_requests.fetch_add(1, Ordering::SeqCst);
+                let answer = match script(request_id) {
+                    refusal @ (Message::Error { .. }
+                    | Message::NotLeader { .. }
+                    | Message::OffsetValue { .. }) => refusal,
+                    _ => Message::GroupExtended {
+                        visible_ms: 1000,
+                        request_id,
+                    },
+                };
+                write_message(&mut *send.lock().await, answer).await?;
+            }
+            Message::GroupSeek { request_id, .. } => {
+                seen.group_requests.fetch_add(1, Ordering::SeqCst);
+                let answer = match script(request_id) {
+                    refusal @ (Message::Error { .. }
+                    | Message::NotLeader { .. }
+                    | Message::OffsetValue { .. }) => refusal,
+                    _ => Message::GroupPosition {
+                        offset: 0,
+                        moved: true,
+                        request_id,
+                    },
                 };
                 write_message(&mut *send.lock().await, answer).await?;
             }
@@ -943,7 +1004,9 @@ async fn serve_stream(
             } => {
                 seen.group_requests.fetch_add(1, Ordering::SeqCst);
                 let answer = match script(request_id) {
-                    error @ Message::Error { .. } => error,
+                    refusal @ (Message::Error { .. }
+                    | Message::NotLeader { .. }
+                    | Message::OffsetValue { .. }) => refusal,
                     _ => Message::GroupConfigured { claims, request_id },
                 };
                 write_message(&mut *send.lock().await, answer).await?;
@@ -951,7 +1014,9 @@ async fn serve_stream(
             Message::GroupDelete { request_id, .. } => {
                 seen.group_requests.fetch_add(1, Ordering::SeqCst);
                 let answer = match script(request_id) {
-                    error @ Message::Error { .. } => error,
+                    refusal @ (Message::Error { .. }
+                    | Message::NotLeader { .. }
+                    | Message::OffsetValue { .. }) => refusal,
                     _ => Message::GroupDeleted {
                         existed: false,
                         request_id,

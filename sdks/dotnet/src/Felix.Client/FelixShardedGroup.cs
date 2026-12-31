@@ -52,7 +52,10 @@ public sealed class FelixShardedGroup : IAsyncDisposable, IDisposable
     /// <summary>
     /// Takes up to <paramref name="maxRecords"/> (at least one) from the group's shards, visiting
     /// them in turn from where the last poll left off, and returns the first non-empty batch. Empty
-    /// means no shard had anything. A shard that cannot be polled fails the whole poll.
+    /// means no shard had anything. A shard that cannot be polled fails the whole poll. A lost
+    /// stream fails with retryable <see cref="FelixStatus.Connection"/> rather than
+    /// <see cref="FelixStatus.OutcomeUnknown"/> because a consumer loop always recovers by polling
+    /// again.
     /// </summary>
     public unsafe Task<GroupRecord[]> PollAsync(uint maxRecords, CancellationToken cancellationToken = default) =>
         NativeCall.Start<GroupRecord[]>(handle, cancellationToken, (group, cancel, userData) =>

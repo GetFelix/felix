@@ -2273,8 +2273,12 @@ void felix_event_free(struct FelixEvent *event);
 //
 // A record neither settled nor handed back is redelivered after its claim
 // lapses. A poll cancelled while it waits completes with
-// `FELIX_STATUS_CANCELLED`; anything it claimed in the meantime comes back
-// after the visibility timeout.
+// `FELIX_STATUS_CANCELLED`; a lost stream completes with
+// `FELIX_STATUS_CONNECTION` rather than `FELIX_STATUS_OUTCOME_UNKNOWN`
+// because a consumer loop always recovers by polling again. Anything it
+// claimed in the meantime comes back after the visibility timeout (or at
+// once to a named consumer polling with `reclaim`), with `attempts`
+// incremented.
 //
 // # Safety
 //
@@ -2298,9 +2302,10 @@ FelixStatus felix_client_group_poll(const struct FelixClient *client,
 
 // Finish a record: everything below the group's cursor stays finished.
 //
-// A settle is a write. Cancelled after it may have been sent it completes
-// with `FELIX_STATUS_OUTCOME_UNKNOWN`; settling a record again is refused or
-// harmless, so the caller can look at the group and retry.
+// A settle is a write. Cancelled after it may have been sent, or when the
+// broker's answer is lost, it completes with `FELIX_STATUS_OUTCOME_UNKNOWN`;
+// settling a record again is refused or harmless, so the caller can look at
+// the group and retry.
 //
 // # Safety
 //
@@ -2566,8 +2571,11 @@ FelixStatus felix_sharded_group_shards(const struct FelixShardedGroup *group, ui
 // with the per-shard group calls.
 //
 // A read: cancelled, or with the group freed, it completes with
-// `FELIX_STATUS_CANCELLED`, and anything it claimed in the meantime comes
-// back after the visibility timeout.
+// `FELIX_STATUS_CANCELLED`; a lost stream completes with
+// `FELIX_STATUS_CONNECTION` rather than `FELIX_STATUS_OUTCOME_UNKNOWN`
+// because a consumer loop always recovers by polling again. Anything it
+// claimed in the meantime comes back after the visibility timeout, with
+// `attempts` incremented.
 //
 // # Safety
 //
@@ -2598,8 +2606,8 @@ void felix_sharded_group_free(struct FelixShardedGroup *group);
 // `FELIX_START_LATEST` there. This is one request per shard, so a failure
 // partway leaves the earlier shards created; the call is safe to repeat.
 //
-// A write: cancelled after it may have been sent it completes with
-// `FELIX_STATUS_OUTCOME_UNKNOWN`.
+// A write: cancelled after it may have been sent, or when a broker's answer
+// is lost, it completes with `FELIX_STATUS_OUTCOME_UNKNOWN`.
 //
 // # Safety
 //
@@ -3687,11 +3695,12 @@ FelixStatus felix_client_connections_per_node(const struct FelixClient *client,
 // has not finalized head trims, are `FELIX_STATUS_ERROR` with the broker's
 // reason in the message.
 //
-// A write: cancelled after it may have been sent, or when the broker stopped
-// waiting for it, it completes with `FELIX_STATUS_OUTCOME_UNKNOWN`. The trim
-// may have landed. Sending the same call again is safe. If the trim did land,
-// the answer is `trimmed` true with `has_offset` false, or, from a shard where
-// a trim takes an offset, `trimmed` false with the current `tail`.
+// A write: cancelled after it may have been sent, when the broker's answer is
+// lost, or when the broker stopped waiting for it, it completes with
+// `FELIX_STATUS_OUTCOME_UNKNOWN`. The trim may have landed. Sending the same
+// call again is safe. If the trim did land, the answer is `trimmed` true with
+// `has_offset` false, or, from a shard where a trim takes an offset,
+// `trimmed` false with the current `tail`.
 //
 // # Safety
 //

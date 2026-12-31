@@ -72,7 +72,11 @@ impl ShardedGroup {
     /// them, because there is no order between shards to preserve.
     ///
     /// Fails if a shard cannot be polled at all: skipping it would look exactly
-    /// like a shard with nothing to deliver.
+    /// like a shard with nothing to deliver. A lost stream returns a plain
+    /// error rather than [`crate::outcome_unknown`]: a consumer loop has no
+    /// offset in hand to inspect and always recovers by polling again; any
+    /// records claimed on the lost stream return after their visibility
+    /// timeout lapses, with `attempts` incremented.
     pub async fn poll(&self, max_records: u32) -> Result<Vec<ShardedGroupRecord>> {
         let start = self.next.fetch_add(1, Ordering::Relaxed) % self.shards;
         for step in 0..self.shards {
@@ -105,6 +109,9 @@ impl ShardedGroup {
     /// Finish a record, on the shard it was claimed from. Names the delivery
     /// by `record.record.attempts`, so a late ack after the claim lapsed is
     /// refused with `stale_claim`.
+    ///
+    /// A lost answer returns [`crate::outcome_unknown`]; repeating the call is
+    /// safe because an already-finished record is harmless or refused.
     pub async fn ack(&self, record: &ShardedGroupRecord) -> Result<()> {
         let shard = self.shard_of(record)?;
         let record = &record.record;
@@ -124,13 +131,15 @@ impl ShardedGroup {
     }
 
     /// Hand a record back to be redelivered at once, on the shard it was
-    /// claimed from.
+    /// claimed from. A lost answer returns [`crate::outcome_unknown`];
+    /// repeating the call is safe.
     pub async fn nack(&self, record: &ShardedGroupRecord) -> Result<()> {
         self.nack_after(record, Duration::ZERO).await
     }
 
     /// Hand a record back to be redelivered once `delay` has passed. See
-    /// [`Connection::group_nack_after`].
+    /// [`Connection::group_nack_after`]. A lost answer returns
+    /// [`crate::outcome_unknown`]; repeating the call is safe.
     pub async fn nack_after(&self, record: &ShardedGroupRecord, delay: Duration) -> Result<()> {
         let shard = self.shard_of(record)?;
         let record = &record.record;
@@ -151,7 +160,8 @@ impl ShardedGroup {
     }
 
     /// Keep the claim on a record standing for `extend` from now. See
-    /// [`Connection::group_extend`].
+    /// [`Connection::group_extend`]. A lost answer returns
+    /// [`crate::outcome_unknown`]; repeating the call is safe.
     pub async fn extend(&self, record: &ShardedGroupRecord, extend: Duration) -> Result<Duration> {
         let shard = self.shard_of(record)?;
         let record = &record.record;
@@ -172,7 +182,9 @@ impl ShardedGroup {
     }
 
     /// Give up on a record, listing it as a dead letter. See
-    /// [`Connection::group_dead_letter`].
+    /// [`Connection::group_dead_letter`]. A lost answer returns
+    /// [`crate::outcome_unknown`]; check [`Client::group_dead_letters`] if you
+    /// need to know whether it landed.
     pub async fn dead_letter(&self, record: &ShardedGroupRecord) -> Result<()> {
         let shard = self.shard_of(record)?;
         let offset = record.record.offset;

@@ -16,7 +16,9 @@ use crate::types::{GroupRecord, OwnedGroupRecord};
 #[pymethods]
 impl AsyncClient {
     /// Take up to `max_records` for this group, waiting up to `wait` seconds.
-    /// See the synchronous `Client.group_poll` for what the options mean.
+    /// See the synchronous `Client.group_poll` for what the options mean. A
+    /// lost stream raises a plain connection error rather than
+    /// `OutcomeUnknownError`.
     #[pyo3(signature = (tenant_id, namespace, stream, shard, group, *, max_records=32, wait=5.0, consumer=None, reclaim=false, visibility=None))]
     fn group_poll<'py>(
         &self,
@@ -67,7 +69,8 @@ impl AsyncClient {
         })
     }
 
-    /// Finish one record.
+    /// Finish one record. A lost answer raises `OutcomeUnknownError`;
+    /// repeating the call is safe.
     fn group_ack<'py>(
         &self,
         py: Python<'py>,
@@ -91,7 +94,8 @@ impl AsyncClient {
     }
 
     /// Hand one record back for immediate redelivery. Refused once its claim
-    /// has lapsed or the record has gone out again.
+    /// has lapsed or the record has gone out again. A lost answer raises
+    /// `OutcomeUnknownError`; repeating the call is safe.
     fn group_nack<'py>(
         &self,
         py: Python<'py>,
@@ -143,7 +147,8 @@ impl AsyncClient {
         })
     }
 
-    /// Drop one dead letter without touching the record.
+    /// Drop one dead letter without touching the record. A lost answer raises
+    /// `OutcomeUnknownError`.
     fn group_discard<'py>(
         &self,
         py: Python<'py>,
@@ -166,7 +171,8 @@ impl AsyncClient {
         )
     }
 
-    /// Put one dead letter back in the queue, attempts reset.
+    /// Put one dead letter back in the queue, attempts reset. A lost answer
+    /// raises `OutcomeUnknownError`.
     fn group_redrive<'py>(
         &self,
         py: Python<'py>,
@@ -288,7 +294,7 @@ impl AsyncClient {
     }
 
     /// Delete a group on one shard. Resolves to whether there was anything to
-    /// delete.
+    /// delete. A lost answer raises `OutcomeUnknownError`.
     fn group_delete<'py>(
         &self,
         py: Python<'py>,
@@ -429,7 +435,8 @@ impl AsyncClient {
     }
 
     /// `group_delete` on every shard of the stream. Resolves to whether any
-    /// shard had anything to delete.
+    /// shard had anything to delete. A lost answer raises
+    /// `OutcomeUnknownError`.
     fn group_delete_stream<'py>(
         &self,
         py: Python<'py>,

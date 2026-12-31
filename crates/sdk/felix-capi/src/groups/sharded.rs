@@ -219,8 +219,11 @@ pub unsafe extern "C" fn felix_sharded_group_shards(
 /// with the per-shard group calls.
 ///
 /// A read: cancelled, or with the group freed, it completes with
-/// `FELIX_STATUS_CANCELLED`, and anything it claimed in the meantime comes
-/// back after the visibility timeout.
+/// `FELIX_STATUS_CANCELLED`; a lost stream completes with
+/// `FELIX_STATUS_CONNECTION` rather than `FELIX_STATUS_OUTCOME_UNKNOWN`
+/// because a consumer loop always recovers by polling again. Anything it
+/// claimed in the meantime comes back after the visibility timeout, with
+/// `attempts` incremented.
 ///
 /// # Safety
 ///

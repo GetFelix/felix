@@ -500,6 +500,31 @@ func TestTheBrokersAnswerDecidesTheRetry(t *testing.T) {
 	}
 }
 
+func TestGroupLostAnswerClassification(t *testing.T) {
+	noLeaks(t)
+	c := connect(t)
+	defer c.Close()
+
+	claim := GroupRecord{Shard: 0, Offset: 1, Attempts: 1}
+	if err := c.Stream("t", "n", "ack-lost").Group("g").Ack(t.Context(), claim); !errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrClosed) {
+		t.Fatalf("ack-lost Ack: got %v, want ErrOutcomeUnknown", err)
+	}
+	if _, err := c.Stream("t", "n", "down").Group("g").PollShard(t.Context(), 0, PollOptions{MaxRecords: 1}); !errors.Is(err, ErrConnection) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("down PollShard: got %v, want ErrConnection (not ErrOutcomeUnknown)", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+	defer cancel()
+	if err := c.Stream("t", "n", "hang").Group("g").Ack(ctx, claim); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("timed out Ack: got %v, want ErrOutcomeUnknown", err)
+	}
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 5*time.Millisecond)
+	defer cancel2()
+	if _, err := c.Stream("t", "n", "hang").Group("g").PollShard(ctx2, 0, PollOptions{MaxRecords: 1}); !errors.Is(err, ErrCanceled) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("timed out PollShard: got %v, want ErrCanceled (not ErrOutcomeUnknown)", err)
+	}
+}
+
 // A failure that ends a subscription must not be followed by what looks like a
 // normal end.
 func TestAFailedSubscriptionStaysFailed(t *testing.T) {

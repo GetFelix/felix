@@ -9,7 +9,9 @@ use crate::errors::to_py_err;
 use crate::sharded_group::{OwnedShardedGroupRecord, ShardedGroupRecord};
 
 /// One consumer group across every shard of a stream. See
-/// `ShardedGroupHandle` for what `poll` and the settles do.
+/// `ShardedGroupHandle` for what `poll` and the settles do: a lost answer on a
+/// settle raises `OutcomeUnknownError`, while a lost `poll` raises a plain
+/// error.
 #[pyclass(module = "felix", name = "AsyncShardedGroup")]
 pub struct AsyncShardedGroup {
     inner: Arc<felix_client::ShardedGroup>,

@@ -22,7 +22,9 @@ impl Client {
     /// An empty list is an answer, not an error: the log has nothing unclaimed
     /// for this group right now. `wait=0` polls without blocking, which spins
     /// if you loop on it — prefer a few seconds so the broker holds the
-    /// request open instead.
+    /// request open instead. A lost stream raises a plain connection error
+    /// rather than `OutcomeUnknownError`, because a consumer loop always
+    /// recovers by polling again.
     #[pyo3(signature = (tenant_id, namespace, stream, shard, group, *, max_records=32, wait=5.0, consumer=None, reclaim=false, visibility=None))]
     fn group_poll(
         &self,
@@ -73,6 +75,9 @@ impl Client {
     }
 
     /// Finish one record. Everything below the group's cursor stays finished.
+    ///
+    /// A lost answer raises `OutcomeUnknownError`; repeating the call is safe
+    /// (or inspect with `group_describe`).
     fn group_ack(
         &self,
         py: Python<'_>,
@@ -95,7 +100,8 @@ impl Client {
 
     /// Hand one record back for immediate redelivery, rather than waiting out
     /// the visibility timeout. Refused once its claim has lapsed or the
-    /// record has gone out again.
+    /// record has gone out again. A lost answer raises `OutcomeUnknownError`;
+    /// repeating the call is safe.
     fn group_nack(
         &self,
         py: Python<'_>,
@@ -141,7 +147,8 @@ impl Client {
     }
 
     /// Drop one dead letter, having decided the record is not worth
-    /// reprocessing. Does not touch the record itself.
+    /// reprocessing. Does not touch the record itself. A lost answer raises
+    /// `OutcomeUnknownError`; repeating the call is safe.
     fn group_discard(
         &self,
         py: Python<'_>,
@@ -166,7 +173,9 @@ impl Client {
     ///
     /// For when the reason it failed has been fixed. The group's cursor does
     /// not move backwards — the record is owed again, which is a different
-    /// thing: everything the group finished stays finished.
+    /// thing: everything the group finished stays finished. A lost answer
+    /// raises `OutcomeUnknownError`; check `group_dead_letters` if you need
+    /// to know whether it landed before retrying.
     fn group_redrive(
         &self,
         py: Python<'_>,
@@ -192,7 +201,8 @@ impl Client {
     /// Returns how many seconds it now stands, which is less than asked when
     /// the broker capped it. Refused with `stale_claim` once the claim has
     /// lapsed or the record has gone out again, even to this consumer. Needs
-    /// a broker that supports claim control.
+    /// a broker that supports claim control. A lost answer raises
+    /// `OutcomeUnknownError`; repeating the call is safe.
     fn group_extend(
         &self,
         py: Python<'_>,
@@ -224,7 +234,8 @@ impl Client {
     ///
     /// Records the group had handed out are void and delivered again from the
     /// new position; dead letters are kept. Needs the `group.manage`
-    /// permission.
+    /// permission. A lost answer raises `OutcomeUnknownError`; repeating
+    /// the call is safe (or inspect with `group_describe`).
     fn group_seek(
         &self,
         py: Python<'_>,
@@ -251,7 +262,8 @@ impl Client {
     ///
     /// A group that already exists is left where it is and `moved` is false,
     /// so this is safe to call on every start. Needs the `group.manage`
-    /// permission.
+    /// permission. A lost answer raises `OutcomeUnknownError`; repeating the
+    /// call is safe.
     fn group_create(
         &self,
         py: Python<'_>,
@@ -297,7 +309,8 @@ impl Client {
 
     /// Delete a group on one shard: its cursor, its dead letters and the
     /// records it has handed out. Returns whether there was anything to
-    /// delete. Needs the `group.manage` permission.
+    /// delete. Needs the `group.manage` permission. A lost answer raises
+    /// `OutcomeUnknownError`; repeating the call is safe.
     fn group_delete(
         &self,
         py: Python<'_>,
@@ -320,7 +333,9 @@ impl Client {
     /// Give up on one record: list it as a dead letter of the group and
     /// finish it, as the group does once a record runs out of attempts.
     /// `group_redrive` puts it back. Refused for a record already finished.
-    /// Needs a broker that supports claim control.
+    /// Needs a broker that supports claim control. A lost answer raises
+    /// `OutcomeUnknownError`; check `group_dead_letters` if you need to know
+    /// whether it landed.
     fn group_dead_letter(
         &self,
         py: Python<'_>,
@@ -346,7 +361,8 @@ impl Client {
     ///
     /// A delay of 0 is `group_nack`. The broker caps the delay. Refused with
     /// `stale_claim` once the claim has lapsed or the record has gone out
-    /// again. A nonzero delay needs a broker that supports claim control.
+    /// again. A nonzero delay needs a broker that supports claim control. A
+    /// lost answer raises `OutcomeUnknownError`; repeating the call is safe.
     fn group_nack_after(
         &self,
         py: Python<'_>,
@@ -378,8 +394,8 @@ impl Client {
     /// One request per shard, so `"latest"` is each shard's tail when its own
     /// seek lands. An integer offset is refused for a stream with more than
     /// one shard, since offsets are per shard. A failure partway leaves the
-    /// earlier shards moved; the call is safe to repeat. Needs the
-    /// `group.manage` permission.
+    /// earlier shards moved, and a lost answer raises `OutcomeUnknownError`;
+    /// the call is safe to repeat. Needs the `group.manage` permission.
     fn group_seek_stream(
         &self,
         py: Python<'_>,
@@ -402,7 +418,8 @@ impl Client {
     }
 
     /// `group_create` on every shard of the stream, as `group_seek_stream`
-    /// does. A shard where the group already exists is left alone.
+    /// does. A shard where the group already exists is left alone. A lost
+    /// answer raises `OutcomeUnknownError`; the call is safe to repeat.
     fn group_create_stream(
         &self,
         py: Python<'_>,
@@ -445,8 +462,9 @@ impl Client {
     }
 
     /// `group_delete` on every shard of the stream. Returns whether any shard
-    /// had anything to delete. Safe to repeat after a failure partway. Needs
-    /// the `group.manage` permission.
+    /// had anything to delete. A lost answer raises `OutcomeUnknownError`;
+    /// safe to repeat after a failure partway. Needs the `group.manage`
+    /// permission.
     fn group_delete_stream(
         &self,
         py: Python<'_>,

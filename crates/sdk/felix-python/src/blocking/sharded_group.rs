@@ -33,7 +33,8 @@ impl ShardedGroupHandle {
 #[pymethods]
 impl ShardedGroupHandle {
     /// Take up to `max_records` from one shard, visiting shards in turn. An
-    /// empty list means no shard had anything.
+    /// empty list means no shard had anything. A lost connection raises a
+    /// plain error rather than `OutcomeUnknownError`.
     #[pyo3(signature = (*, max_records=32))]
     fn poll(&self, py: Python<'_>, max_records: u32) -> PyResult<Vec<Py<ShardedGroupRecord>>> {
         let inner = Arc::clone(&self.inner);
@@ -50,7 +51,8 @@ impl ShardedGroupHandle {
             .collect()
     }
 
-    /// Finish a record, on the shard it was claimed from.
+    /// Finish a record, on the shard it was claimed from. A lost answer raises
+    /// `OutcomeUnknownError`.
     fn ack(&self, py: Python<'_>, record: PyRef<'_, ShardedGroupRecord>) -> PyResult<()> {
         let record = record.to_client();
         let inner = Arc::clone(&self.inner);
@@ -60,7 +62,8 @@ impl ShardedGroupHandle {
         )
     }
 
-    /// Hand a record back to be redelivered at once.
+    /// Hand a record back to be redelivered at once. A lost answer raises
+    /// `OutcomeUnknownError`.
     fn nack(&self, py: Python<'_>, record: PyRef<'_, ShardedGroupRecord>) -> PyResult<()> {
         let record = record.to_client();
         let inner = Arc::clone(&self.inner);
@@ -70,7 +73,8 @@ impl ShardedGroupHandle {
         )
     }
 
-    /// Hand a record back to be redelivered after `delay` seconds.
+    /// Hand a record back to be redelivered after `delay` seconds. A lost
+    /// answer raises `OutcomeUnknownError`.
     fn nack_after(
         &self,
         py: Python<'_>,
@@ -86,7 +90,8 @@ impl ShardedGroupHandle {
     }
 
     /// Keep a record's claim standing for `extend` seconds from now. Returns
-    /// how many seconds it now stands.
+    /// how many seconds it now stands. A lost answer raises
+    /// `OutcomeUnknownError`.
     fn extend(
         &self,
         py: Python<'_>,
@@ -102,7 +107,8 @@ impl ShardedGroupHandle {
         Ok(stands.as_secs_f64())
     }
 
-    /// Give up on a record: list it as a dead letter and finish it.
+    /// Give up on a record: list it as a dead letter and finish it. A lost
+    /// answer raises `OutcomeUnknownError`.
     fn dead_letter(&self, py: Python<'_>, record: PyRef<'_, ShardedGroupRecord>) -> PyResult<()> {
         let record = record.to_client();
         let inner = Arc::clone(&self.inner);

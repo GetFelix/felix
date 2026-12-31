@@ -53,7 +53,11 @@ public sealed class FelixGroup
     /// <summary>
     /// Takes up to <paramref name="maxRecords"/> records. An empty result is an answer
     /// (nothing was owed), not an error. A record neither settled nor handed back is
-    /// redelivered after its claim lapses.
+    /// redelivered after its claim lapses. A lost stream fails with retryable
+    /// <see cref="FelixStatus.Connection"/> rather than <see cref="FelixStatus.OutcomeUnknown"/>
+    /// because a consumer loop always recovers by polling again; anything claimed on the
+    /// lost stream comes back after its visibility timeout (or at once with
+    /// <paramref name="reclaim"/> for a named consumer), with attempts incremented.
     /// </summary>
     /// <param name="maxRecords">At least one.</param>
     /// <param name="wait">How long the broker may hold the poll open for work; the broker caps it. Zero returns at once.</param>
@@ -86,9 +90,12 @@ public sealed class FelixGroup
 
     /// <summary>Finishes a record: everything below the group's cursor stays finished.</summary>
     /// <remarks>
-    /// Every settle is a write. Cancelled after it may have been sent it fails with
-    /// <see cref="FelixStatus.OutcomeUnknown"/>; settling a record again is refused or harmless,
-    /// so look at the group and retry.
+    /// Every group write (settle, extend, create, seek, delete) fails with
+    /// <see cref="FelixStatus.OutcomeUnknown"/> when cancelled after it may have been sent
+    /// or when the broker's answer is lost. Settling a record again is refused or harmless,
+    /// so look at the group and retry; for <see cref="DeadLetterAsync(long, CancellationToken)"/>
+    /// and <see cref="RedriveAsync"/>, check <see cref="DeadLettersAsync"/> if you need to
+    /// know whether it landed.
     /// </remarks>
     public Task AckAsync(GroupRecord record, CancellationToken cancellationToken = default) =>
         AckAsync(Own(record).Offset, cancellationToken);
