@@ -1889,3 +1889,47 @@ async fn a_forwarded_cache_op_with_no_raft_member_open_is_not_ready() {
         "the hybrid cache store made the shard's directory"
     );
 }
+
+/// **A Raft publish refused before any entry was appended answers
+/// `Unavailable` whether sequenced or not**, so the forwarder retries it and
+/// reports retryable `ShardUnavailable` instead of `StorageFailed`.
+#[test]
+fn a_raft_publish_not_appended_is_unavailable_and_retryable() {
+    use felix_replication::engine::CommitError;
+    use felix_wire::{ErrorCode as ClientErrorCode, RetryClass};
+
+    for sequenced in [false, true] {
+        for storage_codes in [false, true] {
+            let answer = raft_publish_answer(
+                42,
+                sequenced,
+                storage_codes,
+                Err(crate::shards::write::WriteFailure::Engine(
+                    CommitError::NotAppended {
+                        what: "batch",
+                        detail: "no majority has answered this leader lately, so nothing was written",
+                    },
+                )),
+            );
+            match answer {
+                InternalMessage::ForwardPublishError(err) => {
+                    assert_eq!(err.correlation_id, 42);
+                    assert_eq!(
+                        err.code,
+                        ErrorCode::Unavailable,
+                        "sequenced={sequenced}, storage_codes={storage_codes}: {err:?}"
+                    );
+                }
+                other => panic!("expected ForwardPublishError, got {other:?}"),
+            }
+        }
+    }
+
+    let client_err = crate::shards::write::WriteFailure::Engine(CommitError::NotAppended {
+        what: "batch",
+        detail: "no majority has answered this leader lately, so nothing was written",
+    })
+    .client_error();
+    assert_eq!(client_err.code(), &ClientErrorCode::ShardUnavailable);
+    assert_eq!(client_err.retry(), RetryClass::Retry);
+}

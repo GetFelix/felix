@@ -363,8 +363,8 @@ async fn a_group_write_outside_its_term_is_refused_and_appends_nothing() {
             matches!(
                 refused,
                 Err(GroupWriteError {
-                    error: crate::engine::CommitError::LeadershipLost { .. },
-                    ..
+                    error: crate::engine::CommitError::NotAppended { .. },
+                    may_commit: false,
                 })
             ),
             "term {other}: {refused:?}"
@@ -449,7 +449,7 @@ async fn a_group_write_refused_before_its_append_cannot_commit() {
     assert!(
         matches!(
             lapsed.error,
-            crate::engine::CommitError::LeadershipLost {
+            crate::engine::CommitError::NotAppended {
                 detail: "no majority has answered this leader lately, so nothing was written",
                 ..
             }

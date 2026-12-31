@@ -213,15 +213,6 @@ pub(crate) struct Unacknowledged {
 }
 
 impl Unacknowledged {
-    /// Whether openraft refused the write before appending any of it while
-    /// this member may still lead: its lease had lapsed. Every other error
-    /// either leaves the member not leading the write's term or leaves the
-    /// append unknown.
-    pub(crate) fn refused_on_lease(&self) -> bool {
-        self.written_end.is_none()
-            && matches!(&self.error, CommitError::LeadershipLost { detail, .. } if *detail == LEASE_LAPSED)
-    }
-
     /// The error a publisher is told. A refusal openraft made before it
     /// appended any of the batch, with no record of it known written,
     /// becomes [`CommitError::NotAppended`]: a lapsed lease, or a term the

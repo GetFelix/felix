@@ -531,9 +531,10 @@ impl WriteFailure {
             // request.
             Self::Broker(err) if sequenced && permanent(err) => PeerCode::StorageFailed,
             Self::Broker(_) => PeerCode::Unavailable,
-            Self::Engine(CommitError::LeadershipLost { .. } | CommitError::NotAppended { .. })
-                if sequenced =>
-            {
+            // Refused before any entry was appended: safe to retry whether or not
+            // the forward carries a producer sequence, and never a storage fault.
+            Self::Engine(CommitError::NotAppended { .. }) => PeerCode::Unavailable,
+            Self::Engine(CommitError::LeadershipLost { .. }) if sequenced => {
                 PeerCode::LeadershipLost
             }
             Self::Engine(CommitError::TooLarge { .. } | CommitError::TooManyRecords { .. }) => {

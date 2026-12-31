@@ -434,18 +434,17 @@ impl RaftShard {
                 Ok(written) => return Ok(written),
                 Err(unacked) => unacked,
             };
-            // A lease refusal is openraft's, before it appended anything.
-            let may_commit = !unacked.refused_on_lease();
+            // Openraft's lease and term refusals happen before anything is
+            // appended; every other loss may still commit.
+            let error = unacked.told();
+            let may_commit = !matches!(error, CommitError::NotAppended { .. });
             // A no-op unless this member still leads `term`. Stepping down,
             // not only closing, so the shard is served again in a new term
             // instead of staying closed until something else moves it.
             if may_commit {
                 group.step_down_in(term).await;
             }
-            Err(GroupWriteError {
-                error: unacked.error,
-                may_commit,
-            })
+            Err(GroupWriteError { error, may_commit })
         }
     }
 
