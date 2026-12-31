@@ -3520,6 +3520,70 @@ async fn a_single_copy_raft_move_to_a_dead_broker_returns_to_the_old_one() {
     cluster.shutdown().await;
 }
 
+/// **An RF 1 move whose destination already votes and drains is undone via a
+/// joint change with the destination's vote (#3049).** Placement grows the set
+/// to both brokers, waits for the destination to vote, drains the destination
+/// while it still serves, and then undoes the move back to the old broker
+/// alone with every acknowledged record intact.
+#[tokio::test]
+#[serial]
+async fn a_single_copy_raft_move_with_a_draining_voter_undoes_cleanly() {
+    if !opted_in() {
+        return;
+    }
+    let converged_within = Duration::from_secs(180);
+    let cluster = Cluster::start(single_copy_raft_cluster())
+        .await
+        .expect("start cluster");
+    let (old, _, _) = stored_set(&cluster).await;
+    voters_become(&cluster, std::slice::from_ref(&old), converged_within).await;
+    let destination = cluster
+        .node_ids()
+        .into_iter()
+        .find(|node| *node != old)
+        .expect("a second broker");
+
+    let mut acked = Vec::new();
+    for n in 0..5 {
+        let payload = format!("before-{n}").into_bytes();
+        publish_acked(&cluster, &old, &payload).await;
+        acked.push(payload);
+    }
+    let step = cluster
+        .start_move(STREAM, 0, &destination)
+        .await
+        .expect("grow RF 1 shard");
+    assert_eq!(step, "raft_replace");
+
+    let both = [old.clone(), destination.clone()];
+    voters_become(&cluster, &both, converged_within).await;
+    for n in 0..5 {
+        let payload = format!("voting-{n}").into_bytes();
+        publish_acked(&cluster, &old, &payload).await;
+        acked.push(payload);
+    }
+    cluster
+        .drain_node(&destination)
+        .await
+        .expect("drain voting destination");
+
+    set_becomes_only(&cluster, &old, converged_within).await;
+    voters_become(&cluster, std::slice::from_ref(&old), converged_within).await;
+    let mut sent = Sent::default();
+    for n in 0..5 {
+        let (_, payload) = publish_tried(&cluster, &old, &format!("after-{n}"), &mut sent).await;
+        acked.push(payload);
+    }
+    let held = replay_holding(&cluster, &old, &acked).await;
+    for payload in &acked {
+        assert_eq!(copies(&held, payload), 1, "{payload:?} once on {old}");
+    }
+    if let Err(wrong) = sent.check(&old, &held) {
+        panic!("{wrong}");
+    }
+    cluster.shutdown().await;
+}
+
 /// One shard's stored assignment, by kind and name.
 async fn assignment_of(
     cluster: &Cluster,
