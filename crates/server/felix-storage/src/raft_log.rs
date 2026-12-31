@@ -550,6 +550,7 @@ where
                 reserved = Some(next);
             }
         }
+        let tail_cache = Tail::new(budget);
         Ok(Self {
             shared: Arc::new_cyclic(|shared: &std::sync::Weak<Shared<K, S>>| {
                 // Weak: the log holds the hook, and the hook must not keep
@@ -561,6 +562,7 @@ where
                             shared.on_synced();
                         }
                     });
+                log.attach_tail(Arc::clone(&tail_cache));
                 Shared {
                     log,
                     setup,
@@ -576,7 +578,7 @@ where
                     removals: removal::Removals::default(),
                     slow: slow::SlowCalls::default(),
                     synced: synced::Synced::new(told),
-                    tail: Tail::new(budget),
+                    tail: tail_cache,
                     #[cfg(test)]
                     pause_after_page: parking_lot::Mutex::new(None),
                     #[cfg(test)]

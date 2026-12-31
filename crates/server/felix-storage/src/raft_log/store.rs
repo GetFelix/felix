@@ -149,6 +149,9 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
     /// Call `progress` after every sync that raises the durable bound.
     /// False when the log does not do that.
     fn on_durable(&self, progress: impl Fn() + Send + Sync + 'static) -> bool;
+    /// Share the Raft log's tail cache so stream reads can serve the newest
+    /// entries from memory before falling back to segment files.
+    fn attach_tail(&self, _tail: Arc<super::tail_cache::Tail>) {}
     /// Whether the segments this log creates are sealed.
     fn seals(&self) -> bool {
         false

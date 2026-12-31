@@ -17,6 +17,14 @@ fn record(offset: Offset, len: usize) -> LogRecord {
     }
 }
 
+fn cached(offset: Offset, len: usize) -> CachedEntry {
+    CachedEntry {
+        record: record(offset, len),
+        base_offset: offset,
+        next_offset: offset + 1,
+    }
+}
+
 fn offsets(records: Option<Vec<LogRecord>>) -> Option<Vec<Offset>> {
     records.map(|records| records.iter().map(|record| record.offset).collect())
 }
@@ -24,7 +32,7 @@ fn offsets(records: Option<Vec<LogRecord>>) -> Option<Vec<Offset>> {
 #[test]
 fn a_range_is_served_only_from_its_start() {
     let mut cache = TailCache::default();
-    cache.extend(7, (10..15).map(|offset| record(offset, 8)), Offset::MAX);
+    cache.extend(7, (10..15).map(|offset| cached(offset, 8)), Offset::MAX);
 
     assert_eq!(
         offsets(cache.range(7, 10, 15, u64::MAX)),
@@ -53,11 +61,11 @@ fn a_range_is_served_only_from_its_start() {
 #[test]
 fn a_cut_log_is_served_nothing() {
     let mut cache = TailCache::default();
-    cache.extend(7, (10..15).map(|offset| record(offset, 8)), Offset::MAX);
+    cache.extend(7, (10..15).map(|offset| cached(offset, 8)), Offset::MAX);
     assert_eq!(offsets(cache.range(8, 10, 15, u64::MAX)), None);
 
     // The next append is after the cut, and what was held goes.
-    cache.extend(8, [record(12, 8)], Offset::MAX);
+    cache.extend(8, [cached(12, 8)], Offset::MAX);
     assert_eq!(offsets(cache.range(8, 10, 15, u64::MAX)), None);
     assert_eq!(offsets(cache.range(8, 12, 15, u64::MAX)), Some(vec![12]));
 }
@@ -65,8 +73,8 @@ fn a_cut_log_is_served_nothing() {
 #[test]
 fn records_that_do_not_follow_replace_what_is_held() {
     let mut cache = TailCache::default();
-    cache.extend(7, (10..15).map(|offset| record(offset, 8)), Offset::MAX);
-    cache.extend(7, [record(20, 8), record(21, 8)], Offset::MAX);
+    cache.extend(7, (10..15).map(|offset| cached(offset, 8)), Offset::MAX);
+    cache.extend(7, [cached(20, 8), cached(21, 8)], Offset::MAX);
     assert_eq!(offsets(cache.range(7, 10, 30, u64::MAX)), None);
     assert_eq!(
         offsets(cache.range(7, 20, 30, u64::MAX)),
@@ -81,7 +89,7 @@ fn the_oldest_records_go_first_at_capacity() {
     let fit = CAPACITY_BYTES / each;
     cache.extend(
         7,
-        (0..fit + 3).map(|offset| record(offset, 100)),
+        (0..fit + 3).map(|offset| cached(offset, 100)),
         Offset::MAX,
     );
 
@@ -90,7 +98,7 @@ fn the_oldest_records_go_first_at_capacity() {
     assert!(cache.bytes <= CAPACITY_BYTES);
 
     // One record over the capacity is not kept.
-    cache.extend(7, [record(fit + 3, CAPACITY_BYTES as usize)], Offset::MAX);
+    cache.extend(7, [cached(fit + 3, CAPACITY_BYTES as usize)], Offset::MAX);
     assert_eq!(offsets(cache.range(7, fit + 3, fit + 4, u64::MAX)), None);
     assert_eq!(cache.bytes, 0);
 }
@@ -103,13 +111,13 @@ fn unapplied_records_stay_past_the_capacity() {
     let fit = CAPACITY_BYTES / each;
     let bound = UNAPPLIED_BYTES / each;
     let mut cache = TailCache::default();
-    cache.extend(7, (0..fit * 3).map(|offset| record(offset, 100)), 0);
+    cache.extend(7, (0..fit * 3).map(|offset| cached(offset, 100)), 0);
     assert_eq!(offsets(cache.range(7, 0, 1, u64::MAX)), Some(vec![0]));
     assert!(cache.bytes > CAPACITY_BYTES);
 
     // Applied below `fit`: the next append lets those go down to the
     // capacity, and keeps everything above.
-    cache.extend(7, [record(fit * 3, 100)], fit);
+    cache.extend(7, [cached(fit * 3, 100)], fit);
     assert_eq!(offsets(cache.range(7, fit - 1, fit, u64::MAX)), None);
     assert_eq!(
         offsets(cache.range(7, fit, fit + 1, u64::MAX)),
@@ -119,7 +127,7 @@ fn unapplied_records_stay_past_the_capacity() {
     // Never past the hard bound, applied or not.
     cache.extend(
         7,
-        (fit * 3 + 1..bound * 2).map(|offset| record(offset, 100)),
+        (fit * 3 + 1..bound * 2).map(|offset| cached(offset, 100)),
         fit,
     );
     assert!(cache.bytes <= UNAPPLIED_BYTES);
@@ -172,7 +180,7 @@ fn tail(budget: &Arc<TailBudget>) -> Arc<Tail> {
 /// Append `count` records of `len` payload bytes to `tail`, after what it
 /// holds.
 fn append(tail: &Tail, from: Offset, count: u64, len: usize) {
-    tail.extend(1, (from..from + count).map(|offset| record(offset, len)));
+    tail.extend(1, (from..from + count).map(|offset| cached(offset, len)));
 }
 
 fn each() -> u64 {
@@ -275,10 +283,10 @@ fn logs_appending_and_evicting_each_other_finish() {
             let log = Arc::clone(log);
             std::thread::spawn(move || {
                 for next in 0..2_000u64 {
-                    log.extend(1, [record(next, 100)]);
+                    log.extend(1, [cached(next, 100)]);
                     if next % 64 == 0 {
                         log.clear();
-                        log.extend(1, [record(next + 1, 100)]);
+                        log.extend(1, [cached(next + 1, 100)]);
                     }
                     let _ = log.range(1, Index::new(next), Index::new(next + 1), u64::MAX);
                 }
@@ -426,4 +434,79 @@ fn a_sustained_over_budget_load_runs_few_passes() {
         "{passes} passes for {appends} appends"
     );
     assert!(budget.held() <= budget.limit);
+}
+
+#[test]
+fn read_records_unpacks_sequenced_batch_and_honors_limits() {
+    let mut packed = crate::segment::frame::PackedRecords::with_capacity(3, 9);
+    packed.push(10, b"aaa", None, Some(b"pub"));
+    packed.push(11, b"bbb", None, Some(b"pub"));
+    packed.push(12, b"ccc", None, Some(b"pub"));
+    let (count, body) = packed.finish();
+
+    let mut cache = TailCache::default();
+    cache.extend(
+        5,
+        [
+            CachedEntry {
+                record: LogRecord {
+                    offset: 10,
+                    timestamp_micros: 10,
+                    checksum: 0,
+                    payload: body,
+                    mark: RecordMark::Batch(crate::log::EntryBatch {
+                        count,
+                        sequenced: true,
+                        producer_id: 42,
+                        sequence: 7,
+                    }),
+                    publisher: None,
+                    headers: None,
+                    generation: 3,
+                },
+                base_offset: 100,
+                next_offset: 103,
+            },
+            CachedEntry {
+                record: LogRecord {
+                    offset: 11,
+                    timestamp_micros: 99,
+                    checksum: 0,
+                    payload: Bytes::new(),
+                    mark: RecordMark::Group,
+                    publisher: None,
+                    headers: None,
+                    generation: 3,
+                },
+                base_offset: 103,
+                next_offset: 103,
+            },
+        ],
+        Offset::MAX,
+    );
+
+    let full = cache.read_records(5, 100, 1 << 20, 10).expect("hit");
+    assert!(!full.full);
+    assert_eq!(full.next_index, Index::new(12));
+    assert_eq!(full.seen, 103);
+    assert_eq!(
+        offsets(Some(full.records.clone())),
+        Some(vec![100, 101, 102])
+    );
+    assert_eq!(
+        full.records[0].mark,
+        RecordMark::Opens(ProducerBatch {
+            producer_id: 42,
+            sequence: 7,
+            len: 3,
+        })
+    );
+    assert_eq!(full.records[1].mark, RecordMark::Continues);
+    assert_eq!(full.records[2].mark, RecordMark::Continues);
+    assert_eq!(full.records[1].publisher.as_deref(), Some(&b"pub"[..]));
+
+    // Mid-batch start capped to one record reports `full = true`.
+    let partial = cache.read_records(5, 101, 1 << 20, 1).expect("partial hit");
+    assert!(partial.full);
+    assert_eq!(offsets(Some(partial.records)), Some(vec![101]));
 }
