@@ -452,10 +452,30 @@ impl ControlPlane {
         let root = felix_keys::LocalCustody::generate().context("generate the root key")?;
         let path = dir.join("encryption-root.key");
         root.save(&path).context("save the root key")?;
+        self.seal_with_root(tenant_id, &root).await?;
+        Ok(path)
+    }
+
+    /// Give `tenant_id` a key sealed under the existing root key file at
+    /// `root_key_path`, as `POST /v1/tenants/{t}/encryption-keys` does.
+    pub(crate) async fn enable_tenant_encryption(
+        &self,
+        tenant_id: &str,
+        root_key_path: &std::path::Path,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.memory.is_some(),
+            "an encrypted cluster needs the in-memory control plane"
+        );
+        let root = felix_keys::LocalCustody::load(root_key_path).context("load the root key")?;
+        self.seal_with_root(tenant_id, &root).await
+    }
+
+    async fn seal_with_root(&self, tenant_id: &str, root: &felix_keys::LocalCustody) -> Result<()> {
         let private = felix_keys::HybridPrivateKey::generate().context("generate a tenant key")?;
         let sealed = felix_keys::SealedTenantKey::seal(
             &private,
-            &root,
+            root,
             &felix_keys::SealedTenantKey::context("", tenant_id),
         )
         .context("seal the tenant key")?;
@@ -472,7 +492,7 @@ impl ControlPlane {
             )
             .await
             .context("store the tenant key")?;
-        Ok(path)
+        Ok(())
     }
 
     pub fn credentials(&self, tenant_id: &str) -> Credentials {

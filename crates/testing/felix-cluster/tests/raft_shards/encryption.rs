@@ -230,3 +230,218 @@ async fn a_broker_without_the_root_key_holds_nothing_of_an_encrypting_tenant() {
     );
     cluster.shutdown().await;
 }
+
+/// **An open plaintext shard seals new segments once its tenant gets a key.**
+/// Pre-key records remain readable in the clear until retention removes them,
+/// and post-key records never appear in the clear on disk on any replica, even
+/// without closing or restarting the shard.
+#[tokio::test]
+#[serial]
+async fn open_plaintext_shard_seals_new_segments_when_tenant_gets_first_key() {
+    if !opted_in() {
+        return;
+    }
+    let mut cluster = Cluster::start(ClusterConfig {
+        encrypted: true,
+        streams: Vec::new(),
+        ..raft_cluster()
+    })
+    .await
+    .expect("start cluster");
+    let nodes = cluster.node_ids();
+
+    let tenant = "t2";
+    let namespace = "ns";
+    let stream = "live-seal";
+    let token = cluster
+        .seed_tenant_stream(tenant, namespace, &StreamSpec::quorum(stream, 1, 3))
+        .await
+        .expect("seed plaintext tenant stream");
+
+    // Wait until the stream is placed and accepts a publish.
+    const PRE_MARKER: &[u8] = b"pre-key-clear-";
+    const POST_MARKER: &[u8] = b"post-key-sealed-";
+    let pre: Vec<Vec<u8>> = (0..16)
+        .map(|index| [PRE_MARKER, format!("{index:04}").as_bytes()].concat())
+        .collect();
+    let post: Vec<Vec<u8>> = (0..16)
+        .map(|index| [POST_MARKER, format!("{index:04}").as_bytes()].concat())
+        .collect();
+
+    async fn publish_retry(
+        cluster: &Cluster,
+        addr: std::net::SocketAddr,
+        tenant: &str,
+        namespace: &str,
+        stream: &str,
+        token: &str,
+        payload: Vec<u8>,
+    ) {
+        felix_cluster::wait::until_some(ELECTED_WITHIN, "publish to be acked", || {
+            let payload = payload.clone();
+            async move {
+                cluster.place_shards().await;
+                let client = felix_cluster::client::connect(addr, tenant, token)
+                    .await
+                    .ok()?;
+                let publisher = client.publisher().await.ok()?;
+                publisher
+                    .publish(tenant, namespace, stream, payload, AckMode::PerMessage)
+                    .await
+                    .ok()
+            }
+        })
+        .await
+        .expect("publish acked");
+    }
+
+    let addr0 = cluster.node(&nodes[0]).expect("node 0").client_addr;
+    for payload in &pre {
+        publish_retry(
+            &cluster,
+            addr0,
+            tenant,
+            namespace,
+            stream,
+            &token,
+            payload.clone(),
+        )
+        .await;
+    }
+
+    let t2_keyrings = |node: &str| {
+        let dir = cluster.node(node).expect("node").storage_dir();
+        files(&dir)
+            .into_iter()
+            .filter(|path| {
+                path.file_name().is_some_and(|name| name == "keyring")
+                    && path.to_string_lossy().contains(stream)
+            })
+            .count()
+    };
+    let t2_plaintext = |node: &str, marker: &[u8]| {
+        let dir = cluster.node(node).expect("node").storage_dir();
+        files(&dir)
+            .into_iter()
+            .filter(|path| path.to_string_lossy().contains(stream))
+            .filter(|path| {
+                std::fs::read(path)
+                    .ok()
+                    .is_some_and(|bytes| bytes.windows(marker.len()).any(|w| w == marker))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    felix_cluster::wait::until_some(
+        ELECTED_WITHIN,
+        "all replicas to persist pre-key records in the clear",
+        || async {
+            nodes
+                .iter()
+                .all(|node| !t2_plaintext(node, PRE_MARKER).is_empty())
+                .then_some(())
+        },
+    )
+    .await
+    .expect("pre-key records on disk");
+    for node in &nodes {
+        assert_eq!(t2_keyrings(node), 0, "{node} should start plaintext");
+    }
+
+    // Give t2 its first key while the shard stays open and serving.
+    cluster
+        .enable_tenant_encryption(tenant)
+        .await
+        .expect("enable encryption for t2");
+
+    felix_cluster::wait::until_some(
+        ELECTED_WITHIN,
+        "all replicas to install keyring",
+        || async {
+            nodes
+                .iter()
+                .all(|node| t2_keyrings(node) >= 1)
+                .then_some(())
+        },
+    )
+    .await
+    .expect("keyrings installed live");
+
+    for payload in &post {
+        publish_retry(
+            &cluster,
+            addr0,
+            tenant,
+            namespace,
+            stream,
+            &token,
+            payload.clone(),
+        )
+        .await;
+    }
+
+    let mut owed = pre.clone();
+    owed.extend(post.iter().cloned());
+    let read_all = |cluster: &Cluster, node_id: &str| {
+        let addr = cluster.node(node_id).expect("node").client_addr;
+        let token = token.clone();
+        let expected = owed.len();
+        let what = format!("full replay on {node_id}");
+        async move {
+            felix_cluster::wait::until_some(ELECTED_WITHIN, &what, || {
+                let token = token.clone();
+                async move {
+                    let client = felix_cluster::client::connect(addr, tenant, &token)
+                        .await
+                        .ok()?;
+                    let mut sub = client
+                        .subscribe_from(
+                            tenant,
+                            namespace,
+                            stream,
+                            Some(felix_client::StartPosition::Earliest),
+                        )
+                        .await
+                        .ok()?;
+                    let mut got = Vec::new();
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while got.len() < expected && tokio::time::Instant::now() < deadline {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        match tokio::time::timeout(remaining, sub.next_event()).await {
+                            Ok(Ok(Some(item))) => got.push(item.payload.to_vec()),
+                            _ => return None,
+                        }
+                    }
+                    (got.len() == expected).then_some(got)
+                }
+            })
+            .await
+            .expect("replay owed records")
+        }
+    };
+
+    // Wait for every replica to flush post-key records to disk, then check disk
+    // and full replay across all replicas.
+    allow_follower_reads(&cluster).await;
+    for node in &nodes {
+        let got = read_all(&cluster, node).await;
+        assert_eq!(got, owed, "{node} replay mismatch");
+        assert!(
+            t2_plaintext(node, POST_MARKER).is_empty(),
+            "{node} wrote post-key records in the clear: {:?}",
+            t2_plaintext(node, POST_MARKER)
+        );
+    }
+
+    // Restart one replica and confirm it replays both plaintext and sealed segments.
+    let restart = nodes[2].clone();
+    cluster.stop_node(&restart).await.expect("stop replica");
+    cluster
+        .restart_node(&restart)
+        .await
+        .expect("restart replica");
+    let got = read_all(&cluster, &restart).await;
+    assert_eq!(got, owed, "{restart} replay mismatch after restart");
+    cluster.shutdown().await;
+}

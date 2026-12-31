@@ -2370,7 +2370,8 @@ tenant, and `felix_tenant_keys_tenants_without_root_key` counts such tenants.
 Other tenants are served as usual. The control plane places no new shard of such
 a tenant on it. Shards already on disk stay as they are and open again after a
 restart with the root key. A shard that is open when its tenant gets its first
-key stays open, in the clear, until the broker closes it.
+key is closed once the broker learns the tenant encrypts, and stays closed
+until a restart with the root key.
 Give every durable broker the root key before you add the first tenant key.
 
 **Example**:
@@ -2385,8 +2386,10 @@ keys in `tenant_keys` under the storage directory and starts from it when
 the control plane does not answer. With neither, it retries for 30 seconds
 and then stops. It reads the keys again every
 `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`. A shard opened before its tenant had
-a key stays in the clear until it opens again. In a cluster nothing is
-sealed until the fleet has finalized `encrypted_storage`
+a key installs a keyring once the broker applies the key and seals segments
+and snapshots written from then on; segments written earlier stay in the
+clear until retention or `felix-broker reencrypt` removes them. In a cluster
+nothing is sealed until the fleet has finalized `encrypted_storage`
 ([Upgrades](/deployment/upgrades/#encrypted_storage)). The control plane
 holds only the public half (`FELIX_ENCRYPTION_ROOT_PUBLIC_KEY_FILE`).
 With this set, peer connections between brokers accept only hybrid

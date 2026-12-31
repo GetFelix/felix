@@ -2144,6 +2144,97 @@ impl EngineShards for RaftShards {
                 let handoff = self.handoff_for(&key, fed.get(&key).map(|(a, _)| a));
                 self.close_with_stream(&key, member, Some(handoff)).await;
             }
+            if let Some(keyrings) = self
+                .broker
+                .durable_storage()
+                .and_then(|storage| storage.config().keyrings.clone())
+            {
+                let actions: Vec<(ShardKey, felix_storage::encryption::OpenPlaintextAction)> = open
+                    .iter()
+                    .filter(|(_, member)| member.log.segment_keys().is_none())
+                    .filter_map(|(key, _)| {
+                        let action = keyrings.0.open_plaintext_action(&key.tenant_id);
+                        (action != felix_storage::encryption::OpenPlaintextAction::Keep)
+                            .then(|| (key.clone(), action))
+                    })
+                    .collect();
+                for (key, action) in actions {
+                    match action {
+                        felix_storage::encryption::OpenPlaintextAction::CloseWithoutRootKey => {
+                            self.alone_later.lock().remove(&key);
+                            let Some(member) = open.remove(&key) else {
+                                continue;
+                            };
+                            tracing::warn!(
+                                shard = ?key,
+                                tenant = %key.tenant_id,
+                                "closing an open plaintext Raft shard: its tenant now has an encryption key and this broker has no root key"
+                            );
+                            let handoff = self.handoff_for(&key, fed.get(&key).map(|(a, _)| a));
+                            self.close_with_stream(&key, member, Some(handoff)).await;
+                        }
+                        felix_storage::encryption::OpenPlaintextAction::Seal => {
+                            let Some(root) = self.root.get() else {
+                                continue;
+                            };
+                            let Some(member) = open.get(&key) else {
+                                continue;
+                            };
+                            // Mark encrypted storage before creating the keyring on disk.
+                            if let Err(err) = root.mark_log().mark_encrypted_storage().await {
+                                tracing::warn!(
+                                    shard = ?key,
+                                    error = %err,
+                                    "could not mark encrypted storage before sealing an open Raft shard"
+                                );
+                                continue;
+                            }
+                            let source = Arc::clone(&keyrings.0);
+                            let dir = member.log.dir().to_path_buf();
+                            let tenant = key.tenant_id.clone();
+                            let opened =
+                                tokio::task::spawn_blocking(move || source.open(&dir, &tenant))
+                                    .await;
+                            let keys = match opened {
+                                Ok(Ok(Some(keys))) => keys,
+                                Ok(Ok(None)) => continue,
+                                Ok(Err(err)) => {
+                                    tracing::warn!(
+                                        shard = ?key,
+                                        tenant = %key.tenant_id,
+                                        error = %err,
+                                        "could not make a keyring for an open Raft shard; trying on a later pass"
+                                    );
+                                    continue;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        shard = ?key,
+                                        error = %err,
+                                        "open Raft shard keyring task"
+                                    );
+                                    continue;
+                                }
+                            };
+                            if let Err(err) = member.log.begin_sealing(keys.clone()).await {
+                                tracing::warn!(
+                                    shard = ?key,
+                                    error = %err,
+                                    "could not begin sealing on an open Raft shard"
+                                );
+                                continue;
+                            }
+                            self.runtime.begin_sealing(&key, keys);
+                            tracing::info!(
+                                shard = ?key,
+                                tenant = %key.tenant_id,
+                                "installed a keyring on an open Raft shard; subsequent segments and snapshots are sealed"
+                            );
+                        }
+                        felix_storage::encryption::OpenPlaintextAction::Keep => {}
+                    }
+                }
+            }
             self.restarts.lock().retain(|key| fed.contains_key(key));
             self.runtime.retain_admitted(|key| fed.contains_key(key));
             *self.unplaced.lock() = fed

@@ -333,22 +333,25 @@ sealed form.
   and `encrypted_storage` is finalized. A durable broker without a root key
   opens no shard of the tenant from then on and is given no new one, so give
   enough brokers for the replication factor the root key first, and better all
-  of them. These shards are still written in the clear:
+  of them. These segments can still be written in the clear:
   - a shard that opens on a broker before its heartbeat has told it that
     `encrypted_storage` is finalized
   - a shard that was already open, or that was assigned before the key was
     added and opens before the broker's next key refresh that lists the key.
     That is normally one `FELIX_CONTROLPLANE_SYNC_INTERVAL_MS`, and longer on a
     broker that cannot reach the control plane, or is answered by a member that
-    lags ([#4123](https://github.com/GetFelix/felix/issues/4123))
+    lags
   - a shard on a broker without a root key that had never seen any encrypting
     tenant before going down, when the cluster's very first tenant encryption
     key is added while that broker is down and it starts from its saved view
     while the control plane is away (once a broker has ever seen encryption in
     the cluster, it holds unconfirmed tenants until the control plane answers).
 
-  Such a shard stays in the clear until it is next opened by a broker that has
-  the root key, has heard the finalize and knows the tenant has a key.
+  As soon as a broker with the root key has both finalized `encrypted_storage`
+  and applied the key, open shards install a keyring live without closing and
+  seal segments and snapshots written from then on (while a durable broker
+  without a root key closes any open shard of the tenant). Pre-key segments
+  remain readable until retention or `felix-broker reencrypt` replaces them.
 - `GET /v1/tenants/{tenant_id}/encryption-keys` -> requires
   `node.view:cluster:*`. The sealed keys, for brokers; `404` when the tenant
   has none.

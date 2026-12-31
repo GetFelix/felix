@@ -28,6 +28,17 @@ impl TenantKeys for Resolves {
         }
     }
 
+    fn open_plaintext_action(
+        &self,
+        tenant: &str,
+    ) -> felix_storage::encryption::OpenPlaintextAction {
+        if tenant == "a" && self.resolved.load(Ordering::SeqCst) {
+            felix_storage::encryption::OpenPlaintextAction::Seal
+        } else {
+            felix_storage::encryption::OpenPlaintextAction::Keep
+        }
+    }
+
     fn wrap_key(&self, tenant: &str, from: Option<KeyId>) -> WrapKey {
         if tenant != "a" {
             WrapKey::Never

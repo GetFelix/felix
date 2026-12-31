@@ -82,6 +82,17 @@ impl TenantKeys for TestKeys {
         }
     }
 
+    fn open_plaintext_action(&self, tenant: &str) -> super::OpenPlaintextAction {
+        if !self.unknown.lock().contains(tenant)
+            && self.current.lock().contains_key(tenant)
+            && !self.unanswered.lock().contains(tenant)
+        {
+            super::OpenPlaintextAction::Seal
+        } else {
+            super::OpenPlaintextAction::Keep
+        }
+    }
+
     fn wrap_key(&self, tenant: &str, from: Option<KeyId>) -> WrapKey {
         if self.unknown.lock().contains(tenant) {
             return WrapKey::NotYet(Wait::Status);

@@ -72,9 +72,10 @@
 //! here, after a tenant's first key opens in the clear, however long the
 //! next refresh takes.
 //!
-//! A shard that opened before its tenant had a key stays plaintext until it
-//! next opens: the keyring is made when a shard opens, not when a key
-//! arrives.
+//! A shard that opened before its tenant had a key installs a keyring once
+//! the key applies here and seals every segment and snapshot written from then
+//! on, leaving segments written earlier readable in the clear until retention
+//! removes them.
 //!
 //! No new keyring is made until [`TenantKeyStore::seal_when`] says so: a
 //! cluster member waits for its fleet to finalize `encrypted_storage`, since
@@ -108,7 +109,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use felix_keys::{HybridPrivateKey, KeyCustody, KeyId, SealedTenantKey};
-use felix_storage::encryption::{Census, KeyringSource, TenantKeys, TenantStatus, Wait, WrapKey};
+use felix_storage::encryption::{
+    Census, KeyringSource, OpenPlaintextAction, TenantKeys, TenantStatus, Wait, WrapKey,
+};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use tokio::sync::Notify;
@@ -293,6 +296,9 @@ pub(crate) struct Status {
     /// Encrypting tenants refused for want of a root key, on a broker that
     /// has none.
     without_root_key: Mutex<Option<usize>>,
+    /// Wakes `RaftShards` so open plaintext shards seal or close promptly
+    /// once a tenant gets its first key.
+    shards_wake: OnceLock<Arc<Notify>>,
 }
 
 /// What the control plane says of tenants, beside its answers about keys.
@@ -331,6 +337,19 @@ impl Status {
     pub(crate) fn attach<T: TenantNews + 'static>(&self, tenants: &Arc<T>) {
         let tenants: Arc<dyn TenantNews> = Arc::clone(tenants) as _;
         let _ = self.tenants.set(Arc::downgrade(&tenants));
+    }
+
+    /// Wake `wake` whenever tenant encryption status changes so open
+    /// plaintext shards install keyrings or close without waiting for the
+    /// next feed poll.
+    pub(crate) fn wake_shards_with(&self, wake: Arc<Notify>) {
+        let _ = self.shards_wake.set(wake);
+    }
+
+    pub(crate) fn notify_shards(&self) {
+        if let Some(wake) = self.shards_wake.get() {
+            wake.notify_one();
+        }
     }
 
     fn tenants(&self) -> Option<Arc<dyn TenantNews>> {
@@ -728,6 +747,17 @@ impl TenantKeyStore {
                  arrives"
             );
         }
+        drop(plaintext);
+        let has_current = self
+            .held
+            .read()
+            .get(tenant)
+            .and_then(Held::current_key)
+            .is_some();
+        if !has_current {
+            self.unresolved.lock().insert(tenant.to_owned());
+            self.wake.notify_one();
+        }
     }
 
     /// Take back the names that `answer`, whole and read at the key counter
@@ -924,6 +954,9 @@ impl TenantKeyStore {
         if changed {
             self.current_changed.store(true, Ordering::Release);
         }
+        if changed || (answered && !opened.current.is_empty()) {
+            self.status.notify_shards();
+        }
         self.rewrap_wanted.notify_one();
     }
 
@@ -982,11 +1015,20 @@ impl TenantKeyStore {
                 .map(|(tenant, _)| tenant.clone())
                 .collect()
         };
-        self.answered.write().extend(agree.iter().cloned());
+        let mut newly_answered = false;
+        {
+            let mut answered = self.answered.write();
+            for tenant in &agree {
+                newly_answered |= answered.insert(tenant.clone());
+            }
+        }
         self.unresolved
             .lock()
             .retain(|tenant| !agree.contains(tenant));
         self.status.resolved(&agree);
+        if newly_answered {
+            self.status.notify_shards();
+        }
     }
 
     /// `keys_seq` and `behind` as a census started now reports them.
@@ -1383,6 +1425,23 @@ impl TenantKeys for TenantKeyStore {
         }
         self.refused(tenant);
         TenantStatus::Unknown
+    }
+
+    fn open_plaintext_action(&self, tenant: &str) -> OpenPlaintextAction {
+        let Some(may) = self.seals.get() else {
+            return OpenPlaintextAction::Keep;
+        };
+        if !may() {
+            return OpenPlaintextAction::Keep;
+        }
+        let held = self.held.read();
+        if held.get(tenant).and_then(Held::current_key).is_some()
+            && self.answered.read().contains(tenant)
+        {
+            OpenPlaintextAction::Seal
+        } else {
+            OpenPlaintextAction::Keep
+        }
     }
 
     fn wrap_key(&self, tenant: &str, from: Option<KeyId>) -> WrapKey {

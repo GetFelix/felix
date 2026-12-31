@@ -66,6 +66,14 @@ impl FrameProducers {
         })
     }
 
+    /// Seal `forgotten-producers` writes from now on under `keys`, when the
+    /// log opened without a keyring.
+    pub(crate) fn set_keys(&mut self, keys: SegmentKeys) {
+        if self.keys.is_none() {
+            self.keys = Some(keys);
+        }
+    }
+
     /// The digests [`Self::observe`] takes, worked out before the log's
     /// lock is taken. None when no record is marked, as on a record log.
     /// A producer's batch entry gives one digest per record it packs, in
