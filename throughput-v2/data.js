@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798730845265,
+  "lastUpdate": 1798732365849,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93288,6 +93288,58 @@ window.BENCHMARK_DATA = {
             "range": "33583.51",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1558844.37\nmean: 1553174.74\nstdev: 33583.51\ncv: 2.16%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "71a71a28ce8a0e3e7509b9e7fbbaf5ccb3408a7d",
+          "message": "perf(raft): serve follower fanout and tail reads from the Raft tail cache (#4235)\n\nStore each entry's base and next stream offsets alongside its LogRecord in the Raft TailCache and attach the cache to FrameStore. AppendOnlyLog::read_range now checks the in-memory tail cache before falling back to segment files, unpacking sequenced batches with matching opaque-mark timestamp zeroing and falling back cleanly on trims, cuts, or evicted ranges.\n\nCloses #3441\n\nSpec-Unaffected: serving committed tail reads from the in-memory tail cache before falling back to segment files does not alter modelled consensus or storage semantics\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T15:46:06Z",
+          "tree_id": "834edc1d08d60ca4ef287df705e0243ca0f67d61",
+          "url": "https://github.com/GetFelix/felix/commit/71a71a28ce8a0e3e7509b9e7fbbaf5ccb3408a7d"
+        },
+        "date": 1798732364859,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 569863.25,
+            "range": "24049.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 569863.25\nmean: 573977.17\nstdev: 24049.26\ncv: 4.19%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 569863.25,
+            "range": "24049.26",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 569863.25\nmean: 573977.17\nstdev: 24049.26\ncv: 4.19%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 130183.75,
+            "range": "782.94",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 130183.75\nmean: 130379.54\nstdev: 782.94\ncv: 0.60%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1301837.51,
+            "range": "7829.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1301837.51\nmean: 1303795.36\nstdev: 7829.42\ncv: 0.60%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
