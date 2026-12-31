@@ -51,7 +51,7 @@ and the `error` it sends carries no request id.
 
 A group request is authorized by group name
 (`control/authz.rs:124` `authorize_group`). Only the shard's leader serves it.
-Any other broker answers `not_leader` (`control/group.rs:880` `group_admit`),
+Any other broker answers `not_leader` (`control/group.rs:883` `group_admit`),
 and nothing is forwarded (`serving/group_ops.rs:9` `forwarding`).
 
 The Rust client sends cache and counter requests over a pool of long-lived
@@ -246,7 +246,7 @@ written after every change queued before it.
 - An error message is cut to 512 bytes on a character boundary, as a publish
   ack's is (`streams/writer.rs:47` `MAX_ACK_MESSAGE_BYTES`).
 - The broker caps the poll wait and the visibility as it does today
-  (`control/group.rs:136` `group_max_wait_ms`), and a poll still stops reading
+  (`control/group.rs:137` `group_max_wait_ms`), and a poll still stops reading
   after 4 MiB of payload (`queue/group.rs:12` `MAX_POLL_BYTES`).
 - A binary put is refused with `limit_exceeded` when the value would not fit a
   JSON `cache_value` under the broker's frame limit. Without base64 a client
@@ -349,7 +349,7 @@ that, the frame itself is the smaller part, which is why the client half matters
 | `error` | `message`, `code`, `retry`, `detail` | body |
 
 Optional record fields go only to a client that asked for them, as now
-(`control/group.rs:920` `for_peer`), and skip counts on a cache change only to a
+(`control/group.rs:923` `for_peer`), and skip counts on a cache change only to a
 client that offered `EVENT_BATCH_SKIPPED`
 (`handlers/cache_watch.rs:610` `cache_skip`).
 
@@ -415,7 +415,7 @@ find who serves the shard, compare the identity, apply.
 
 **For a group request, only the broker that serves the shard compares.** Any
 other broker answers `not_leader`, or `shard_unavailable` while the shard moves,
-and does not look at the identity (`control/group.rs:880` `group_admit`). A
+and does not look at the identity (`control/group.rs:883` `group_admit`). A
 stale broker therefore cannot reject a claim that the leader would accept.
 
 The comparison is made on the group the operation then uses, found in one
@@ -492,7 +492,7 @@ in the same order as its JSON form:
 | --- | --- |
 | cache get, counter get | `CacheRead` on the key |
 | cache put and delete, counter add | the action their JSON handlers check today, on the key |
-| poll, ack, nack, extend, dead letter | `GroupConsume` on the group (`control/group.rs:57` `GroupConsume`) |
+| poll, ack, nack, extend, dead letter | `GroupConsume` on the group (`control/group.rs:58` `GroupConsume`) |
 | cache changes | once, when the JSON `cache_watch` is handled, as today; a revocation ends the stream |
 
 A forwarded operation carries the caller's token, and the owner authorizes it

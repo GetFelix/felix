@@ -25,6 +25,21 @@ pub(super) trait FrameSource {
         max_frame_bytes: usize,
         scratch: &'a mut FrameScratch,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Frame>>> + Send + 'a>>;
+
+    /// Resolves once the peer abandons the stream: resets its request half,
+    /// stops reading the response half (`STOP_SENDING`), or loses the
+    /// connection. A clean `finish()` (EOF) does not resolve this because the
+    /// peer may still be waiting for the answer to the request it wrote.
+    fn wait_abandoned<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+async fn recv_reset_or_lost(recv: &mut RecvStream) {
+    match recv.received_reset().await {
+        Ok(Some(_)) | Err(_) => {}
+        Ok(None) => std::future::pending().await,
+    }
 }
 
 impl FrameSource for RecvStream {
@@ -34,6 +49,56 @@ impl FrameSource for RecvStream {
         scratch: &'a mut FrameScratch,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Frame>>> + Send + 'a>> {
         Box::pin(read_frame_limited_into(self, max_frame_bytes, scratch))
+    }
+
+    fn wait_abandoned<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(recv_reset_or_lost(self))
+    }
+}
+
+/// Production bidirectional stream source combining `RecvStream` reads and
+/// `RESET_STREAM` detection with `SendStream::stopped()` (`STOP_SENDING`)
+/// from the response half owned by the writer task.
+pub(super) struct ControlStreamSource {
+    recv: RecvStream,
+    send_stopped: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl ControlStreamSource {
+    pub(super) fn new(recv: RecvStream, send: &quinn::SendStream) -> Self {
+        let stopped = send.stopped();
+        Self {
+            recv,
+            send_stopped: Box::pin(async move {
+                match stopped.await {
+                    Ok(Some(_)) | Err(_) => {}
+                    Ok(None) => std::future::pending().await,
+                }
+            }),
+        }
+    }
+}
+
+impl FrameSource for ControlStreamSource {
+    fn next_frame<'a>(
+        &'a mut self,
+        max_frame_bytes: usize,
+        scratch: &'a mut FrameScratch,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Frame>>> + Send + 'a>> {
+        Box::pin(read_frame_limited_into(
+            &mut self.recv,
+            max_frame_bytes,
+            scratch,
+        ))
+    }
+
+    fn wait_abandoned<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            tokio::select! {
+                () = recv_reset_or_lost(&mut self.recv) => {}
+                () = &mut self.send_stopped => {}
+            }
+        })
     }
 }
 

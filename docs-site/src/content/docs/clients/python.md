@@ -304,7 +304,7 @@ What an interrupted call leaves behind:
 | Call | After `KeyboardInterrupt` |
 | --- | --- |
 | `next_event`, `recv`, iteration | The handle stays usable and the next call returns what this one would have. `positions()`, `resume_from` and `resume_offsets()` do not count it until then. |
-| `group_poll`, a sharded group's `poll` | Nothing is nacked. A record the broker claimed for the request is held until its visibility timeout, which uses one delivery attempt. |
+| `group_poll`, a sharded group's `poll` | The broker ends a waiting poll once its request stream closes, so later records are not claimed for it. Nothing is nacked; a record already claimed before the cancel is held until its visibility timeout, using one delivery attempt. |
 | Publishes, commits, cache and counter writes, settles | Outcome unknown, as after a timeout: it may have been applied, and sending it again may apply it twice. |
 | `handed.offset()`, `handed.done()` | The answer is still there to read. |
 | `producer.close()`, leaving `with client.producer()` | The close carries on, and a second close waits for it. |

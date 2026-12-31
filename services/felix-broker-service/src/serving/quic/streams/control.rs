@@ -631,6 +631,17 @@ pub(super) async fn run_control_loop<S: FrameSource + ?Sized>(
                 reclaim,
                 visibility_ms,
             } => {
+                let mut cancel_rx = cancel_rx_read.clone();
+                let peer_abandoned = source.wait_abandoned();
+                let abandoned = async move {
+                    if *cancel_rx.borrow() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = cancel_rx.changed() => {}
+                        () = peer_abandoned => {}
+                    }
+                };
                 group::group_poll(
                     &cx,
                     &mut session,
@@ -645,6 +656,7 @@ pub(super) async fn run_control_loop<S: FrameSource + ?Sized>(
                     consumer,
                     reclaim,
                     visibility_ms,
+                    abandoned,
                 )
                 .await?
             }

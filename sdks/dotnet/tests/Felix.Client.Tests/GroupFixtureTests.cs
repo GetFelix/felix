@@ -126,18 +126,33 @@ public class GroupFixtureTests
         await using var client = await f.ConnectAsync();
         await using var admin = await f.ConnectAsync(operatorToken);
         var name = $"cs-idle-{Run()}";
-        await admin.JoinGroup(f.Tenant, f.Namespace, f.Stream, 1, name).CreateAsync(StartPosition.Latest);
+        var asAdmin = admin.JoinGroup(f.Tenant, f.Namespace, f.Stream, 0, name);
+        var group = client.JoinGroup(f.Tenant, f.Namespace, f.Stream, 0, name);
+        await asAdmin.CreateAsync(StartPosition.Latest);
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                () => client.JoinGroup(f.Tenant, f.Namespace, f.Stream, 1, name).PollAsync(1, TimeSpan.FromSeconds(10), cancellationToken: cts.Token));
+            for (var i = 0; i < 6; i++)
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                    () => group.PollAsync(1, TimeSpan.FromSeconds(10), visibility: TimeSpan.FromMilliseconds(300), cancellationToken: cts.Token));
+            }
+
+            var payload = Encoding.UTF8.GetBytes($"after-cancel-{Run()}");
+            await client.PublishAsync(f.Tenant, f.Namespace, f.Stream, payload);
+            await Task.Delay(TimeSpan.FromMilliseconds(500));
+
+            var got = await Collect(group, 1);
+            Assert.Equal(payload, got[0].Payload.ToArray());
+            Assert.Equal(1u, got[0].Attempts);
+            Assert.Equal(0, (await group.DescribeAsync()).DeadLetters);
+            await group.AckAsync(got[0]);
         }
         finally
         {
             try
             {
-                await admin.JoinGroup(f.Tenant, f.Namespace, f.Stream, 1, name).DeleteAsync();
+                await asAdmin.DeleteAsync();
             }
             catch (Exception)
             {
