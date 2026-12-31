@@ -160,6 +160,10 @@ pub struct ExportedState {
     /// Left out while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) tenant_key_censuses: Vec<(String, crate::model::TenantKeyCensus)>,
+    /// Key ids of tenants deleted at metadata level 70 or above, sorted by
+    /// tenant id and key id (#3956). Left out while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) deleted_tenant_encryption_keys: Vec<(String, Vec<String>)>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -496,6 +500,7 @@ pub async fn export_state_from(store: &MetadataStore) -> StoreResult<ExportedSta
         // An import sets its own floor and clears every census.
         tenant_keys_floor: 0,
         tenant_key_censuses: Vec::new(),
+        deleted_tenant_encryption_keys: store.deleted_tenant_encryption_keys().await?,
     })
 }
 

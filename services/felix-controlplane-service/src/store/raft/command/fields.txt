@@ -2206,3 +2206,6 @@
 69 delete_namespace.fence_memory
 69 delete_stream.fence_memory
 69 delete_tenant.fence_memory
+70 delete_tenant.retire_keys
+70 import_state.state.deleted_tenant_encryption_keys
+70 snapshot.state.deleted_tenant_encryption_keys

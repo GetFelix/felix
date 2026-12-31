@@ -752,6 +752,7 @@ async fn a_delete_takes_shard_state_only_when_its_entry_says_so() {
                 incarnations: false,
                 fence: false,
                 fence_memory: false,
+                retire_keys: false,
             }],
             vec![MetaCommand::DeleteNamespace {
                 names: false,
@@ -825,6 +826,7 @@ async fn an_unknown_flag_on_a_delete_is_refused() {
             incarnations: false,
             fence: false,
             fence_memory: false,
+            retire_keys: false,
         }))
         .expect("json");
     envelope["take_everything"] = serde_json::json!(true);

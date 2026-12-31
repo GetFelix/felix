@@ -370,6 +370,7 @@ fn script() -> Vec<MetaCommand> {
         incarnations: false,
         fence: false,
         fence_memory: false,
+        retire_keys: false,
     });
     commands.push(MetaCommand::DeleteStream {
         names: false,

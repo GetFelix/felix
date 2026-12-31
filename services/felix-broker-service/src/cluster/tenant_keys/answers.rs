@@ -95,6 +95,7 @@ struct Merged {
     kept: Kept,
     seq: Option<u64>,
     retired: Retired,
+    deleted: Retired,
 }
 
 /// When each tenant that failed to resolve may be asked about again.
@@ -202,11 +203,12 @@ impl Answers {
     /// opens. A listed key that does not open refuses the start.
     pub(crate) async fn start(&mut self, answer: Answer) -> Result<()> {
         let Merged {
+            fresh,
             mut snapshot,
             kept,
             seq,
             retired,
-            ..
+            deleted,
         } = self.merge(answer);
         self.unused = true;
         let (opened, errors) = self.open_keys(snapshot.clone(), kept.clone()).await?;
@@ -217,6 +219,7 @@ impl Answers {
         self.keep_and_use(snapshot, opened, seq)?;
         self.unused = false;
         self.store.saw_retired(retired);
+        self.store.saw_deleted(deleted, &fresh, self.copy.as_ref());
         if errors.is_empty() {
             Ok(())
         } else {
@@ -252,6 +255,7 @@ impl Answers {
             kept,
             seq,
             retired,
+            deleted,
         } = self.merge(answer);
         let snapshot = self
             .move_kept_to_current_root(snapshot, kept.clone())
@@ -269,6 +273,7 @@ impl Answers {
                 self.store.answered_unchanged(seq, fresh.tenants.keys());
             }
             self.store.saw_retired(retired);
+            self.store.saw_deleted(deleted, &fresh, self.copy.as_ref());
             return self.reopen.still_failing();
         }
         self.unused = true;
@@ -277,6 +282,7 @@ impl Answers {
         self.keep_and_use(snapshot, opened, seq)?;
         self.unused = false;
         self.store.saw_retired(retired);
+        self.store.saw_deleted(deleted, &fresh, self.copy.as_ref());
         self.reopen.still_failing()
     }
 
@@ -376,18 +382,20 @@ impl Answers {
     /// Steps 1 and 2.
     fn merge(&mut self, mut answer: Answer) -> Merged {
         let retired = answer.take_retired();
+        let deleted = answer.take_deleted();
         let Answer {
             snapshot: fresh,
             seq,
+            deleted_tenants: _,
         } = answer;
         self.store.unretire(&fresh);
         let (snapshot, kept) = match &self.copy {
-            Some(copy) => keep_dropped(copy, &fresh, &self.store.dropped.read()),
+            Some(copy) => keep_dropped(copy, &fresh, &self.store.dropped.read(), &deleted),
             None => (fresh.clone(), Kept::default()),
         };
-        if self.left_out != kept.tenants {
-            warn_dropped(&kept.tenants);
-            self.left_out.clone_from(&kept.tenants);
+        if self.left_out != kept.unexpected_tenants {
+            warn_dropped(&kept.unexpected_tenants);
+            self.left_out.clone_from(&kept.unexpected_tenants);
         }
         Merged {
             fresh,
@@ -395,6 +403,7 @@ impl Answers {
             kept,
             seq,
             retired,
+            deleted,
         }
     }
 
@@ -458,14 +467,16 @@ pub(crate) struct Snapshot {
     pub(crate) tenants: BTreeMap<String, Tenant>,
 }
 
-/// `GET /v1/encryption-keys` as answered: the keys, and the control plane's
-/// key counter when it has one. The counter is never kept in the copy: it
-/// says how fresh this process's view is, and a copy may come from a
-/// restored backup.
+/// `GET /v1/encryption-keys` as answered: the keys, deleted tenants' key id
+/// tombstones, and the control plane's key counter when it has one. Neither
+/// the counter nor tombstones are kept in the copy: they describe this
+/// process's view, and a copy may come from a restored backup.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct Answer {
     #[serde(flatten)]
     pub(crate) snapshot: Snapshot,
+    #[serde(default)]
+    pub(crate) deleted_tenants: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub(crate) seq: Option<u64>,
 }
@@ -484,9 +495,17 @@ impl Answer {
             })
             .collect()
     }
+
+    /// Take `deleted_tenants` out of the answer, so the copy never holds them.
+    fn take_deleted(&mut self) -> Retired {
+        std::mem::take(&mut self.deleted_tenants)
+            .into_iter()
+            .flat_map(|(tenant, kids)| kids.into_iter().map(move |kid| (tenant.clone(), kid)))
+            .collect()
+    }
 }
 
-/// `(tenant, kid)` of versions the control plane names retired.
+/// `(tenant, kid)` of versions the control plane names retired or deleted.
 pub(super) type Retired = HashSet<(String, String)>;
 
 /// One tenant's sealed keys, oldest first, and which is current.
@@ -517,8 +536,14 @@ pub(crate) struct Sealed {
 /// What [`keep_dropped`] kept that the control plane's answer lacks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Kept {
-    /// Tenants the answer does not list at all.
+    /// Tenants the answer does not list at all (both unexpected and tombstoned).
     pub(super) tenants: Vec<String>,
+    /// Tenants the answer does not list that have at least one kept key not
+    /// explained by `deleted_tenants`.
+    pub(super) unexpected_tenants: Vec<String>,
+    /// Tenants the answer does not list whose retained keys are all in
+    /// `deleted_tenants`, waiting on a census before removal.
+    pub(super) deleted_tenants: HashSet<String>,
     /// `(tenant, kid)` of versions of a listed tenant the answer lacks.
     pub(super) versions: Vec<(String, String)>,
 }
@@ -562,9 +587,16 @@ pub(crate) fn write(root: &Path, snapshot: &Snapshot) -> Result<()> {
 /// every version `before` has that the answer lacks, sealed as stored, since
 /// a control plane restored from an older export lacks versions that shards
 /// are still wrapped to. The answer wins for versions both have and for which
-/// one is current. A version in `dropped`, retired and dropped by the salvage
-/// rule, is not carried over from `before`.
-fn keep_dropped(before: &Snapshot, fresh: &Snapshot, dropped: &Retired) -> (Snapshot, Kept) {
+/// one is current. A version in `dropped`, retired or deleted and dropped by
+/// the salvage rule, is not carried over from `before`. A deleted tenant's
+/// current key is also dropped once in `dropped` and `deleted`, and when no
+/// keys remain the tenant is omitted so the copy drops it.
+fn keep_dropped(
+    before: &Snapshot,
+    fresh: &Snapshot,
+    dropped: &Retired,
+    deleted: &Retired,
+) -> (Snapshot, Kept) {
     let mut merged = fresh.clone();
     let mut kept = Kept::default();
     for (tenant, entry) in &before.tenants {
@@ -572,11 +604,27 @@ fn keep_dropped(before: &Snapshot, fresh: &Snapshot, dropped: &Retired) -> (Snap
             None => {
                 let mut entry = entry.clone();
                 entry.keys.retain(|key| {
-                    key.kid == entry.current
-                        || !dropped.contains(&(tenant.clone(), key.kid.clone()))
+                    let pair = (tenant.clone(), key.kid.clone());
+                    if deleted.contains(&pair) {
+                        !dropped.contains(&pair)
+                    } else {
+                        key.kid == entry.current || !dropped.contains(&pair)
+                    }
                 });
+                if entry.keys.is_empty() {
+                    continue;
+                }
+                let all_deleted = entry
+                    .keys
+                    .iter()
+                    .all(|key| deleted.contains(&(tenant.clone(), key.kid.clone())));
                 merged.tenants.insert(tenant.clone(), entry);
                 kept.tenants.push(tenant.clone());
+                if all_deleted {
+                    kept.deleted_tenants.insert(tenant.clone());
+                } else {
+                    kept.unexpected_tenants.push(tenant.clone());
+                }
             }
             Some(listed) => {
                 for kid in merge_versions(listed, entry, tenant, dropped) {

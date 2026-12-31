@@ -182,6 +182,60 @@ impl Cluster {
         .await
     }
 
+    /// Delete `tenant_id` via `DELETE /v1/tenants/{tenant_id}` using the
+    /// cluster admin token.
+    pub async fn delete_tenant(&self, tenant_id: &str) -> Result<()> {
+        let base = &self.control_plane().base_url;
+        let url = format!("{base}/v1/tenants/{tenant_id}");
+        let response = self
+            .http
+            .delete(&url)
+            .bearer_auth(self.credentials.cluster_admin_token())
+            .send()
+            .await
+            .context("delete tenant")?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            bail!("DELETE {url} returned {status}: {body}");
+        }
+        Ok(())
+    }
+
+    /// Seed a second encrypting tenant using the cluster's existing root key,
+    /// create `namespace` and stream `spec` under it, and return credentials
+    /// scoped to that tenant.
+    pub async fn seed_encrypted_tenant(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        spec: &crate::StreamSpec,
+    ) -> Result<crate::Credentials> {
+        let cp = self.control_plane();
+        cp.seed_tenant(tenant_id).await?;
+        cp.seal_tenant_key_under(tenant_id, &self._root.path().join("encryption-root.key"))
+            .await?;
+        let creds = cp.credentials(tenant_id);
+        let token = creds.admin_token();
+        post(
+            &self.http,
+            &format!("{}/v1/tenants/{tenant_id}/namespaces", cp.base_url),
+            &token,
+            serde_json::json!({
+                "tenant_id": tenant_id,
+                "namespace": namespace,
+                "display_name": namespace,
+            }),
+        )
+        .await
+        .context("create namespace")?;
+        let mut tenant_cfg = self.config.clone();
+        tenant_cfg.tenant_id = tenant_id.to_string();
+        tenant_cfg.namespace = namespace.to_string();
+        create_stream(&self.http, &cp.base_url, &tenant_cfg, &token, spec).await?;
+        Ok(creds)
+    }
+
     /// Wait for every broker process to report ready.
     async fn await_brokers_ready(&mut self) -> Result<()> {
         // Written as a loop rather than through `wait::until` so a broker that

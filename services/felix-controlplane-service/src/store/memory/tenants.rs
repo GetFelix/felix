@@ -38,6 +38,7 @@ pub(super) async fn delete_tenant(
     decide: super::Decide,
     fence: bool,
     fence_memory: bool,
+    retire_keys: bool,
 ) -> StoreResult<()> {
     let mut tenants = store.tenants.write().await;
     if tenants.remove(tenant_id).is_none() {
@@ -48,7 +49,26 @@ pub(super) async fn delete_tenant(
     // cannot slip its change in ahead of this delete's.
     store.idp_issuers.write().await.remove(tenant_id);
     store.tenant_signing_keys.write().await.remove(tenant_id);
-    store.tenant_encryption_keys.write().await.remove(tenant_id);
+    let removed_keys = store.tenant_encryption_keys.write().await.remove(tenant_id);
+    if retire_keys && let Some(removed) = removed_keys {
+        let kids: Vec<String> = removed
+            .keys
+            .into_iter()
+            .map(|key| key.kid)
+            .chain(removed.retired.into_iter().map(|gone| gone.kid))
+            .collect();
+        if !kids.is_empty() {
+            store
+                .deleted_tenant_encryption_keys
+                .write()
+                .await
+                .entry(tenant_id.to_string())
+                .or_default()
+                .extend(kids);
+            let mut counter = store.tenant_key_counter.write().await;
+            counter.seq = counter.seq.max(1) + 1;
+        }
+    }
     store.rbac_policies.write().await.remove(tenant_id);
     store.rbac_groupings.write().await.remove(tenant_id);
     store.auth_bootstrapped.write().await.remove(tenant_id);

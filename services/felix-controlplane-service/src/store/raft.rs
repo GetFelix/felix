@@ -191,6 +191,10 @@ pub(crate) const TENANT_KEY_RETIRE_LEVEL: u16 = 68;
 /// name until its owner closed the memory group (#4021).
 pub(crate) const MEMORY_STREAM_FENCE_LEVEL: u16 = 69;
 
+/// The metadata level whose members record a deleted tenant's encryption key
+/// ids as tombstones so brokers can drop them without warning (#3956).
+pub(crate) const DELETED_TENANT_KEYS_LEVEL: u16 = 70;
+
 /// The metadata level whose members keep every Raft target ordered in a
 /// shard's epoch (`ShardAssignment::raft_ordered`).
 pub(crate) const RAFT_ORDERED_LEVEL: u16 = 39;

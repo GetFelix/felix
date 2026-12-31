@@ -121,15 +121,22 @@ impl MetadataStore {
         self.applied()?.get_tenant_encryption_keys(tenant_id).await
     }
 
-    /// Every tenant's sealed encryption keys, by tenant, and the tenant key
-    /// counter as of that read. A tenant with none is absent.
+    /// Every tenant's sealed encryption keys, deleted tenants' key id
+    /// tombstones, and the tenant key counter as of that read. A tenant with
+    /// no active keys is absent from the first map.
     pub async fn all_tenant_encryption_keys(
         &self,
     ) -> StoreResult<(
         std::collections::BTreeMap<String, crate::model::TenantEncryptionKeys>,
+        std::collections::BTreeMap<String, Vec<String>>,
         u64,
     )> {
         Ok(self.applied()?.all_tenant_encryption_keys().await)
+    }
+
+    /// Deleted tenants' encryption key id tombstones, sorted by tenant and key id.
+    pub async fn deleted_tenant_encryption_keys(&self) -> StoreResult<Vec<(String, Vec<String>)>> {
+        Ok(self.applied()?.deleted_tenant_encryption_keys().await)
     }
 
     /// Which of `tenants` have an encryption key, sorted, and the tenant key

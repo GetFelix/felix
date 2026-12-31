@@ -564,7 +564,8 @@ the reason for each.
      open is reported and skipped, and the run exits non-zero. `--dry-run`
      lists what is left, and a second run moves nothing once all are done.
      Each broker also moves its own copy of a tenant the control plane no
-     longer lists (a deleted tenant, whose keys it keeps), and of a key
+     longer lists (a deleted tenant whose keys have not yet been dropped after
+     its shards are gone, or a tenant missing without a tombstone), and of a key
      version the control plane lacks (after a restore), to the new root, at
      its next refresh while it holds both roots.
   5. `rotate --check --from old.key --to new.key` must exit 0: it moves nothing

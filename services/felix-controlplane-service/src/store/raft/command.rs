@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 69;
+pub const METADATA_VERSION: u16 = 70;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -104,6 +104,10 @@ pub enum MetaCommand {
         /// owner closed its memory group (#4021).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fence_memory: bool,
+        /// Level 70: record the deleted tenant's encryption key ids as
+        /// tombstones so brokers can drop them without warning (#3956).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retire_keys: bool,
     },
     CreateNamespace {
         namespace: Namespace,

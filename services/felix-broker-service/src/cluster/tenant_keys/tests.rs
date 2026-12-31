@@ -2456,3 +2456,146 @@ fn naming_a_tenant_whose_key_is_held_keeps_it_open() {
     store.tenant_encrypts("t1", None);
     assert_eq!(store.status("t1"), TenantStatus::Encrypts);
 }
+
+fn answer_deleting(
+    snapshot: &Snapshot,
+    seq: u64,
+    deleted: &[(&str, &[&Sealed])],
+) -> serde_json::Value {
+    let mut value = answer_at(snapshot, seq);
+    let mut map = serde_json::Map::new();
+    for (tenant, kids) in deleted {
+        map.insert(
+            (*tenant).to_string(),
+            kids.iter()
+                .map(|key| serde_json::Value::String(key.kid.clone()))
+                .collect(),
+        );
+    }
+    value["deleted_tenants"] = serde_json::Value::Object(map);
+    value
+}
+
+/// A deleted tenant whose key ids appear in `deleted_tenants` is not counted
+/// as unexpectedly dropped, keeps its opened keys while a shard keyring still
+/// exists on disk, and drops them (including its old `current`) from memory
+/// and the on-disk copy once a census started after seeing the deletion finds
+/// nothing under them. A tenant missing without a tombstone is still kept and
+/// tracked in `left_out`.
+#[tokio::test]
+async fn a_deleted_tenants_keys_drop_after_census_without_warning() {
+    use felix_storage::encryption::KeyringSource;
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (k1, k1_id) = sealed(&root, CLUSTER, "t1");
+    let (k2, k2_id) = sealed(&root, CLUSTER, "t1");
+    let (other, other_id) = sealed(&root, CLUSTER, "t2");
+    let initial = answer_at(
+        &snapshot(vec![
+            ("t1", tenant(&[&k1, &k2], &k2)),
+            ("t2", tenant(&[&other], &other)),
+        ]),
+        2,
+    );
+    let store = store(root);
+    let mut answers = started(&store, dir.path(), initial).await;
+    let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    store.rewrap(Arc::clone(&shards));
+
+    // Create a shard keyring for t1 wrapped to k2.
+    let shard_dir = dir.path().join("t1_shard");
+    drop(shards.open(&shard_dir, "t1").unwrap().unwrap());
+
+    // Delete t1 with tombstones for both k1 and k2; t2 stays.
+    let after_delete = answer_deleting(
+        &snapshot(vec![("t2", tenant(&[&other], &other))]),
+        3,
+        &[("t1", &[&k1, &k2])],
+    );
+    answers.take(parsed(&after_delete)).await.unwrap();
+    assert!(
+        store.by_id("t1", k2_id).is_some(),
+        "still needed by shard keyring"
+    );
+    assert!(
+        store.current("t1").is_none(),
+        "deleted tenant has no current key"
+    );
+    assert!(
+        !store.listed.read().contains_key("t1"),
+        "deleted tenant is no longer listed"
+    );
+    assert!(
+        store.by_id("t2", other_id).is_some(),
+        "unrelated tenant stays"
+    );
+
+    // While the shard directory still exists, a census keeps t1's keys.
+    take_census(&store, &[dir.path().to_path_buf()]).await;
+    assert!(store.by_id("t1", k2_id).is_some());
+    assert!(store.by_id("t1", k1_id).is_none());
+
+    // Move the shard directory into .deleted/, then take a new census.
+    let deleted_dir = dir.path().join(".deleted");
+    std::fs::create_dir_all(&deleted_dir).unwrap();
+    std::fs::rename(&shard_dir, deleted_dir.join("t1_shard")).unwrap();
+    take_census(&store, &[dir.path().to_path_buf()]).await;
+    assert!(store.by_id("t1", k1_id).is_none());
+    assert!(store.by_id("t1", k2_id).is_none());
+    assert!(!store.held.read().contains_key("t1"));
+
+    // Next refresh rewrites the on-disk copy without t1.
+    answers.take(parsed(&after_delete)).await.unwrap();
+    let copy = read(dir.path()).unwrap().unwrap();
+    assert!(!copy.tenants.contains_key("t1"));
+    assert!(copy.tenants.contains_key("t2"));
+
+    // Recreated as plaintext, t1 can resolve as Plaintext now that held is clear.
+    let ask = answers.ask("t1");
+    answers.take_one(ask, Ok(None)).await.unwrap();
+    assert_eq!(store.status("t1"), TenantStatus::Plaintext);
+
+    // In contrast, t2 vanishing without a tombstone is still kept and flagged.
+    let missing_t2 = answer_deleting(&snapshot(vec![]), 4, &[("t1", &[&k1, &k2])]);
+    answers.take(parsed(&missing_t2)).await.unwrap();
+    assert!(store.by_id("t2", other_id).is_some());
+    assert!(
+        read(dir.path())
+            .unwrap()
+            .unwrap()
+            .tenants
+            .contains_key("t2")
+    );
+}
+
+/// A tenant deleted and recreated with a new encryption key keeps its new key
+/// and drops only the deleted tenant's old key id after a census.
+#[tokio::test]
+async fn a_recreated_encrypting_tenant_drops_only_its_deleted_keys() {
+    use felix_storage::encryption::KeyringSource;
+    let dir = tempfile::tempdir().unwrap();
+    let root = LocalCustody::generate().unwrap();
+    let (old_key, old_id) = sealed(&root, CLUSTER, "t1");
+    let (new_key, new_id) = sealed(&root, CLUSTER, "t1");
+    let first = answer_at(&snapshot(vec![("t1", tenant(&[&old_key], &old_key))]), 1);
+    let store = store(root);
+    let mut answers = started(&store, dir.path(), first).await;
+    let shards = Arc::new(KeyringSource::new(CLUSTER, Arc::clone(&store) as _));
+    store.rewrap(Arc::clone(&shards));
+
+    let recreated = answer_deleting(
+        &snapshot(vec![("t1", tenant(&[&new_key], &new_key))]),
+        3,
+        &[("t1", &[&old_key])],
+    );
+    answers.take(parsed(&recreated)).await.unwrap();
+    assert!(store.by_id("t1", old_id).is_some(), "no census yet");
+    assert_eq!(store.current("t1").unwrap().public_key().id(), new_id);
+
+    take_census(&store, &[dir.path().to_path_buf()]).await;
+    assert!(store.by_id("t1", old_id).is_none());
+    assert_eq!(store.current("t1").unwrap().public_key().id(), new_id);
+
+    answers.take(parsed(&recreated)).await.unwrap();
+    assert_eq!(copy_kids(dir.path(), "t1"), vec![new_key.kid]);
+}

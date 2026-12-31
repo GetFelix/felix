@@ -2831,7 +2831,7 @@ async fn an_older_member_is_refused_after_a_flagged_delete() {
     assert!(
         matches!(&refused, Err(err) if err.to_string().contains(&format!(
             "the group is at {}",
-            super::MEMORY_STREAM_FENCE_LEVEL
+            super::DELETED_TENANT_KEYS_LEVEL
         ))),
         "{refused:?}"
     );

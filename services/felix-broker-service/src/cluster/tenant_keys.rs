@@ -33,8 +33,11 @@
 //! the version it is wrapped to, with the `seq` of the last answer applied
 //! and the tenants whose last answer did not apply (see "The census" in
 //! `docs/tenant-key-retirement-design.md`).
-//! (The broker is not told when a tenant is deleted, so nothing drops a
-//! tenant's keys.)
+//! A deleted tenant's key ids arrive as tombstones (`deleted_tenants`) in
+//! `GET /v1/encryption-keys`. Those keys stay held while any keyring or
+//! offloaded segment still needs them, and are dropped from memory and from
+//! the copy once a complete census started after seeing the deletion finds
+//! nothing under them, without warning or counting the tenant as dropped.
 //!
 //! The same goes for a key version a listed tenant's entry leaves out.
 //! [`answers`] takes each answer: it merges it with the copy, opens the
@@ -538,6 +541,8 @@ pub(crate) struct TenantKeyStore {
     /// until it opens.
     unopened: Mutex<HashSet<String>>,
     wake: Notify,
+    /// A tenant deletion or salvage finished and wants a fresh snapshot right away.
+    refresh_wanted: AtomicBool,
     /// The open shards' keyrings, rewrapped after each refresh pass.
     shards: OnceLock<Arc<KeyringSource>>,
     /// Wakes [`rewraps`]: a refresh pass ran or an open could not rewrap.
@@ -562,8 +567,12 @@ pub(crate) struct TenantKeyStore {
     /// Versions an answer applied in this process named retired. Only a
     /// census started after one is here may drop it.
     retired_seen: Mutex<Retired>,
-    /// Retired versions dropped from memory, which the copy leaves out from
-    /// its next write.
+    /// `(tenant, kid)` pairs an answer named in `deleted_tenants`. Like
+    /// `retired_seen`, only a census started after one is here may drop it,
+    /// and a tenant missing without a tombstone is still kept and warned.
+    deleted_seen: Mutex<Retired>,
+    /// Retired or deleted versions dropped from memory, which the copy leaves
+    /// out from its next write.
     dropped: RwLock<Retired>,
 }
 
@@ -593,6 +602,7 @@ impl TenantKeyStore {
             status,
             unopened: Mutex::new(HashSet::new()),
             wake: Notify::new(),
+            refresh_wanted: AtomicBool::new(false),
             shards: OnceLock::new(),
             rewrap_wanted: Notify::new(),
             applied: Mutex::new(Applied::default()),
@@ -602,6 +612,7 @@ impl TenantKeyStore {
             census_wanted: Notify::new(),
             answered: RwLock::new(HashSet::new()),
             retired_seen: Mutex::new(HashSet::new()),
+            deleted_seen: Mutex::new(HashSet::new()),
             dropped: RwLock::new(HashSet::new()),
         }
     }
@@ -707,6 +718,10 @@ impl TenantKeyStore {
         drop(plaintext);
         self.unresolved.lock().remove(tenant);
         self.status.resolved([&tenant.to_owned()]);
+        if self.held.read().contains_key(tenant) {
+            self.refresh_wanted.store(true, Ordering::Release);
+            self.wake.notify_one();
+        }
     }
 
     /// Drop the plaintext mark of `tenant` and discard any per-tenant answer
@@ -842,7 +857,12 @@ impl TenantKeyStore {
     fn open_keys(&self, snapshot: &Snapshot, kept: &Kept) -> (Opened, Vec<anyhow::Error>) {
         let mut errors = Vec::new();
         let mut opened = Opened {
-            tenants: snapshot.tenants.keys().cloned().collect(),
+            tenants: snapshot
+                .tenants
+                .keys()
+                .filter(|tenant| !kept.deleted_tenants.contains(*tenant))
+                .cloned()
+                .collect(),
             listed: snapshot
                 .tenants
                 .keys()
@@ -865,7 +885,9 @@ impl TenantKeyStore {
                 match self.open_tenant(tenant, &sealed, held.get(tenant), preopened) {
                     Ok((current, next)) => {
                         self.opens_now(tenant);
-                        opened.current.insert(tenant.clone(), current);
+                        if !kept.deleted_tenants.contains(tenant) {
+                            opened.current.insert(tenant.clone(), current);
+                        }
                         keys.push((tenant.clone(), next));
                     }
                     Err(err) if kept.tenants.contains(tenant) => {
@@ -900,7 +922,11 @@ impl TenantKeyStore {
             listed.insert(tenant.clone(), None);
         }
         for (tenant, keys) in keys {
-            held.entry(tenant).or_default().keys = keys;
+            let entry = held.entry(tenant.clone()).or_default();
+            entry.keys = keys;
+            if kept.deleted_tenants.contains(&tenant) {
+                entry.current = None;
+            }
         }
         (opened, errors)
     }
@@ -1058,6 +1084,9 @@ impl TenantKeyStore {
         self.retired_seen
             .lock()
             .retain(|(tenant, kid)| !listed(tenant, kid));
+        self.deleted_seen
+            .lock()
+            .retain(|(tenant, kid)| !listed(tenant, kid));
         self.dropped
             .write()
             .retain(|(tenant, kid)| !listed(tenant, kid));
@@ -1099,6 +1128,156 @@ impl TenantKeyStore {
     /// The versions a census started now may drop.
     fn retired_seen(&self) -> Retired {
         self.retired_seen.lock().clone()
+    }
+
+    /// Record `(tenant, kid)` tombstones from `deleted_tenants` in a whole
+    /// answer. For a tenant absent from `fresh`, clear its active key and
+    /// catalog status right away while keeping opened keys in `held` until a
+    /// census confirms none of its keyrings remain.
+    fn saw_deleted(&self, deleted: Retired, fresh: &Snapshot, copy: Option<&Snapshot>) {
+        if deleted.is_empty() {
+            return;
+        }
+        let absent: HashSet<String> = deleted
+            .iter()
+            .filter(|(tenant, _)| !fresh.tenants.contains_key(tenant))
+            .map(|(tenant, _)| tenant.clone())
+            .collect();
+        let accepted: Vec<(String, String)> = {
+            let answered = self.answered.read();
+            let applied = self.applied.lock();
+            deleted
+                .into_iter()
+                .filter(|(tenant, _)| {
+                    !fresh.tenants.contains_key(tenant)
+                        || (!applied.left_behind(tenant) && answered.contains(tenant))
+                })
+                .collect()
+        };
+        if !absent.is_empty() {
+            let mut held = self.held.write();
+            let mut listed = self.listed.write();
+            let mut answered = self.answered.write();
+            let mut applied = self.applied.lock();
+            for tenant in &absent {
+                listed.remove(tenant);
+                answered.remove(tenant);
+                applied.behind.remove(tenant);
+                applied.failed.remove(tenant);
+                applied.tenants.remove(tenant);
+                if let Some(entry) = held.get_mut(tenant) {
+                    entry.current = None;
+                    if entry.keys.is_empty() {
+                        held.remove(tenant);
+                    }
+                }
+            }
+        }
+        let pending = {
+            let mut seen = self.deleted_seen.lock();
+            let mut added = false;
+            for pair in accepted {
+                added |= seen.insert(pair);
+            }
+            if added { seen.clone() } else { Retired::new() }
+        };
+        let need_census = !pending.is_empty() && {
+            let held = self.held.read();
+            let gone = self.dropped.read();
+            pending.iter().any(|pair| {
+                if gone.contains(pair) {
+                    return false;
+                }
+                let in_held = held
+                    .get(&pair.0)
+                    .is_some_and(|h| h.keys.keys().any(|version| version.to_string() == pair.1));
+                let in_copy = copy.is_some_and(|snapshot| {
+                    snapshot
+                        .tenants
+                        .get(&pair.0)
+                        .is_some_and(|entry| entry.keys.iter().any(|key| key.kid == pair.1))
+                });
+                in_held || in_copy
+            })
+        };
+        if need_census {
+            self.census_wanted.notify_one();
+        }
+    }
+
+    /// The deleted tenant key versions a census started now may drop.
+    fn deleted_seen(&self) -> Retired {
+        self.deleted_seen.lock().clone()
+    }
+
+    /// Whether any deleted tenant key version is still held locally and not yet
+    /// dropped (for example while a deleted tenant's shards are still closing).
+    fn has_pending_deleted_keys(&self) -> bool {
+        let held = self.held.read();
+        let gone = self.dropped.read();
+        let seen = self.deleted_seen.lock();
+        seen.iter().any(|pair| {
+            !gone.contains(pair)
+                && held
+                    .get(&pair.0)
+                    .is_some_and(|h| h.keys.keys().any(|version| version.to_string() == pair.1))
+        })
+    }
+
+    /// Drop deleted tenants' key versions from `held` and mark them `dropped`
+    /// once a complete census started after seeing the deletion finds no
+    /// keyring or offloaded segment under them (and the tenant is not unsure).
+    /// Unlike [`Self::salvage`], finding a keyring still on disk is not an
+    /// error: the tenant's shards may still be closing.
+    fn salvage_deleted(&self, seen: &Retired, census: &Census) -> Vec<(String, String)> {
+        if !census.complete() || seen.is_empty() {
+            return Vec::new();
+        }
+        let found: HashSet<String> = census.dirs.keys().map(ToString::to_string).collect();
+        let to_drop: Vec<(String, String)> = seen
+            .iter()
+            .filter(|(tenant, kid)| !found.contains(kid) && !census.unsure_tenants.contains(tenant))
+            .cloned()
+            .collect();
+        if to_drop.is_empty() {
+            return Vec::new();
+        }
+        let mut dropped = Vec::new();
+        let mut held = self.held.write();
+        let mut gone = self.dropped.write();
+        let still = self.deleted_seen.lock().clone();
+        for (tenant, kid) in to_drop {
+            if !still.contains(&(tenant.clone(), kid.clone())) {
+                continue;
+            }
+            let mut removed = false;
+            if let Some(keys) = held.get_mut(&tenant) {
+                if keys
+                    .current
+                    .is_some_and(|current| current.to_string() == kid)
+                {
+                    continue;
+                }
+                let before = keys.keys.len();
+                keys.keys.retain(|version, _| version.to_string() != kid);
+                removed = keys.keys.len() != before;
+                if keys.keys.is_empty() && keys.current.is_none() {
+                    held.remove(&tenant);
+                }
+            }
+            if gone.insert((tenant.clone(), kid.clone())) || removed {
+                tracing::info!(tenant, kid, "dropped a deleted tenant's encryption key");
+                dropped.push((tenant, kid));
+            }
+        }
+        drop(still);
+        drop(gone);
+        drop(held);
+        if !dropped.is_empty() {
+            self.refresh_wanted.store(true, Ordering::Release);
+            self.wake.notify_one();
+        }
+        dropped
     }
 
     /// The salvage rule, after `census`, which started once `seen` were
@@ -1613,7 +1792,9 @@ pub(crate) async fn follow(
         let (asked, mut failed) = ask_unresolved(&mut answers, &source).await;
         // A wake from a shard open that asked nothing new is not a reason to
         // fetch every tenant's keys again before the interval is up.
-        let due = !woken || asked > 0 || last_refresh.is_none_or(|at| at.elapsed() >= interval);
+        let wanted = store.refresh_wanted.swap(false, Ordering::AcqRel);
+        let due =
+            !woken || wanted || asked > 0 || last_refresh.is_none_or(|at| at.elapsed() >= interval);
         if !due {
             continue;
         }
@@ -1694,16 +1875,27 @@ pub(crate) async fn censuses(
 ) {
     let since = Instant::now();
     let mut due = since;
+    let mut retry_backoff = Duration::from_secs(1);
     loop {
         if Instant::now() >= due {
             take_census(&store, &roots).await;
-            due = Instant::now() + CENSUS_EVERY;
+            if store.has_pending_deleted_keys() {
+                due = Instant::now() + retry_backoff;
+                retry_backoff = (retry_backoff * 2).min(CENSUS_EVERY);
+            } else {
+                due = Instant::now() + CENSUS_EVERY;
+                retry_backoff = Duration::from_secs(1);
+            }
         }
         store.status.census_age(since);
+        let sleep_for = CENSUS_AGE_EVERY.min(due.saturating_duration_since(Instant::now()));
         tokio::select! {
             () = shutdown.cancelled() => return,
-            () = tokio::time::sleep(CENSUS_AGE_EVERY) => {}
-            () = store.census_wanted.notified() => due = Instant::now(),
+            () = tokio::time::sleep(sleep_for) => {}
+            () = store.census_wanted.notified() => {
+                retry_backoff = Duration::from_secs(1);
+                due = Instant::now();
+            }
         }
     }
 }
@@ -1717,6 +1909,7 @@ pub(crate) async fn take_census(store: &Arc<TenantKeyStore>, roots: &[PathBuf]) 
     // and may drop only versions known retired before it started.
     let (keys_seq, behind) = store.applied_view();
     let retired = store.retired_seen();
+    let deleted = store.deleted_seen();
     let started_at_millis = felix_common::clock::system_time()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| {
@@ -1781,6 +1974,7 @@ pub(crate) async fn take_census(store: &Arc<TenantKeyStore>, roots: &[PathBuf]) 
     }
     // The copy leaves a dropped version out from the next refresh's write.
     store.salvage(&retired, &census);
+    store.salvage_deleted(&deleted, &census);
     store.status.census_taken(
         CensusReport {
             started_at_millis,

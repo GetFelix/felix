@@ -16,12 +16,13 @@ pub(super) async fn get(
         .ok_or_else(|| StoreError::NotFound("encryption keys".into()))
 }
 
-/// Every tenant's keys, by tenant, and the key counter at that moment, as
-/// in [`encrypting`].
+/// Every tenant's keys, deleted tenants' key id tombstones, and the key
+/// counter at that moment, as in [`encrypting`].
 pub(super) async fn all(
     store: &InMemoryStore,
 ) -> (
     std::collections::BTreeMap<String, TenantEncryptionKeys>,
+    std::collections::BTreeMap<String, Vec<String>>,
     u64,
 ) {
     let keys = store.tenant_encryption_keys.read().await;
@@ -29,8 +30,28 @@ pub(super) async fn all(
         .iter()
         .map(|(tenant_id, keys)| (tenant_id.clone(), keys.clone()))
         .collect();
+    let deleted = store
+        .deleted_tenant_encryption_keys
+        .read()
+        .await
+        .iter()
+        .filter(|(_, kids)| !kids.is_empty())
+        .map(|(tenant_id, kids)| (tenant_id.clone(), kids.iter().cloned().collect()))
+        .collect();
     let seq = store.tenant_key_counter.read().await.seq;
-    (all, seq)
+    (all, deleted, seq)
+}
+
+/// Deleted tenants' encryption key id tombstones, sorted by tenant and key id.
+pub(super) async fn deleted(store: &InMemoryStore) -> Vec<(String, Vec<String>)> {
+    store
+        .deleted_tenant_encryption_keys
+        .read()
+        .await
+        .iter()
+        .filter(|(_, kids)| !kids.is_empty())
+        .map(|(tenant_id, kids)| (tenant_id.clone(), kids.iter().cloned().collect()))
+        .collect()
 }
 
 /// Which of `tenants` have a key, sorted, and the key counter at that
@@ -76,6 +97,16 @@ pub(super) async fn add(
         return Err(StoreError::NotFound("tenant".into()));
     }
     let mut all = store.tenant_encryption_keys.write().await;
+    // A deleted tenant's key id too: a broker drops its copy by id.
+    let deleted = store
+        .deleted_tenant_encryption_keys
+        .read()
+        .await
+        .get(tenant_id)
+        .is_some_and(|gone| gone.contains(&key.kid));
+    if deleted {
+        return Err(StoreError::Conflict("kid already in use".into()));
+    }
     let keys = all.entry(tenant_id.to_string()).or_default();
     // A retired id too: a broker drops its copy of a version by id.
     if keys.keys.iter().any(|existing| existing.kid == key.kid)

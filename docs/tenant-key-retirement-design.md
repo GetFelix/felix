@@ -510,8 +510,10 @@ can ship and finalize at 67 in one release while retire waits for a later
 one.
 
 The 16-version cap counts versions that are not retired, so a retire frees
-a slot. Tombstones are a few dozen bytes each and are kept until the tenant
-is deleted.
+a slot. Tombstones are a few dozen bytes each; when the tenant is deleted at
+metadata level 70 or above, its active and retired key ids move to
+`deleted_tenants` in `GET /v1/encryption-keys` so brokers can drop them once
+a complete census finds no keyrings or offloaded segments under them (#3956).
 
 `GET /v1/encryption-keys` lists the tombstones per tenant as `retired`,
 left out while empty, with `seq` at the top level. A broker that predates

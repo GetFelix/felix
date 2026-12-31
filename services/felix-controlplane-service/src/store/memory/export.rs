@@ -184,6 +184,14 @@ impl InMemoryStore {
             tenant_keys_seq: counter.seq,
             tenant_keys_floor: counter.floor,
             tenant_key_censuses,
+            deleted_tenant_encryption_keys: self
+                .deleted_tenant_encryption_keys
+                .read()
+                .await
+                .iter()
+                .filter(|(_, kids)| !kids.is_empty())
+                .map(|(tenant, kids)| (tenant.clone(), kids.iter().cloned().collect()))
+                .collect(),
         }
     }
 
@@ -210,6 +218,11 @@ impl InMemoryStore {
         // the counter first, so the keys it reads are at least that new.
         let mut keys = self.tenant_encryption_keys.write().await;
         *keys = state.tenant_encryption_keys.into_iter().collect();
+        *self.deleted_tenant_encryption_keys.write().await = state
+            .deleted_tenant_encryption_keys
+            .into_iter()
+            .map(|(tenant, kids)| (tenant, kids.into_iter().collect()))
+            .collect();
         *self.tenant_key_counter.write().await = super::KeyCounter {
             seq: state.tenant_keys_seq,
             floor: state.tenant_keys_floor,

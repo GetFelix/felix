@@ -405,6 +405,7 @@ const TENANT_KEY_FIELDS: &[&str] = &[
     "tenant_keys_seq",
     "tenant_keys_floor",
     "tenant_key_censuses",
+    "deleted_tenant_encryption_keys",
 ];
 
 /// Panics if the snapshot holds tenant key state above the level it records.
