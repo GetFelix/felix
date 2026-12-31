@@ -486,6 +486,16 @@ async fn a_node_is_drained_and_deregistered() {
         .expect("drain");
     assert_eq!(lifecycle().await.as_deref(), Some("draining"));
 
+    h.run_as(&operator, &["node", "undrain", "broker-x"])
+        .await
+        .expect("undrain");
+    assert_eq!(lifecycle().await.as_deref(), Some("live"));
+
+    h.run_as(&operator, &["node", "drain", "broker-x", "--yes"])
+        .await
+        .expect("drain again");
+    assert_eq!(lifecycle().await.as_deref(), Some("draining"));
+
     assert_eq!(
         h.run_as(&operator, &["node", "declare-dead", "broker-x"])
             .await,

@@ -43,6 +43,17 @@ pub(crate) enum NodeCommand {
         #[command(flatten)]
         confirm: Confirm,
     },
+    /// Return a draining broker to live placement
+    #[command(
+        long_about = "Mark a draining broker live again so placement may assign new shards \
+                      to it. Cancels a drain.",
+        after_long_help = "Examples:
+  felixctl node undrain broker-2"
+    )]
+    Undrain {
+        /// Node id
+        node: String,
+    },
     /// Mark a broker as having left the cluster
     #[command(
         long_about = "Mark a broker as having left the cluster on purpose. Its shards stay \

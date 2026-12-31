@@ -386,6 +386,7 @@ pub(crate) async fn node(
         NodeCommand::Drain { node, confirm } => {
             manage::node_lifecycle(&api, node, "drain", *confirm, out).await
         }
+        NodeCommand::Undrain { node } => manage::node_undrain(&api, node, out).await,
         NodeCommand::Deregister { node, confirm } => {
             manage::node_lifecycle(&api, node, "deregister", *confirm, out).await
         }

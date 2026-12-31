@@ -1,20 +1,64 @@
 //! Cache commands.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use clap::{Args, Subcommand};
 
 use super::root::Confirm;
 use super::stream::ConsistencyArg;
 
+/// Where a cache watch resumes from: a single offset for `--key` (or `0` /
+/// single-shard prefix watch), or comma-separated `SHARD:OFFSET` pairs for a
+/// prefix watch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WatchFromArg {
+    Single(u64),
+    Shards(BTreeMap<u32, u64>),
+}
+
+impl FromStr for WatchFromArg {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if !value.contains(':') {
+            return value
+                .parse::<u64>()
+                .map(Self::Single)
+                .map_err(|_| format!("expected OFFSET or SHARD:OFFSET[,...], not {value:?}"));
+        }
+        let mut map = BTreeMap::new();
+        for part in value.split(',') {
+            let Some((shard, offset)) = part.split_once(':') else {
+                return Err(format!(
+                    "expected SHARD:OFFSET pair in {value:?}, not {part:?}"
+                ));
+            };
+            let shard: u32 = shard
+                .parse()
+                .map_err(|_| format!("invalid shard number {shard:?} in {value:?}"))?;
+            let offset: u64 = offset
+                .parse()
+                .map_err(|_| format!("invalid offset {offset:?} in {value:?}"))?;
+            if map.insert(shard, offset).is_some() {
+                return Err(format!("duplicate shard {shard} in {value:?}"));
+            }
+        }
+        Ok(Self::Shards(map))
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum CacheCommand {
     /// Print a key's value
     #[command(
         long_about = "Print a key's value as stored. Exits with status 5 when the key is \
-                      not set.",
+                      not set. With --with-version, prints `VERSION<TAB>VALUE`; --json \
+                      always includes `version`.",
         after_long_help = "Examples:
   felixctl cache get sessions user-1
+  felixctl cache get sessions user-1 --with-version
   felixctl cache get sessions user-1 --json"
     )]
     Get {
@@ -22,13 +66,19 @@ pub(crate) enum CacheCommand {
         cache: String,
         /// Key to read
         key: String,
+        /// Prefix plain output with the key's version and a tab
+        #[arg(long)]
+        with_version: bool,
     },
     /// Set a key
     #[command(
-        long_about = "Set a key to VALUE, to the contents of --file, or to all of stdin.",
+        long_about = "Set a key to VALUE, to the contents of --file, or to all of stdin. \
+                      Use --if-absent or --if-version for compare-and-swap.",
         after_long_help = "Examples:
   felixctl cache put sessions user-1 'logged-in'
   felixctl cache put sessions user-1 'logged-in' --ttl-ms 60000
+  felixctl cache put sessions user-1 'logged-in' --if-absent
+  felixctl cache put sessions user-1 'renewed' --if-version 7
   felixctl cache put config app --file app.json"
     )]
     Put {
@@ -44,28 +94,42 @@ pub(crate) enum CacheCommand {
         /// Expire the key after this many milliseconds [default: never]
         #[arg(long, value_name = "MS")]
         ttl_ms: Option<u64>,
+        /// Only write when the key has no live value
+        #[arg(long, conflicts_with = "if_version")]
+        if_absent: bool,
+        /// Only write when the key's current version matches VERSION
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<u64>,
     },
     /// Delete a key
     #[command(
-        long_about = "Delete a key. Deleting a key that is not set succeeds.",
+        long_about = "Delete a key. Deleting a key that is not set succeeds unless \
+                      --if-version is given.",
         after_long_help = "Examples:
-  felixctl cache del sessions user-1"
+  felixctl cache del sessions user-1
+  felixctl cache del sessions user-1 --if-version 7"
     )]
     Del {
         /// Cache name
         cache: String,
         /// Key to delete
         key: String,
+        /// Only delete when the key's current version matches VERSION
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<u64>,
     },
     /// Print changes to a key or a key prefix as they happen
     #[command(
         long_about = "Print changes to one key (--key) or to every key under a prefix \
                       (--prefix, default every key) as they happen. A prefix watch covers \
                       every shard of the cache. With --retained, the current values are \
-                      printed first.",
+                      printed first. Plain output starts with each change's resume token \
+                      (`OFFSET` for --key, `SHARD:OFFSET` for a prefix watch).",
         after_long_help = "Examples:
   felixctl cache watch sessions
   felixctl cache watch sessions --key user-1
+  felixctl cache watch sessions --key user-1 --from 12
+  felixctl cache watch sessions --prefix user- --from 0:12,1:5
   felixctl cache watch sessions --prefix user- --retained --count 100"
     )]
     Watch {
@@ -80,14 +144,9 @@ pub(crate) enum CacheCommand {
         /// Print each matching key's current value before live changes
         #[arg(long)]
         retained: bool,
-        /// Resume a key watch at this cache-log offset
-        #[arg(
-            long,
-            value_name = "OFFSET",
-            requires = "key",
-            conflicts_with = "retained"
-        )]
-        from: Option<u64>,
+        /// Resume at OFFSET (for --key) or SHARD:OFFSET[,...] (for a prefix watch)
+        #[arg(long, value_name = "POSITION", conflicts_with = "retained")]
+        from: Option<WatchFromArg>,
         /// Stop after this many changes
         #[arg(long, value_name = "N")]
         count: Option<u64>,

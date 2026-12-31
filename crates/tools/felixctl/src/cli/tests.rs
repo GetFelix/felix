@@ -220,10 +220,31 @@ fn sub_from_takes_latest_earliest_or_an_offset() {
 }
 
 #[test]
-fn cache_watch_from_needs_a_key() {
-    assert!(parse(&["cache", "watch", "c", "--from", "5"]).is_err());
+fn cache_watch_from_accepts_key_and_prefix_resumes() {
+    assert!(parse(&["cache", "watch", "c", "--from", "5"]).is_ok());
+    assert!(parse(&["cache", "watch", "c", "--prefix", "p", "--from", "0:5,1:12"]).is_ok());
     assert!(parse(&["cache", "watch", "c", "--key", "k", "--from", "5"]).is_ok());
     assert!(parse(&["cache", "watch", "c", "--key", "k", "--prefix", "p"]).is_err());
+    assert!(parse(&["cache", "watch", "c", "--retained", "--from", "5"]).is_err());
+    assert!(parse(&["cache", "watch", "c", "--from", "0:5,0:6"]).is_err());
+    assert!(parse(&["cache", "watch", "c", "--from", "bad"]).is_err());
+    assert!(parse(&["cache", "get", "c", "k", "--with-version"]).is_ok());
+    assert!(parse(&["cache", "put", "c", "k", "v", "--if-absent"]).is_ok());
+    assert!(parse(&["cache", "put", "c", "k", "v", "--if-version", "3"]).is_ok());
+    assert!(
+        parse(&[
+            "cache",
+            "put",
+            "c",
+            "k",
+            "v",
+            "--if-absent",
+            "--if-version",
+            "3"
+        ])
+        .is_err()
+    );
+    assert!(parse(&["cache", "del", "c", "k", "--if-version", "3"]).is_ok());
 }
 
 #[test]

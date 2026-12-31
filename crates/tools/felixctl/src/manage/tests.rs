@@ -266,6 +266,11 @@ fn destructive_commands_take_yes() {
         panic!("not node declare-dead");
     };
     assert!(!confirm.yes);
+    let Command::Node(NodeCommand::Undrain { node }) = parse(&["node", "undrain", "broker-2"])
+    else {
+        panic!("not node undrain");
+    };
+    assert_eq!(node, "broker-2");
 }
 
 #[test]

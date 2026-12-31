@@ -233,6 +233,25 @@ pub(crate) async fn node_lifecycle(
     out.text(&format!("node {node}: {lifecycle}"))
 }
 
+/// `node undrain`: return a draining node to `live`.
+pub(crate) async fn node_undrain(api: &Api, node: &str, out: &Output) -> anyhow::Result<()> {
+    let answer = api
+        .patch(
+            &format!("/v1/nodes/{}", segment(node)),
+            &serde_json::json!({ "lifecycle": "live" }),
+        )
+        .await?;
+    let body = answer.body.unwrap_or(Value::Null);
+    if out.json {
+        return out.json_value(&body);
+    }
+    let lifecycle = body
+        .pointer("/status/lifecycle")
+        .map(cell)
+        .unwrap_or_default();
+    out.text(&format!("node {node}: {lifecycle}"))
+}
+
 /// `node declare-dead`.
 pub(crate) async fn declare_dead(
     api: &Api,
