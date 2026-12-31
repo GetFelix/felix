@@ -41,6 +41,10 @@ fn part_of(assignment: &ShardAssignment) -> (u64, u64) {
 }
 
 impl OpenFailures {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Opening `assignment`'s copy failed, and is tried again on the next
     /// pass.
     pub(super) fn failed(&mut self, assignment: &ShardAssignment, error: String) {

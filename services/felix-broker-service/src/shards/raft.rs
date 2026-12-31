@@ -159,6 +159,9 @@ pub(crate) struct RaftShards {
     /// `start` survey, keyed by shard with the incarnation and the epoch it
     /// starts. The feed pass starts a stopped copy from it.
     reform_starts: Arc<parking_lot::Mutex<HashMap<ShardKey, reform_survey::PlannedStart>>>,
+    /// Bumped whenever `reform_starts` receives a new planned start so a
+    /// quiet routing feed wakes on the next timer tick.
+    reform_starts_version: Arc<AtomicU64>,
     /// The data root, once the restore gate has passed it. No member opens
     /// before.
     root: std::sync::OnceLock<Arc<CopyRoot>>,
@@ -201,9 +204,20 @@ pub(crate) struct RaftShards {
     /// The voters the newest feed shows for each shard, so a leader re-sends
     /// a formed group's floor until the control plane has taken its voters.
     fed_voters: parking_lot::Mutex<HashMap<ShardKey, super::watch::RaftVoters>>,
-    /// The copy id of each member open at the last pass's view, for the
-    /// copy id report.
-    held_copies: parking_lot::Mutex<Vec<copy_id::Held>>,
+    /// Bumped whenever `epochs`, `recorded_epochs`, `formed_marks`, or
+    /// `fed_voters` changes so idle floor ticks reuse cached voter maps.
+    floor_meta_version: AtomicU64,
+    /// The copy id of each member open at the last pass's view, with a
+    /// version that advances only when the slice changes.
+    held_copies: parking_lot::Mutex<(u64, Arc<Vec<copy_id::Held>>)>,
+    /// True when the last `serve_memory` pass carried any in-memory shard.
+    has_in_memory: std::sync::atomic::AtomicBool,
+    /// Inputs snapshotted right before the current full feed pass started.
+    pending_pass: parking_lot::Mutex<Option<PassInputs>>,
+    /// Settled state of the last full feed pass, allowing quiet timer ticks
+    /// to skip `take`, `serve_memory`, and route republishing for up to
+    /// [`QUIET_MAX_AGE`].
+    quiet: parking_lot::Mutex<Option<QuietPass>>,
     /// Set by [`standalone::begin`]: every group here has this broker as its
     /// only voter, so a relaxed crash is re-formed locally.
     alone: std::sync::atomic::AtomicBool,
@@ -215,6 +229,29 @@ pub(crate) struct RaftShards {
     /// opened, by the incarnation opened. The feed pass opens each again
     /// once it can be.
     alone_later: parking_lot::Mutex<HashMap<ShardKey, u64>>,
+}
+
+/// How long a quiet routing feed skips full passes before running one as a
+/// backstop for any input not tracked explicitly (#4065).
+const QUIET_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// External inputs observed at the start of a full routing feed pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PassInputs {
+    ownership_changes: u64,
+    catalog_changes: u64,
+    catalog_ptr: usize,
+    fleet: Vec<String>,
+    claims: u64,
+    reform_starts_version: u64,
+}
+
+/// Settled full-pass snapshot checked by [`RaftShards::unchanged`].
+#[derive(Debug)]
+struct QuietPass {
+    inputs: PassInputs,
+    fingerprint: (usize, u64),
+    at: tokio::time::Instant,
 }
 
 /// Whether a copy of `copy_epoch` is left behind by a record at `epoch`.
@@ -406,6 +443,7 @@ impl RaftShards {
             stopped_copies: parking_lot::Mutex::default(),
             failed_opens: parking_lot::Mutex::default(),
             reform_starts: Arc::default(),
+            reform_starts_version: Arc::default(),
             root: std::sync::OnceLock::new(),
             targets: parking_lot::Mutex::default(),
             formable: parking_lot::Mutex::default(),
@@ -418,7 +456,11 @@ impl RaftShards {
             recorded_epochs: parking_lot::Mutex::default(),
             formed_marks: parking_lot::Mutex::default(),
             fed_voters: parking_lot::Mutex::default(),
-            held_copies: parking_lot::Mutex::default(),
+            floor_meta_version: AtomicU64::new(0),
+            held_copies: parking_lot::Mutex::new((0, Arc::new(Vec::new()))),
+            has_in_memory: std::sync::atomic::AtomicBool::new(false),
+            pending_pass: parking_lot::Mutex::default(),
+            quiet: parking_lot::Mutex::default(),
             alone: std::sync::atomic::AtomicBool::new(false),
             alone_writer: std::sync::OnceLock::new(),
             alone_later: parking_lot::Mutex::default(),
@@ -539,10 +581,68 @@ impl RaftShards {
         self.runtime.offset_after(&group, index)
     }
 
+    /// Incrementally update `floors` from currently led members without
+    /// cloning keys or voter maps for idle groups whose commit point,
+    /// membership log id, and metadata version have not moved.
+    pub(crate) fn observe_led_floors(&self, floors: &mut floor::Floors) {
+        let epochs = self.epochs.lock();
+        let recorded = self.recorded_epochs.lock();
+        let marks = self.formed_marks.lock();
+        let fed_voters = self.fed_voters.lock();
+        let meta_version = self.floor_meta_version.load(Ordering::Acquire);
+        let generation = floors.begin_observe();
+        self.runtime.visit_led_reports(
+            |group, at, membership_at, committed_single, read_voters| {
+                floors.observe_member(
+                    generation,
+                    &group.shard,
+                    group.epoch,
+                    at,
+                    membership_at,
+                    committed_single,
+                    meta_version,
+                    |need_voters, prev_voters| {
+                        let epoch = proven_epoch(
+                            *epochs.get(&*group.shard)?,
+                            recorded.get(&*group.shard).copied(),
+                        )?;
+                        let voters: Option<std::collections::BTreeMap<String, u64>> = if need_voters
+                        {
+                            read_voters().map(|voters| {
+                                voters
+                                    .into_iter()
+                                    .map(|voter| (voter.broker.to_string(), voter.copy))
+                                    .collect()
+                            })
+                        } else {
+                            prev_voters.cloned()
+                        };
+                        let formed = floor::settled(
+                            marks.get(&*group.shard),
+                            fed_voters.get(&*group.shard),
+                            group.epoch,
+                            epoch,
+                            voters.as_ref(),
+                        );
+                        Some((epoch, voters, formed))
+                    },
+                );
+            },
+        );
+        floors.finish_observe(generation);
+    }
+
     /// The copy id of every member open here at the last pass, with what
     /// that pass's view said of the shard.
+    #[cfg(test)]
     pub(crate) fn held_copies(&self) -> Vec<copy_id::Held> {
-        self.held_copies.lock().clone()
+        self.held_copies.lock().1.as_ref().clone()
+    }
+
+    /// Shared view of `held_copies` and its change version.
+    pub(crate) fn held_copies_versioned(&self) -> (u64, Arc<Vec<copy_id::Held>>) {
+        let guard = self.held_copies.lock();
+        (guard.0, Arc::clone(&guard.1))
     }
 
     /// The consumer groups of this broker's Raft stream shards.
@@ -1050,6 +1150,8 @@ impl RaftShards {
         match epoch {
             Ok(Ok(epoch)) => {
                 self.epochs.lock().insert(key.clone(), epoch);
+                self.floor_meta_version.fetch_add(1, Ordering::Release);
+                *self.quiet.lock() = None;
             }
             // The member still serves; its floor and copy id reports wait.
             Ok(Err(err)) => {
@@ -1405,6 +1507,8 @@ impl RaftShards {
         self.epochs.lock().remove(key);
         self.recorded_epochs.lock().remove(key);
         self.formed_marks.lock().remove(key);
+        self.floor_meta_version.fetch_add(1, Ordering::Release);
+        *self.quiet.lock() = None;
         self.leading.forget(key);
         if let Some(follow) = member.follow {
             follow.abort();
@@ -1860,6 +1964,10 @@ impl EngineShards for RaftShards {
         assignments: &'a mut HashMap<ShardKey, ShardAssignment>,
     ) -> Pin<Box<dyn Future<Output = Taken> + Send + 'a>> {
         Box::pin(async move {
+            let pending_inputs = self.pending_pass.lock().take();
+            let mut saw_unregistered = false;
+            let mut churned = false;
+            let mut saw_blank = false;
             let mut reads = self.read_markers(assignments).await;
             let mut open = self.open.lock().await;
             reads.check(self.claims.load(Ordering::Acquire));
@@ -1915,6 +2023,7 @@ impl EngineShards for RaftShards {
                     // opened now would sit beside the member's later.
                     None => {
                         tracing::debug!(shard = ?key, "assigned stream is not registered yet");
+                        saw_unregistered = true;
                         self.broker.request_catalog_refresh();
                         assignments.remove(&key);
                         continue;
@@ -1937,6 +2046,7 @@ impl EngineShards for RaftShards {
                             .map(|meta| meta.incarnation),
                     };
                     if catalog_incarnation.is_none_or(|inc| inc < assignment.incarnation) {
+                        saw_unregistered = true;
                         self.broker.request_catalog_refresh();
                     }
                 }
@@ -1984,6 +2094,7 @@ impl EngineShards for RaftShards {
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
+            churned |= !gone.is_empty();
             for key in gone {
                 let Some(member) = open.remove(&key) else {
                     continue;
@@ -1998,6 +2109,7 @@ impl EngineShards for RaftShards {
                 .keys()
                 .filter_map(|key| Some((key.clone(), self.runtime.storage_failure(key)?)))
                 .collect();
+            churned |= !failed.is_empty();
             for (key, why) in failed {
                 let Some(member) = open.remove(&key) else {
                     continue;
@@ -2037,6 +2149,7 @@ impl EngineShards for RaftShards {
                     ))
                 })
                 .collect();
+            churned |= !candidates.is_empty();
             let mut abandoned = Vec::new();
             for (key, voter, dir, incarnation, spacing) in candidates {
                 let due = tokio::task::spawn_blocking(move || {
@@ -2085,6 +2198,7 @@ impl EngineShards for RaftShards {
                     .map(|(key, _)| key.clone())
                     .collect()
             };
+            churned |= !left.is_empty();
             for key in left {
                 if let Some(member) = open.remove(&key) {
                     tracing::warn!(shard = ?key, "closing a Raft member of a group epoch the shard's record has left");
@@ -2116,6 +2230,7 @@ impl EngineShards for RaftShards {
                     .cloned()
                     .collect()
             };
+            churned |= !reform.is_empty();
             for key in reform {
                 self.alone_later.lock().remove(&key);
                 let Some(member) = open.remove(&key) else {
@@ -2133,6 +2248,7 @@ impl EngineShards for RaftShards {
                 .filter(|key| self.runtime.base_staged(key))
                 .cloned()
                 .collect();
+            churned |= !staged.is_empty();
             for key in staged {
                 // A learner is no held group of one, so the retry above must
                 // not close what this reopens.
@@ -2418,6 +2534,7 @@ impl EngineShards for RaftShards {
                     .runtime
                     .status(key)
                     .is_some_and(|status| status.term == 0 && status.last_index.is_none());
+                saw_blank |= blank;
                 if !*full && blank {
                     short.push(held());
                 }
@@ -2492,32 +2609,51 @@ impl EngineShards for RaftShards {
             // naming only the brokers placed so far would form that group.
             // A member placement moved off stays open a while, but the
             // control plane refuses a broker outside the set.
-            let held = {
+            let mut meta_changed = false;
+            let held: Vec<copy_id::Held> = {
                 let mut recorded = self.recorded_epochs.lock();
                 for (key, (assignment, _)) in &fed {
-                    recorded.insert(key.clone(), assignment.group_epoch());
+                    let next = assignment.group_epoch();
+                    if recorded.insert(key.clone(), next) != Some(next) {
+                        meta_changed = true;
+                    }
                 }
+                let before = recorded.len();
                 recorded.retain(|key, _| open.contains_key(key));
+                meta_changed |= recorded.len() != before;
                 drop(recorded);
                 let mut marks = self.formed_marks.lock();
-                marks.clear();
-                for (key, (assignment, _)) in &fed {
-                    if let Some(mark) = assignment.raft_formed {
-                        marks.insert(key.clone(), mark);
-                    }
+                let next_marks: HashMap<ShardKey, super::watch::RaftFormed> = fed
+                    .iter()
+                    .filter(|(key, _)| open.contains_key(*key))
+                    .filter_map(|(key, (assignment, _))| {
+                        assignment.raft_formed.map(|mark| (key.clone(), mark))
+                    })
+                    .collect();
+                if *marks != next_marks {
+                    *marks = next_marks;
+                    meta_changed = true;
                 }
-                marks.retain(|key, _| open.contains_key(key));
                 drop(marks);
                 let mut voters = self.fed_voters.lock();
-                voters.clear();
-                for (key, (assignment, _)) in &fed {
-                    if let Some(fed) = &assignment.raft_voters
-                        && open.contains_key(key)
-                    {
-                        voters.insert(key.clone(), fed.clone());
-                    }
+                let next_voters: HashMap<ShardKey, super::watch::RaftVoters> = fed
+                    .iter()
+                    .filter(|(key, _)| open.contains_key(*key))
+                    .filter_map(|(key, (assignment, _))| {
+                        assignment
+                            .raft_voters
+                            .as_ref()
+                            .map(|fed| (key.clone(), fed.clone()))
+                    })
+                    .collect();
+                if *voters != next_voters {
+                    *voters = next_voters;
+                    meta_changed = true;
                 }
                 drop(voters);
+                if meta_changed {
+                    self.floor_meta_version.fetch_add(1, Ordering::Release);
+                }
                 let epochs = self.epochs.lock();
                 fed.iter()
                     .filter(|(_, (_, full))| *full)
@@ -2557,7 +2693,13 @@ impl EngineShards for RaftShards {
                     })
                     .collect()
             };
-            *self.held_copies.lock() = held;
+            {
+                let mut current = self.held_copies.lock();
+                if current.1.as_slice() != held.as_slice() {
+                    current.0 = current.0.wrapping_add(1);
+                    current.1 = Arc::new(held);
+                }
+            }
             let led: Vec<&ShardKey> = open
                 .keys()
                 .filter(|key| self.leading(key).is_some())
@@ -2568,6 +2710,48 @@ impl EngineShards for RaftShards {
             });
             metrics::gauge!(LED_OFF_PLACEMENT).set(led_off_placement.count() as f64);
             metrics::gauge!(LED).set(led.len() as f64);
+            let all_fed_settled = {
+                let unclaimed = self.unclaimed.lock();
+                fed.iter()
+                    .all(|(key, (assignment, _))| match open.get(key) {
+                        Some(member) => member.incarnation == assignment.incarnation,
+                        None => {
+                            !brokers_of(assignment).contains(self.local.as_str())
+                                && unclaimed.get(key) == Some(&assignment.incarnation)
+                        }
+                    })
+            } && open.keys().all(|key| fed.contains_key(key))
+                && self.unreadable.lock().is_empty();
+            let settled = pending_inputs.is_some()
+                && self.root.get().is_some()
+                && !self.routes_unanswered.load(Ordering::Acquire)
+                && self.fleet_known()
+                && !saw_unregistered
+                && !churned
+                && !saw_blank
+                && all_fed_settled
+                && short.is_empty()
+                && self.forming.lock().is_empty()
+                && self.failed_opens.lock().is_empty()
+                && self.restarts.lock().is_empty()
+                && self.stopped_copies.lock().is_empty()
+                && self.carried_over.lock().is_empty()
+                && self.alone_later.lock().is_empty()
+                && !self.has_in_memory.load(Ordering::Acquire)
+                && self.memory.is_empty();
+            let next_quiet = if settled {
+                let inputs = pending_inputs.expect("checked above");
+                self.runtime
+                    .members_fingerprint()
+                    .map(|fingerprint| QuietPass {
+                        inputs,
+                        fingerprint,
+                        at: tokio::time::Instant::now(),
+                    })
+            } else {
+                None
+            };
+            *self.quiet.lock() = next_quiet;
             taken
         })
     }
@@ -2704,7 +2888,67 @@ impl EngineShards for RaftShards {
         &'a self,
         assignments: &'a HashMap<ShardKey, ShardAssignment>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        let non_empty = !assignments.is_empty();
+        self.has_in_memory.store(non_empty, Ordering::Release);
+        if non_empty {
+            *self.quiet.lock() = None;
+        }
         Box::pin(self.memory.apply(assignments))
+    }
+
+    fn unchanged(
+        &self,
+        ownership_changes: u64,
+        catalog: &Arc<crate::cluster::node_catalog::NodeCatalog>,
+    ) -> bool {
+        let now = tokio::time::Instant::now();
+        let guard = self.quiet.lock();
+        let Some(last) = guard.as_ref() else {
+            return false;
+        };
+        if now.saturating_duration_since(last.at) >= QUIET_MAX_AGE {
+            return false;
+        }
+        if last.inputs.ownership_changes != ownership_changes
+            || last.inputs.catalog_ptr != Arc::as_ptr(catalog) as usize
+            || last.inputs.catalog_changes != self.broker.catalog_changes()
+            || last.inputs.claims != self.claims.load(Ordering::Acquire)
+            || last.inputs.reform_starts_version
+                != self.reform_starts_version.load(Ordering::Acquire)
+            || !last
+                .inputs
+                .fleet
+                .iter()
+                .map(String::as_str)
+                .eq(self.fleet.enabled())
+        {
+            return false;
+        }
+        let fingerprint = last.fingerprint;
+        drop(guard);
+        !self.has_in_memory.load(Ordering::Acquire)
+            && self.memory.is_empty()
+            && self.runtime.members_fingerprint() == Some(fingerprint)
+    }
+
+    fn begin_pass(
+        &self,
+        ownership_changes: u64,
+        catalog: &Arc<crate::cluster::node_catalog::NodeCatalog>,
+    ) {
+        *self.pending_pass.lock() = Some(PassInputs {
+            ownership_changes,
+            catalog_changes: self.broker.catalog_changes(),
+            catalog_ptr: Arc::as_ptr(catalog) as usize,
+            fleet: self
+                .fleet
+                .enabled()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            claims: self.claims.load(Ordering::Acquire),
+            reform_starts_version: self.reform_starts_version.load(Ordering::Acquire),
+        });
     }
 
     fn memory_reads(

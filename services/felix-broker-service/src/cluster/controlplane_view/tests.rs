@@ -634,3 +634,70 @@ async fn a_view_that_cannot_be_removed_is_not_deregistered_over() {
         "deregistered with a view left behind"
     );
 }
+
+#[tokio::test]
+async fn an_unchanged_feed_rebuilds_no_view() {
+    use crate::shards::routing::{EngineShards, FeedState, IngressRouter, Taken, spawn_feed};
+
+    #[derive(Default)]
+    struct QuietEngine {
+        takes: AtomicU64,
+    }
+
+    impl EngineShards for QuietEngine {
+        fn take<'a>(
+            &'a self,
+            _assignments: &'a mut HashMap<ShardKey, ShardAssignment>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Taken> + Send + 'a>> {
+            self.takes.fetch_add(1, Ordering::Release);
+            Box::pin(std::future::ready(Taken::new()))
+        }
+
+        fn unchanged(
+            &self,
+            _ownership_changes: u64,
+            _catalog: &Arc<crate::cluster::node_catalog::NodeCatalog>,
+        ) -> bool {
+            self.takes.load(Ordering::Acquire) > 0
+        }
+    }
+
+    let fixture = fixture().await;
+    let engine = Arc::new(QuietEngine::default());
+    let ownership = Arc::clone(&fixture.sources.ownership);
+    let ingress = Arc::new(IngressRouter::new(Arc::clone(&fixture.sources.router)));
+    let shutdown = CancellationToken::new();
+    let feed = spawn_feed(
+        FeedState {
+            ownership,
+            ingress,
+            client_endpoints: None,
+            assignments_changed: Arc::default(),
+            routes_changed: Arc::default(),
+            joint_fence: None,
+            nodes: HashMap::default(),
+            engine_shards: Some(Arc::clone(&engine) as Arc<dyn EngineShards>),
+        },
+        Option::<
+            crate::shards::routing::CatalogSource<
+                felix_replication::controlplane_link::HttpControlPlaneLink,
+            >,
+        >::None,
+        Duration::from_millis(20),
+        shutdown.clone(),
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while engine.takes.load(Ordering::Acquire) == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "first pass ran");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let before = fixture.sources.stamp();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after = fixture.sources.stamp();
+    assert_eq!(engine.takes.load(Ordering::Acquire), 1);
+    assert_eq!(before, after);
+
+    shutdown.cancel();
+    let _ = feed.await;
+}

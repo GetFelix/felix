@@ -37,6 +37,10 @@ struct Restart {
 }
 
 impl Restarts {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// `key`'s member stopped and was closed. The first stop reopens on the
     /// next pass; a member that keeps stopping waits longer each time, since
     /// every open scans its log.

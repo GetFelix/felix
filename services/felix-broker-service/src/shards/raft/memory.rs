@@ -86,6 +86,10 @@ impl EngineMemory {
         let _ = self.readers.set(readers);
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.served.lock().is_empty()
+    }
+
     /// The shards serving here and the generation each serves at.
     pub(super) fn servable(&self) -> Vec<(ShardKey, u64)> {
         let mut served: Vec<_> = self

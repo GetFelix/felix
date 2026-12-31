@@ -888,6 +888,77 @@ mod feed {
         let _ = feed.await;
     }
 
+    /// Even on a skipped quiet timer tick with no wake and no new `Routes`
+    /// publish, `routes_current` still confirms a held lease renewal once the
+    /// ownership watch reaches the renewal's head (#4065).
+    #[tokio::test]
+    async fn a_quiet_feed_tick_at_the_renewals_head_confirms_the_lease() {
+        #[derive(Default)]
+        struct QuietAfterFirst {
+            takes: std::sync::atomic::AtomicU64,
+        }
+
+        impl EngineShards for QuietAfterFirst {
+            fn take<'a>(
+                &'a self,
+                _assignments: &'a mut HashMap<ShardKey, ShardAssignment>,
+            ) -> std::pin::Pin<Box<dyn Future<Output = Taken> + Send + 'a>> {
+                self.takes
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+                Box::pin(std::future::ready(Taken::new()))
+            }
+
+            fn unchanged(
+                &self,
+                _ownership_changes: u64,
+                _catalog: &Arc<crate::cluster::node_catalog::NodeCatalog>,
+            ) -> bool {
+                self.takes.load(std::sync::atomic::Ordering::Acquire) > 0
+            }
+        }
+
+        let (mut state, router) = state(&[assignment(0, "broker-a", 1)]);
+        let engine = Arc::new(QuietAfterFirst::default());
+        state.engine_shards = Some(Arc::clone(&engine) as Arc<dyn EngineShards>);
+        let lease = Arc::new(crate::cluster::lease::LeaseState::new(Duration::from_secs(
+            60,
+        )));
+        state.ingress.bind_lease(Arc::clone(&lease));
+        lease.follow_routes();
+        let ownership = Arc::clone(&state.ownership);
+        let shutdown = CancellationToken::new();
+        let feed = spawn_feed(
+            state,
+            no_catalog(),
+            Duration::from_millis(20),
+            shutdown.clone(),
+        );
+
+        until("the initial feed pass", || {
+            engine.takes.load(std::sync::atomic::Ordering::Acquire) == 1
+        })
+        .await;
+        let first_routes = router.routes();
+
+        lease.renew();
+        lease.surrender();
+        lease.renew_at(lease.now(), Some(5));
+        ownership
+            .write()
+            .await
+            .answered(tokio::time::Instant::now(), 5);
+        // No `assignments_changed.notify_one()`: only a quiet timer tick fires.
+        until("the lease to be confirmed on a quiet tick", || {
+            lease.is_valid_now()
+        })
+        .await;
+        assert_eq!(engine.takes.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert!(Arc::ptr_eq(&router.routes(), &first_routes));
+
+        shutdown.cancel();
+        let _ = feed.await;
+    }
+
     /// Cancellation ends the task rather than leaving it ticking.
     #[tokio::test]
     async fn the_feed_stops_when_cancelled() {

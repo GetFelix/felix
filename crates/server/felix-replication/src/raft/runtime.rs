@@ -1906,6 +1906,24 @@ impl GroupRuntime {
         }
     }
 
+    /// Walk every open member in shard order with no registry lookup and no
+    /// clone, folding routing-relevant state into a fingerprint. Returns
+    /// `None` if any member hears no leader so the feed runs a full pass.
+    pub fn members_fingerprint(&self) -> Option<(usize, u64)> {
+        use std::hash::{Hash, Hasher};
+
+        let ticked = self.inner.registry.ticked();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ticked.len().hash(&mut hasher);
+        for group in ticked.iter() {
+            (Arc::as_ptr(group) as usize).hash(&mut hasher);
+            if !group.fold_fingerprint(&mut hasher) {
+                return None;
+            }
+        }
+        Some((ticked.len(), hasher.finish()))
+    }
+
     /// [`Self::led_commits`], with each group's voters when its membership
     /// is committed and not joint. The control plane checks a set change
     /// against them (`docs/per-shard-raft.md`, "Changing a formed group's set").
@@ -1923,6 +1941,24 @@ impl GroupRuntime {
                 })
             })
             .collect()
+    }
+
+    /// Walk every led member's committed point and membership log id without
+    /// allocating or cloning voters unless `visit` calls the closure.
+    pub fn visit_led_reports<F>(&self, mut visit: F)
+    where
+        F: FnMut(
+            &GroupId,
+            LogPoint,
+            Option<LogPoint>,
+            bool,
+            &dyn Fn() -> Option<BTreeSet<MemberId>>,
+        ),
+    {
+        let ticked = self.inner.registry.ticked();
+        for group in ticked.iter() {
+            group.visit_led(&mut visit);
+        }
     }
 
     /// The offset after the entry at `index` in this broker's member of

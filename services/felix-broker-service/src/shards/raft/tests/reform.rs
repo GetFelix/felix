@@ -278,21 +278,22 @@ pub(super) async fn rejoin(
 /// a learner: it missed the last acknowledged record, so the new epoch's
 /// voters are the two copies that hold it. One record is published in the
 /// new epoch.
-struct ReFormed {
-    net: Arc<Loopback>,
-    members: Vec<Member>,
-    next: ShardAssignment,
-    view: PlanView,
+pub(super) struct ReFormed {
+    pub(super) net: Arc<Loopback>,
+    pub(super) members: Vec<Member>,
+    pub(super) next: ShardAssignment,
+    pub(super) view: PlanView,
     /// The copies' ids before the stop, which the epoch write carries.
-    target: BTreeMap<String, u64>,
+    pub(super) target: BTreeMap<String, u64>,
     /// The new epoch's leader.
-    leader: usize,
-    learner: usize,
+    pub(super) leader: usize,
+    pub(super) learner: usize,
     /// Every record acknowledged before the re-form, then the one after.
-    acked: Vec<u64>,
+    #[allow(dead_code)]
+    pub(super) acked: Vec<u64>,
 }
 
-async fn re_formed(orders: &ShardKey) -> ReFormed {
+pub(super) async fn re_formed(orders: &ShardKey) -> ReFormed {
     re_formed_trimmed(orders, false).await
 }
 

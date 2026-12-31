@@ -193,6 +193,7 @@ impl RaftShards {
             .map(|led| (led.key, led.incarnation, led.epoch))
             .collect();
         let starts = Arc::clone(&self.reform_starts);
+        let starts_version = Arc::clone(&self.reform_starts_version);
         Arc::new(move |survey: &Survey| {
             if survey.kind == SurveyKind::Start
                 && let Some(start) = &survey.start
@@ -205,6 +206,7 @@ impl RaftShards {
                         start: start.clone(),
                     },
                 );
+                starts_version.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             let dir = reform_dir(&broker, &survey.key, survey.incarnation)?;
             // Answered only once the start finished: the control plane does

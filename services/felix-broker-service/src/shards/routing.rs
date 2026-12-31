@@ -863,9 +863,32 @@ pub trait EngineShards: Send + Sync {
         Vec::new()
     }
 
-    /// Called after each [`Self::take`] with the view it was given: the
-    /// instant the request that fetched it started, and the feed sequence
-    /// it reached.
+    /// Whether a timer tick can skip [`Self::take`], [`Self::serve_memory`],
+    /// the routing table build, and the publish because neither
+    /// `ownership_changes`, `catalog`, nor any engine input moved since the
+    /// last full pass. Always returns `false` by default.
+    fn unchanged(
+        &self,
+        ownership_changes: u64,
+        catalog: &Arc<crate::cluster::node_catalog::NodeCatalog>,
+    ) -> bool {
+        let _ = (ownership_changes, catalog);
+        false
+    }
+
+    /// Record the feed inputs read before cloning `assignments` for a full
+    /// pass, so a change arriving mid-pass ends the quiet on the next tick.
+    fn begin_pass(
+        &self,
+        ownership_changes: u64,
+        catalog: &Arc<crate::cluster::node_catalog::NodeCatalog>,
+    ) {
+        let _ = (ownership_changes, catalog);
+    }
+
+    /// Called after each [`Self::take`] (or after a skipped quiet tick) with
+    /// the view it read: the instant the request that fetched it started, and
+    /// the feed sequence it reached.
     fn answered(&self, as_of: Option<tokio::time::Instant>, checkpoint: Option<u64>) {
         let _ = (as_of, checkpoint);
     }
@@ -1000,6 +1023,7 @@ pub fn spawn_feed<L: ControlPlaneLink>(
         }
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_joint: Option<bool> = None;
         loop {
             // Ends with an error once there is no refresher, which disables
             // the branch rather than waking the loop.
@@ -1016,8 +1040,28 @@ pub fn spawn_feed<L: ControlPlaneLink>(
             let joint = joint_fence
                 .as_ref()
                 .is_some_and(|fleet| fleet.supports(felix_common::fleet::JOINT_FENCE));
-            let (mut assignments, priors, as_of, checkpoint) = {
+            let newest = Arc::clone(&fetched.borrow_and_update());
+            let (mut assignments, priors, as_of, checkpoint, ownership_seq) = {
                 let owned = ownership.read().await;
+                let ownership_seq = owned.changes().load(std::sync::atomic::Ordering::Acquire);
+                let as_of = owned.as_of();
+                let checkpoint = owned.checkpoint();
+                if !woken
+                    && Arc::ptr_eq(&newest, &catalog)
+                    && last_joint == Some(joint)
+                    && engine_shards
+                        .as_ref()
+                        .is_some_and(|engine| engine.unchanged(ownership_seq, &catalog))
+                {
+                    drop(owned);
+                    if let Some(engine) = &engine_shards {
+                        engine.answered(as_of, checkpoint);
+                    }
+                    if let (Some(lease), Some(as_of)) = (ingress.lease(), as_of) {
+                        lease.routes_current(as_of, checkpoint);
+                    }
+                    continue;
+                }
                 (
                     owned.assignments().clone(),
                     if joint {
@@ -1025,12 +1069,14 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                     } else {
                         HashMap::default()
                     },
-                    owned.as_of(),
-                    owned.checkpoint(),
+                    as_of,
+                    checkpoint,
+                    ownership_seq,
                 )
             };
             let taken = match &engine_shards {
                 Some(engine_shards) => {
+                    engine_shards.begin_pass(ownership_seq, &newest);
                     let taken = engine_shards.take(&mut assignments).await;
                     engine_shards.answered(as_of, checkpoint);
                     taken
@@ -1050,7 +1096,6 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                 // the owner.
                 assignments.extend(in_memory);
             }
-            let newest = Arc::clone(&fetched.borrow_and_update());
             if !Arc::ptr_eq(&newest, &catalog) {
                 catalog = newest;
                 if let Some(endpoints) = &client_endpoints {
@@ -1066,6 +1111,7 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                         .map(|(key, routing)| (to_router_key(key), *routing)),
                 );
             ingress.publish(table, &catalog.nodes);
+            last_joint = Some(joint);
             crate::shards::watch::metrics::set_catalog_nodes(catalog.nodes.len());
             // After the publish, so a lease held back for the routes serves
             // only on routes at least as new as the renewal.

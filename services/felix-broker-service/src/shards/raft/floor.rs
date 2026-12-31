@@ -50,21 +50,31 @@ pub(crate) struct Led {
     pub(crate) incarnation: u64,
     /// The group epoch the copy proves (`super::proven_epoch`).
     pub(crate) epoch: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) at: LogPoint,
     /// The group's voters, copy id by broker, when its membership is
     /// committed at `at` and not joint.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) voters: Option<BTreeMap<String, u64>>,
     /// The newest feed shows this group, at this incarnation and epoch,
     /// marked formed and with the voters this report carries, so a refresh
     /// skips it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) formed: bool,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FloorKey(Arc<ShardKey>, u64);
 
 /// A led group's committed log id and the last one the control plane took.
 #[derive(Debug, Clone)]
 struct Entry {
     epoch: u64,
     at: LogPoint,
+    membership_at: Option<LogPoint>,
+    committed_single: bool,
+    meta_version: u64,
+    seen: u64,
     voters: Option<BTreeMap<String, u64>>,
     acked: Option<(u64, LogPoint)>,
     formed: bool,
@@ -77,14 +87,15 @@ pub(crate) type OffsetReader = Arc<dyn Fn(&ShardKey, u64, u64) -> Option<u64> + 
 /// of a new incarnation is a different group with a floor of its own.
 #[derive(Default)]
 pub(crate) struct Floors {
-    entries: BTreeMap<(ShardKey, u64), Entry>,
+    entries: BTreeMap<FloorKey, Entry>,
+    generation: u64,
     /// Where a floor's next offset comes from. Asked only for the groups a
     /// batch carries: it can read the log, and most led groups are idle.
     offsets: Option<OffsetReader>,
     /// The last group a full batch carried. The next batch starts after it,
     /// so with more than [`MAX_BATCH`] groups moving every tick each one is
     /// still sent within a few ticks instead of the first ones every time.
-    resume_after: Option<(ShardKey, u64)>,
+    resume_after: Option<FloorKey>,
 }
 
 impl Floors {
@@ -99,8 +110,10 @@ impl Floors {
     /// Take this tick's led groups. A group no longer in `led` is dropped,
     /// with whatever it still owed: it stopped here or stopped leading, and
     /// whoever leads it now reports. If it leads here again it starts owed.
+    #[cfg(test)]
     pub(crate) fn observe(&mut self, led: impl IntoIterator<Item = impl Into<Led>>) {
-        let mut seen = BTreeMap::new();
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
         for Led {
             key,
             incarnation,
@@ -110,30 +123,98 @@ impl Floors {
             formed,
         } in led.into_iter().map(Into::into)
         {
-            let acked = self
-                .entries
-                .remove(&(key.clone(), incarnation))
-                .and_then(|entry| entry.acked);
-            seen.insert(
-                (key, incarnation),
+            let floor_key = FloorKey(Arc::new(key), incarnation);
+            let acked = self.entries.get(&floor_key).and_then(|entry| entry.acked);
+            self.entries.insert(
+                floor_key,
                 Entry {
                     epoch,
                     at,
+                    membership_at: None,
+                    committed_single: false,
+                    meta_version: 0,
+                    seen: generation,
                     voters,
                     acked,
                     formed,
                 },
             );
         }
-        self.entries = seen;
+        self.entries.retain(|_, entry| entry.seen == generation);
+    }
+
+    /// Begin an incremental observation pass across `shards`' led members.
+    pub(crate) fn begin_observe(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    /// Update one led member in place, skipping voter cloning when its commit
+    /// point, membership log id, single-voter flag, and `meta_version` are
+    /// unchanged from the previous tick.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_member(
+        &mut self,
+        generation: u64,
+        key: &Arc<ShardKey>,
+        incarnation: u64,
+        at: LogPoint,
+        membership_at: Option<LogPoint>,
+        committed_single: bool,
+        meta_version: u64,
+        resolve: impl FnOnce(
+            bool,
+            Option<&BTreeMap<String, u64>>,
+        ) -> Option<(u64, Option<BTreeMap<String, u64>>, bool)>,
+    ) {
+        let floor_key = FloorKey(Arc::clone(key), incarnation);
+        if let Some(entry) = self.entries.get_mut(&floor_key)
+            && entry.at == at
+            && entry.membership_at == membership_at
+            && entry.committed_single == committed_single
+            && entry.meta_version == meta_version
+        {
+            entry.seen = generation;
+            return;
+        }
+        let (need_voters, prev_voters, acked) = match self.entries.get(&floor_key) {
+            Some(entry) => (
+                entry.membership_at != membership_at || entry.committed_single != committed_single,
+                entry.voters.as_ref(),
+                entry.acked,
+            ),
+            None => (true, None, None),
+        };
+        let Some((epoch, voters, formed)) = resolve(need_voters, prev_voters) else {
+            self.entries.remove(&floor_key);
+            return;
+        };
+        self.entries.insert(
+            floor_key,
+            Entry {
+                epoch,
+                at,
+                membership_at,
+                committed_single,
+                meta_version,
+                seen: generation,
+                voters,
+                acked,
+                formed,
+            },
+        );
+    }
+
+    /// Drop any member not visited in `generation`.
+    pub(crate) fn finish_observe(&mut self, generation: u64) {
+        self.entries.retain(|_, entry| entry.seen == generation);
     }
 
     /// The groups whose commit the control plane has not taken yet, up to
     /// [`MAX_BATCH`], starting after the last group the previous full batch
     /// carried and wrapping around. Empty when nothing moved.
     pub(crate) fn batch(&mut self) -> Vec<RaftFloor> {
-        let owed =
-            |(_, entry): &(&(ShardKey, u64), &Entry)| entry.acked != Some((entry.epoch, entry.at));
+        let owed = |(_, entry): &(&FloorKey, &Entry)| entry.acked != Some((entry.epoch, entry.at));
         let picked: Vec<_> = match &self.resume_after {
             Some(last) => self
                 .entries
@@ -149,8 +230,8 @@ impl Floors {
             .flatten();
         let batch = picked
             .into_iter()
-            .map(|((key, incarnation), entry)| RaftFloor {
-                key: key.clone(),
+            .map(|(FloorKey(key, incarnation), entry)| RaftFloor {
+                key: (**key).clone(),
                 incarnation: *incarnation,
                 epoch: entry.epoch,
                 index: entry.at.index.get(),
@@ -179,10 +260,8 @@ impl Floors {
     /// The control plane took `batch`. An entry that moved since stays owed.
     pub(crate) fn accepted(&mut self, batch: &[RaftFloor]) {
         for floor in batch {
-            if let Some(entry) = self
-                .entries
-                .get_mut(&(floor.key.clone(), floor.incarnation))
-            {
+            let floor_key = FloorKey(Arc::new(floor.key.clone()), floor.incarnation);
+            if let Some(entry) = self.entries.get_mut(&floor_key) {
                 entry.acked = Some((
                     floor.epoch,
                     LogPoint {
@@ -216,6 +295,7 @@ pub(crate) fn settled(
 
 /// One tick: observe the led groups and send what is owed. Anything but a
 /// 200 leaves it owed for the next tick.
+#[cfg(test)]
 pub(crate) async fn tick<L: ControlPlaneLink>(
     floors: &mut Floors,
     led: Vec<impl Into<Led>>,
@@ -224,6 +304,16 @@ pub(crate) async fn tick<L: ControlPlaneLink>(
     bearer: Option<&str>,
 ) {
     floors.observe(led);
+    send_batch(floors, link, node_id, bearer).await;
+}
+
+/// Send whatever `floors` currently owes.
+async fn send_batch<L: ControlPlaneLink>(
+    floors: &mut Floors,
+    link: &L,
+    node_id: &str,
+    bearer: Option<&str>,
+) {
     let batch = floors.batch();
     if batch.is_empty() {
         return;
@@ -275,9 +365,9 @@ pub(crate) async fn run<L: ControlPlaneLink>(
             refreshed = tokio::time::Instant::now();
         }
         let bearer = credential.as_ref().map(|credential| credential.bearer());
-        let report = tick(
+        shards.observe_led_floors(&mut floors);
+        let report = send_batch(
             &mut floors,
-            shards.led_floors(),
             &link,
             &node_id,
             bearer.as_deref().map(String::as_str),
