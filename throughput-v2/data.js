@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798732365849,
+  "lastUpdate": 1798739063959,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93340,6 +93340,58 @@ window.BENCHMARK_DATA = {
             "range": "7829.42",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1301837.51\nmean: 1303795.36\nstdev: 7829.42\ncv: 0.60%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "421fa884f2fba5709564b86ed35d28fe74925644",
+          "message": "perf(raft): use lazy MPSC channels and fold cold-damage watcher into driver (#4238)\n\nReplace TokioMpsc on ShardRuntime with a lazy-allocating bounded MPSC (ShardMpsc) that starts with zero heap buffer capacity and shrinks back to at most 4 slots when drained after bursts, preserving exact RAII, WeakSender, backpressure, and cancellation wakeup-baton semantics without forking openraft. Fold the per-group cold-damage watcher task into driver::run via Member::on_cold_damage, eliminating one idle task per member. Update future_sizes.rs and shifted doc line citations.\n\nCloses #3548\n\nSpec-Unaffected: lazy per-group MPSC channel buffers and folding the cold-damage watcher into the group driver reduce idle memory without changing consensus behavior\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2026-12-31T17:33:16Z",
+          "tree_id": "920f7a758f417847679fea3e0a91956fb95b531b",
+          "url": "https://github.com/GetFelix/felix/commit/421fa884f2fba5709564b86ed35d28fe74925644"
+        },
+        "date": 1798739062743,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 349632.28,
+            "range": "25404.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 349632.28\nmean: 354219.65\nstdev: 25404.15\ncv: 7.17%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 349632.28,
+            "range": "25404.15",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 349632.28\nmean: 354219.65\nstdev: 25404.15\ncv: 7.17%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 84784.43,
+            "range": "1116.17",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 84784.43\nmean: 84721.82\nstdev: 1116.17\ncv: 1.32%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 847844.28,
+            "range": "11161.64",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 847844.28\nmean: 847218.25\nstdev: 11161.64\ncv: 1.32%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
