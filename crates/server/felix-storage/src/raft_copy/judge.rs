@@ -231,6 +231,7 @@ impl CopyRoot {
         let (reason, lock) = match judged {
             Judged::Keep(found, log) => match judge_log(&log, &self.marks, &shard).await {
                 Ok(None) => {
+                    witness_log_bounds(&self.marks, &shard, &log).await;
                     return Ok(OpenedCopy {
                         copy: found.copy,
                         marks: self.marks.for_copy(shard, found.copy),
@@ -239,6 +240,7 @@ impl CopyRoot {
                     });
                 }
                 Ok(Some(reason)) => {
+                    witness_log_bounds(&self.marks, &shard, &log).await;
                     let kept = log.close_keeping_lock().await;
                     let lock = kept.map_err(io::Error::other)?.ok_or_else(|| {
                         io::Error::other(format!("{}: closed while judged", dir.display()))
@@ -252,6 +254,7 @@ impl CopyRoot {
             },
             Judged::Rotate(reason, lock) => (reason, lock),
             Judged::CheckVote(mark, log) => {
+                witness_log_bounds(&self.marks, &shard, &log).await;
                 let (generation, leader, committed) = log.accepted_vote();
                 vote_kept = VoteMark {
                     generation,
@@ -553,6 +556,7 @@ fn judge_dir(
             dir.display()
         )));
     }
+    witness_epoch_bounds(marks, shard, dir);
     super::start::adopt_pending(dir)?;
     match judge_files(marks, shard, dir)? {
         // Every other reason rotates it anyway, which is the rejoin.
@@ -572,6 +576,66 @@ fn judge_dir(
         (_, Some(reason)) => Ok(Judged::Rotate(reason, lock)),
         (None, None) => unreachable!("a directory with no copy file has a reason"),
     }
+}
+
+/// Record the highest epoch base index and offset in `dir` and its `.kept`
+/// copies in the run witness so restoring an older backup in the same boot
+/// cannot plan below them.
+fn witness_epoch_bounds(marks: &MarkLog, shard: &str, dir: &Path) {
+    if marks.witness_dir().is_none() {
+        return;
+    }
+    let mut index: Option<u64> = None;
+    let mut offset: Option<u64> = None;
+    let mut fold = |path: &Path| {
+        if let Ok(Some(file)) = epoch_file::load(path) {
+            for base in file.bases {
+                index = Some(index.map_or(base.first_index, |cur| cur.max(base.first_index)));
+                if let Some(first_offset) = base.first_offset {
+                    offset = Some(offset.map_or(first_offset, |cur| cur.max(first_offset)));
+                }
+            }
+        }
+    };
+    fold(dir);
+    if let Ok(kept) = kept_copies(dir) {
+        for copy in kept {
+            fold(&copy.path);
+        }
+    }
+    if let Some(index) = index {
+        crate::run_state::witness::record_restore_bound(
+            marks.root(),
+            marks.witness_dir(),
+            shard,
+            crate::run_state::witness::RestoreBound { index, offset },
+        );
+    }
+}
+
+/// Record the highest log index and end offset of an open copy in the run
+/// witness so restoring an older backup in the same boot cannot plan below it.
+async fn witness_log_bounds(marks: &MarkLog, shard: &str, log: &FrameStore) {
+    if marks.witness_dir().is_none() {
+        return;
+    }
+    let Ok(Some(last)) = crate::raft_log::last_point(log, log.dir()).await else {
+        return;
+    };
+    let offset = log
+        .end_offset_of(last.index)
+        .ok()
+        .flatten()
+        .map(|end| end.saturating_sub(1));
+    crate::run_state::witness::record_restore_bound(
+        marks.root(),
+        marks.witness_dir(),
+        shard,
+        crate::run_state::witness::RestoreBound {
+            index: last.index.get(),
+            offset,
+        },
+    );
 }
 
 /// The marks set aside for `found`'s copy of `shard`, when a relaxed

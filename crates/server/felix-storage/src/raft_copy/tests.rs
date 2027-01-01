@@ -61,6 +61,10 @@ impl Root {
         self.dir.path()
     }
 
+    pub(crate) fn shm_path(&self) -> &Path {
+        self.shm.path()
+    }
+
     pub(crate) fn shard_dir(&self) -> PathBuf {
         self.path().join("shards").join("0")
     }

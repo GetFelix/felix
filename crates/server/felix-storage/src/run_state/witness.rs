@@ -141,6 +141,143 @@ fn sequence_path(root: &Path, dir: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(path))
 }
 
+/// Highest index and batch offset witnessed for a shard on `root` during this
+/// boot, kept beside the run witness so restoring an older backup cannot plan
+/// a standalone restore epoch below what an earlier run on this boot already
+/// reserved or planned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreBound {
+    pub index: u64,
+    pub offset: Option<u64>,
+}
+
+static RESTORE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Monotonically merge `bound` for `shard` under `root` into the restore-bounds
+/// file kept beside the run witness in `dir`. Left alone by [`witness`], so it
+/// survives runs and restores within the same boot. Without `dir` nothing is
+/// recorded; a failure is logged, not returned.
+pub fn record_restore_bound(root: &Path, dir: Option<&Path>, shard: &str, bound: RestoreBound) {
+    let Some(dir) = dir else {
+        return;
+    };
+    let _guard = RESTORE_LOCK.lock();
+    let written = (|| -> Result<()> {
+        let abs = std::path::absolute(root).map_err(StorageError::Io)?;
+        let path = restore_path(root, dir)?;
+        let mut bounds = load_restore_bounds(&path, &abs);
+        let key = hex_bytes(shard.as_bytes());
+        let changed = match bounds.get_mut(&key) {
+            Some(existing) => {
+                let next = RestoreBound {
+                    index: existing.index.max(bound.index),
+                    offset: existing.offset.max(bound.offset),
+                };
+                if next == *existing {
+                    false
+                } else {
+                    *existing = next;
+                    true
+                }
+            }
+            None => {
+                bounds.insert(key, bound);
+                true
+            }
+        };
+        if !changed {
+            return Ok(());
+        }
+        let mut body = format!("felix-restore-bounds\nroot={}\n", abs.display());
+        for (shard_hex, entry) in bounds {
+            match entry.offset {
+                Some(offset) => {
+                    body.push_str(&format!("{shard_hex} {} {offset}\n", entry.index));
+                }
+                None => body.push_str(&format!("{shard_hex} {} -\n", entry.index)),
+            }
+        }
+        let mut temporary = path.clone().into_os_string();
+        temporary.push(".tmp");
+        std::fs::write(&temporary, body)
+            .and_then(|()| std::fs::rename(&temporary, &path))
+            .map_err(StorageError::Io)
+    })();
+    if let Err(err) = written {
+        tracing::warn!(
+            root = %root.display(),
+            shard,
+            error = %err,
+            "could not record the restore bound in the run witness"
+        );
+    }
+}
+
+/// The highest [`RestoreBound`] recorded for `shard` under `root` in this boot,
+/// or `None` when there is none, `dir` is absent, or the file cannot be read or
+/// belongs to another root.
+pub fn recorded_restore_bound(
+    root: &Path,
+    dir: Option<&Path>,
+    shard: &str,
+) -> Option<RestoreBound> {
+    let dir = dir?;
+    let abs = std::path::absolute(root).ok()?;
+    let path = restore_path(root, dir).ok()?;
+    let _guard = RESTORE_LOCK.lock();
+    let bounds = load_restore_bounds(&path, &abs);
+    bounds.get(&hex_bytes(shard.as_bytes())).copied()
+}
+
+fn load_restore_bounds(
+    path: &Path,
+    abs_root: &Path,
+) -> std::collections::BTreeMap<String, RestoreBound> {
+    let mut bounds = std::collections::BTreeMap::new();
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return bounds;
+    };
+    let mut lines = body.lines();
+    if lines.next() != Some("felix-restore-bounds") {
+        return bounds;
+    }
+    let expected_root = format!("root={}", abs_root.display());
+    if lines.next() != Some(expected_root.as_str()) {
+        return bounds;
+    }
+    for line in lines {
+        let mut parts = line.split_whitespace();
+        let (Some(shard_hex), Some(index_str), Some(offset_str), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(index) = index_str.parse::<u64>() else {
+            continue;
+        };
+        let offset = if offset_str == "-" {
+            None
+        } else {
+            let Ok(value) = offset_str.parse::<u64>() else {
+                continue;
+            };
+            Some(value)
+        };
+        bounds.insert(shard_hex.to_owned(), RestoreBound { index, offset });
+    }
+    bounds
+}
+
+fn restore_path(root: &Path, dir: &Path) -> Result<PathBuf> {
+    let mut path = witness_path(root, dir)?.into_os_string();
+    path.push(".restore");
+    Ok(PathBuf::from(path))
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// The witness for `root` under `dir`, for this process's user.
 fn witness_path(root: &Path, dir: &Path) -> Result<PathBuf> {
     witness_path_for(root, dir, user())

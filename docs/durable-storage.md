@@ -2107,6 +2107,12 @@ the current token. The control plane's check cannot see that case either,
 since the copy recorded the incarnation the control plane still holds; such a
 restore needs `storage-id` deleted, or `felix-broker restore-point`.
 
+Beside the run witness, the Raft storage keeps a `.restore` file holding
+each shard's highest witnessed epoch base and log bound for the boot. The
+next run leaves it alone, so a standalone broker restored from a backup
+taken before an earlier restore epoch still checks the restore time line
+against that bound while `/dev/shm` survives.
+
 ### Raft copy marks
 
 Under the Raft engine each data root also keeps `raft-marks`: per shard, the

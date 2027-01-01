@@ -201,8 +201,10 @@ impl CopyRoot {
             if fresh {
                 let epoch = plan.bases.len() as u64;
                 if started_in(a.dir, epoch)? {
+                    record_plan_bounds(self.mark_log(), a.shard, &plan);
                     return Ok(None);
                 }
+                record_plan_bounds(self.mark_log(), a.shard, &plan);
                 return Ok(Some((plan, lock)));
             }
             if building(a.dir)? {
@@ -231,7 +233,15 @@ impl CopyRoot {
         let Some(restored) = self.owed(a.dir, a.config.index_spacing_bytes, &sources)? else {
             return Ok(None);
         };
-        let plan = plan(a, self.storage_id().to_hex(), restored)?;
+        let marks = self.mark_log();
+        let plan = plan(
+            a,
+            self.storage_id().to_hex(),
+            restored,
+            marks.root(),
+            marks.witness_dir(),
+        )?;
+        record_plan_bounds(marks, a.shard, &plan);
         step()?;
         a.record.store(a.dir, &plan)?;
         step()?;
@@ -329,10 +339,32 @@ fn stop_for(
     Ok(())
 }
 
+fn record_plan_bounds(marks: &super::marks::MarkLog, shard: &str, plan: &AlonePlan) {
+    if marks.witness_dir().is_none() {
+        return;
+    }
+    let Some(index) = plan.bases.iter().map(|base| base.first_index).max() else {
+        return;
+    };
+    let offset = plan.bases.iter().filter_map(|base| base.first_offset).max();
+    crate::run_state::witness::record_restore_bound(
+        marks.root(),
+        marks.witness_dir(),
+        shard,
+        crate::run_state::witness::RestoreBound { index, offset },
+    );
+}
+
 /// Plan the next epoch of the group of one from `a.dir`'s kept copies. After
 /// a restore the epoch starts no lower than the backup-point restore's time
 /// line at this broker's clock.
-fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> {
+fn plan(
+    a: &Alone<'_>,
+    minted: String,
+    restored: bool,
+    root: &Path,
+    witness_dir: Option<&Path>,
+) -> io::Result<AlonePlan> {
     let me = a.broker.to_owned();
     let copy = copy_file::load(a.dir)?
         .ok_or_else(|| io::Error::other(format!("{}: no copy id", a.dir.display())))?
@@ -370,24 +402,31 @@ fn plan(a: &Alone<'_>, minted: String, restored: bool) -> io::Result<AlonePlan> 
                 let last = current.last.map(|last| last.index.get());
                 let last_offset = current.next_offset.map(|end| end.saturating_sub(1));
                 let mut base = new_base(&view);
+                let witnessed =
+                    crate::run_state::witness::recorded_restore_bound(root, witness_dir, a.shard);
                 // The plan takes offset bounds above the first index only
                 // for a copy that held batch entries, and then this must too.
                 let offsets = a.offsets
                     || base
                         .first_offset
-                        .is_some_and(|first| first > base.first_index);
+                        .is_some_and(|first| first > base.first_index)
+                    || witnessed
+                        .and_then(|bound| bound.offset)
+                        .is_some_and(|offset| offset > base.first_index);
                 if restored {
                     let mut given = bases
                         .iter()
                         .map(|base| base.first_index)
                         .chain(a.floor)
                         .chain(last)
+                        .chain(witnessed.map(|bound| bound.index))
                         .max();
                     if offsets {
                         given = given
                             .max(bases.iter().map(EpochBase::first_offset).max())
                             .max(a.next_offset.map(|end| end.saturating_sub(1)))
-                            .max(last_offset);
+                            .max(last_offset)
+                            .max(witnessed.and_then(|bound| bound.offset));
                     }
                     let now = now_millis();
                     base.first_index =
@@ -470,14 +509,14 @@ fn now_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX));
     #[cfg(test)]
-    let now = now.saturating_add(CLOCK_AHEAD_MILLIS.with(std::cell::Cell::get));
+    let now = now.saturating_add_signed(CLOCK_AHEAD_MILLIS.with(std::cell::Cell::get));
     now
 }
 
 #[cfg(test)]
 thread_local! {
-    /// How far a test moves this thread's clock ahead.
-    pub(crate) static CLOCK_AHEAD_MILLIS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How far a test moves this thread's clock ahead (negative moves it back).
+    pub(crate) static CLOCK_AHEAD_MILLIS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
 }
 
 fn new_base(view: &PlanView) -> WireBase {

@@ -121,3 +121,70 @@ fn another_users_witness_is_left_alone() {
         b"another user's witness"
     );
 }
+
+#[test]
+fn restore_bounds_merge_monotonically_and_survive_witness_runs() {
+    let dirs = Dirs::new();
+    let root = dirs.root.path();
+    let shm = Some(dirs.shm.path());
+    assert_eq!(recorded_restore_bound(root, shm, "s0"), None);
+    assert_eq!(recorded_restore_bound(root, None, "s0"), None);
+
+    record_restore_bound(
+        root,
+        None,
+        "s0",
+        RestoreBound {
+            index: 100,
+            offset: Some(200),
+        },
+    );
+    assert_eq!(recorded_restore_bound(root, shm, "s0"), None);
+
+    record_restore_bound(
+        root,
+        shm,
+        "s0",
+        RestoreBound {
+            index: 50,
+            offset: None,
+        },
+    );
+    record_restore_bound(
+        root,
+        shm,
+        "s0",
+        RestoreBound {
+            index: 40,
+            offset: Some(90),
+        },
+    );
+    record_restore_bound(
+        root,
+        shm,
+        "s1",
+        RestoreBound {
+            index: 10,
+            offset: None,
+        },
+    );
+    // Re-running witness() must leave .restore untouched.
+    assert!(dirs.run(7));
+    assert_eq!(
+        recorded_restore_bound(root, shm, "s0"),
+        Some(RestoreBound {
+            index: 50,
+            offset: Some(90),
+        })
+    );
+    assert_eq!(
+        recorded_restore_bound(root, shm, "s1"),
+        Some(RestoreBound {
+            index: 10,
+            offset: None,
+        })
+    );
+    // Another root directory does not inherit this root's bounds.
+    let other = tempfile::tempdir().expect("other");
+    assert_eq!(recorded_restore_bound(other.path(), shm, "s0"), None);
+}

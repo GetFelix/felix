@@ -7297,26 +7297,23 @@ re-forms the same way, in every fsync mode:
    as long as it reads below that epoch's plan time plus the margin, but
    not for the whole 2S.
 
-   What the code does not enforce: a standalone broker restored from a
-   backup taken before its last restore's epoch has no record of that
-   epoch, so nothing refuses a plan made too soon after it. In a cluster
-   the control plane's record holds it, and a plan that does not lead to
-   that record is refused. On a standalone broker the line alone covers it
-   only when the clock has not gone back. If the clock was set back, fix
-   it, or wait until it has passed the time of the last restore, before
-   starting the broker.
+   Within the same boot (on platforms with `/dev/shm`), each shard's highest
+   witnessed epoch base and log bound live in a `.restore` file beside the
+   run witness; opening a copy, judging a rotated copy, or planning a
+   standalone re-form merges bounds into it, and `witness` preserves it across
+   runs and restores. A standalone broker restored to an earlier backup thus
+   still checks the line and refuses until it clears. After a reboot (which
+   clears `/dev/shm`), fix the clock or wait past the last restore time before
+   starting; clusters hold the earlier epoch in the control plane instead.
 
    Only restores wait: a relaxed crash's epoch starts past the copy's own
-   reservation, not on the clock, so an RF 1 shard that crashes twice in a
-   minute re-forms each time with no wait. A second restore within about
-   4.4 minutes of the first waits out the rest of that time.
+   reservation, not the clock, so consecutive RF 1 crashes re-form with no
+   wait. A second restore within about 4.4 minutes waits out the remainder.
 
-   The tool writes
-   `restore-pending` first and removes it last, and a start that finds it
-   refuses, so a crash part way through the tool never starts the restored
-   data under its old id. A copy put back without the tool, by hand or by
-   rolling back a volume or VM snapshot, is not detected and can give out
-   offsets again ([#3048](https://github.com/GetFelix/felix/issues/3048)).
+   The tool writes `restore-pending` first and removes it last, and a start
+   finding it refuses, so a crash mid-restore never starts restored data under
+   its old id. Manual or snapshot rollbacks bypass the tool and can reuse
+   offsets ([#3048](https://github.com/GetFelix/felix/issues/3048)).
 4. The plan is written to `raft-reform-alone` and synced before the copy is
    stopped and started in the new epoch. A crash part way resumes that plan,
    with the first index it recorded. A plan made under an older storage id,
