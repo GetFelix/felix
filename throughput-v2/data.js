@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798762291940,
+  "lastUpdate": 1798763781422,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93704,6 +93704,58 @@ window.BENCHMARK_DATA = {
             "range": "32972.00",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1754248.36\nmean: 1744082.95\nstdev: 32972.00\ncv: 1.89%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d1319876b8644da3010700aa455b50a550299f47",
+          "message": "fix(reform): guard epoch offset and target metadata levels and report unreadable copies (#4244)\n\nRefuse re-form epoch starts below metadata level 61 when first_offset differs from first_index (both before stopping copies in apply and at the epoch write) and below level 64 when a new Raft target is due. Distinguish transient survey report failures from persistent refusals on brokers, report unreadable copies with version 0 so surveys and stops fail immediately with sanitized reasons while remaining safe on older control planes, and document RF 1 alone-reform placement-ack waits and node-delete fence rules.\n\nCloses #4107\n\nSpec-Unaffected: control-plane re-form metadata level guards, survey error reporting, and operator docs do not change TLA+ actions or invariants\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-01T00:25:00Z",
+          "tree_id": "4444875c1359a05a6ab7d1cc1748e7a6a88f55ed",
+          "url": "https://github.com/GetFelix/felix/commit/d1319876b8644da3010700aa455b50a550299f47"
+        },
+        "date": 1798763780495,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 373292.91,
+            "range": "16829.46",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 373292.91\nmean: 367019.89\nstdev: 16829.46\ncv: 4.59%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 373292.91,
+            "range": "16829.46",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 373292.91\nmean: 367019.89\nstdev: 16829.46\ncv: 4.59%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83358.82,
+            "range": "5363.42",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83358.82\nmean: 80298.94\nstdev: 5363.42\ncv: 6.68%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 833588.18,
+            "range": "53634.17",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 833588.18\nmean: 802989.35\nstdev: 53634.17\ncv: 6.68%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
