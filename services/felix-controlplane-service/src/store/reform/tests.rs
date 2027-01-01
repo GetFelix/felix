@@ -105,6 +105,7 @@ fn report(current: WireCopy) -> WireReport {
         memberships: Some(Vec::new()),
         current,
         kept: Vec::new(),
+        unreadable: None,
     }
 }
 
@@ -570,4 +571,131 @@ fn offsets_past_indexes_block_a_plan_that_is_not_in_offsets() {
     assert!(reason.expect("why").contains("past its indexes"));
     let (state, _) = planned(None, Some(900));
     assert_eq!(state, "blocked", "an entry that ends far above its index");
+}
+
+#[test]
+fn a_silent_broker_and_one_without_offsets_are_both_named() {
+    let plans = ReformPlans::default();
+    let now = Instant::now();
+    let id = plans.create(
+        ReformScope::Cluster,
+        None,
+        &[shard()],
+        &BTreeSet::new(),
+        true,
+        true,
+        now,
+    );
+    for survey in plans.surveys_for("a", now) {
+        let mut answer = answer(&survey, copy(&LOG, Some(4), Some(2), &survey.probes));
+        answer.features = set(&[OFFSETS]);
+        plans.record("a", vec![answer], now);
+    }
+    for survey in plans.surveys_for("b", now) {
+        let answer = answer(&survey, copy(&LOG, Some(4), Some(2), &survey.probes));
+        plans.record("b", vec![answer], now);
+    }
+    let later = now + ROUND_TIMEOUT + Duration::from_secs(1);
+    let shard = &plans.view(&id, later).expect("plan").shards[0];
+    assert_eq!(shard.state, "blocked");
+    let reason = shard.reason.as_deref().expect("why");
+    assert!(
+        reason.contains("c did not answer the survey within 30 s"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("b answered without raft_reform_offsets"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn an_unreadable_copy_settles_without_waiting_and_is_not_called_silent() {
+    let plans = ReformPlans::default();
+    let now = Instant::now();
+    let id = plans.create(
+        ReformScope::Cluster,
+        None,
+        &[shard()],
+        &BTreeSet::new(),
+        false,
+        false,
+        now,
+    );
+    for node in ["a", "b"] {
+        for survey in plans.surveys_for(node, now) {
+            plans.record(
+                node,
+                vec![answer(
+                    &survey,
+                    copy(&LOG, Some(4), Some(2), &survey.probes),
+                )],
+                now,
+            );
+        }
+    }
+    for survey in plans.surveys_for("c", now) {
+        let bad = ReformAnswer {
+            plan_id: survey.plan_id,
+            kind: survey.kind,
+            round: survey.round,
+            key: survey.key,
+            report: WireReport::unreadable("permission denied"),
+            features: BTreeSet::new(),
+        };
+        assert_eq!(plans.record("c", vec![bad], now), (1, 0));
+    }
+    assert!(plans.surveys_for("c", now).is_empty());
+    let shard = &plans.view(&id, now).expect("plan").shards[0];
+    assert_eq!(shard.state, "blocked");
+    let reason = shard.reason.as_deref().expect("why");
+    assert!(
+        reason.contains("broker c could not read its copy: permission denied"),
+        "{reason}"
+    );
+    assert!(!reason.contains("did not answer"), "{reason}");
+}
+
+#[test]
+fn an_unreadable_copy_with_finalized_batches_is_named_separately() {
+    let plans = ReformPlans::default();
+    let now = Instant::now();
+    let id = plans.create(
+        ReformScope::Cluster,
+        None,
+        &[shard()],
+        &BTreeSet::new(),
+        true,
+        true,
+        now,
+    );
+    for survey in plans.surveys_for("a", now) {
+        let mut answer = answer(&survey, copy(&LOG, Some(4), Some(2), &survey.probes));
+        answer.features = set(&[OFFSETS]);
+        plans.record("a", vec![answer], now);
+    }
+    for survey in plans.surveys_for("b", now) {
+        let bad = ReformAnswer {
+            plan_id: survey.plan_id,
+            kind: survey.kind,
+            round: survey.round,
+            key: survey.key,
+            report: WireReport::unreadable("crc mismatch"),
+            features: BTreeSet::new(),
+        };
+        assert_eq!(plans.record("b", vec![bad], now), (1, 0));
+    }
+    let later = now + ROUND_TIMEOUT + Duration::from_secs(1);
+    let shard = &plans.view(&id, later).expect("plan").shards[0];
+    assert_eq!(shard.state, "blocked");
+    let reason = shard.reason.as_deref().expect("why");
+    assert!(
+        reason.contains("c did not answer the survey within 30 s"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("b could not read its copy (crc mismatch)"),
+        "{reason}"
+    );
+    assert!(!reason.contains("b, c did not answer"), "{reason}");
 }

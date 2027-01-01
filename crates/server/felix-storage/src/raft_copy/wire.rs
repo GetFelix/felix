@@ -36,6 +36,28 @@ pub struct WireReport {
     pub current: WireCopy,
     #[serde(default)]
     pub kept: Vec<WireCopy>,
+    /// Set when the broker could not read or stop the copy it was asked about.
+    /// Encoded with `version: 0` so an older control plane ignores the report
+    /// as a version mismatch instead of reading an empty copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
+}
+
+impl WireReport {
+    /// A report saying the broker could not read or stop its copy. Uses
+    /// `version: 0` so an older control plane ignores it safely instead of
+    /// reading the empty `current` copy as real data.
+    pub fn unreadable(reason: impl Into<String>) -> Self {
+        Self {
+            version: 0,
+            leads: false,
+            names: BTreeSet::new(),
+            memberships: None,
+            current: WireCopy::empty(),
+            kept: Vec::new(),
+            unreadable: Some(reason.into()),
+        }
+    }
 }
 
 /// One copy as a broker read it.
@@ -76,6 +98,27 @@ pub struct WireCopy {
         deserialize_with = "by_index"
     )]
     pub ends: BTreeMap<u64, u64>,
+}
+
+impl WireCopy {
+    fn empty() -> Self {
+        Self {
+            path: String::new(),
+            copy: None,
+            epoch: None,
+            last: None,
+            next_offset: None,
+            purged: None,
+            committed: None,
+            vote: None,
+            reserved: None,
+            reserved_offset: None,
+            floor: None,
+            rotated_by: None,
+            terms: BTreeMap::new(),
+            ends: BTreeMap::new(),
+        }
+    }
 }
 
 /// A map keyed by index, whose keys JSON writes as strings. A report
@@ -169,6 +212,11 @@ impl std::fmt::Display for VersionMismatch {
 impl std::error::Error for VersionMismatch {}
 
 impl<B> BrokerReport<B> {
+    /// Whether this broker reported that it leads the surveyed epoch.
+    pub fn leads(&self) -> bool {
+        self.leads
+    }
+
     /// Whether any copy it read holds an offset past its index: only a
     /// batch entry puts one there, so a plan that starts an epoch at the
     /// first index could hand out offsets the base already did.
@@ -201,6 +249,7 @@ impl From<&BrokerReport<std::sync::Arc<str>>> for WireReport {
             }),
             current: WireCopy::from(&report.copies.current),
             kept: report.copies.kept.iter().map(WireCopy::from).collect(),
+            unreadable: None,
         }
     }
 }

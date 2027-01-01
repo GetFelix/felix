@@ -459,9 +459,12 @@ restore. Do not roll one back while it is under way. Run these in order.
      ```
 
      `felixctl node deregister` is not enough, because it keeps the node's
-     record. The delete is refused while a shard still names the broker.
-     In that case start a new broker with the same `FELIX_NODE_ID` and an
-     empty data directory, then plan again.
+     record. The delete is also refused while a stream or cache delete fence
+     waits on the node unless it is declared dead, and while a shard still
+     names the broker. When a shard still names it, declare the old directory
+     dead first (`felixctl node declare-dead broker-4`) and then start a new
+     broker with the same `FELIX_NODE_ID` and an empty data directory, then
+     plan again.
    - *The control plane is at an older metadata version.* Finish upgrading
      every control-plane member, then plan again.
 

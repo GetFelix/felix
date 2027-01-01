@@ -686,7 +686,7 @@ async fn a_retried_write_below_the_offsets_level_reads_as_written() {
         first[0].start.base.first_offset.is_some(),
         "the plan has offsets to leave out"
     );
-    writes::start_reformed_epoch(&port, &key, first[0].start.clone())
+    writes::start_reformed_epoch(&port.store, &port, &key, first[0].start.clone())
         .await
         .expect("the first write commits");
     drop(first);
@@ -914,7 +914,7 @@ async fn an_epoch_start_never_drops_its_target_on_a_level_it_lost() {
     let (held, plan) = reopened_under_new_copy_ids(&store).await;
 
     let port = AtLevel::new(std::sync::Arc::clone(&state), REFORM_TARGET_LEVEL).known_for(0);
-    let refused = writes::start_reformed_epoch(&port, &held.key, plan.clone()).await;
+    let refused = writes::start_reformed_epoch(&port.store, &port, &held.key, plan.clone()).await;
     assert!(
         matches!(&refused, Err(StoreError::Conflict(why)) if why.contains("has not answered")),
         "{refused:?}"
@@ -922,9 +922,128 @@ async fn an_epoch_start_never_drops_its_target_on_a_level_it_lost() {
     assert_eq!(state.get_shard_assignment(&held.key).await.unwrap(), held);
 
     let port = AtLevel::new(std::sync::Arc::clone(&state), REFORM_TARGET_LEVEL).known_for(1);
-    let written = writes::start_reformed_epoch(&port, &held.key, plan)
+    let written = writes::start_reformed_epoch(&port.store, &port, &held.key, plan)
         .await
         .expect("epoch 1");
     assert!(port.settles.load(std::sync::atomic::Ordering::SeqCst));
     assert!(!written.target_outdated(), "{:?}", written.raft.target());
+}
+
+#[tokio::test]
+async fn an_apply_below_level_61_stops_no_copy_when_offset_differs_from_index() {
+    use crate::store::reform::ReformReply;
+    let level = crate::store::raft::RAFT_EPOCH_OFFSETS_LEVEL - 1;
+    let now = Instant::now();
+    let (port, plans, id, key) = due_on_a_store(level, now).await;
+    // Recreate a surveyed plan whose first_offset != first_index.
+    let shard = port.store.get_shard_assignment(&key).await.expect("shard");
+    let incarnation = shard.incarnation;
+    let plans2 = ReformPlans::default();
+    let id2 = plans2.create(
+        ReformScope::Cluster,
+        None,
+        &[shard],
+        &BTreeSet::new(),
+        true,
+        false,
+        now,
+    );
+    for node in NODES {
+        for survey in plans2.surveys_for(node, now) {
+            let mut read = whole(node, &survey.probes);
+            read.epoch = Some((incarnation, Vec::new()));
+            read.reserved = Some(50);
+            read.reserved_offset = Some(20);
+            let mut ans = answer(&survey, read);
+            ans.features = BTreeSet::from([super::super::OFFSETS.to_string()]);
+            plans2.record(node, vec![ans], now);
+        }
+    }
+    let view2 = plans2.view(&id2, now).expect("plan");
+    let planned = view2.shards[0].plan.as_ref().expect("planned");
+    assert_ne!(
+        planned.first_offset,
+        Some(planned.first_index),
+        "{planned:?}"
+    );
+    let reply = ask_apply(&plans2, &port, &id2, &key).await;
+    assert!(
+        matches!(reply, ReformReply::Applied { applying: 0 }),
+        "{reply:?}"
+    );
+    let line = apply_state(&plans2, &id2, now);
+    assert_eq!(line.state, "failed");
+    let why = line.reason.unwrap_or_default();
+    assert!(why.contains("metadata version 60"), "{why}");
+    assert!(why.contains("version 61"), "{why}");
+    assert_eq!(asked(&plans2), 0, "no copy is asked to stop");
+    // Silence unused bindings from initial setup.
+    let _ = (plans, id);
+}
+
+#[tokio::test]
+async fn a_level_drop_to_63_before_write_due_refuses_an_outdated_target() {
+    use crate::store::reform::ReformReply;
+    let now = Instant::now();
+    let (port, plans, id, key) = planned_with_an_outdated_target(REFORM_TARGET_LEVEL).await;
+    let reply = ask_apply(&plans, &port, &id, &key).await;
+    assert!(
+        matches!(reply, ReformReply::Applied { applying: 1 }),
+        "{reply:?}"
+    );
+    let shard = port.store.get_shard_assignment(&key).await.expect("shard");
+    answer_all(&plans, now, SurveyKind::Stop, reads_at(shard.incarnation));
+    let lowered = AtLevel::new(std::sync::Arc::clone(&port.store), REFORM_TARGET_LEVEL - 1);
+    write_due(&plans, &lowered.store, &lowered).await;
+    let view = apply_state(&plans, &id, now);
+    assert_eq!(view.state, "failed", "{view:?}");
+    let why = view.reason.unwrap_or_default();
+    assert!(why.contains("metadata version 64"), "{why}");
+    assert_eq!(
+        port.store
+            .get_shard_assignment(&key)
+            .await
+            .expect("shard")
+            .group_epoch(),
+        0
+    );
+}
+
+#[test]
+fn an_unreadable_stop_answer_fails_without_waiting_and_is_not_called_silent() {
+    let now = Instant::now();
+    let (plans, id) = planned(now, whole);
+    assert_eq!(plans.apply(&id, &[], now), Ok(1));
+    for node in ["a", "b"] {
+        for survey in plans.surveys_for(node, now) {
+            assert_eq!(
+                plans.record(
+                    node,
+                    vec![answer(&survey, whole(node, &survey.probes))],
+                    now
+                ),
+                (1, 0)
+            );
+        }
+    }
+    for survey in plans.surveys_for("c", now) {
+        let bad = ReformAnswer {
+            plan_id: survey.plan_id,
+            kind: survey.kind,
+            round: survey.round,
+            key: survey.key,
+            report: felix_storage::raft_copy::WireReport::unreadable("io error"),
+            features: BTreeSet::new(),
+        };
+        assert_eq!(plans.record("c", vec![bad], now), (1, 0));
+    }
+    assert!(plans.surveys_for("c", now).is_empty());
+    let view = apply_state(&plans, &id, now);
+    assert_eq!(view.state, "failed");
+    let why = view.reason.unwrap_or_default();
+    assert!(
+        why.contains("c could not stop or read its copy (io error)"),
+        "{why}"
+    );
+    assert!(!why.contains("did not stop"), "{why}");
 }

@@ -163,6 +163,7 @@ impl ReformPlans {
                 if shard.outcome.is_none()
                     && shard.asked_brokers.contains(node)
                     && !shard.reports.contains_key(node)
+                    && !shard.unreadable.contains_key(node)
                     && out.len() < MAX_BATCH
                 {
                     out.push(ReformSurvey {
@@ -213,9 +214,20 @@ impl ReformPlans {
                 && answer.kind == SurveyKind::Survey
                 && shard.round == answer.round
                 && shard.asked_brokers.contains(node)
-                && !shard.reports.contains_key(node);
-            match (current, BrokerReport::try_from(answer.report)) {
-                (true, Ok(report)) => {
+                && !shard.reports.contains_key(node)
+                && !shard.unreadable.contains_key(node);
+            if !current {
+                ignored += 1;
+                continue;
+            }
+            if let Some(why) = answer.report.unreadable {
+                shard.unreadable.insert(node.to_string(), why);
+                shard.settle(now);
+                accepted += 1;
+                continue;
+            }
+            match BrokerReport::try_from(answer.report) {
+                Ok(report) => {
                     shard.reports.insert(node.to_string(), report);
                     if answer.features.contains(OFFSETS) {
                         shard.offsets_from.insert(node.to_string());
@@ -223,7 +235,7 @@ impl ReformPlans {
                     shard.settle(now);
                     accepted += 1;
                 }
-                _ => ignored += 1,
+                Err(_) => ignored += 1,
             }
         }
         (accepted, ignored)
@@ -489,6 +501,8 @@ struct ShardSurvey {
     probes: BTreeSet<u64>,
     started: Instant,
     reports: BTreeMap<String, BrokerReport<String>>,
+    /// Brokers that answered they could not read their copy in this round.
+    unreadable: BTreeMap<String, String>,
     outcome: Option<SurveyStep>,
     apply: Option<apply::ShardApply>,
 }
@@ -542,6 +556,7 @@ impl ShardSurvey {
             probes,
             started: now,
             reports: BTreeMap::new(),
+            unreadable: BTreeMap::new(),
             outcome,
             apply: None,
         }
@@ -587,13 +602,18 @@ impl ShardSurvey {
     }
 
     /// Why the plan cannot be in offsets: the asked brokers that did not
-    /// answer, and those whose answer lacks `raft_reform_offsets`.
+    /// answer, those that could not read their copy, and those whose answer
+    /// lacks `raft_reform_offsets`.
     fn not_in_offsets(&self) -> String {
-        let (answered, silent): (Vec<&str>, Vec<&str>) = self
-            .asked_brokers
-            .iter()
-            .map(String::as_str)
-            .partition(|broker| self.reports.contains_key(*broker));
+        let mut answered = Vec::new();
+        let mut silent = Vec::new();
+        for broker in self.asked_brokers.iter().map(String::as_str) {
+            if self.reports.contains_key(broker) {
+                answered.push(broker);
+            } else if !self.unreadable.contains_key(broker) {
+                silent.push(broker);
+            }
+        }
         let without: Vec<&str> = answered
             .into_iter()
             .filter(|broker| !self.offsets_from.contains(*broker))
@@ -605,6 +625,9 @@ impl ShardSurvey {
                 silent.join(", "),
                 ROUND_TIMEOUT.as_secs()
             ));
+        }
+        for (broker, err) in &self.unreadable {
+            why.push(format!("{broker} could not read its copy ({err})"));
         }
         if !without.is_empty() {
             why.push(format!("{} answered without {OFFSETS}", without.join(", ")));
@@ -627,8 +650,12 @@ impl ShardSurvey {
         let all = self
             .asked_brokers
             .iter()
-            .all(|b| self.reports.contains_key(b));
+            .all(|b| self.reports.contains_key(b) || self.unreadable.contains_key(b));
         if !all && now.duration_since(self.started) < ROUND_TIMEOUT {
+            return;
+        }
+        if let Some((leader, _)) = self.reports.iter().find(|(_, report)| report.leads()) {
+            self.outcome = Some(SurveyStep::Leads(leader.clone()));
             return;
         }
         if self.index_plan_refused(&self.offsets_from, &self.reports) {
@@ -637,6 +664,22 @@ impl ShardSurvey {
                  offsets past its indexes), so no first offset is safe to plan",
                 self.not_in_offsets()
             )));
+            return;
+        }
+        if !self.unreadable.is_empty() {
+            let mut parts: Vec<String> = self
+                .unreadable
+                .iter()
+                .map(|(broker, err)| format!("broker {broker} could not read its copy: {err}"))
+                .collect();
+            for broker in &self.asked_brokers {
+                if !self.reports.contains_key(broker) && !self.unreadable.contains_key(broker) {
+                    parts.push(format!(
+                        "broker {broker} did not answer and is not declared dead"
+                    ));
+                }
+            }
+            self.outcome = Some(SurveyStep::Blocked(parts.join("; ")));
             return;
         }
         let Some(record) = self.planned_record(&self.offsets_from, &self.reports) else {
@@ -649,6 +692,7 @@ impl ShardSurvey {
                 self.round += 1;
                 self.probes = next;
                 self.reports.clear();
+                self.unreadable.clear();
                 self.offsets_from.clear();
                 self.started = now;
             }
@@ -676,7 +720,7 @@ impl ShardSurvey {
         let waiting_on = if self.outcome.is_none() {
             self.asked_brokers
                 .iter()
-                .filter(|b| !self.reports.contains_key(*b))
+                .filter(|b| !self.reports.contains_key(*b) && !self.unreadable.contains_key(*b))
                 .cloned()
                 .collect()
         } else {

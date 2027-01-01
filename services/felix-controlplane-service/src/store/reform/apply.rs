@@ -48,6 +48,8 @@ pub(super) struct ShardApply {
 enum Phase {
     Stopping {
         reports: BTreeMap<String, BrokerReport<String>>,
+        /// Brokers that answered they could not stop or read their copy.
+        unreadable: BTreeMap<String, String>,
         /// Brokers whose stop answer says they have
         /// `raft_reform_offsets`.
         offsets_from: BTreeSet<String>,
@@ -86,7 +88,11 @@ impl ShardApply {
             return None;
         }
         let (kind, epoch, start) = match &self.phase {
-            Phase::Stopping { reports, .. } if !reports.contains_key(node) => {
+            Phase::Stopping {
+                reports,
+                unreadable,
+                ..
+            } if !reports.contains_key(node) && !unreadable.contains_key(node) => {
                 (SurveyKind::Stop, shard.epoch, None)
             }
             Phase::Starting { epoch, started } if !started.contains(node) => {
@@ -116,11 +122,15 @@ impl ShardApply {
                 .collect()
         };
         let (state, reason, epoch, waiting_on) = match &self.phase {
-            Phase::Stopping { reports, .. } => (
+            Phase::Stopping {
+                reports,
+                unreadable,
+                ..
+            } => (
                 "stopping",
                 None,
                 None,
-                waiting(&|b| reports.contains_key(b)),
+                waiting(&|b| reports.contains_key(b) || unreadable.contains_key(b)),
             ),
             Phase::Due(_) | Phase::Writing(_) => ("writing", None, None, Vec::new()),
             Phase::Starting { epoch, started } => (
@@ -180,9 +190,23 @@ impl Ready {
         }))
     }
 
-    /// Why `shard`'s epoch cannot be written with a target that names the
-    /// copies its brokers hold, if it needs a new one.
+    /// Why `shard`'s epoch cannot be written before stopping any copy.
     fn refuses(&self, shard: &ShardSurvey, planned: &PlanView) -> Option<String> {
+        if self.level < crate::store::raft::RAFT_EPOCH_OFFSETS_LEVEL
+            && let Some(first_offset) = planned
+                .first_offset
+                .filter(|&first_offset| first_offset != planned.first_index)
+        {
+            return Some(format!(
+                "the control plane is at metadata version {}, and this shard's next epoch \
+                 starts at offset {first_offset}, not its first index {}, which a re-form \
+                 records only from version {}; {}",
+                self.level,
+                planned.first_index,
+                crate::store::raft::RAFT_EPOCH_OFFSETS_LEVEL,
+                crate::store::UPGRADE_HINT
+            ));
+        }
         let voters = planned.voters.iter().cloned().collect();
         self.shards
             .get(&shard.key)
@@ -285,6 +309,7 @@ impl ReformPlans {
                 shard.round += 1;
                 Phase::Stopping {
                     reports: BTreeMap::new(),
+                    unreadable: BTreeMap::new(),
                     offsets_from: BTreeSet::new(),
                     started: now,
                 }
@@ -426,20 +451,25 @@ pub(super) fn record(
         (
             Phase::Stopping {
                 reports,
+                unreadable,
                 offsets_from,
                 ..
             },
             SurveyKind::Stop,
-        ) if !reports.contains_key(node) => match BrokerReport::try_from(answer.report) {
-            Ok(report) => {
+        ) if !reports.contains_key(node) && !unreadable.contains_key(node) => {
+            if let Some(why) = answer.report.unreadable {
+                unreadable.insert(node.to_string(), why);
+                true
+            } else if let Ok(report) = BrokerReport::try_from(answer.report) {
                 reports.insert(node.to_string(), report);
                 if answer.features.contains(super::OFFSETS) {
                     offsets_from.insert(node.to_string());
                 }
                 true
+            } else {
+                false
             }
-            Err(_) => false,
-        },
+        }
         (Phase::Starting { started, .. }, SurveyKind::Start) => started.insert(node.to_string()),
         _ => false,
     };
@@ -457,16 +487,41 @@ pub(super) fn settle(shard: &mut ShardSurvey, now: Instant) {
     let next = match &apply.phase {
         Phase::Stopping {
             reports,
+            unreadable,
             offsets_from,
             started,
         } => {
             let missing: Vec<&str> = shard
                 .asked_brokers
                 .iter()
-                .filter(|b| !reports.contains_key(*b))
+                .filter(|b| !reports.contains_key(*b) && !unreadable.contains_key(*b))
                 .map(String::as_str)
                 .collect();
-            if missing.is_empty() {
+            if !unreadable.is_empty()
+                && (missing.is_empty() || now.duration_since(*started) >= ROUND_TIMEOUT)
+            {
+                let mut parts: Vec<String> = unreadable
+                    .iter()
+                    .map(|(broker, why)| {
+                        format!("{broker} could not stop or read its copy ({why})")
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    parts.push(format!(
+                        "{} did not stop within {} s",
+                        missing.join(", "),
+                        ROUND_TIMEOUT.as_secs()
+                    ));
+                }
+                Some(ended(
+                    "failed",
+                    format!(
+                        "{}; nothing was written, and the copies that stopped stay stopped until \
+                         the plan is applied again",
+                        parts.join(", and ")
+                    ),
+                ))
+            } else if missing.is_empty() {
                 // Offsets again from the post-stop answers: a broker rolled
                 // back since the survey would start from its first index.
                 let record = shard.planned_record(offsets_from, reports);
@@ -574,7 +629,9 @@ fn compare(
 /// start round. `store` is the applied state the write lands in.
 pub(super) async fn write_due(plans: &ReformPlans, store: &InMemoryStore, port: &dyn Propose) {
     for due in plans.take_due() {
-        let written = match writes::start_reformed_epoch(port, &due.key, due.start.clone()).await {
+        let written = match writes::start_reformed_epoch(store, port, &due.key, due.start.clone())
+            .await
+        {
             Ok(shard) => Ok(shard.group_epoch()),
             // A write committed for a request that was dropped before it
             // answered is refused the second time: the group moved on. The

@@ -244,9 +244,13 @@ impl RaftShards {
         let key = &survey.key;
         let mut open = self.open.lock().await;
         let dir = reform_dir(&self.broker, key, survey.incarnation)?;
-        let epoch = felix_storage::raft_copy::group_epoch(&dir)
-            .ok()?
-            .unwrap_or(0);
+        let epoch = match felix_storage::raft_copy::group_epoch(&dir) {
+            Ok(epoch) => epoch.unwrap_or(0),
+            Err(err) => {
+                tracing::warn!(shard = ?key, error = %err, "could not read the epoch of a Raft copy for a re-form");
+                return Some(WireReport::unreadable(sanitize_copy_error(&dir, &err)));
+            }
+        };
         if epoch != survey.epoch {
             // Not the epoch asked about: stopping it could stop a group a
             // re-form already started.
@@ -289,7 +293,7 @@ impl RaftShards {
             }
             Ok(Err(err)) => {
                 tracing::warn!(shard = ?key, error = %err, "could not stop a Raft copy for a re-form");
-                None
+                Some(WireReport::unreadable(sanitize_copy_error(&dir, &err)))
             }
             Err(_) => None,
         }
@@ -318,6 +322,23 @@ pub(super) fn reform_dir(
     .flatten()
 }
 
+/// Strip host filesystem paths from a copy read or stop error before sending
+/// it to the control plane.
+fn sanitize_copy_error(dir: &std::path::Path, err: &impl std::fmt::Display) -> String {
+    let mut text = err.to_string();
+    let dir_str = dir.display().to_string();
+    if !dir_str.is_empty() {
+        text = text.replace(&dir_str, "<copy>");
+    }
+    if let Some(parent) = dir.parent() {
+        let parent_str = parent.display().to_string();
+        if !parent_str.is_empty() && parent_str != "/" {
+            text = text.replace(&parent_str, "<data-dir>");
+        }
+    }
+    text
+}
+
 /// Read `dir`'s report at the survey's probes.
 fn read_report(
     broker: &felix_broker::Broker,
@@ -331,8 +352,24 @@ fn read_report(
         Ok(report) => Some(WireReport::from(&report)),
         Err(err) => {
             tracing::warn!(error = %err, shard = ?survey.key, "could not read the copy a re-form survey asks about");
-            None
+            Some(WireReport::unreadable(sanitize_copy_error(dir, &err)))
         }
+    }
+}
+
+/// Whether a failed report submission is transient and may succeed on the next
+/// tick (for example a control-plane election returning 503 or rate limiting).
+fn is_transient_report_failure(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+/// Log message for a failed report submission. Transient failures say the next
+/// tick will retry rather than claiming a plan will block.
+fn report_refusal_message(status: reqwest::StatusCode) -> &'static str {
+    if is_transient_report_failure(status) {
+        "the control plane could not record this broker's re-form reports; retrying on the next tick"
+    } else {
+        "the control plane refused this broker's re-form reports, so a plan that asks it will block"
     }
 }
 
@@ -368,15 +405,12 @@ pub(crate) async fn run<L: ControlPlaneLink>(
             refused = answer => refused,
         };
         let Some(status) = refused else { continue };
+        let message = report_refusal_message(status);
         if warned.is_none_or(|at: tokio::time::Instant| at.elapsed() >= REFUSAL_WARN_EVERY) {
             warned = Some(tokio::time::Instant::now());
-            tracing::warn!(
-                %status,
-                "the control plane refused this broker's re-form reports, so a plan that asks \
-                 it will block"
-            );
+            tracing::warn!(%status, "{message}");
         } else {
-            tracing::debug!(%status, "the control plane refused the re-form reports");
+            tracing::debug!(%status, "{message}");
         }
     }
 }

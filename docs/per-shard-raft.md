@@ -6615,11 +6615,14 @@ target counter (metadata level 36):
   liveness only. The way out is to declare it dead (`felixctl node
   declare-dead`) and delete its node (`DELETE /v1/nodes/{node_id}`), which
   takes it out of all brokers, and targets resume. From metadata level 67 the
-  delete is refused without the declaration. `felixctl node deregister` is not
-  enough: it marks the node `left` and keeps the record. The delete is also
-  refused while a shard names the broker. In that case start a broker under
-  the same node id on an empty data directory: it registers as a new process
-  and acknowledges.
+  delete is refused without the declaration. The delete is also refused while
+  a stream or cache delete fence waits on the node unless it is declared
+  dead. `felixctl node deregister` is not enough: it marks the node `left`
+  and keeps the record. The delete is also refused while a shard names the
+  broker. In that case declare the old directory dead first
+  (`felixctl node declare-dead <id>`) and then start a broker under the same
+  node id on an empty data directory: the old directory stays refused, and
+  the replacement registers as a new process and acknowledges.
 
 How a broker reports its copy id:
 
@@ -7176,32 +7179,28 @@ The standalone rules ("A standalone broker re-forms itself") apply with one
 change: the control plane's record decides the epoch, not a file beside the
 copy. Before the member opens, the broker:
 
-1. Plans the next epoch from its kept copy with the standalone rule and
-   decides what the plan owes the control plane's record. A record one
-   epoch behind the plan gets a request. A record that already holds the
-   plan's epoch, with the same bases and this copy as its only voter, is
-   started from. Anything else, such as a directory restored from before an
-   earlier re-form, leaves the copy as it is and the shard not ready. Only
-   then is the copy stopped (`CopyRoot::stop_alone`). Nothing is started
-   and no epoch is written. The plan is recorded on disk, so after a crash
-   the same request is built again.
+1. Plans the next epoch from the kept copy using the standalone rule and
+   decides what the plan owes the control plane: one epoch behind sends a
+   request; matching epoch, bases, and sole voter starts from it; anything
+   else (such as a rollback) leaves the copy stopped and not ready. Only then
+   is the copy stopped (`CopyRoot::stop_alone`) with the plan recorded on disk
+   so crashes rebuild the same request.
 2. Sends `POST /v1/nodes/{node_id}/reform/alone`. The control plane applies
-   `StartAloneEpoch` (metadata level 55) in one command: the group must be
-   alone on this broker, with no set change or move in flight, and the epoch
-   compare-and-swaps from the one the broker planned from. A request for an
-   epoch the record already holds is answered with the recorded shard and
-   writes nothing.
+   `StartAloneEpoch` (metadata level 55) if the group is alone on this broker
+   with no set change or move in flight, compare-and-swapping the epoch (an
+   already-recorded epoch answers as-is). From level 64, needing a new Raft
+   target also waits (`409`, retried per pass) while any registered broker
+   (including `left`) has not acknowledged a restored placement incarnation,
+   clearing once all ack or are declared dead and deleted; below 64 it refuses.
 3. Starts the copy from the seed the record holds, as an operator's re-form
    would.
 
-A crash before step 2 sends the same request again. A crash between steps 2
-and 3 finds the epoch recorded, sends nothing, and starts from the recorded
-seed. After step 3 nothing is owed. A lost answer or a timeout is retried
-on the next pass, since the open of a stopped copy fails and the next pass
-claims it again. A refusal leaves the shard not ready and the copy stopped
-where an operator's own stop leaves it, so an operator's re-form still
-works: its stop round answers, and the next pass starts the copy from the
-epoch the operator's re-form wrote.
+Crashes before step 2 resend the request; between 2 and 3 they start from the
+recorded seed without resending; after 3 nothing is owed. Lost answers or
+timeouts retry next pass (opening a stopped copy fails and reclaims it). A
+refusal leaves the shard not ready and stopped; the next pass retries while
+the condition lasts (such as pending restore acks), and an operator re-form
+still works via its stop round and next-pass start from the written epoch.
 
 The open may run before it can decide: before registration has said which
 fleet features are enabled, before the broker can reach the control plane,

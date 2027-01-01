@@ -253,7 +253,8 @@ pub(crate) fn epoch_target_waits(unacked: &[String]) -> String {
         "{} not acknowledged the placement incarnation, and the epoch's Raft target waits for \
          every registered broker; a running broker does so once it reaches the control plane, \
          so try again. If one is gone for good, declare it dead and delete its node, or if a \
-         shard still names it, start a broker under its node id on an empty data directory",
+         shard still names it, declare it dead first and then start a broker under its node id \
+         on an empty data directory",
         match unacked {
             [one] => format!("{one} has"),
             many => format!("{} have", many.join(", ")),
