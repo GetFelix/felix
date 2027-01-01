@@ -1174,9 +1174,19 @@ impl RaftShards {
             follow: None,
             retention: None,
         };
+        let (tick_interval, run_retention) = if retention_interval.is_zero() {
+            (retention::RECLAIM_WITHOUT_RETENTION_INTERVAL, false)
+        } else {
+            (retention_interval, true)
+        };
         // A cache group keeps its entries and counters in its own state, and
         // its leader expires them: there is no stream to open on the log.
         if key.kind == ShardKind::Cache {
+            member.retention = Some(Self::spawn_cache_reclaim(
+                self.me.clone(),
+                key.clone(),
+                tick_interval,
+            ));
             return Ok(member);
         }
         let handle = self
@@ -1192,17 +1202,14 @@ impl RaftShards {
             .context("open the stream on the member's log");
         match handle {
             Ok(handle) => {
-                // A zero interval is a valid setting when no log takes
-                // retention, and a timer cannot run on it.
-                member.retention = (!retention_interval.is_zero()).then(|| {
-                    Self::spawn_retention(
-                        self.me.clone(),
-                        key.clone(),
-                        member.log.clone(),
-                        handle.clone(),
-                        retention_interval,
-                    )
-                });
+                member.retention = Some(Self::spawn_retention(
+                    self.me.clone(),
+                    key.clone(),
+                    member.log.clone(),
+                    handle.clone(),
+                    tick_interval,
+                    run_retention,
+                ));
                 member.follow = self
                     .engine
                     .shard(key)

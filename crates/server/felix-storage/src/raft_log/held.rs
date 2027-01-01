@@ -7,15 +7,17 @@
 //!
 //! A sealed segment's frame headers are stored in the clear, so [`read`],
 //! [`generation_at`] and [`next_offset_at`] read a sealed directory without
-//! a key. [`trim_floor`] and [`memberships`] read frame bodies, and refuse a
-//! sealed segment as [`crate::CorruptionKind::SegmentKey`] until a keyring
-//! reaches them.
+//! a key. [`memberships`] reads frame bodies without a key and refuses a
+//! sealed segment as [`crate::CorruptionKind::SegmentKey`];
+//! [`trim_floor_with_keys`] and [`memberships_with_keys`] take the shard's
+//! keyring so re-form reads and surveys can open sealed segments.
 
 use std::io;
 use std::path::Path;
 
 use super::purged;
 use crate::disk_log::carried_floor::CarriedFloor;
+use crate::encryption::OpenKeyring;
 use crate::log::{Index, Offset};
 
 mod frames;
@@ -101,26 +103,40 @@ fn past_offsets(label: &str, index: Index) -> io::Error {
 
 /// The highest floor set by a trim record in `dir` at or below `through`,
 /// with that record's headers: the floor an open applies below its commit.
-/// Read the way [`read`] reads. Nothing is written.
-pub(crate) fn trim_floor(
+/// Opens sealed segments under `keys`. Read the way [`read`] reads. Nothing
+/// is written.
+pub(crate) fn trim_floor_with_keys(
     dir: &Path,
     label: &str,
     index_spacing_bytes: u64,
     through: Index,
+    keys: Option<&OpenKeyring>,
 ) -> io::Result<Option<CarriedFloor>> {
     let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
-    frames::trim_floor(&segments, through)
+    frames::trim_floor(&segments, through, keys)
 }
 
 /// The payload of every membership record in `dir` at or after `from`, by
 /// index, read the way [`read`] reads. Every record is read, so this is for
 /// a re-form's survey, not a hot path. Nothing is written.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn memberships(
     dir: &Path,
     label: &str,
     index_spacing_bytes: u64,
     from: Index,
 ) -> io::Result<Vec<(Index, bytes::Bytes)>> {
+    memberships_with_keys(dir, label, index_spacing_bytes, from, None)
+}
+
+/// [`memberships`], opening sealed segments under `keys`.
+pub(crate) fn memberships_with_keys(
+    dir: &Path,
+    label: &str,
+    index_spacing_bytes: u64,
+    from: Index,
+    keys: Option<&OpenKeyring>,
+) -> io::Result<Vec<(Index, bytes::Bytes)>> {
     let segments = frames::FrameSegments::list(dir, label, index_spacing_bytes)?;
-    frames::memberships(&segments, from)
+    frames::memberships(&segments, from, keys)
 }

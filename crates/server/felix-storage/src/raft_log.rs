@@ -1064,3 +1064,5 @@ fn raised(
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+
+pub use frame_store::{CacheLogSpace, MIN_RECLAIM_SEAL_BYTES};

@@ -2502,13 +2502,20 @@ A Raft log (`LogConfig::raft_log`) applies a trim's floor only once the trim
 record is below its commit offset, since an entry above it may still be cut
 by a later leader. Its retention sweep deletes no segment below a floor,
 because only openraft's purge may move a Raft log's start. That purge is
-what frees the disk: on the same retention timer every member writes a
-snapshot just below the floor and purges its log up to it, once the cluster
-finalizes `raft_stream_purge`. Until then the records stay on disk,
-unreadable. A leader purges no further than the match of a member that still
-answers; a member that is down is not waited for, and installs the snapshot
-when it is back. See `docs/per-shard-raft.md`, "Head trims" and "Purging
-below the floor".
+what frees the disk: on the same retention timer (or a 60-second reclaim
+timer when `retention_check_interval` is 0, which leaves retention itself off)
+every member seals an active segment of at least 1 MiB once the offset-rule
+marker is in place and the floor covers every record in it, writes a snapshot
+at the last entry ending at or below the floor (including zero-offset trim
+and group entries sitting at the floor), stores the floor in force and its
+headers to `raft-floor` before recording `raft-purged` or dropping segments,
+and purges its log up to that point once the cluster finalizes
+`raft_stream_purge`. Until then the records stay on disk, unreadable. A
+small `retention_bytes` still weighs sealed segments only and does not empty
+an active segment; a stream holding atomic commits refuses trims. A leader
+purges no further than the match of a member that still answers; a member
+that is down is not waited for, and installs the snapshot when it is back.
+See `docs/per-shard-raft.md`, "Head trims" and "Purging below the floor".
 
 openraft makes the purge call on the member's Raft core, which also sends
 its heartbeats, so the purge waits on no fsync it does not need. It writes

@@ -1925,6 +1925,50 @@ impl FrameLog {
         Ok(None)
     }
 
+    /// The index of the last held entry (including below the purged id) whose
+    /// end offset is at or below `offset`. Zero-offset entries sitting at
+    /// `offset` after the offset-rule marker are included. `None` when the log
+    /// holds no entry ending at or below `offset`. Headers only.
+    pub(crate) fn held_last_index_ending_by(&self, offset: Offset) -> Result<Option<Index>> {
+        self.check_usable()?;
+        // A segment starting at `offset` can begin with zero-offset entries
+        // ending at `offset`.
+        let from = self.newest_segment(|header| header.base_offset <= offset);
+        for segment in self.segments_from(from) {
+            if segment.next_index <= segment.header.first_index {
+                continue;
+            }
+            let index = segment.lookup(Seek::Offset(offset.saturating_sub(1)));
+            let reader = segment.open(&self.config, &self.label)?;
+            if let Some(first_past) = reader.first_index_ending_past(&index, offset, segment.end)? {
+                return Ok(first_past.prev());
+            }
+        }
+        Ok(self.last_held().map(|last| last.index))
+    }
+
+    /// Whether purging through `through` drops at least one sealed segment or
+    /// advances the log's readable start offset (purging an offset-consuming
+    /// entry).
+    pub(crate) fn purge_frees_record_or_segment(&self, through: Index) -> bool {
+        let current_first = self.first_index();
+        if through < current_first {
+            return false;
+        }
+        if self
+            .sealed
+            .first()
+            .is_some_and(|oldest| oldest.next_index <= through.saturating_next())
+        {
+            return true;
+        }
+        self.offset_at(through.saturating_next())
+            .ok()
+            .flatten()
+            .zip(self.offset_at(current_first).ok().flatten())
+            .is_some_and(|(after, before)| after > before)
+    }
+
     /// Each held entry's index, base offset and next offset in
     /// `from..until`, from the frame headers.
     fn each_base(

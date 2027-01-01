@@ -122,6 +122,12 @@ impl BackupHold {
         !std::mem::replace(&mut state.watched, true)
     }
 
+    /// Whether a backup hold currently defers snapshots for `member`.
+    pub(crate) fn holds(&self, member: &MemberHold) -> bool {
+        let state = self.state.lock();
+        state.holds(Instant::now()) && !member.held.lock().ended
+    }
+
     /// Start the snapshot openraft asks `member` for, or `None` to put it
     /// off. Under the hold's lock, so once [`Self::extend`] returns every
     /// build that was let through shows in [`MemberHold::built`].

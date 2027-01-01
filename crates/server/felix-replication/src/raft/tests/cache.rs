@@ -2505,3 +2505,247 @@ async fn caches_get_their_own_thread_where_stream_groups_get_none() {
     }
     cluster.stop().await;
 }
+
+fn del(key: &str, sequence: u64) -> CacheCommand {
+    CacheCommand::Delete {
+        key: key.into(),
+        version: None,
+        request: request(sequence),
+    }
+}
+
+/// **Deletes in a small cache free the log within a reclaim tick without
+/// keeping `cache_log_keep`, and an idle cache is snapshotted once.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reclaim_frees_cache_space_without_keeping_log_keep_and_snapshots_idle_once() {
+    let config = RuntimeConfig {
+        cache_snapshot_every: 1 << 20,
+        cache_log_keep: 1024,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(config, true);
+    cluster.form(N).await;
+    const VALUE: &[u8] = &[7; 128 << 10];
+    let mut seq = 1u64;
+    for i in 0..10 {
+        write(&cluster, 10 * seq, put(&format!("k{i}"), VALUE, seq)).await;
+        seq += 1;
+    }
+    let mut last = 0;
+    for i in 0..10 {
+        last = write(&cluster, 10 * seq, del(&format!("k{i}"), seq)).await;
+        seq += 1;
+    }
+    cluster.committed_everywhere(N, last).await;
+    for broker in BROKERS {
+        eventually(|| (cluster.last_applied(broker, N)?.index >= Index::new(last)).then_some(()))
+            .await;
+    }
+    // Leader and followers reclaim through `last` without keeping 1,024 entries.
+    for broker in BROKERS {
+        let purged = cluster
+            .runtime(broker)
+            .reclaim_cache_space(&shard(N))
+            .await
+            .expect("reclaimed");
+        assert!(purged >= last, "{broker}: purged={purged} < last={last}");
+    }
+    let snap_after = {
+        use openraft::async_runtime::watch::WatchReceiver;
+        cluster
+            .runtime(BROKERS[0])
+            .group(&shard(N))
+            .expect("group")
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map(|id| id.index)
+    };
+    // Idle cache: second reclaim tick does nothing and does not re-snapshot.
+    for broker in BROKERS {
+        assert_eq!(
+            cluster.runtime(broker).reclaim_cache_space(&shard(N)).await,
+            None,
+            "{broker} should not reclaim again when idle"
+        );
+    }
+    let snap_again = {
+        use openraft::async_runtime::watch::WatchReceiver;
+        cluster
+            .runtime(BROKERS[0])
+            .group(&shard(N))
+            .expect("group")
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map(|id| id.index)
+    };
+    assert_eq!(snap_again, snap_after);
+    agreed(&cluster).await;
+    cluster.stop().await;
+}
+
+/// **A backup hold defers cache space reclamation until the hold lapses.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backup_hold_defers_cache_reclaim_until_hold_ends() {
+    let hold = Duration::from_secs(2);
+    let config = RuntimeConfig {
+        cache_snapshot_every: 1 << 20,
+        cache_log_keep: 1024,
+        backup_hold: hold,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(config, true);
+    cluster.form(N).await;
+    const VALUE: &[u8] = &[3; 128 << 10];
+    let mut seq = 1u64;
+    for i in 0..10 {
+        write(&cluster, 10 * seq, put(&format!("k{i}"), VALUE, seq)).await;
+        seq += 1;
+    }
+    let mut last = 0;
+    for i in 0..10 {
+        last = write(&cluster, 10 * seq, del(&format!("k{i}"), seq)).await;
+        seq += 1;
+    }
+    cluster.committed_everywhere(N, last).await;
+    for broker in BROKERS {
+        cluster.runtime(broker).hold_for_backup().await;
+    }
+    assert_eq!(
+        cluster
+            .runtime(BROKERS[0])
+            .reclaim_cache_space(&shard(N))
+            .await,
+        None,
+        "backup hold must defer cache reclaim"
+    );
+    tokio::time::sleep(hold + Duration::from_millis(100)).await;
+    let purged = cluster
+        .runtime(BROKERS[0])
+        .reclaim_cache_space(&shard(N))
+        .await
+        .expect("reclaimed after hold expired");
+    assert!(purged >= last);
+    cluster.stop().await;
+}
+
+/// **A cache snapshot taken at the entry count, with a few deletes after it,
+/// does not stop the reclaim tick from freeing the segment.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reclaim_after_count_snapshot_with_deletes_frees_segment() {
+    let config = RuntimeConfig {
+        cache_snapshot_every: 8,
+        cache_log_keep: 4,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(config, true);
+    cluster.form(N).await;
+    const VALUE: &[u8] = &[9; 128 << 10];
+    let mut seq = 1u64;
+    for i in 0..10 {
+        write(&cluster, 10 * seq, put(&format!("k{i}"), VALUE, seq)).await;
+        seq += 1;
+    }
+    // Wait for the entry-count snapshot to land (entries 0..=7 are 8 entries).
+    eventually(|| {
+        use openraft::async_runtime::watch::WatchReceiver;
+        cluster
+            .runtime(BROKERS[0])
+            .group(&shard(N))?
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map(|id| id.index)
+    })
+    .await;
+    // Delete all keys after the count snapshot.
+    let mut last = 0;
+    for i in 0..10 {
+        last = write(&cluster, 10 * seq, del(&format!("k{i}"), seq)).await;
+        seq += 1;
+    }
+    cluster.committed_everywhere(N, last).await;
+    for broker in BROKERS {
+        eventually(|| (cluster.last_applied(broker, N)?.index >= Index::new(last)).then_some(()))
+            .await;
+        let purged = cluster
+            .runtime(broker)
+            .reclaim_cache_space(&shard(N))
+            .await
+            .expect("reclaimed");
+        assert!(purged >= last, "{broker}: purged={purged} < last={last}");
+    }
+    agreed(&cluster).await;
+    cluster.stop().await;
+}
+
+/// **A cache member that was down through a reclaim purge catches up via
+/// snapshot install and matches the quorum state.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn down_cache_member_catches_up_after_reclaim_purge() {
+    let config = RuntimeConfig {
+        cache_snapshot_every: 1 << 20,
+        cache_log_keep: 1024,
+        ..timers()
+    };
+    let mut cluster = Cluster::with(config, true);
+    cluster.form(N).await;
+    let first = write(&cluster, 10, put("keep", b"v", 1)).await;
+    cluster.committed_everywhere(N, first).await;
+
+    let leader = cluster.elected(N).await;
+    let down_broker = BROKERS
+        .iter()
+        .copied()
+        .find(|b| *b != &*leader.broker)
+        .expect("a follower");
+    cut_off(&cluster, down_broker);
+
+    const VALUE: &[u8] = &[5; 128 << 10];
+    let mut seq = 2u64;
+    for i in 0..10 {
+        write(&cluster, 10 * seq, put(&format!("tmp{i}"), VALUE, seq)).await;
+        seq += 1;
+    }
+    let mut last = 0;
+    for i in 0..10 {
+        last = write(&cluster, 10 * seq, del(&format!("tmp{i}"), seq)).await;
+        seq += 1;
+    }
+    for broker in BROKERS {
+        if broker != down_broker {
+            eventually(|| {
+                (cluster.last_applied(broker, N)?.index >= Index::new(last)).then_some(())
+            })
+            .await;
+        }
+    }
+    // Wait until the leader observes `down_broker` as silent and reclaims past it.
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    let purged = loop {
+        if let Some(p) = cluster
+            .runtime(&leader.broker)
+            .reclaim_cache_space(&shard(N))
+            .await
+            && p >= last
+        {
+            break p;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "leader never reclaimed past silent follower"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(purged >= last);
+
+    joined(&cluster, down_broker);
+    eventually(|| (cluster.last_applied(down_broker, N)?.index >= Index::new(last)).then_some(()))
+        .await;
+    agreed(&cluster).await;
+    cluster.stop().await;
+}

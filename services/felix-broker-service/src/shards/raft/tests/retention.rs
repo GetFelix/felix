@@ -359,9 +359,9 @@ async fn retention_writes_nothing_until_raft_head_trim_is_finalized() {
     shard.shards.runtime.shutdown().await;
 }
 
-/// **A zero retention interval starts no retention timer**, which could not
-/// run on it. It is valid while no stream sets retention, and one that does
-/// is refused at registration.
+/// **A zero retention interval runs the 60s reclaim timer without retention.**
+/// Retention itself stays off, while trims and cache space reclamation still
+/// free disk space on the 60s tick.
 #[tokio::test]
 async fn a_zero_retention_interval_starts_no_timer() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -387,7 +387,7 @@ async fn a_zero_retention_interval_starts_no_timer() {
         .await
         .get(&key("orders", 0))
         .map(|member| member.retention.is_some());
-    assert_eq!(running, Some(false));
+    assert_eq!(running, Some(true));
     shards.runtime.shutdown().await;
 }
 
@@ -588,5 +588,52 @@ async fn retention_seals_and_trims_an_idle_active_segment_past_age() {
     let second = shards.enforce_retention(&orders, &log, &handle).await;
     assert_eq!(second, Pass::Nothing);
 
+    shards.runtime.shutdown().await;
+}
+
+/// **A small `retention_bytes` weighs sealed segments only and does not empty
+/// an active segment holding fresh records.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_retention_bytes_does_not_empty_active_segment() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let config = LogConfig {
+        fsync_mode: FsyncMode::None,
+        preallocate_segments: false,
+        segment_size_bytes: 64 << 20,
+        retention_bytes: Some(1),
+        retention_check_interval: NO_TIMER,
+        ..LogConfig::default()
+    };
+    let broker = broker_with_config(
+        root.path(),
+        1,
+        INCARNATION,
+        ConsistencyLevel::Leader,
+        config,
+    )
+    .await;
+    broker.allow_raft_head_trims_when(|| true);
+    let shards = shards(&broker);
+    lead_orders(&shards).await;
+    let orders = key("orders", 0);
+    let term = shards.leading(&orders).expect("term");
+    let engine = Arc::new(engine(&shards));
+    let handle = broker
+        .resolve_stream_handle("t1", "ns", "orders", 0)
+        .await
+        .expect("handle");
+    let log = shards.log_of(&orders).await.expect("log");
+
+    for _ in 0..5 {
+        publish_one(&broker, &engine, &handle, term).await;
+    }
+    assert_eq!(log.segment_firsts().len(), 1, "still on one active segment");
+    let pass = shards.enforce_retention(&orders, &log, &handle).await;
+    assert_eq!(pass, Pass::Nothing);
+    assert_eq!(
+        log.readable_base(),
+        0,
+        "active segment must remain readable"
+    );
     shards.runtime.shutdown().await;
 }

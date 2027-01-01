@@ -155,3 +155,345 @@ async fn a_purge_drops_the_keys_of_the_segments_it_removed() {
     );
     store.close().await.expect("close");
 }
+
+async fn append_record(store: &FrameStore, at: u64, mark: RecordMark, payload: &[u8]) {
+    let record = AppendRecord {
+        payload: bytes::Bytes::copy_from_slice(payload),
+        timestamp_micros: 0,
+        mark,
+        publisher: None,
+        headers: None,
+    };
+    let writers = WrittenBy::Writers(vec![crate::log::Epoch {
+        generation: 2,
+        start_offset: 0,
+    }]);
+    let appended = store
+        .append_pending_at_timed(Index::new(at), vec![record], writers, None)
+        .await
+        .map_err(|_| "refused")
+        .expect("append");
+    assert!(appended.is_some(), "entry at {at} did not follow the log");
+}
+
+/// **A switched stream log purges zero-offset entries sitting at the floor,
+/// seals a trim-covered active segment >= 1 MiB, and keeps unswitched logs
+/// unsealed.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ending_by_bound_and_trim_covered_active_sealing() {
+    // Unswitched log: must NOT seal even with >= 1 MiB covered by a trim floor.
+    let unswitched_dir = tempdir().expect("dir");
+    let mut unswitched_cfg = frame_config(FsyncMode::OnCommit);
+    unswitched_cfg.frames.segment_bytes = 64 << 20;
+    let unswitched = FrameStore::open(unswitched_dir.path(), "t/ns/raft/0", unswitched_cfg)
+        .expect("open unswitched");
+    let chunk = vec![b'a'; 128 << 10];
+    for idx in 0..10u64 {
+        append_record(&unswitched, idx, RecordMark::None, &chunk).await;
+    }
+    append_record(&unswitched, 10, RecordMark::Trim { floor: 11 }, b"hdr").await;
+    unswitched.sync().await.expect("sync");
+    unswitched
+        .save_committed(Index::new(11), 1)
+        .await
+        .expect("commit");
+    assert_eq!(unswitched.readable_base(), 11);
+    assert!(
+        !unswitched.seal_trimmed_active().await.expect("seal"),
+        "an unswitched log must not be sealed by seal_trimmed_active"
+    );
+    unswitched.close().await.expect("close");
+
+    // Switched log: zero-offset marker, data records, trim to the tail, and
+    // zero-offset group entries sitting at the floor.
+    let dir = tempdir().expect("dir");
+    let mut cfg = frame_config(FsyncMode::OnCommit);
+    cfg.frames.segment_bytes = 64 << 20;
+    let store = FrameStore::open(dir.path(), "t/ns/raft/1", cfg).expect("open");
+    append_record(&store, 0, RecordMark::OffsetRule, &[]).await;
+    for idx in 1..=9u64 {
+        append_record(&store, idx, RecordMark::None, &chunk).await;
+    }
+    // Data records 1..=9 take offsets 0..9, so next_offset == 9.
+    assert_eq!(store.tail_offset_now(), 9);
+    // Trim to the tail (floor == 9), then append a zero-offset group entry.
+    append_record(&store, 10, RecordMark::Trim { floor: 9 }, b"tail-hdr").await;
+    append_record(&store, 11, RecordMark::Group, b"grp").await;
+    store.sync().await.expect("sync");
+    store
+        .save_committed(Index::new(12), 1)
+        .await
+        .expect("commit");
+    assert_eq!(store.tail_offset_now(), 9);
+    assert_eq!(store.readable_base(), 9);
+    // index_at_offset(9) stops at the zero-offset trim (index 10), while
+    // last_index_ending_by(9) includes both trim (10) and group entry (11).
+    assert_eq!(store.index_at_offset(9).expect("at"), Index::new(10));
+    assert_eq!(
+        store.last_index_ending_by(9).expect("ending by"),
+        Some(Index::new(11))
+    );
+    // Entry 0 (marker) ends at offset 0.
+    assert_eq!(
+        store.last_index_ending_by(0).expect("ending by 0"),
+        Some(Index::new(0))
+    );
+    assert!(store.purge_frees_record_or_segment(Index::new(11)));
+    assert!(
+        store.seal_trimmed_active().await.expect("seal"),
+        "switched trim-covered active segment >= 1 MiB should seal"
+    );
+    assert!(
+        on_disk(dir.path()).len() >= 2,
+        "expected a new active segment after sealing"
+    );
+    // A second call with an empty active segment does nothing.
+    assert!(!store.seal_trimmed_active().await.expect("no-op seal"));
+    store.close().await.expect("close");
+}
+
+/// **A pending seal during `seal_trimmed_active` nudges a flush and lets the
+/// next call seal without any new publish.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_seal_is_nudged_and_finishes_without_new_publish() {
+    let dir = tempdir().expect("dir");
+    let mut cfg = frame_config(FsyncMode::OnCommit);
+    cfg.frames.segment_bytes = 64 << 20;
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", cfg).expect("open");
+    append_record(&store, 0, RecordMark::OffsetRule, &[]).await;
+    let chunk = vec![b'z'; 128 << 10];
+    for idx in 1..=9u64 {
+        append_record(&store, idx, RecordMark::None, &chunk).await;
+    }
+    append_record(&store, 10, RecordMark::Trim { floor: 9 }, b"h").await;
+    store.sync().await.expect("sync");
+    store
+        .save_committed(Index::new(11), 1)
+        .await
+        .expect("commit");
+    // Roll explicitly while holding syncs so a seal stays pending.
+    let held = store.hold_syncs().await;
+    let rolled = {
+        let mut log = store.inner.log.write();
+        let next = log.next_index();
+        log.roll_active_if_at(next).expect("roll")
+    };
+    assert!(rolled.is_some());
+    assert!(
+        !store.seal_trimmed_active().await.expect("pending"),
+        "must return false while seal is pending"
+    );
+    drop(held);
+    assert!(
+        until(|| store.inner.log.read().sealing().is_none()).await,
+        "nudged flush should settle the pending seal without any new publish"
+    );
+    assert!(on_disk(dir.path()).len() >= 2);
+    store.close().await.expect("close");
+}
+
+/// **A purge persists `raft-floor` before recording `raft-purged` or dropping
+/// segments, so a member that purged its own trim entry keeps the floor and
+/// headers across reopen and across a crash at any step.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purge_persists_carried_floor_before_purged_id_and_survives_reopen() {
+    let dir = tempdir().expect("dir");
+    let mut cfg = frame_config(FsyncMode::OnCommit);
+    cfg.frames.segment_bytes = 64 << 20;
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", cfg.clone()).expect("open");
+    let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
+        .expect("raft log");
+    append_record(&store, 0, RecordMark::OffsetRule, &[]).await;
+    append_record(&store, 1, RecordMark::None, b"rec-1").await;
+    append_record(&store, 2, RecordMark::Trim { floor: 1 }, b"keep-me").await;
+    store.sync().await.expect("sync");
+    store
+        .save_committed(Index::new(3), 1)
+        .await
+        .expect("commit");
+    assert_eq!(store.readable_base(), 1);
+    assert!(
+        crate::disk_log::carried_floor::load(dir.path(), None)
+            .expect("load")
+            .is_none()
+    );
+
+    // Step 1: carry_floor_before_purge writes raft-floor before raft-purged.
+    store.carry_floor_before_purge().expect("carry floor");
+    let saved = crate::disk_log::carried_floor::load(dir.path(), None)
+        .expect("load")
+        .expect("raft-floor written");
+    assert_eq!(saved.floor, 1);
+    assert_eq!(saved.headers, bytes::Bytes::from_static(b"keep-me"));
+    assert!(
+        crate::raft_log::purged::load(dir.path())
+            .expect("purged")
+            .is_none(),
+        "raft-purged must not exist yet"
+    );
+
+    // Step 2: purge through the trim entry itself (index 2).
+    raft.purge(log_id(1, 2)).await.expect("purge");
+    raft.drain_flushes().await.expect("drain");
+    store.close().await.expect("close");
+
+    // Step 3: reopen and verify floor + headers survived without the trim entry.
+    let reopened = FrameStore::open(dir.path(), "t/ns/raft/0", cfg).expect("reopen");
+    let trim = reopened.head_trim().expect("carried floor restored");
+    assert_eq!(trim.floor, 1);
+    assert_eq!(trim.headers, bytes::Bytes::from_static(b"keep-me"));
+    assert_eq!(reopened.readable_base(), 1);
+    reopened.close().await.expect("close");
+}
+
+/// **Many small trims on a switched log produce at most one segment per 1 MiB
+/// written.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_trims_make_at_most_one_segment_per_mib() {
+    let dir = tempdir().expect("dir");
+    let mut cfg = frame_config(FsyncMode::OnCommit);
+    cfg.frames.segment_bytes = 64 << 20;
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", cfg).expect("open");
+    append_record(&store, 0, RecordMark::OffsetRule, &[]).await;
+    let mut idx = 1u64;
+    let payload = vec![b'p'; 1024];
+    let mut seals = 0u64;
+    for off in 1..=40u64 {
+        append_record(&store, idx, RecordMark::None, &payload).await;
+        idx += 1;
+        append_record(&store, idx, RecordMark::Trim { floor: off }, b"t").await;
+        idx += 1;
+        store.sync().await.expect("sync");
+        store
+            .save_committed(Index::new(idx), 1)
+            .await
+            .expect("commit");
+        if store.seal_trimmed_active().await.expect("seal") {
+            seals += 1;
+        }
+    }
+    assert_eq!(seals, 0, "well under 1 MiB written, no segment should seal");
+    assert_eq!(on_disk(dir.path()).len(), 1);
+    store.close().await.expect("close");
+}
+
+fn copy_files(from: &Path, to: &Path) {
+    for entry in std::fs::read_dir(from).expect("read dir") {
+        let path = entry.expect("entry").path();
+        if path.is_file() {
+            std::fs::copy(&path, to.join(path.file_name().expect("name"))).expect("copy");
+        }
+    }
+}
+
+/// **A crash on any side of the `raft-floor` write and the purge preserves the
+/// floor and leaves no window where a purged trim loses its floor.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crash_states_around_floor_write_and_purge_keep_the_floor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().expect("dir");
+    let before_purged = tempdir().expect("before_purged");
+    let before_unlink = tempdir().expect("before_unlink");
+    let mut cfg = frame_config(FsyncMode::OnCommit);
+    cfg.frames.segment_bytes = 256;
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", cfg.clone()).expect("open");
+    store.set_ceiling_wait_for_tests(BOUND);
+    let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
+        .expect("raft");
+    append_record(&store, 0, RecordMark::OffsetRule, &[]).await;
+    let pad = vec![b'd'; 200];
+    for idx in 1..=6u64 {
+        append_record(&store, idx, RecordMark::None, &pad).await;
+    }
+    append_record(&store, 7, RecordMark::Trim { floor: 4 }, b"hdr-4").await;
+    for idx in 8..=10u64 {
+        append_record(&store, idx, RecordMark::None, &pad).await;
+    }
+    store.sync().await.expect("sync");
+    store
+        .save_committed(Index::new(11), 1)
+        .await
+        .expect("commit");
+
+    // 1. After raft-floor syncs, before raft-purged exists: both trim & file exist.
+    store.carry_floor_before_purge().expect("carry");
+    copy_files(dir.path(), before_purged.path());
+    assert!(
+        crate::raft_log::purged::load(before_purged.path())
+            .expect("purged")
+            .is_none()
+    );
+    let reopened =
+        FrameStore::open(before_purged.path(), "t/ns/raft/0", cfg.clone()).expect("open");
+    assert_eq!(reopened.head_trim().expect("floor").floor, 4);
+    assert_eq!(
+        reopened.head_trim().expect("headers").headers,
+        bytes::Bytes::from_static(b"hdr-4")
+    );
+    reopened.close().await.expect("close");
+
+    // 2. After raft-purged, before segment unlink: raft-floor keeps floor and
+    // purged entries remain hidden.
+    store.hold_unlinks();
+    raft.purge(log_id(1, 7)).await.expect("purge");
+    assert!(until(|| store.unlinks_started() > 0).await);
+    copy_files(dir.path(), before_unlink.path());
+    store.release_unlinks();
+    raft.drain_flushes().await.expect("drain");
+    store.close().await.expect("close");
+
+    let reopened =
+        FrameStore::open(before_unlink.path(), "t/ns/raft/0", cfg.clone()).expect("open");
+    assert_eq!(reopened.head_trim().expect("floor").floor, 4);
+    assert_eq!(reopened.readable_base(), 4);
+    assert_eq!(
+        reopened.inner.log.read().first_index(),
+        Index::new(8),
+        "purged entries stay hidden before unlink"
+    );
+    reopened.close().await.expect("close");
+
+    // 3. After segment removal: raft-floor still keeps floor and headers.
+    let reopened = FrameStore::open(dir.path(), "t/ns/raft/0", cfg.clone()).expect("open");
+    assert_eq!(reopened.head_trim().expect("floor").floor, 4);
+    assert_eq!(
+        reopened.head_trim().expect("headers").headers,
+        bytes::Bytes::from_static(b"hdr-4")
+    );
+    reopened.close().await.expect("close");
+
+    // 4. Failed raft-floor write aborts purge before raft-purged is written.
+    let ro_dir = tempdir().expect("ro");
+    let store = FrameStore::open(ro_dir.path(), "t/ns/raft/1", cfg.clone()).expect("open");
+    let mut raft = RaftLog::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
+        .expect("raft");
+    append_record(&store, 0, RecordMark::OffsetRule, &[]).await;
+    append_record(&store, 1, RecordMark::None, b"rec").await;
+    append_record(&store, 2, RecordMark::Trim { floor: 1 }, b"hdr-1").await;
+    store.sync().await.expect("sync");
+    store
+        .save_committed(Index::new(3), 1)
+        .await
+        .expect("commit");
+    let orig_mode = std::fs::metadata(ro_dir.path())
+        .expect("meta")
+        .permissions()
+        .mode();
+    // Skip read-only check when running as root (UID 0 ignores 0o555).
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::set_permissions(ro_dir.path(), std::fs::Permissions::from_mode(0o555))
+            .expect("chmod 555");
+        let err = raft.purge(log_id(1, 2)).await;
+        std::fs::set_permissions(ro_dir.path(), std::fs::Permissions::from_mode(orig_mode))
+            .expect("restore mode");
+        assert!(err.is_err(), "purge must fail when raft-floor cannot sync");
+        assert!(
+            crate::raft_log::purged::load(ro_dir.path())
+                .expect("purged")
+                .is_none(),
+            "raft-purged must not be written after failed raft-floor sync"
+        );
+    }
+    store.close().await.expect("close");
+}
