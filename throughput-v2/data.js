@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798760260240,
+  "lastUpdate": 1798762291940,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93652,6 +93652,58 @@ window.BENCHMARK_DATA = {
             "range": "3526.68",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1027081.32\nmean: 1026458.13\nstdev: 3526.68\ncv: 0.34%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0b25b195de8f032eb2de1040493a7448c06f1383",
+          "message": "fix(raft): witness standalone restore bounds beside run witness (#3308) (#4246)\n\nPersist per-shard monotonic (index, offset) bounds in `<witness>.restore`\nbeside the run witness in `/dev/shm`. Opening a copy, judging a rotated\ncopy, and planning a standalone re-form merge epoch base and log bounds\ninto that file, which `witness()` leaves untouched across runs and\nrestores within the same OS boot.\n\nWhen a standalone broker restores a backup taken before an earlier\nrestore epoch in the same boot, `alone::plan` folds the witnessed bound\ninto `given` (and `offsets`), refusing to start if a backward clock\nwould let the restore time line land inside offsets the lost epoch\ncould have issued.\n\nCloses #3308\n\nSpec-Unaffected: standalone restore witness in run_state/raft_copy; no TLA+ spec models standalone restore time-line witnesses\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-01T00:04:27Z",
+          "tree_id": "d6d88ab325c4a1b795da66ce3f2552d065f5406a",
+          "url": "https://github.com/GetFelix/felix/commit/0b25b195de8f032eb2de1040493a7448c06f1383"
+        },
+        "date": 1798762291188,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 755710.38,
+            "range": "48043.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 755710.38\nmean: 749123.88\nstdev: 48043.63\ncv: 6.41%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 755710.38,
+            "range": "48043.63",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 755710.38\nmean: 749123.88\nstdev: 48043.63\ncv: 6.41%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 175424.84,
+            "range": "3297.20",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 175424.84\nmean: 174408.30\nstdev: 3297.20\ncv: 1.89%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1754248.36,
+            "range": "32972.00",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1754248.36\nmean: 1744082.95\nstdev: 32972.00\ncv: 1.89%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
