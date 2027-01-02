@@ -15,7 +15,7 @@
 mod record;
 mod view;
 
-pub use record::{CommitRecord, StateOp};
+pub use record::{CommitRecord, StateOp, commit_ops_overhead};
 pub(crate) use view::{Entry as StateEntry, StateView};
 
 use felix_storage::log::LogRecord;

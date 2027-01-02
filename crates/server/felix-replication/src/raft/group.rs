@@ -4643,6 +4643,29 @@ impl Group {
             self.log.frame_store().counted_storage_bytes(),
         ))
     }
+
+    /// Snapshot of this member's leadership, term, counted storage bytes, and
+    /// current voter count, or `None` once stopped.
+    pub(crate) fn storage_usage(&self) -> Option<(bool, u64, u64, u32)> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        if self.stopped.load(Ordering::Relaxed) {
+            return None;
+        }
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        let leading = metrics.state == ServerState::Leader;
+        let voters = metrics
+            .membership_config
+            .membership()
+            .voter_ids()
+            .count()
+            .max(1) as u32;
+        Some((
+            leading,
+            metrics.current_term,
+            self.log.frame_store().counted_storage_bytes(),
+            voters,
+        ))
+    }
 }
 
 enum Probe {

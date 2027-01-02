@@ -272,3 +272,125 @@ async fn reporter_assembles_paginated_answers_keeps_version_on_loss_and_updates_
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn persisted_answer_file_enforces_across_restart_and_corrupt_file_is_ignored() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let link = ScriptedLink::default();
+    let guard = Arc::new(StorageGuard::default());
+    let mut reporter = Reporter::default();
+
+    let shard_key = felix_broker::ShardQuotaKey::new("t1", "ns1", "orders", false, 0);
+    let led = vec![ShardSample {
+        tenant_id: "t1".to_string(),
+        namespace: "ns1".to_string(),
+        stream: "orders".to_string(),
+        kind: ShardKind::Stream,
+        shard: 0,
+        incarnation: 1,
+        term: 2,
+        bytes: 10 * 1024 * 1024,
+    }];
+    let local = vec![felix_broker::LocalShardSample {
+        key: shard_key.clone(),
+        incarnation: Some(1),
+        counted_bytes: 10 * 1024 * 1024,
+        leading: true,
+        replicas: 1,
+    }];
+
+    link.push_json(&serde_json::json!({
+        "control_plane_term": 4,
+        "answer_version": "4:7",
+        "full": true,
+        "next_cursor": null,
+        "tenants": [{"tenant_id": "t1", "limit_bytes": 10485760, "used_bytes": 10485760, "settled": true}],
+        "namespaces": [],
+        "shards": [{
+            "tenant_id": "t1",
+            "namespace": "ns1",
+            "stream": "orders",
+            "kind": "stream",
+            "shard": 0,
+            "incarnation": 1,
+            "term": 2,
+            "bytes": 10485760,
+            "replicas": 1
+        }],
+        "low_disk_nodes": []
+    }));
+
+    assert!(
+        reporter
+            .round_with_local(
+                &link,
+                "broker-a",
+                None,
+                1,
+                "0000000000000000000000000000000a",
+                &led,
+                local.clone(),
+                BTreeMap::new(),
+                &guard,
+                Some(dir.path()),
+            )
+            .await
+    );
+    assert!(dir.path().join(ANSWER_FILE_NAME).exists());
+
+    // Simulate broker restart with control plane unreachable: fresh StorageGuard
+    // loads persisted answer file and immediately enforces the 10 MiB limit.
+    let loaded = load_persisted_answer(dir.path()).expect("persisted answer loaded");
+    assert_eq!(loaded.control_plane_term, 4);
+    assert_eq!(loaded.answer_version.as_deref(), Some("4:7"));
+    let restarted = Arc::new(StorageGuard::default());
+    restarted.apply_storage_answer(loaded.to_guard_input(), local, Instant::now());
+    assert!(
+        restarted.admit_write_with_cost(&shard_key, 1).is_err(),
+        "restarted broker enforces persisted quota before first control-plane answer"
+    );
+
+    // Corrupt answer file is ignored safely (logs and enforces nothing until first answer).
+    std::fs::write(dir.path().join(ANSWER_FILE_NAME), b"{not valid json").expect("corrupt write");
+    assert!(load_persisted_answer(dir.path()).is_none());
+}
+
+#[tokio::test]
+async fn leadership_start_wakes_storage_reporter_only_for_limited_tenant() {
+    let guard = Arc::new(StorageGuard::default());
+    let wake = guard.leader_report_wake();
+    let limited_shard = felix_broker::ShardQuotaKey::new("t1", "ns", "orders", false, 0);
+    let unlimited_shard = felix_broker::ShardQuotaKey::new("t2", "ns", "orders", false, 0);
+
+    guard.apply_storage_answer(
+        felix_broker::StorageAnswerInput {
+            control_plane_term: 1,
+            full: true,
+            tenants: vec![felix_broker::TenantAnswerInput {
+                tenant_id: "t1".into(),
+                limit_bytes: Some(10 * 1024 * 1024),
+                used_bytes: 1024 * 1024,
+                settled: true,
+            }],
+            namespaces: vec![],
+            shards: vec![],
+        },
+        vec![],
+        Instant::now(),
+    );
+
+    // Starting leadership for unlimited tenant t2 does NOT fire wake.
+    guard.set_shard_leading(&unlimited_shard, true, Some(1024 * 1024), Some(1), Some(1));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), wake.notified())
+            .await
+            .is_err(),
+        "unlimited tenant should not trigger immediate report wake"
+    );
+
+    // Starting leadership for limited tenant t1 fires wake immediately.
+    guard.set_shard_leading(&limited_shard, true, Some(1024 * 1024), Some(1), Some(1));
+    tokio::time::timeout(Duration::from_millis(50), wake.notified())
+        .await
+        .expect("limited tenant leadership start wakes reporter immediately");
+}

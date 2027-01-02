@@ -9,7 +9,7 @@ mod per_ip;
 mod tenant_rate;
 
 pub(crate) use per_ip::{PerIpLimiter, PerIpPermit};
-pub(crate) use tenant_rate::TenantRates;
+pub(crate) use tenant_rate::{TenantRates, encoded_rate_bytes};
 
 use std::sync::Arc;
 

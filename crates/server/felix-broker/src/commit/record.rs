@@ -147,3 +147,18 @@ fn take_bytes(buf: &mut Bytes) -> Result<Bytes> {
 fn malformed(reason: String) -> BrokerError {
     BrokerError::MalformedCommit(reason)
 }
+
+/// Extra bytes [`CommitRecord::encode`] adds beyond `event.len()`: version (1),
+/// event length (4), operation count (4), and each encoded [`StateOp`].
+pub fn commit_ops_overhead(ops: &[StateOp]) -> u64 {
+    let mut extra: u64 = 9;
+    for op in ops {
+        extra = extra.saturating_add(match op {
+            StateOp::Put { key, value } => 9u64
+                .saturating_add(key.len() as u64)
+                .saturating_add(value.len() as u64),
+            StateOp::Delete { key } => 5u64.saturating_add(key.len() as u64),
+        });
+    }
+    extra
+}

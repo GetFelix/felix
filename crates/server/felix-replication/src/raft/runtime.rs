@@ -2203,4 +2203,17 @@ impl GroupRuntime {
             .map(|group| ((*group.id.shard).clone(), group.id.epoch))
             .collect()
     }
+
+    /// Every open durable group (led and followed), as
+    /// `(group_id, leading, term, counted_bytes, voters)`.
+    pub fn all_storage_usage(&self) -> Vec<(GroupId, bool, u64, u64, u32)> {
+        let ticked = self.inner.registry.ticked();
+        let mut out = Vec::with_capacity(ticked.len());
+        for group in ticked.iter() {
+            if let Some((leading, term, bytes, voters)) = group.storage_usage() {
+                out.push((group.id.clone(), leading, term, bytes, voters));
+            }
+        }
+        out
+    }
 }

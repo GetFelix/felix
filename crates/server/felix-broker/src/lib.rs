@@ -60,6 +60,7 @@ pub use broker::{
     LogKind, MountedStream, OwedRecords, OwedSequences, ProducerTurn, ProposalCommitted,
     ProposalFailed, ProposedPublish, ProposedTrim, PublishOutcome, RECORD_SEQUENCE_WRAP,
     RecordsClaim, SequenceReuse, StreamHandle, StreamMetadata, TrimFailed, TrimOutcome, TrimStep,
+    encoded_stream_entry_bytes,
 };
 pub use error::{BrokerError, NotReadable, Result};
 pub use handoff::{ShardHandoff, ShardMoved};
@@ -77,7 +78,7 @@ pub use stream::{
 
 // Atomic commits.
 pub use broker::StateRead;
-pub use commit::{CommitRecord, StateOp, client_record};
+pub use commit::{CommitRecord, StateOp, client_record, commit_ops_overhead};
 
 // Caches.
 pub use cache::{CacheChangeEvent, CacheWatchFilter, CacheWatchHub, CacheWatchSubscription};
@@ -92,4 +93,8 @@ pub use queue::{
 
 // Durability.
 pub use durable::{DurableStorage, StreamLog, append_time_now};
-pub use storage_guard::{DiskRoom, GroupRequest, StorageGuard, StorageLimit};
+pub use storage_guard::{
+    DiskRoom, GroupRequest, HOLD_HIGH_DURATION, LocalShardSample, MIN_SHARD_STORAGE_BYTES,
+    NamespaceAnswerInput, PendingWrite, ShardAnswerInput, ShardQuotaKey, StorageAnswerInput,
+    StorageGuard, StorageLimit, TenantAnswerInput,
+};

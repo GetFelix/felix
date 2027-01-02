@@ -930,5 +930,34 @@ impl StreamHandle {
     }
 }
 
+impl Broker {
+    /// Counted storage bytes (`max(log + snapshot, 1 MiB)`) for one open
+    /// durable stream shard, if currently open on a Raft frame log.
+    pub async fn stream_counted_storage_bytes(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        shard: u32,
+    ) -> Option<u64> {
+        let topics = self.topics.read().await;
+        let state = topics.get(&TopicKeyRef::new(tenant_id, namespace, stream, shard))?;
+        state.durable.as_ref()?.counted_storage_bytes()
+    }
+
+    /// Non-blocking version of [`Self::stream_counted_storage_bytes`].
+    pub fn try_stream_counted_storage_bytes(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        stream: &str,
+        shard: u32,
+    ) -> Option<u64> {
+        let topics = self.topics.try_read().ok()?;
+        let state = topics.get(&TopicKeyRef::new(tenant_id, namespace, stream, shard))?;
+        state.durable.as_ref()?.counted_storage_bytes()
+    }
+}
+
 #[cfg(test)]
 mod tests;

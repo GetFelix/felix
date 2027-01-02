@@ -3307,6 +3307,12 @@ impl FrameStore {
     pub fn counted_storage_bytes(&self) -> u64 {
         self.storage_bytes().max(MIN_SHARD_STORAGE_BYTES)
     }
+
+    /// Whether this shard seals frames on disk (each frame carries a 16-byte
+    /// authentication tag).
+    pub fn is_sealed(&self) -> bool {
+        self.inner.keys.get().is_some()
+    }
 }
 
 #[cfg(test)]

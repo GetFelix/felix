@@ -242,16 +242,16 @@ impl Broker {
                 batch_first: None,
             });
         }
-        // Before anything is taken for the batch. A trim passes: it is how a
-        // tenant frees space.
-        if trim.is_none() {
-            self.admit_stream_write(handle)?;
-        }
+        // Before anything is taken for the batch; trims pass to free space.
+        let pending = match trim.is_some() {
+            true => crate::PendingWrite::none(),
+            false => self.admit_stream(handle, &payloads, &attribution, commit.as_ref(), false)?,
+        };
         let timestamp_micros = crate::append_time_now();
         let handed = state
             .proposals
             .hand_over(stalled_after, || {
-                Box::pin(propose(timestamp_micros)) as Committing<E>
+                wrap_pending(handle, pending, propose(timestamp_micros))
             })
             .map_err(|waited| BrokerError::ProposalsStalled { waited })?;
         let (refuse, refusal) = oneshot::channel();
@@ -382,7 +382,7 @@ impl Broker {
             payloads: payloads.clone(),
             headers: attribution.headers.clone(),
         };
-        let proposed = self.propose_publish_with(
+        let proposed = self.propose_idempotent_with(
             handle,
             payloads,
             attribution,
@@ -946,15 +946,170 @@ async fn finish<E>(
     }
 }
 
+/// Exact encoded bytes a stream batch frame adds to the Raft frame log on disk:
+/// frame header (44), optional 16-byte idempotent producer tag, optional 16-byte
+/// encryption seal tag, each record's header (20) + payload + headers + optional
+/// publisher id + length byte, plus commit state update encoding overhead.
+pub fn encoded_stream_entry_bytes(
+    payloads: &[Bytes],
+    attribution: &Attribution,
+    commit_ops: Option<&[StateOp]>,
+    idempotent: bool,
+    sealed: bool,
+) -> u64 {
+    let mut bytes = felix_storage::segment::frame::FRAME_HEADER_LEN;
+    if idempotent {
+        bytes = bytes.saturating_add(16);
+    }
+    if sealed {
+        bytes = bytes.saturating_add(felix_storage::segment::frame::SEAL_TAG_LEN);
+    }
+    let publisher_extra = attribution
+        .publisher
+        .as_ref()
+        .map_or(0u64, |p| p.len() as u64 + 1);
+    for (idx, payload) in payloads.iter().enumerate() {
+        let headers_len = attribution
+            .headers
+            .as_ref()
+            .and_then(|hs| hs.get(idx))
+            .and_then(Option::as_ref)
+            .map_or(0u64, |h| h.len() as u64);
+        bytes = bytes
+            .saturating_add(felix_storage::segment::frame::FRAME_RECORD_HEADER_LEN)
+            .saturating_add(payload.len() as u64)
+            .saturating_add(headers_len)
+            .saturating_add(publisher_extra);
+    }
+    if let Some(ops) = commit_ops {
+        bytes = bytes.saturating_add(crate::commit_ops_overhead(ops));
+    }
+    bytes
+}
+
+fn wrap_pending<F, E>(handle: &StreamHandle, pending: crate::PendingWrite, fut: F) -> Committing<E>
+where
+    F: Future<Output = std::result::Result<ProposalCommitted, ProposalFailed<E>>> + Send + 'static,
+    E: Send + 'static,
+{
+    if !pending.is_active() {
+        return Box::pin(fut);
+    }
+    let handle = handle.clone();
+    Box::pin(async move {
+        let out = fut.await;
+        let bytes = handle
+            .log()
+            .and_then(crate::StreamLog::counted_storage_bytes);
+        pending.finish(bytes);
+        out
+    })
+}
+
 impl Broker {
-    fn admit_stream_write(&self, handle: &StreamHandle) -> Result<()> {
-        self.storage_guard().admit_write_for_shard(
-            &handle.state.tenant,
-            &handle.namespace,
-            &handle.stream,
+    fn admit_stream(
+        &self,
+        handle: &StreamHandle,
+        payloads: &[Bytes],
+        attribution: &Attribution,
+        commit: Option<&HeldCommit>,
+        idempotent: bool,
+    ) -> Result<crate::PendingWrite> {
+        let guard = self.storage_guard();
+        // Fast path: when no disk guard, no peer low disk, and no storage
+        // quota is active, avoid building a ShardQuotaKey or taking any lock.
+        if !guard.has_any_quota() {
+            guard.admit_write_for_shard(
+                &handle.state.tenant,
+                &handle.namespace,
+                &handle.stream,
+                false,
+                handle.shard,
+            )?;
+            return Ok(crate::PendingWrite::none());
+        }
+        let Some(log) = handle.log() else {
+            // In-memory streams use no disk and are exempt from storage quotas.
+            return Ok(crate::PendingWrite::none());
+        };
+        let sealed = log.is_sealed();
+        let cost = encoded_stream_entry_bytes(
+            payloads,
+            attribution,
+            commit.map(|c| c.ops.as_ref()),
+            idempotent,
+            sealed,
+        );
+        let key = crate::ShardQuotaKey::new(
+            handle.state.tenant.as_ref(),
+            handle.namespace.as_ref(),
+            handle.stream.as_ref(),
             false,
             handle.shard,
-        )
+        );
+        guard.admit_write_with_cost(&key, cost)
+    }
+
+    fn propose_idempotent_with<F, E>(
+        &self,
+        handle: &StreamHandle,
+        payloads: Vec<Bytes>,
+        attribution: Attribution,
+        stalled_after: Duration,
+        propose: impl FnOnce(u64) -> F,
+    ) -> Result<ProposedPublish<E>>
+    where
+        F: Future<Output = std::result::Result<ProposalCommitted, ProposalFailed<E>>>
+            + Send
+            + 'static,
+        E: Send + 'static,
+    {
+        let state = &handle.state;
+        if !state.active.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(BrokerError::StreamHandleInactive(handle.id()));
+        }
+        if payloads.is_empty() {
+            return Ok(ProposedPublish {
+                finishing: None,
+                releasing: None,
+                refusal: None,
+                count: 0,
+                answer_early: false,
+                answer_at: None,
+                answer_within: None,
+                batch_first: None,
+            });
+        }
+        let pending = self.admit_stream(handle, &payloads, &attribution, None, true)?;
+        let timestamp_micros = crate::append_time_now();
+        let handed = state
+            .proposals
+            .hand_over(stalled_after, || {
+                wrap_pending(handle, pending, propose(timestamp_micros))
+            })
+            .map_err(|waited| BrokerError::ProposalsStalled { waited })?;
+        let (refuse, refusal) = oneshot::channel();
+        Ok(ProposedPublish {
+            releasing: None,
+            refusal: Some(refusal),
+            count: payloads.len() as u64,
+            answer_early: handed.answer_early,
+            answer_at: None,
+            finishing: Some(Box::pin(finish(
+                handle.clone(),
+                payloads,
+                attribution,
+                timestamp_micros,
+                None,
+                None,
+                None,
+                handed.queued,
+                handed.turn,
+                refuse,
+            ))),
+            answer_within: None,
+            batch_first: None,
+        })
     }
 }
 

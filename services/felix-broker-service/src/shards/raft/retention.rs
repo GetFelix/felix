@@ -123,7 +123,7 @@ impl RaftShards {
                     if let Err(err) = log.seal_trimmed_active().await {
                         tracing::debug!(shard = ?key, error = %err, "could not seal a trim-covered Raft active segment");
                     }
-                    if let Some(at) = shards.runtime.purge_below_floor(&key).await
+                    if let Some(at) = shards.purge_below_floor_and_credit(&key, &log).await
                         && purged.replace(at) != Some(at)
                     {
                         tracing::debug!(shard = ?key, through = at, "purged the Raft log below its floor");
@@ -221,5 +221,35 @@ impl RaftShards {
             Err(_) if self.leading(key) != Some(term) => Pass::Nothing,
             Err(why) => Pass::Refused(why),
         }
+    }
+
+    /// Purge `key`'s Raft log below its applied floor, refresh `StorageGuard`'s
+    /// local shard size, and when this broker leads `key`, credit the freed
+    /// bytes (times replicas) back to the consumer group allowance.
+    async fn purge_below_floor_and_credit(&self, key: &ShardKey, log: &FrameStore) -> Option<u64> {
+        let before = log.counted_storage_bytes();
+        let at = self.runtime.purge_below_floor(key).await;
+        let after = log.counted_storage_bytes();
+        let guard = self.broker.storage_guard();
+        let qkey = felix_broker::ShardQuotaKey::new(
+            &key.tenant_id,
+            &key.namespace,
+            &key.stream,
+            key.kind == felix_replication::ShardKind::Cache,
+            key.shard,
+        );
+        guard.set_shard_counted_bytes(&qkey, after);
+        if self.leading(key).is_some() && after < before {
+            let replicas = self
+                .runtime
+                .voters(key)
+                .map_or(1u64, |v| (v.len().max(1)) as u64);
+            guard.freed_bytes(
+                &key.tenant_id,
+                &key.namespace,
+                (before - after).saturating_mul(replicas),
+            );
+        }
+        at
     }
 }

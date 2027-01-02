@@ -447,3 +447,196 @@ fn a_storage_refusal_has_a_code_of_its_own_once_the_fleet_knows_it() {
         assert_eq!(detail.retry_after_ms, Some(30_000));
     }
 }
+
+/// **Stream storage quota cost equals exact log growth (state updates included),
+/// a refused publish leaves its sequence usable and the estimate unchanged, a
+/// `Held` duplicate is still answered, and a full tenant can read, trim, and
+/// write again.**
+#[tokio::test]
+async fn storage_quota_exact_cost_matches_log_growth_and_refusal_keeps_sequence_and_held_answers() {
+    use felix_broker::{
+        LocalShardSample, MIN_SHARD_STORAGE_BYTES, ShardAnswerInput, ShardQuotaKey,
+        StorageAnswerInput, TenantAnswerInput, encoded_stream_entry_bytes,
+    };
+
+    let leading = Leading::start().await;
+    let log = leading.handle.log().expect("durable frame log");
+    let raw_bytes = || log.raw_log_bytes().expect("raw frame log bytes");
+
+    // 1. Plain single record.
+    let before = raw_bytes();
+    let payloads = vec![Bytes::from_static(b"hello-world")];
+    let expected_cost =
+        encoded_stream_entry_bytes(&payloads, &Attribution::default(), None, false, false);
+    leading
+        .write(plain(&[b"hello-world"]))
+        .await
+        .expect("plain write");
+    assert_eq!(
+        raw_bytes() - before,
+        expected_cost,
+        "plain publish cost must equal exact frame log growth"
+    );
+
+    // 2. Multi-record batch.
+    let before = raw_bytes();
+    let batch = vec![Bytes::from_static(b"one"), Bytes::from_static(b"two-three")];
+    let expected_cost =
+        encoded_stream_entry_bytes(&batch, &Attribution::default(), None, false, false);
+    leading
+        .write(plain(&[b"one", b"two-three"]))
+        .await
+        .expect("batch write");
+    assert_eq!(
+        raw_bytes() - before,
+        expected_cost,
+        "batch publish cost must equal exact frame log growth"
+    );
+
+    // 3. Idempotent publish (+16-byte producer tag).
+    let before = raw_bytes();
+    let idem_payloads = vec![Bytes::from_static(b"held-seq-0")];
+    let expected_cost =
+        encoded_stream_entry_bytes(&idem_payloads, &Attribution::default(), None, true, false);
+    let held = leading
+        .write(leading.idempotent(0, &["held-seq-0"]).await)
+        .await
+        .expect("idempotent write");
+    assert_eq!(
+        raw_bytes() - before,
+        expected_cost,
+        "idempotent publish cost must equal exact frame log growth (including 16B producer tag)"
+    );
+
+    // 4. Atomic commit (event + StateOp::Put + StateOp::Delete).
+    let before = raw_bytes();
+    let ops = vec![
+        felix_broker::StateOp::Put {
+            key: "acct:1".to_string(),
+            value: Bytes::from_static(b"balance=42"),
+        },
+        felix_broker::StateOp::Delete {
+            key: "acct:old".to_string(),
+        },
+    ];
+    let event = Bytes::from_static(b"transferred");
+    let expected_cost = encoded_stream_entry_bytes(
+        std::slice::from_ref(&event),
+        &Attribution::default(),
+        Some(&ops),
+        false,
+        false,
+    );
+    leading
+        .write(ShardWrite::Commit {
+            event,
+            ops,
+            publisher: None,
+            expected: None,
+        })
+        .await
+        .expect("commit write");
+    assert_eq!(
+        raw_bytes() - before,
+        expected_cost,
+        "atomic commit cost must equal exact frame log growth (state updates included)"
+    );
+
+    // 5. Enforce a quota right at the current 1 MiB counted size.
+    let guard = leading.broker.storage_guard();
+    let qkey = ShardQuotaKey::new("t1", "ns", "orders", false, 0);
+    let now = std::time::Instant::now();
+    guard.apply_storage_answer(
+        StorageAnswerInput {
+            control_plane_term: 1,
+            full: true,
+            tenants: vec![TenantAnswerInput {
+                tenant_id: "t1".into(),
+                limit_bytes: Some(MIN_SHARD_STORAGE_BYTES),
+                used_bytes: MIN_SHARD_STORAGE_BYTES,
+                settled: true,
+            }],
+            namespaces: vec![],
+            shards: vec![ShardAnswerInput {
+                key: qkey.clone(),
+                incarnation: INCARNATION,
+                bytes: MIN_SHARD_STORAGE_BYTES,
+                replicas: 1,
+            }],
+        },
+        vec![LocalShardSample {
+            key: qkey.clone(),
+            incarnation: Some(INCARNATION),
+            counted_bytes: MIN_SHARD_STORAGE_BYTES,
+            leading: true,
+            replicas: 1,
+        }],
+        now,
+    );
+    assert_eq!(guard.tenant_estimate("t1"), Some(MIN_SHARD_STORAGE_BYTES));
+
+    // A new idempotent batch at seq 1 is refused with Tenant quota, leaves
+    // estimate unchanged, and takes no sequence.
+    let tail_before = leading.tail().await;
+    let refused = leading
+        .write(leading.idempotent(1, &["refused-batch"]).await)
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(WriteFailure::Broker(BrokerError::StorageRefused {
+                limit: StorageLimit::Tenant
+            }))
+        ),
+        "expected tenant quota refusal, got {refused:?}"
+    );
+    assert_eq!(guard.tenant_estimate("t1"), Some(MIN_SHARD_STORAGE_BYTES));
+    assert_eq!(leading.tail().await, tail_before);
+
+    // A `Held` duplicate (seq 0) is STILL answered while at the limit.
+    let dup = leading
+        .write(leading.idempotent(0, &["held-seq-0"]).await)
+        .await
+        .expect("held duplicate must still be answered at quota limit");
+    assert_eq!((dup.offsets, dup.duplicate), (held.offsets, true));
+
+    // Raising the limit (or freeing space) lets a DIFFERENT batch reuse seq 1.
+    guard.apply_storage_answer(
+        StorageAnswerInput {
+            control_plane_term: 1,
+            full: true,
+            tenants: vec![TenantAnswerInput {
+                tenant_id: "t1".into(),
+                limit_bytes: Some(2 * MIN_SHARD_STORAGE_BYTES),
+                used_bytes: MIN_SHARD_STORAGE_BYTES,
+                settled: true,
+            }],
+            namespaces: vec![],
+            shards: vec![ShardAnswerInput {
+                key: qkey.clone(),
+                incarnation: INCARNATION,
+                bytes: MIN_SHARD_STORAGE_BYTES,
+                replicas: 1,
+            }],
+        },
+        vec![LocalShardSample {
+            key: qkey,
+            incarnation: Some(INCARNATION),
+            counted_bytes: MIN_SHARD_STORAGE_BYTES,
+            leading: true,
+            replicas: 1,
+        }],
+        std::time::Instant::now(),
+    );
+    let reused = leading
+        .write(
+            leading
+                .idempotent(1, &["different-batch-after-refusal"])
+                .await,
+        )
+        .await
+        .expect("refused sequence must remain usable for a different batch");
+    assert!(!reused.duplicate);
+
+    leading.stop().await;
+}

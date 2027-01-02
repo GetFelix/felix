@@ -402,3 +402,68 @@ async fn a_read_during_a_shard_close_is_not_leader() {
         assert_eq!(listed, (not_leader, -1), "{consistency:?} list offsets");
     }
 }
+
+/// **A Kafka produce past the tenant storage quota answers `POLICY_VIOLATION`**
+/// while fetches still succeed, and once space is available produces succeed again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_storage_quota_refusal_returns_policy_violation_and_still_serves_fetch() {
+    use felix_broker::{
+        LocalShardSample, MIN_SHARD_STORAGE_BYTES, ShardAnswerInput, ShardQuotaKey,
+        StorageAnswerInput, TenantAnswerInput,
+    };
+
+    let mut leading = Leading::start(ConsistencyLevel::Quorum).await;
+    assert_eq!(leading.produce(None, Then::Write).await, 0);
+    let tail = leading.tail().await as i64;
+
+    let qkey = ShardQuotaKey::new("t1", "ns", "orders", false, 0);
+    let shards = Arc::clone(&leading.cluster.shards);
+    let set_limit = |limit: u64| {
+        shards.storage_guard().apply_storage_answer(
+            StorageAnswerInput {
+                control_plane_term: 1,
+                full: true,
+                tenants: vec![TenantAnswerInput {
+                    tenant_id: "t1".into(),
+                    limit_bytes: Some(limit),
+                    used_bytes: MIN_SHARD_STORAGE_BYTES,
+                    settled: true,
+                }],
+                namespaces: vec![],
+                shards: vec![ShardAnswerInput {
+                    key: qkey.clone(),
+                    incarnation: fixture::INCARNATION,
+                    bytes: MIN_SHARD_STORAGE_BYTES,
+                    replicas: 1,
+                }],
+            },
+            vec![LocalShardSample {
+                key: qkey.clone(),
+                incarnation: Some(fixture::INCARNATION),
+                counted_bytes: MIN_SHARD_STORAGE_BYTES,
+                leading: true,
+                replicas: 1,
+            }],
+            std::time::Instant::now(),
+        );
+    };
+
+    // At the 1 MiB limit, Kafka produce gets POLICY_VIOLATION and writes nothing.
+    set_limit(MIN_SHARD_STORAGE_BYTES);
+    assert_eq!(
+        leading.produce(None, Then::Write).await,
+        ResponseError::PolicyViolation.code()
+    );
+    assert_eq!(leading.tail().await as i64, tail);
+
+    // Fetch still serves existing records while the tenant is full.
+    let (error, high_watermark, bytes) = fetch(&mut leading.client, tail - 1).await;
+    assert_eq!((error, high_watermark), (0, tail));
+    assert!(bytes > 0);
+
+    // Raising the limit allows produces again.
+    set_limit(2 * MIN_SHARD_STORAGE_BYTES);
+    assert_eq!(leading.produce(None, Then::Write).await, 0);
+    assert_eq!(leading.tail().await as i64, tail + 1);
+    leading.stop().await;
+}
