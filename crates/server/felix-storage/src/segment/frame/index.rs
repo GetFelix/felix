@@ -243,7 +243,9 @@ impl FrameIndex {
         at.checked_sub(1).map(|at| self.entries[at])
     }
 
-    /// Write the whole index, replacing the file, and sync it.
+    /// Write the whole index, replacing the file. The index is derived and
+    /// rebuilt from the segment when missing or stale, so no device sync is
+    /// needed (#3443).
     pub fn persist(&self, path: &Path, segment: &FrameSegmentHeader) -> Result<()> {
         let file = OpenOptions::new()
             .write(true)
@@ -256,7 +258,6 @@ impl FrameIndex {
             writer.write_all(&entry.encode())?;
         }
         writer.flush()?;
-        crate::io::sync_all(&writer.into_inner().map_err(|e| e.into_error())?)?;
         Ok(())
     }
 }

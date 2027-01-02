@@ -300,8 +300,9 @@ async fn a_failed_flush_during_a_seal_poisons_the_log() {
         |_| {},
     )
     .await;
-    // The segment, its index, the segment after it and the directory.
-    assert!(sites >= 3, "only {sites} flushes in a seal");
+    // The segment after it and the directory; the sealed segment was already
+    // synced and its derived index is no longer fsynced (#3443).
+    assert!(sites >= 2, "only {sites} flushes in a seal");
 }
 
 /// Enough records for several sealed segments, with every roll finished.

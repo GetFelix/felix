@@ -1422,7 +1422,7 @@ impl DiskLog {
         let dir_lock = match held {
             Some(held) => held,
             None => {
-                crate::io::create_dir_all_durable(&dir)?;
+                durable_mark::ensure_dir_durable(&dir)?;
                 dir_lock::DirLock::take(&dir)?
             }
         };
@@ -1431,17 +1431,19 @@ impl DiskLog {
         // (`after_poison`). Until then it stands for a closed log's clones.
         let (tracked, opening) = crate::io::track_dir_syncs_opening(&dir);
 
-        if let Some(base_offset) = base_offset.filter(|base| *base > 0) {
-            recovery::place_empty_shard(&dir, &label, &config, base_offset)?;
-        }
+        let placed = match base_offset.filter(|base| *base > 0) {
+            Some(base) => recovery::place_empty_shard(&dir, &label, &config, base)?,
+            None => false,
+        };
         // Before recovery, which needs it to tell a segment that was
         // offloaded from one that was lost.
         let manifest = offload::manifest::load_for(&dir, config.keys.is_some())?;
         // Before the segments are looked at, so recovery sees the cut log.
-        if let Some(marker) = durable_mark::load_poison(&dir) {
+        let poison = durable_mark::load_poison(&dir);
+        if let Some(marker) = poison {
             recovery::after_poison(&dir, &label, marker)?;
         }
-        let recovered = recovery::recover_shard(&dir, &label, &config, &manifest)?;
+        let mut recovered = recovery::recover_shard(&dir, &label, &config, &manifest)?;
         // Does not touch the archive: an unreachable one must not stop the
         // log from serving. The first pass opens it.
         let offloader = config
@@ -1456,18 +1458,16 @@ impl DiskLog {
                 "recovered log after an unclean shutdown"
             );
         }
-        // Recovery synced the active segment to exactly where it resumes, so
-        // the mark starts there. That also retires a mark naming a segment or
-        // a length recovery removed, which would make the next recovery refuse
-        // damage in bytes nobody synced.
-        let mark = durable_mark::MarkFile::open(&dir)?;
-        mark.record_durably(durable_mark::DurableMark {
-            segment: recovered.active.id(),
-            synced_bytes: recovered.active.size_bytes(),
-        })?;
-        // A freshly created mark is lost with its directory entry, and with
-        // it the repair rule for the whole first segment.
-        crate::io::sync_dir(&dir).map_err(StorageError::Io)?;
+        // On a clean reopen whose `durable.mark` already matches, skip open
+        // flushes (#3443); otherwise sync active, write the mark, and sync
+        // `dir` when any file was created.
+        let mark = durable_mark::MarkFile::open_for_log(
+            &dir,
+            &mut recovered.active,
+            placed || recovered.created_active,
+            poison.is_some(),
+            recovered.truncated_bytes,
+        )?;
         opening.succeeded();
         // Read before the directory is handed to the segment set.
         let epochs = epochs::load(&dir);

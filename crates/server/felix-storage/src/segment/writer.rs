@@ -223,9 +223,14 @@ impl SegmentWriter {
             .seal
             .is_some();
         let mut file = file;
-        file.set_len(valid_bytes)?;
+        let truncated = file.metadata()?.len() != valid_bytes;
+        if truncated {
+            file.set_len(valid_bytes)?;
+        }
         file.seek(SeekFrom::Start(valid_bytes))?;
-        sync_data(&file)?;
+        if truncated {
+            sync_data(&file)?;
+        }
 
         let index = IndexWriter::open(&dir.join(index_file_name(id)), index)?
             .with_spacing(index_spacing_bytes);
@@ -242,7 +247,7 @@ impl SegmentWriter {
             file,
             index,
             size_bytes: valid_bytes,
-            synced_bytes: valid_bytes,
+            synced_bytes: if truncated { valid_bytes } else { 0 },
             next_offset,
             record_count,
             staging: Vec::new(),
@@ -589,13 +594,38 @@ impl SegmentWriter {
     /// Takes `&mut self` rather than consuming, so the caller can keep the
     /// sealed writer around to serve reads until it swaps in a replacement.
     pub fn seal(&mut self) -> Result<SegmentDescriptor> {
-        self.sync()?;
-        self.index.sync()?;
+        if self.poisoned {
+            return Err(StorageError::Unsupported(
+                "segment writer is poisoned; durability cannot be vouched for",
+            ));
+        }
+        // The index is derived and rebuilt from the segment when missing or
+        // stale, so flush it to the OS page cache without a device sync (#3443).
+        self.index.flush()?;
         self.reservation.close();
-        self.file.set_len(self.size_bytes)?;
-        if let Err(err) = sync_data_at(IoSite::Segment, &self.file) {
-            self.poison_after_failed_sync();
-            return Err(StorageError::SyncFailed(err.to_string()));
+        let truncated = self.file.metadata()?.len() != self.size_bytes;
+        if truncated {
+            self.file.set_len(self.size_bytes)?;
+        }
+        #[cfg(test)]
+        let fail_injected = std::mem::take(&mut self.fail_next_sync);
+        #[cfg(not(test))]
+        let fail_injected = false;
+        if fail_injected || truncated || !self.is_synced() {
+            let started = std::time::Instant::now();
+            let result = if fail_injected {
+                Err(std::io::Error::other("injected"))
+            } else {
+                sync_data_at(IoSite::Segment, &self.file)
+            };
+            if let Err(err) = result {
+                self.poison_after_failed_sync();
+                return Err(StorageError::SyncFailed(err.to_string()));
+            }
+            self.synced_bytes = self.size_bytes;
+            metrics::counter!(metrics_names::SYNC_TOTAL).increment(1);
+            metrics::histogram!(metrics_names::SYNC_DURATION_SECONDS)
+                .record(started.elapsed().as_secs_f64());
         }
         // Spares the next open a walk of the segment to find its generations.
         // Written once the records are durable, and derived, so a failure

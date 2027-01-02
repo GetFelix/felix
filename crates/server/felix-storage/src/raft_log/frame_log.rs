@@ -657,15 +657,15 @@ impl FrameLog {
         config: FrameLogConfig,
         indexes: Arc<SealedFiles>,
         sealed: Vec<Sealed>,
-        active: FrameWriter,
+        mut active: FrameWriter,
         purged: Option<Index>,
     ) -> Result<Self> {
         let next_offset = active.header().base_offset;
         let next_switched = active.header().switched;
         let offsets = OffsetRuns::starting_at(active.next_index(), next_offset);
-        // The active segment was just created or reopened, synced either
-        // way, so the mark starts exact.
-        let mark = mark::MarkFile::open(dir, active_mark(&active))?;
+        // The active segment is already synced on a clean reopen whose mark
+        // matches; otherwise `open_for_active` syncs it before recording the mark.
+        let mark = mark::MarkFile::open_for_active(dir, &mut active)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             label: label.to_owned(),

@@ -208,10 +208,11 @@ impl FrameWriter {
     /// frames: see [`Self::takes_appends`].
     pub fn reopen(path: &Path, index_path: &Path, scan: FrameScan) -> Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        if file.metadata()?.len() != scan.valid_bytes {
+        let truncated = file.metadata()?.len() != scan.valid_bytes;
+        if truncated {
             file.set_len(scan.valid_bytes)?;
+            sync_data(&file)?;
         }
-        sync_data(&file)?;
         scan.index.persist(index_path, &scan.header)?;
         let index_file = OpenOptions::new().write(true).open(index_path)?;
         let index_end =
@@ -228,7 +229,7 @@ impl FrameWriter {
             unwritten_index: Vec::new(),
             index_end: Some(index_end),
             size: scan.valid_bytes,
-            synced: scan.valid_bytes,
+            synced: if truncated { scan.valid_bytes } else { 0 },
             next_index: scan.next_index,
             next_offset: scan.next_offset,
             last_generation: scan.last_generation,
