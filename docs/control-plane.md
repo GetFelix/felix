@@ -1740,7 +1740,13 @@ names it leader in one write, under the same checks as a follower
 replacement and from the same per-pass budget. It gives up a follower in
 that broker's zone first, then the busiest, and never one whose swap would
 leave a zone-spread set short of a zone. The group's leader keeps its seat
-and hands leadership over once the new copy votes. This is how a broker a
+and hands leadership over once the new copy votes. When no follower can
+give up its seat without losing a zone, and replacing the leader keeps the
+set spread (the taker shares the leader's zone), balance gives up the
+leader's own seat in one write instead (#3586): the group's leader grows
+the voters to the target plus itself, hands off to a voter both sets keep,
+and that voter shrinks the set, as in an operator move outside the set.
+This is how a broker a
 drain swapped out of every set, and then restarted, gets shards back
 (#3113). An RF 1 shard has no follower to give, so balance moves it by the
 two writes of an RF 1 operator move, above: grow to the leader and that
@@ -1766,10 +1772,7 @@ took a leader never rises past those ceilings, so no later move can run
 between them and the shard never goes back. Each move also lowers the
 sum of squared stream counts, or leaves it and lowers the sum of squared
 totals, so no layout repeats and balance settles. Placement leaves any
-imbalance these rules cannot reach. In a cluster spread over zones, a
-broker below its share in the leader's own zone can only take the seat
-the leader holds, so it gets a shard only from a set another broker
-leads, and it may stay short of its share.
+imbalance these rules cannot reach.
 
 A drain whose leader has no live member to hand to moves the shard off
 through the same steps, and the draining broker stays leader and voter
@@ -1832,7 +1835,8 @@ shard".
 > `a_raft_leader_balances_onto_a_broker_that_holds_no_seat`,
 > `a_raft_leader_balances_outside_its_set_only_once_the_set_settles`,
 > `balancing_outside_raft_sets_takes_the_replacement_budget`,
-> `a_raft_leader_balances_outside_its_set_only_where_the_set_keeps_its_zones`
+> `a_raft_leader_balances_outside_its_set_only_where_the_set_keeps_its_zones`,
+> `a_raft_leader_balances_outside_its_set_by_swapping_the_leader_in_its_zone`
 > and `a_raft_leader_balances_outside_its_set_by_swapping_within_a_zone`;
 > `services/felix-controlplane-service/src/cluster/placement/tests/balance.rs`,
 > `a_stable_cluster_never_hands_a_leader_back`,

@@ -488,24 +488,33 @@ fn balanced_outside<'a>(
     let single = replication_factor.max(1) == 1 && existing.replicas.is_empty();
     let current: Vec<&'a str> = existing.nodes().map(String::as_str).collect();
     let was_spread = !unspread(eligible, &current);
-    // The follower that gives `to` its seat: one in `to`'s zone first, so
-    // the set keeps its zones, then the busiest. None that would leave a
-    // spread set short of a zone. A set of one gives the leader's own.
+    // The member that gives `to` its seat: a follower first (in `to`'s zone
+    // first, so the set keeps its zones, then the busiest), never one whose
+    // swap would leave a spread set short of a zone. When no follower can
+    // give its seat without losing a zone, the leader gives its own seat
+    // (`seat_moved`) if replacing it keeps the set spread (#3586): the
+    // group's leader grows voters to the target plus itself, hands off to a
+    // voter both sets keep, and that one shrinks the voters. A set of one
+    // gives the leader's own through `grown`.
+    let keeps_spread = |from: &str, to: &'a str| {
+        if !was_spread {
+            return true;
+        }
+        let next: Vec<&'a str> = current
+            .iter()
+            .map(|node| if *node == from { to } else { *node })
+            .collect();
+        !unspread(eligible, &next)
+    };
     let seat_for = |to: &'a str| {
         if single {
             return Some(&existing.leader);
         }
-        existing
+        let follower = existing
             .replicas
             .iter()
             .filter(|node| !existing.learners.contains(*node))
-            .filter(|from| {
-                let next: Vec<&'a str> = current
-                    .iter()
-                    .map(|node| if node == from { to } else { node })
-                    .collect();
-                !(was_spread && unspread(eligible, &next))
-            })
+            .filter(|from| keeps_spread(from, to))
             .min_by_key(|from| {
                 (
                     domain(eligible, from) != domain(eligible, to),
@@ -513,7 +522,15 @@ fn balanced_outside<'a>(
                     score(key, from),
                     from.as_str(),
                 )
-            })
+            });
+        if follower.is_some() {
+            return follower;
+        }
+        let has_voter_replica = existing
+            .replicas
+            .iter()
+            .any(|node| !existing.learners.contains(node));
+        (has_voter_replica && keeps_spread(leader, to)).then_some(&existing.leader)
     };
     let led = |node: &str| Led {
         stream: leaders.of(key, node),
@@ -524,7 +541,7 @@ fn balanced_outside<'a>(
     // must also lead fewer in total or be under the totals' ceiling, with
     // none of the slack a rename gets: a fresh cluster placed even on
     // totals starts none.
-    let mut candidates: Vec<&'a str> = outside
+    let mut candidates: Vec<(&'a str, &'a String)> = outside
         .iter()
         .copied()
         .filter(|to| {
@@ -533,14 +550,19 @@ fn balanced_outside<'a>(
                 && (moves.cluster_moves || to.stream.saturating_add(2) <= from.stream)
                 && (!single || to.total < from.total || to.total < shares.cluster)
         })
+        .filter_map(|to| seat_for(to).map(|from| (to, from)))
         .collect();
-    candidates.sort_by_key(|node| {
-        let n = led(node);
-        (n.stream, n.total, u64::MAX - score(key, node), *node)
+    candidates.sort_by_key(|&(to, from)| {
+        let n = led(to);
+        (
+            n.stream,
+            n.total,
+            from.as_str() == leader,
+            u64::MAX - score(key, to),
+            to,
+        )
     });
-    let (to, from) = candidates
-        .into_iter()
-        .find_map(|to| seat_for(to).map(|from| (to, from)))?;
+    let (to, from) = candidates.into_iter().next()?;
     moves.stream_wanted |= leaders.of(key, to) + 2 <= leaders.of(key, leader);
     if moves.recovering || existing.nodes().any(|node| !is_serving(node)) {
         return Some(Decision::Waiting(Blocked::Recovering));
@@ -550,6 +572,8 @@ fn balanced_outside<'a>(
     }
     let next = if single {
         grown(existing, to)
+    } else if from == leader {
+        seat_moved(existing, to)
     } else {
         ShardAssignment {
             leader: to.to_string(),

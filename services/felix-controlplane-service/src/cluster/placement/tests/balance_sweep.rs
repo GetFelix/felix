@@ -211,9 +211,9 @@ fn check(seed: u64) -> Option<String> {
     Some(format!("seed {seed}: still moving after 500 passes"))
 }
 
-/// Where any broker can take any seat (no zones, no caps), whether some
-/// stream's leaders end outside [floor, ceil] of its share, or some total
-/// more than one outside the cluster's.
+/// Where no capacity cap blocks a move (including zoned clusters, #3586),
+/// whether some stream's leaders end outside [floor, ceil] of its share, or
+/// some total more than one outside the cluster's.
 fn uneven(
     seed: u64,
     ids: &[String],
@@ -221,12 +221,11 @@ fn uneven(
     streams: &[Stream],
     existing: &[ShardAssignment],
 ) -> Option<String> {
-    let free = nodes
-        .iter()
-        .all(|n| n.spec.zone.is_none() && n.spec.capacity.max_shards.is_none());
-    if !free {
+    let uncapped = nodes.iter().all(|n| n.spec.capacity.max_shards.is_none());
+    if !uncapped {
         return None;
     }
+    let unzoned = nodes.iter().all(|n| n.spec.zone.is_none());
     let brokers = ids.len() as u32;
     let count = |name: Option<&str>| -> Vec<u32> {
         ids.iter()
@@ -240,6 +239,12 @@ fn uneven(
             .collect()
     };
     for stream in streams {
+        // RF 1 balance intentionally skips copying a full log when cluster
+        // totals are already even; RF > 1 streams must settle evenly even
+        // across zones (#3586).
+        if !unzoned && stream.replication_factor <= 1 {
+            continue;
+        }
         let (floor, ceil) = (stream.shards / brokers, stream.shards.div_ceil(brokers));
         let counts = count(Some(&stream.stream));
         if counts.iter().any(|c| *c < floor || *c > ceil) {
