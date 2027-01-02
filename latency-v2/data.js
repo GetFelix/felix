@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798885808022,
+  "lastUpdate": 1798892427029,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -119592,6 +119592,72 @@ window.BENCHMARK_DATA = {
             "range": "568.48",
             "unit": "us",
             "extra": "trials: 5\nmedian: 1283.00\nmean: 1351.20\nstdev: 568.48\ncv: 42.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "71fd07400260e1cde61b43f0410b59a41c4590e2",
+          "message": "test(cluster): partition departed broker from control plane in replica_set (#4261)\n\nWith #4255, an off-placement broker that still receives shard watches\ncloses its removed Raft member once reported_voters advances past its\nmembership index. The replica_set test intends to keep the departed\nmember open on the old voter set while the leader is replaced so it can\nverify the stale member cannot win an election on the old voters.\n\nEnable proxy_links and partition the departed broker from the control\nplane as well as peer brokers until after the election check completes.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T12:12:54Z",
+          "tree_id": "c4fe28aa0f8c7914b9ec3b4d973f2805a2097b01",
+          "url": "https://github.com/GetFelix/felix/commit/71fd07400260e1cde61b43f0410b59a41c4590e2"
+        },
+        "date": 1798892394313,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 59,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 59.00\nmean: 59.40\nstdev: 0.89\ncv: 1.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 86,
+            "range": "11.58",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 86.00\nmean: 89.80\nstdev: 11.58\ncv: 12.90%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 109,
+            "range": "613.47",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 109.00\nmean: 382.60\nstdev: 613.47\ncv: 160.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 76,
+            "range": "1.00",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 76.00\nmean: 76.00\nstdev: 1.00\ncv: 1.32%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 162,
+            "range": "7.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 162.00\nmean: 162.20\nstdev: 7.66\ncv: 4.72%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 248,
+            "range": "215.01",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 248.00\nmean: 339.60\nstdev: 215.01\ncv: 63.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
