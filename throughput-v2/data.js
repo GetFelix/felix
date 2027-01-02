@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798911874389,
+  "lastUpdate": 1798912329482,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -94432,6 +94432,58 @@ window.BENCHMARK_DATA = {
             "range": "10137.93",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 993686.10\nmean: 991607.76\nstdev: 10137.93\ncv: 1.02%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "34bf45dab6a02f8d489ccb9747a47f942a8869f5",
+          "message": "feat(storage): enforce tenant storage quotas for streams (Part of #2804) (#4262)\n\nImplements Slice 5 of the tenant storage quotas design\n(docs/tenant-storage-quotas-design.md):\n- Broker-side O(1) incremental running storage estimate per tenant and\n  namespace with pending write accounting (RAII PendingWrite), exact\n  encoded frame + commit-op + seal-tag cost calculation, and\n  control-plane leader-change hold-high snapshots.\n- Zero-cost fast path when no storage quota or disk reserve pressure is\n  active.\n- Persisted storage-usage-answer.json file (atomic write + sync + rename)\n  loaded on startup so quotas survive broker restarts without waiting for\n  the control plane, with corrupt files ignored.\n- Immediate usage report wake when a broker begins leading a shard of a\n  tenant with an active limit, and purge credit refilling the consumer\n  group allowance when trims free log space.\n- Per-tenant publish rate limit charging encoded frame bytes.\n- Comprehensive unit and broker-service tests covering QUIC, Kafka,\n  MQTT, exact encoded cost vs log growth, leadership takeover/ping-pong\n  with control plane down, failover hold-high, purge allowance refill,\n  simulated cluster overshoot bound, restart persistence, and wake.\n\nSpec-Unaffected: Pre-proposal storage quota admission and encoded-byte\nrate limiting refuse writes before entering Raft and do not change any\nRaft, replication, lease, or delivery protocol modeled in TLA+.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T17:42:20Z",
+          "tree_id": "df3ceed416170fd16a67d22ca284e314f5ef9bba",
+          "url": "https://github.com/GetFelix/felix/commit/34bf45dab6a02f8d489ccb9747a47f942a8869f5"
+        },
+        "date": 1798912328304,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 526549.11,
+            "range": "21209.78",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 526549.11\nmean: 522311.61\nstdev: 21209.78\ncv: 4.06%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 526549.11,
+            "range": "21209.78",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 526549.11\nmean: 522311.61\nstdev: 21209.78\ncv: 4.06%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 126869.84,
+            "range": "4426.61",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 126869.84\nmean: 124679.74\nstdev: 4426.61\ncv: 3.55%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1268698.4,
+            "range": "44266.09",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1268698.40\nmean: 1246797.35\nstdev: 44266.09\ncv: 3.55%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
