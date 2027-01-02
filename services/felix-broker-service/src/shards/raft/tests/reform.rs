@@ -145,6 +145,7 @@ pub(super) fn next_epoch(mut placed: ShardAssignment, view: &PlanView) -> ShardA
     placed.raft_seed = Some(RaftVoters {
         incarnation: INCARNATION,
         epoch: 1,
+        index: 0,
         members: view.voters.iter().cloned().collect(),
         starts: Default::default(),
     });

@@ -116,6 +116,7 @@ impl AloneWriter for FakeControlPlane {
             next.seed = Some(RaftVoters {
                 incarnation: start["incarnation"].as_u64().expect("an incarnation"),
                 epoch: next.epoch,
+                index: 0,
                 members: serde_json::from_value(start["voters"].clone()).expect("voters"),
                 starts: serde_json::from_value(start["starts"].clone()).expect("starts"),
             });
@@ -531,6 +532,7 @@ async fn a_conflict_leaves_the_shard_down_for_an_operator() {
         held.seed = Some(RaftVoters {
             incarnation: INCARNATION,
             epoch: 1,
+            index: 0,
             members: view.voters.iter().cloned().collect(),
             starts,
         });

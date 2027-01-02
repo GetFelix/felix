@@ -9,6 +9,7 @@ fn voters_on(brokers: &[&str]) -> RaftVoters {
     RaftVoters {
         incarnation: INCARNATION,
         epoch: 0,
+        index: 0,
         members: brokers
             .iter()
             .enumerate()

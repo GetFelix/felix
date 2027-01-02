@@ -5945,7 +5945,11 @@ move from an older control plane added:
 So a broker that holds Raft shards can be drained and removed, or replaced once it has been gone for `restore_after_millis`: each of its copies is swapped for another broker, one shard member at a time. A removed copy keeps its directory, since nothing deletes it yet. While a group converges to a swapped set, a broker counts
 the shards it holds whose voters are not the brokers placement names in
 `felix_broker_raft_shards_off_placement`, and logs each one once at warn
-level. Requests that reach a broker with no formed member go to the leader
+level. Once the group's membership omits the broker from its voters, the
+member holds its election timer, and once local membership or reported
+voters past its local voter membership index omit the broker, the broker
+closes the removed member so `felix_broker_raft_shards_off_placement`
+returns to zero. Requests that reach a broker with no formed member go to the leader
 placement names, which is wrong while placement and the group differ, so
 wait for the gauge to reach zero before stopping a drained broker.
 `docs/control-plane.md`, "Raft shards", has the placement side.
@@ -8476,7 +8480,7 @@ before `save_vote` returns in every mode.
 | Fire `IOFlushed` at the write on such a log; set `flushed` only from the log's durable bound | `felix-storage/src/raft_log/writer.rs:158` `append`, `raft_log/flush_queue.rs:70` `push` | a power cut after the callback and before the fsync leaves `flushed` behind; the callback order still follows the appends |
 | Batched log mark on relaxed roots, fed by `flushed` | `felix-replication/src/raft/runtime.rs:186` `LogMarkMode::Batched`, `felix-storage/src/raft_copy/marks.rs:634` `mark_batched` | the mark never names an unsynced id |
 | The reservation: a synced file per shard directory, raised before the write and at open, inherited by the rotated copy | `felix-storage/src/raft_log/reserved.rs` (on `state_file.rs:13` `store`), `raft_copy/reclaim.rs` | no callback past the reservation; a failed reservation write fails the append; a rotation carries it |
-| Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:303` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
+| Open the shard's Raft log with the broker's own fsync mode instead of `OnCommit` | `felix-broker-service/src/shards/raft.rs:307` `raft_fsync_mode` | a relaxed broker's shard commits before any fsync |
 | The written report: every leader asks; a strict follower reports at the write, after its marker sync; a relaxed follower's answer at the write is its report, counted by the leader | Built: `Ask` and `Router::call` in `felix-replication/src/raft/network.rs`, `Reports::ask` and `Reports::answered` in `raft/written.rs`, `Group::answer` in `raft/group.rs` | `raft/tests/written.rs`: `a_relaxed_leader_acknowledges_on_relaxed_followers_reports`, `relaxed_followers_answer_with_their_written_position`, `a_relaxed_leader_counts_only_reports_of_its_term`, `a_relaxed_leader_acknowledges_on_strict_followers_reports` |
 | A start after a crash under `periodic` rotates even when the broker now runs `on_commit` (item 6 above) | `felix-storage/src/run_state.rs:341` `begin_with` | crash a relaxed run, restart on `on_commit`: a new storage id before any copy opens |
 | A restored RF 1 copy starting by itself reads the reservations before it writes its epoch (item 8 above) | the RF 1 restart ("Re-forming a group"), with the re-form | the epoch starts above the highest reservation, current or kept |

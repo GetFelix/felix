@@ -189,6 +189,7 @@ fn reformed(epoch: u64) -> ShardAssignment {
         raft_seed: Some(RaftVoters {
             incarnation: 0,
             epoch,
+            index: 0,
             members: [("broker-a".to_string(), epoch)].into_iter().collect(),
             starts: Default::default(),
         }),
@@ -406,6 +407,7 @@ fn voting(leader: &str, voters: &[&str]) -> ShardAssignment {
         raft_voters: Some(RaftVoters {
             incarnation: 0,
             epoch: 0,
+            index: 0,
             members: voters.iter().map(|b| (b.to_string(), 7)).collect(),
             starts: Default::default(),
         }),
@@ -432,6 +434,53 @@ fn a_view_waits_on_voters_that_leave_out_the_placed_leader() {
         ..Default::default()
     });
     assert!(!waits(reformed));
+}
+
+#[test]
+fn take_reported_voters_applies_in_place_updates_and_rejects_older_index() {
+    let mut owned = ShardOwnership::default();
+    let mut base = assignment(0, "broker-b", 3);
+    base.raft_voters = Some(RaftVoters {
+        incarnation: 0,
+        epoch: 0,
+        index: 5,
+        members: [("broker-a".to_string(), 1), ("broker-b".to_string(), 2)]
+            .into_iter()
+            .collect(),
+        starts: Default::default(),
+    });
+    assert!(owned.apply(&key(0), Some(base.clone())));
+
+    let mut older = base.clone();
+    older.raft_voters = Some(RaftVoters {
+        incarnation: 0,
+        epoch: 0,
+        index: 4,
+        members: [("broker-b".to_string(), 2)].into_iter().collect(),
+        starts: Default::default(),
+    });
+    assert!(!owned.apply(&key(0), Some(older)));
+
+    let mut newer = base.clone();
+    newer.raft_voters = Some(RaftVoters {
+        incarnation: 0,
+        epoch: 0,
+        index: 6,
+        members: [("broker-b".to_string(), 2)].into_iter().collect(),
+        starts: Default::default(),
+    });
+    assert!(owned.apply(&key(0), Some(newer)));
+    assert_eq!(
+        owned
+            .get(&key(0))
+            .and_then(|a| a.raft_voters.as_ref())
+            .map(|v| v.index),
+        Some(6)
+    );
+
+    let unplaced = Arc::new(parking_lot::Mutex::new(HashSet::from_iter([key(0)])));
+    owned.set_unplaced(unplaced);
+    assert!(owned.awaiting_reread().any(|k| k == &key(0)));
 }
 
 /// **The voters a move ends on reach a broker outside the group (#3992).**

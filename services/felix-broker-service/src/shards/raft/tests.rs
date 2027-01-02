@@ -649,6 +649,7 @@ async fn a_blank_copy_of_an_abandoned_epoch_starts_at_its_first_index() {
     seeded.raft_seed = Some(RaftVoters {
         incarnation: INCARNATION,
         epoch: 1,
+        index: 0,
         members: std::collections::BTreeMap::from([("broker-a".to_string(), copy)]),
         starts: Default::default(),
     });
@@ -727,6 +728,7 @@ async fn abandoned_copy_returns(epoch: u64) {
     abandoned.raft_seed = Some(RaftVoters {
         incarnation: INCARNATION,
         epoch,
+        index: 0,
         members: std::collections::BTreeMap::from([("broker-b".to_string(), 7)]),
         starts: Default::default(),
     });
@@ -806,6 +808,71 @@ async fn a_member_off_placement_is_not_held_for_the_copy_id_report() {
     shards.take(&mut assignments([moved])).await;
     assert!(shards.runtime.status(&orders).is_some(), "still open");
     assert!(shards.held_copies().is_empty());
+    shards.shutdown().await;
+}
+
+/// **An off-placement member closes once reported voters past its local voter
+/// membership index omit it, stays closed across subsequent passes, and lets
+/// QuietPass settle (#3195).**
+#[tokio::test]
+async fn an_off_placement_member_closes_once_reported_voters_omit_it_and_stays_closed() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+    lead_orders(&shards).await;
+    let (_, voter_index) = shards
+        .runtime
+        .removal_basis(&orders)
+        .await
+        .expect("removal basis");
+    let at = voter_index.expect("sole voter locally");
+
+    let mut moved = assigned(orders.clone(), INCARNATION);
+    moved.leader = "broker-b".to_string();
+    moved.replicas = vec!["broker-b".to_string()];
+    moved.raft_voters = Some(crate::shards::watch::RaftVoters {
+        incarnation: INCARNATION,
+        epoch: 0,
+        index: at,
+        members: std::collections::BTreeMap::from([("broker-b".to_string(), 2)]),
+        starts: Default::default(),
+    });
+    shards.take(&mut assignments([moved.clone()])).await;
+    assert!(
+        shards.runtime.status(&orders).is_some(),
+        "stale voter index must not close the member"
+    );
+
+    moved.raft_voters = Some(crate::shards::watch::RaftVoters {
+        incarnation: INCARNATION,
+        epoch: 0,
+        index: at + 1,
+        members: std::collections::BTreeMap::from([("broker-b".to_string(), 2)]),
+        starts: Default::default(),
+    });
+    shards.take(&mut assignments([moved.clone()])).await;
+    assert!(
+        shards.runtime.status(&orders).is_none(),
+        "removed member must close promptly"
+    );
+    assert!(
+        shards.unplaced.lock().is_empty(),
+        "closed member leaves unplaced set"
+    );
+
+    // Subsequent pass must not reopen from the claimed directory and must settle quiet pass.
+    let catalog = Arc::new(crate::cluster::node_catalog::NodeCatalog::default());
+    shards.begin_pass(1, &catalog);
+    shards.take(&mut assignments([moved])).await;
+    assert!(
+        shards.runtime.status(&orders).is_none(),
+        "removed member must not reopen from its claimed directory"
+    );
+    assert!(
+        shards.quiet.lock().is_some(),
+        "removed member should count as settled for QuietPass"
+    );
     shards.shutdown().await;
 }
 
@@ -3956,6 +4023,7 @@ fn a_blank_copy_admits_only_the_brokers_in_the_group_now() {
     let voters = |epoch: u64| RaftVoters {
         incarnation: INCARNATION,
         epoch,
+        index: 0,
         members: [("broker-a".to_string(), 1), ("broker-b".to_string(), 1)].into(),
         starts: Default::default(),
     };

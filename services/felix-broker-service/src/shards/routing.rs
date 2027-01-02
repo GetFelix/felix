@@ -832,6 +832,14 @@ pub trait EngineShards: Send + Sync {
         let _ = lease;
     }
 
+    /// Set of off-placement Raft shards with members still open here, so the
+    /// shard watch rereads snapshots for in-place `raft_voters` updates (#3195).
+    fn unplaced_shards(
+        &self,
+    ) -> Option<Arc<parking_lot::Mutex<felix_common::random::HashSet<ShardKey>>>> {
+        None
+    }
+
     /// Serve the in-memory stream shards in `assignments`, every one of
     /// this pass's feed, and close any other it serves. Called every pass.
     fn serve_memory<'a>(

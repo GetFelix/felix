@@ -1684,6 +1684,13 @@ impl GroupRuntime {
             .is_some_and(|group| group.prefer(broker, by_operator))
     }
 
+    /// Return `(locally_removed, local_voter_membership_index)` for `shard`,
+    /// or `None` if no open group is running (#3195).
+    pub async fn removal_basis(&self, shard: &ShardKey) -> Option<(bool, Option<u64>)> {
+        let group = self.group(shard)?;
+        group.removal_basis().await
+    }
+
     /// Each placement transfer this broker's member of `shard` asked: the
     /// term it gave up and the broker it asked to take over. Empty if the
     /// shard has no group here.

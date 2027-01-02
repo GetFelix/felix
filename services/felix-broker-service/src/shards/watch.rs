@@ -206,6 +206,8 @@ pub struct RaftLogId {
 pub struct RaftVoters {
     pub incarnation: u64,
     pub epoch: u64,
+    #[serde(default)]
+    pub index: u64,
     /// Copy id by node id.
     pub members: std::collections::BTreeMap<String, u64>,
     /// On a re-formed epoch's seed, each placed broker's part of the plan by
@@ -466,6 +468,9 @@ pub struct ShardOwnership {
     /// Bumped after every change to `assignments` or `seeded`, so a reader
     /// can tell nothing moved without taking the lock.
     changes: Arc<AtomicU64>,
+    /// Off-placement Raft shards with members still open here (#3195), so
+    /// the watch rereads snapshots to pick up in-place `raft_voters` updates.
+    unplaced: Option<Arc<parking_lot::Mutex<HashSet<ShardKey>>>>,
 }
 
 impl ShardOwnership {
@@ -524,7 +529,8 @@ impl ShardOwnership {
                     let reformed = take_reformed_epoch(current, &next);
                     let seeded = take_epoch_seed(current, &next);
                     let raised = take_raised_floor(current, &next);
-                    if retargeted || reformed || seeded || raised {
+                    let voters = take_reported_voters(current, &next);
+                    if retargeted || reformed || seeded || raised || voters {
                         self.changed();
                         return true;
                     }
@@ -720,12 +726,23 @@ impl ShardOwnership {
         self.assignments.is_empty()
     }
 
+    /// Register the engine's set of off-placement open Raft shards so the
+    /// watch rereads snapshots until they learn of removal (#3195).
+    pub(crate) fn set_unplaced(&mut self, unplaced: Arc<parking_lot::Mutex<HashSet<ShardKey>>>) {
+        self.unplaced = Some(unplaced);
+    }
+
     /// The shards a snapshot can show something about that the change feed
     /// will not send.
     fn awaiting_reread(&self) -> impl Iterator<Item = &ShardKey> {
+        let unplaced = self.unplaced.as_ref().map(|set| set.lock());
         self.assignments
             .iter()
-            .filter(|(_, held)| held.withheld_untargeted() || held.leader_not_reported_voting())
+            .filter(move |(key, held)| {
+                held.withheld_untargeted()
+                    || held.leader_not_reported_voting()
+                    || unplaced.as_ref().is_some_and(|set| set.contains(*key))
+            })
             .map(|(key, _)| key)
     }
 }
@@ -812,6 +829,31 @@ fn take_raised_floor(current: &mut ShardAssignment, next: &ShardAssignment) -> b
         current.raft_floor = Some(floor);
     }
     raised
+}
+
+/// Take `next`'s reported Raft voters when they are for the held incarnation
+/// and epoch and at least as new by log index (#3195).
+fn take_reported_voters(current: &mut ShardAssignment, next: &ShardAssignment) -> bool {
+    let epoch = current.group_epoch();
+    if next.incarnation != current.incarnation || next.group_epoch() != epoch {
+        return false;
+    }
+    let Some(voters) = next
+        .raft_voters
+        .as_ref()
+        .filter(|voters| voters.incarnation == current.incarnation && voters.epoch == epoch)
+    else {
+        return false;
+    };
+    let newer = match &current.raft_voters {
+        None => true,
+        Some(held) if held.incarnation != current.incarnation || held.epoch != epoch => true,
+        Some(held) => held.index < voters.index || (held.index == voters.index && held != voters),
+    };
+    if newer {
+        current.raft_voters = Some(voters.clone());
+    }
+    newer
 }
 
 /// The target fields to hold after `next`, a change at `current`'s
