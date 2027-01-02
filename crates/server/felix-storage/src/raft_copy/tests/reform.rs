@@ -735,3 +735,122 @@ async fn a_kept_frame_log_reports_its_entries_and_commit() {
         "the copy was cut"
     );
 }
+
+/// **A re-form reading a copy that purged its own trim entry keeps its floor
+/// and headers without reusing offsets, both plaintext and sealed.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reform_reads_purged_copy_floor_plaintext_and_encrypted() {
+    use crate::log::{Epoch, RecordMark, WrittenBy};
+    use crate::raft_log::frame_store::FrameStore;
+
+    for encrypted in [false, true] {
+        let dir = tempfile::tempdir().expect("dir");
+        let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+        let keys = if encrypted {
+            let source = crate::encryption::KeyringSource::new(
+                "cluster",
+                crate::encryption::test_keys::TestKeys::one("t", std::sync::Arc::new(tenant)),
+            );
+            Some(source.open(dir.path(), "t").expect("open").expect("sealed"))
+        } else {
+            None
+        };
+        let mut cfg = crate::raft_log::tests::frame_config(crate::log::FsyncMode::OnCommit);
+        cfg.frames.keys = keys.clone();
+        let store = FrameStore::open(dir.path(), "t/ns/raft/0", cfg).expect("open");
+        let mut raft = Log::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process())
+            .expect("raft");
+        let append = |at: u64, mark: RecordMark, payload: &'static [u8]| {
+            let store = store.clone();
+            async move {
+                store
+                    .append_pending_at_timed(
+                        Index::new(at),
+                        vec![crate::log::AppendRecord {
+                            payload: bytes::Bytes::from_static(payload),
+                            timestamp_micros: 0,
+                            mark,
+                            publisher: None,
+                            headers: None,
+                        }],
+                        WrittenBy::Writers(vec![Epoch {
+                            generation: 2,
+                            start_offset: 0,
+                        }]),
+                        None,
+                    )
+                    .await
+                    .map_err(|_| "refused")
+                    .expect("append");
+            }
+        };
+        append(0, RecordMark::OffsetRule, &[]).await;
+        append(1, RecordMark::None, b"r1").await;
+        append(2, RecordMark::Trim { floor: 1 }, b"trim-hdr").await;
+        crate::raft_log::RaftStore::sync(&store)
+            .await
+            .expect("sync");
+        store
+            .save_committed(Index::new(3), 1)
+            .await
+            .expect("commit");
+        raft.purge(log_id(1, 2)).await.expect("purge own trim");
+        raft.drain_flushes().await.expect("drain");
+        store.close().await.expect("close");
+
+        let open_keyring = keys.as_ref().map(|k| k.current());
+        let read = read_copy_with_keys(
+            dir.path(),
+            SPACING,
+            &BTreeSet::new(),
+            open_keyring.as_deref(),
+        )
+        .expect("read purged copy");
+        let floor = read.floor.expect("floor preserved in raft-floor");
+        assert_eq!(floor.floor, 1, "encrypted={encrypted}");
+        assert_eq!(
+            floor.headers,
+            bytes::Bytes::from_static(b"trim-hdr"),
+            "encrypted={encrypted}"
+        );
+        assert!(
+            read.next_offset >= Some(1),
+            "re-form must not reuse offset 0 (encrypted={encrypted}): {:?}",
+            read.next_offset
+        );
+    }
+}
+
+/// **A re-form survey reads encrypted membership frames when given the
+/// keyring.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_memberships_with_keys_reads_sealed_segment() {
+    use crate::raft_log::frame_store::FrameStore;
+    use crate::raft_log::tests::membership;
+
+    let dir = tempfile::tempdir().expect("dir");
+    let tenant = felix_keys::HybridPrivateKey::generate().expect("tenant key");
+    let source = crate::encryption::KeyringSource::new(
+        "cluster",
+        crate::encryption::test_keys::TestKeys::one("t", std::sync::Arc::new(tenant)),
+    );
+    let keys = source.open(dir.path(), "t").expect("open").expect("sealed");
+    let mut cfg = crate::raft_log::tests::frame_config(crate::log::FsyncMode::OnCommit);
+    cfg.frames.keys = Some(keys.clone());
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", cfg).expect("open");
+    let mut raft =
+        Log::on_frames(store.clone(), Codec, crate::raft_log::TailBudget::process()).expect("raft");
+    append_flushed(&mut raft, &[normal(1, 0, "a"), membership(1, 1)]).await;
+    store.close().await.expect("close");
+
+    let label = dir.path().display().to_string();
+    assert!(held::memberships(dir.path(), &label, SPACING, Index::new(0)).is_err());
+    let keyring = keys.current();
+    let got: Vec<u64> =
+        held::memberships_with_keys(dir.path(), &label, SPACING, Index::new(0), Some(&keyring))
+            .expect("read sealed memberships")
+            .into_iter()
+            .map(|(index, _)| index.get())
+            .collect();
+    assert_eq!(got, [1]);
+}

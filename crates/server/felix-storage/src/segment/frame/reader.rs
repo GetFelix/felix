@@ -219,6 +219,32 @@ impl FrameReader {
         Ok(None)
     }
 
+    /// The Raft index of the first frame whose end offset is strictly above
+    /// `offset` (or overflows `u64`). Zero-offset frames sitting at `offset`
+    /// after the offset-rule marker end at `offset` and are skipped.
+    /// `None` when every frame below byte `end` ends at or below `offset`.
+    /// Headers only.
+    pub fn first_index_ending_past(
+        &self,
+        index: &FrameIndex,
+        offset: Offset,
+        end: u64,
+    ) -> Result<Option<Index>> {
+        let mut cursor = SegmentCursor::ending_at(&self.file, end);
+        let seek = offset
+            .checked_sub(1)
+            .and_then(|below| index.seek_offset(below));
+        let mut position = self.start(&mut cursor, seek, end);
+        while position < end {
+            let header = self.header_at(&mut cursor, position)?;
+            if header.next_offset().is_none_or(|next| next > offset) {
+                return Ok(Some(header.index));
+            }
+            position += header.total_len;
+        }
+        Ok(None)
+    }
+
     /// Where the frame with Raft index `raft_index` starts, or `None` when
     /// no frame below byte `end` has it.
     pub fn position_of(

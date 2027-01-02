@@ -628,6 +628,14 @@ impl CacheState {
         self.data
     }
 
+    /// The snapshot bytes of unexpired values and counters held at the log's
+    /// current time, sweeping newly expired entries into `expired`.
+    pub(crate) fn live_bytes(&mut self) -> u64 {
+        let time = self.time;
+        self.sweep(time);
+        self.data.saturating_sub(self.expired)
+    }
+
     /// The state as it is now, for a snapshot. It takes no copy: the maps
     /// become a frozen base the cut shares, and writes go to a delta over
     /// it until [`CacheState::fold`] puts them back. Taken while a fold is

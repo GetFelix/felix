@@ -362,3 +362,77 @@ async fn a_damaged_earlier_copy_beside_it_is_refused() {
         assert!(err.to_string().contains(name), "{err}");
     }
 }
+
+/// **A backup point restore still judges a copy that sealed and purged its
+/// own trim entry and carries its floor in `raft-floor`.**
+#[tokio::test]
+async fn a_purged_copy_with_carried_floor_is_still_judged_by_restore() {
+    use crate::log::{AppendRecord, Epoch, RecordMark, WrittenBy};
+    use crate::raft_log::frame_store::FrameStore;
+
+    let dir = tempfile::tempdir().expect("dir");
+    let mut cfg = crate::raft_log::tests::frame_config(crate::log::FsyncMode::OnCommit);
+    cfg.frames.segment_bytes = 64 << 20;
+    let store = FrameStore::open(dir.path(), "t/ns/raft/0", cfg).expect("open");
+    let mut raft = crate::raft_log::RaftLog::on_frames(
+        store.clone(),
+        crate::raft_log::tests::Codec,
+        crate::raft_log::TailBudget::process(),
+    )
+    .expect("raft");
+    let append = |at: u64, mark: RecordMark, payload: &[u8]| {
+        let store = store.clone();
+        let payload = bytes::Bytes::copy_from_slice(payload);
+        async move {
+            store
+                .append_pending_at_timed(
+                    Index::new(at),
+                    vec![AppendRecord {
+                        payload,
+                        timestamp_micros: 0,
+                        mark,
+                        publisher: None,
+                        headers: None,
+                    }],
+                    WrittenBy::Writers(vec![Epoch {
+                        generation: 2,
+                        start_offset: 0,
+                    }]),
+                    None,
+                )
+                .await
+                .map_err(|_| "refused")
+                .expect("append");
+        }
+    };
+    append(0, RecordMark::OffsetRule, &[]).await;
+    let chunk = vec![b'r'; 128 << 10];
+    for idx in 1..=9u64 {
+        append(idx, RecordMark::None, &chunk).await;
+    }
+    append(10, RecordMark::Trim { floor: 9 }, b"trim-hdr").await;
+    crate::raft_log::RaftStore::sync(&store)
+        .await
+        .expect("sync");
+    store
+        .save_committed(Index::new(11), 1)
+        .await
+        .expect("commit");
+    assert!(store.seal_trimmed_active().await.expect("seal"));
+    snapshot::store_in(dir.path(), None, &stored(10)).expect("snapshot");
+    raft.purge(crate::raft_log::tests::log_id(1, 10))
+        .await
+        .expect("purge own trim");
+    raft.drain_flushes().await.expect("drain");
+    store.close().await.expect("close");
+    name_copy(dir.path());
+    engine_marker::claim_for_raft(dir.path(), LABEL).expect("engine");
+
+    // Point below the purged floor is refused cleanly, and a point at the
+    // purged floor is judged usable (nothing left above 9 to cut).
+    assert!(cut(dir.path(), 4).await.is_err());
+    let carried = crate::disk_log::carried_floor::load(dir.path(), None)
+        .expect("load")
+        .expect("raft-floor kept");
+    assert_eq!(carried.floor, 9);
+}

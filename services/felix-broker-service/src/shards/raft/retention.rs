@@ -62,15 +62,22 @@ impl Gate {
     }
 }
 
+/// Reclaim timer used when `retention_check_interval` is zero, keeping
+/// retention itself off while still sealing and purging freed space.
+pub(super) const RECLAIM_WITHOUT_RETENTION_INTERVAL: Duration = Duration::from_secs(60);
+
 impl RaftShards {
-    /// Run [`Self::enforce_retention`] for `key` every `interval` until the
-    /// member closes, which aborts the task, or the shards are dropped.
+    /// Run [`Self::enforce_retention`] (when `run_retention` is true), seal
+    /// trim-covered active segments, and purge below the floor for `key` every
+    /// `interval` until the member closes, which aborts the task, or the
+    /// shards are dropped.
     pub(super) fn spawn_retention(
         me: Weak<Self>,
         key: ShardKey,
         log: FrameStore,
         stream: StreamHandle,
         interval: Duration,
+        run_retention: bool,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
@@ -84,34 +91,67 @@ impl RaftShards {
             loop {
                 ticker.tick().await;
                 let Some(shards) = me.upgrade() else { return };
-                if let Some(storage) = shards.broker.durable_storage() {
-                    let bounds =
-                        storage.stream_retention(&key.tenant_id, &key.namespace, &key.stream);
-                    log.bound_segment_size(storage.config().segment_size_bytes, bounds.bytes);
-                }
-                match shards.enforce_retention(&key, &log, &stream).await {
-                    Pass::Nothing => {}
-                    Pass::Trimmed(floor) => {
-                        refused = None;
-                        tracing::info!(shard = ?key, floor, "retention hid the shard below a new floor");
+                if run_retention {
+                    if let Some(storage) = shards.broker.durable_storage() {
+                        let bounds =
+                            storage.stream_retention(&key.tenant_id, &key.namespace, &key.stream);
+                        log.bound_segment_size(storage.config().segment_size_bytes, bounds.bytes);
                     }
-                    Pass::Refused(why) => {
-                        metrics::counter!(RETENTION_TRIMS_REFUSED).increment(1);
-                        if refused.as_ref() != Some(&why) {
-                            tracing::warn!(shard = ?key, reason = %why, "retention could not trim a Raft shard");
+                    match shards.enforce_retention(&key, &log, &stream).await {
+                        Pass::Nothing => {}
+                        Pass::Trimmed(floor) => {
+                            refused = None;
+                            tracing::info!(shard = ?key, floor, "retention hid the shard below a new floor");
                         }
-                        refused = Some(why);
+                        Pass::Refused(why) => {
+                            metrics::counter!(RETENTION_TRIMS_REFUSED).increment(1);
+                            if refused.as_ref() != Some(&why) {
+                                tracing::warn!(shard = ?key, reason = %why, "retention could not trim a Raft shard");
+                            }
+                            refused = Some(why);
+                        }
                     }
                 }
-                // Every member purges its own log below the floor it applied;
-                // a fleet with an older member would refuse the snapshot.
+                // Every member seals a trim-covered active segment (>= 1 MiB,
+                // past the offset-rule marker) and purges its own log below the
+                // floor it applied; a fleet with an older member would refuse
+                // the snapshot.
                 if shards
                     .fleet
                     .supports(felix_common::fleet::RAFT_STREAM_PURGE)
-                    && let Some(at) = shards.runtime.purge_below_floor(&key).await
+                {
+                    if let Err(err) = log.seal_trimmed_active().await {
+                        tracing::debug!(shard = ?key, error = %err, "could not seal a trim-covered Raft active segment");
+                    }
+                    if let Some(at) = shards.runtime.purge_below_floor(&key).await
+                        && purged.replace(at) != Some(at)
+                    {
+                        tracing::debug!(shard = ?key, through = at, "purged the Raft log below its floor");
+                    }
+                }
+            }
+        })
+    }
+
+    /// Reclaim space on a durable cache shard every `interval` until the member
+    /// closes or the shards are dropped.
+    pub(super) fn spawn_cache_reclaim(
+        me: Weak<Self>,
+        key: ShardKey,
+        interval: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            let mut purged = None;
+            loop {
+                ticker.tick().await;
+                let Some(shards) = me.upgrade() else { return };
+                if let Some(at) = shards.runtime.reclaim_cache_space(&key).await
                     && purged.replace(at) != Some(at)
                 {
-                    tracing::debug!(shard = ?key, through = at, "purged the Raft log below its floor");
+                    tracing::debug!(shard = ?key, through = at, "reclaimed a Raft cache shard log");
                 }
             }
         })

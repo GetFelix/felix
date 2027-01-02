@@ -152,9 +152,13 @@ fn epoch_memberships<B>(
         out.push((index, sets));
     }
     let from = read.purged.map_or(first, |purged| first.max(purged + 1));
-    for (index, payload) in
-        held::memberships(&read.path, &label, index_spacing_bytes, Index::new(from))?
-    {
+    for (index, payload) in held::memberships_with_keys(
+        &read.path,
+        &label,
+        index_spacing_bytes,
+        Index::new(from),
+        keys,
+    )? {
         let index = index.get();
         out.push((index, decode(reader, &payload, index, &label)?));
     }

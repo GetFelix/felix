@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use felix_storage::log::Offset;
 use felix_storage::raft_copy::{CopyMarks, LogMarkMode, MarkLog};
-use felix_storage::raft_log::FrameStore;
+use felix_storage::raft_log::{FrameStore, MIN_RECLAIM_SEAL_BYTES};
 use felix_storage::raft_log::{LogPoint, LogPositions, RaftLog, SnapshotStore, TailBudget};
 use felix_storage::waiters::Waiters;
 use openraft::entry::EntryPayload;
@@ -1640,6 +1640,13 @@ impl Group {
             // An earlier pass's purge, which openraft ran late.
             None => return Some(at),
             Some(PurgeStep::SnapshotThenPurge) => {
+                if !self
+                    .log
+                    .frame_store()
+                    .purge_frees_record_or_segment(Index::new(at))
+                {
+                    return None;
+                }
                 *self.purge_at.lock() = Some(at);
                 self.raft.trigger().snapshot().await.ok()?;
                 self.raft
@@ -4183,11 +4190,13 @@ pub(super) fn end_after(store: &FrameStore, commits: &Commits, index: u64) -> Op
     }
 }
 
-/// The last entry of `store` wholly below the offset `floor`, the highest a
-/// purge may reach. Found in the log, as an entry need not take one offset.
-/// `None` when nothing is below the floor or the log cannot say.
+/// The last entry of `store` ending at or below the offset `floor`, the
+/// highest a purge may reach. Found in the log, as an entry need not take one
+/// offset; zero-offset entries sitting at `floor` after the offset-rule marker
+/// are included. `None` when nothing ends at or below the floor or the log
+/// cannot say.
 pub(super) fn below_floor(store: &FrameStore, floor: Offset) -> Option<u64> {
-    store.index_at_offset(floor).ok()?.prev().map(Index::get)
+    store.last_index_ending_by(floor).ok()?.map(Index::get)
 }
 
 /// What `store` holds of a re-form base whose last entry is at `last`, its
@@ -4380,4 +4389,98 @@ pub(crate) fn snapshot_store(
         ShardKind::Cache => super::cache::cache_snapshot_end,
     };
     SnapshotStore::open_with(dir, Some(ends), keys)
+}
+
+impl Group {
+    /// Reclaim disk space on a durable cache shard when uncovered log bytes
+    /// plus its snapshot file exceed live state by at least
+    /// `max(MIN_RECLAIM_SEAL_BYTES, live_bytes)`.
+    pub(crate) async fn reclaim_cache_space(&self, backup_hold: &BackupHold) -> Option<u64> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        if self.id.shard.kind != ShardKind::Cache
+            || self.stopped.load(Ordering::Relaxed)
+            || backup_hold.holds(&self.backup_hold)
+        {
+            return None;
+        }
+        let cache = self.cache.as_ref()?;
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        let last_applied = metrics.last_applied.map(|id| id.index);
+        let last_snap = metrics.snapshot.map(|id| id.index);
+        let store = self.log.frame_store();
+        let space = store.cache_log_space(last_snap.map(Index::new));
+        if space.pending_seal {
+            return None;
+        }
+        let live_bytes = cache.write().live_bytes();
+        let snapshot_bytes = if last_snap.is_some() {
+            self.snapshots.file_bytes().await
+        } else {
+            0
+        };
+        let reclaimable = space
+            .uncovered_bytes
+            .saturating_add(snapshot_bytes)
+            .saturating_sub(live_bytes);
+        let snapshot_due = last_applied
+            .is_some_and(|applied| last_snap.is_none_or(|snap| applied > snap))
+            && reclaimable >= MIN_RECLAIM_SEAL_BYTES
+            && reclaimable >= live_bytes;
+        if snapshot_due {
+            // Fold any idle overlay left by a finished snapshot build so
+            // openraft's snapshot trigger is not deferred; defer if a live
+            // cut still holds the base or a backup hold began meanwhile.
+            while cache.write().fold(512) {
+                tokio::task::yield_now().await;
+            }
+            if cache.read().layered() || backup_hold.holds(&self.backup_hold) {
+                return None;
+            }
+        }
+        if (snapshot_due || space.active_covered) && space.active_bytes >= MIN_RECLAIM_SEAL_BYTES {
+            store
+                .seal_active_at_least(MIN_RECLAIM_SEAL_BYTES)
+                .await
+                .ok()?;
+        }
+        if snapshot_due {
+            let target = self.raft.metrics().borrow_watched().last_applied?.index;
+            self.raft.trigger().snapshot().await.ok()?;
+            self.raft
+                .wait(Some(PURGE_SNAPSHOT_WITHIN))
+                .metrics(
+                    |m| m.snapshot.is_some_and(|snapshot| snapshot.index >= target),
+                    "a cache reclaim snapshot",
+                )
+                .await
+                .ok()?;
+        }
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        let mut at = metrics.snapshot?.index;
+        if metrics.state == ServerState::Leader {
+            let live = self.pace.live(metrics.current_term);
+            for (id, matched) in metrics.replication.as_ref()?.iter() {
+                if *id != self.member && live.contains(id) {
+                    at = at.min(matched.as_ref()?.index);
+                }
+            }
+        }
+        if metrics.purged.is_some_and(|purged| purged.index >= at) {
+            return None;
+        }
+        if !store.purge_frees_record_or_segment(Index::new(at)) {
+            return None;
+        }
+        // Unlike post-snapshot compaction, `purge_log` ignores `max_in_snapshot_log_to_keep`.
+        self.raft.trigger().purge_log(at).await.ok()?;
+        self.raft
+            .wait(Some(PURGE_WITHIN))
+            .metrics(
+                |m| m.purged.as_ref().is_some_and(|purged| purged.index >= at),
+                "a cache reclaim purge",
+            )
+            .await
+            .ok()?;
+        Some(at)
+    }
 }

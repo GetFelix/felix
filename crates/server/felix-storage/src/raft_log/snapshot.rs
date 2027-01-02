@@ -323,6 +323,14 @@ impl SnapshotStore {
         StoredReader::open(Arc::clone(&self.shared)).await
     }
 
+    /// The on-disk size in bytes of the stored snapshot file, or `0` if absent.
+    pub async fn file_bytes(&self) -> u64 {
+        let path = self.shared.dir.join(FILE_NAME);
+        felix_common::blocking::spawn(move || std::fs::metadata(path).map_or(0, |meta| meta.len()))
+            .await
+            .unwrap_or(0)
+    }
+
     /// Hold the next blocking create or rename of a receive until the
     /// returned sender is used. The receiver hears when it is reached.
     #[cfg(test)]

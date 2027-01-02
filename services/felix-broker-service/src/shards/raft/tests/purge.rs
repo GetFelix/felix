@@ -711,3 +711,204 @@ async fn retention_frees_every_members_disk_and_a_member_cut_off_catches_up() {
     );
     stop(&members).await;
 }
+
+/// **A trim to the tail on a switched stream shard frees the log down to the
+/// empty active segment even when the trim entry and group entries follow the
+/// last record; restarting after purging the trim entry preserves the floor
+/// and headers, and a member that was down catches up via snapshot install.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tail_trim_and_group_entries_free_segment_and_survive_restart() {
+    use felix_common::fleet::{
+        FleetGate, HEAD_TRIM, RAFT_HEAD_TRIM, RAFT_SNAPSHOT_OFFSETS, RAFT_STREAM_PURGE,
+    };
+
+    let config = || LogConfig {
+        fsync_mode: FsyncMode::None,
+        preallocate_segments: false,
+        segment_size_bytes: 64 << 20,
+        retention_check_interval: Duration::ZERO,
+        ..LogConfig::default()
+    };
+    let net = Arc::new(Loopback::default());
+    let mut members = Vec::new();
+    for name in BROKERS.iter().rev() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let broker = broker_with_config(
+            root.path(),
+            3,
+            INCARNATION,
+            ConsistencyLevel::Quorum,
+            config(),
+        )
+        .await;
+        broker.allow_raft_head_trims_when(|| true);
+        let features = [
+            HEAD_TRIM,
+            RAFT_HEAD_TRIM,
+            RAFT_STREAM_PURGE,
+            RAFT_SNAPSHOT_OFFSETS,
+        ]
+        .map(|feature| feature.name());
+        let fleet = Arc::new(FleetGate::seeded(features, features));
+        members.push(Member::assemble(&net, name, root, broker, fleet));
+    }
+    members.reverse();
+    let all: Vec<_> = members.iter().map(|member| &member.shards).collect();
+    form_on(&all, replicated()).await;
+    let leader = served(&members).await;
+    assert_eq!(members[leader].name, "broker-a");
+    let orders = key("orders", 0);
+    let lead = &members[0];
+    let term = lead.shards.leading(&orders).expect("term");
+    lead.broker.allow_raft_head_trims_when(|| true);
+
+    // Ensure the offset-rule marker is present before publishing records.
+    for member in &members {
+        let log = member.shards.log_of(&orders).await.expect("log");
+        until("offset-rule marker applied", || log.next_switched()).await;
+    }
+
+    let first = lead.publish(term, b"r0").await;
+    let behind = members[1].shards.log_of(&orders).await.expect("log");
+    until("broker-b holds r0", || behind.committed_offset() > first).await;
+    net.cut.lock().insert(members[1].name.to_string());
+
+    // Publish > 1 MiB of records so the active segment crosses MIN_RECLAIM_SEAL_BYTES.
+    static FILL: [u8; 128 << 10] = [b'x'; 128 << 10];
+    let mut tail = 0;
+    for _ in 0..10 {
+        tail = lead.publish(term, &FILL).await + 1;
+    }
+    // Trim right to the tail (`floor == tail`).
+    trim(&lead.broker, &lead.engine, term, tail, tail)
+        .await
+        .expect("trim to tail");
+    for member in [&members[0], &members[2]] {
+        let log = member.shards.log_of(&orders).await.expect("log");
+        until("trim to tail applied", || log.readable_base() == tail).await;
+    }
+    // Seal trim-covered active segments and purge through the trim entry.
+    // On the leader, the first purge pass may be capped at the cut-off
+    // follower's matched index until that follower ages out of `pace.live`.
+    for member in [&members[0], &members[2]] {
+        let log = member.shards.log_of(&orders).await.expect("log");
+        assert!(log.seal_trimmed_active().await.expect("seal"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while segment_bytes(&log) >= (64 << 10) {
+            let _ = purge(member).await;
+            if segment_bytes(&log) < (64 << 10) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "segment freed down to empty active segment ({} bytes remain)",
+                segment_bytes(&log)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let trim_state = log.head_trim().expect("floor preserved in raft-floor");
+        assert_eq!(trim_state.floor, tail);
+    }
+
+    // Group entries behind the floor at the tail: < 1 MiB does not trigger a
+    // purge snapshot, while >= 1 MiB seals and frees the segment.
+    use felix_broker::{CreatedBy, CreationToken, GroupEntry, GroupOp};
+
+    let lead_log = members[0].shards.log_of(&orders).await.expect("lead log");
+    let raft_shard = members[0].shards.shard_for(&orders).expect("raft shard");
+    let cre = CreationToken {
+        term,
+        index: 0,
+        by: CreatedBy::Hydrate,
+    };
+    let small_group = GroupEntry {
+        group: "small".to_owned(),
+        op: GroupOp::Advance { cre, to: tail },
+    };
+    let small_written = raft_shard
+        .propose_group(term, 1_700_000_000, &small_group)
+        .await
+        .expect("small group write");
+    raft_shard
+        .await_commit(small_written, Duration::from_secs(10))
+        .await
+        .expect("small group committed");
+    let small_idx = small_written.index.expect("small group index");
+    for member in [&members[0], &members[2]] {
+        let log = member.shards.log_of(&orders).await.expect("log");
+        let groups = member
+            .shards
+            .shard_for(&orders)
+            .and_then(|raft| raft.groups())
+            .expect("shard groups");
+        until("small group write applied", || {
+            log.next_position().0 > Index::new(small_idx)
+                && groups.read().table().group("small").is_some()
+        })
+        .await;
+    }
+    assert!(
+        !lead_log
+            .seal_trimmed_active()
+            .await
+            .expect("no seal < 1 MiB"),
+        "< 1 MiB of group entries must not seal"
+    );
+    assert_eq!(
+        purge(&members[0]).await,
+        None,
+        "< 1 MiB of group entries must not trigger a purge snapshot"
+    );
+    let big_name = "G".repeat(128 << 10);
+    let mut last_group = small_written;
+    for i in 0..9u64 {
+        let entry = GroupEntry {
+            group: format!("{big_name}-{i}"),
+            op: GroupOp::Advance { cre, to: tail },
+        };
+        last_group = raft_shard
+            .propose_group(term, 1_700_000_001 + i, &entry)
+            .await
+            .expect("big group write");
+        raft_shard
+            .await_commit(last_group, Duration::from_secs(10))
+            .await
+            .expect("big group committed");
+    }
+    let last_group_idx = last_group.index.expect("big group index");
+    for member in [&members[0], &members[2]] {
+        let log = member.shards.log_of(&orders).await.expect("log");
+        until("big group writes applied", || {
+            log.next_position().0 > Index::new(last_group_idx)
+        })
+        .await;
+        assert!(
+            log.seal_trimmed_active()
+                .await
+                .expect("seal >= 1 MiB group entries")
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while segment_bytes(&log) >= (64 << 10) {
+            let _ = purge(member).await;
+            if segment_bytes(&log) < (64 << 10) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "group entry segment freed ({} bytes remain)",
+                segment_bytes(&log)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // Reconnect broker-b and verify it catches up via snapshot install.
+    net.cut.lock().clear();
+    until("broker-b catches up", || behind.readable_base() >= tail).await;
+    assert!(
+        behind.carried_floor().is_some_and(|c| c.floor == tail),
+        "broker-b must preserve carried floor after catching up"
+    );
+    assert!(too_old(&members[1].broker, first).await);
+    stop(&members).await;
+}

@@ -176,11 +176,12 @@ VARIABLES
               \* its own, and "instMx" once a member installed a snapshot
               \* that such an install rewrote
     trims, changes, restarts, reforms,
-    hiOff     \* history, with Switch: the highest offset of a committed record
+    hiOff,    \* history, with Switch: the highest offset of a committed record
+    stored    \* per member, with FloorFromStorage: raft-floor [f, h] on disk
 
 vars == <<log, commit, leader, live, len, purged, pend, applied, floor, hdr,
           tbl, snap, cpFloor, reused, installed, given, hiFloor, trimF, post,
-          trims, changes, restarts, reforms, hiOff>>
+          trims, changes, restarts, reforms, hiOff, stored>>
 
 Symm == Permutations(Voters) \cup Permutations(Members \ Voters)
 
@@ -201,8 +202,15 @@ SwitchOn == TRUE
 SnapDropsRule == FALSE
 PurgeFloorEntry == FALSE
 Yes == TRUE
+No == FALSE
+FloorFromStorage == FALSE
+FloorStorageOn == TRUE
+PurgeStoresFloor == TRUE
+AllowGroupWrite == FALSE
+GroupWritesOn == TRUE
 Marker == [kind |-> "marker", f |-> 0, h |-> 0]
 Blank == [kind |-> "blank", f |-> 0, h |-> 0]
+Grp == [kind |-> "grp", f |-> 0, h |-> 0]
 
 \* The offsets log[i] takes when it comes under rule `sw`. A marker is
 \* switched itself, so it takes none.
@@ -236,12 +244,26 @@ Recs(lo, hi) == Cardinality({i \in lo..hi : log[i].kind = "rec"})
 \* The floor of the trims in log[1..hi].
 FloorUpTo(hi) == Max({1} \cup {log[i].f : i \in {j \in 1..hi : log[j].kind = "trim"}})
 
-\* The tables: records applied, trims that raised the floor, and the floor.
-\* cur is the floor a step compares a trim against.
-Tbl0 == [n |-> 0, r |-> 0, f |-> 1]
+\* Floor and headers rebuilt from member m's raft-floor and held trims in lo..hi.
+HeldTrimsAt(lo, hi) == {i \in lo..hi : log[i].kind = "trim"}
+DiskFloorFAt(m, lo, hi) ==
+    Max({stored[m].f} \cup {log[i].f : i \in HeldTrimsAt(lo, hi)})
+DiskFloorHAt(m, lo, hi) ==
+    LET F == DiskFloorFAt(m, lo, hi) IN
+    IF F = 1 THEN 0
+    ELSE Max((IF stored[m].f = F THEN {stored[m].h} ELSE {})
+             \cup {log[i].h : i \in {j \in HeldTrimsAt(lo, hi) : log[j].f = F}})
+
+\* The tables: records applied, trims that raised the floor, the floor, and
+\* (with AllowGroupWrite) group writes applied. cur is the floor a step compares
+\* a trim against.
+Tbl0 ==
+    IF AllowGroupWrite THEN [n |-> 0, r |-> 0, f |-> 1, g |-> 0]
+    ELSE [n |-> 0, r |-> 0, f |-> 1]
 Step(t, e, cur) ==
     CASE e.kind = "rec" -> [t EXCEPT !.n = @ + 1]
       [] e.kind = "trim" /\ e.f > cur -> [t EXCEPT !.r = @ + 1, !.f = e.f]
+      [] AllowGroupWrite /\ e.kind = "grp" -> [t EXCEPT !.g = @ + 1]
       [] OTHER -> t
 
 RECURSIVE FoldFrom(_, _, _)
@@ -306,6 +328,7 @@ Init ==
     /\ trimF = <<>>
     /\ post = {}
     /\ trims = 0 /\ changes = 0 /\ restarts = 0 /\ reforms = 0
+    /\ stored = IF FloorFromStorage THEN [m \in Members |-> [f |-> 1, h |-> 0]] ELSE 0
 
 AppendEntry(e) ==
     /\ Len(log) < MaxIndex
@@ -323,7 +346,17 @@ Write ==
     /\ post' = IF reforms > 0 THEN post \cup {"write"} \cup Mid("writeMid") ELSE post
     /\ UNCHANGED <<commit, leader, live, purged, pend, applied, floor, hdr, tbl,
                    snap, cpFloor, reused, installed, given, hiFloor, trimF,
-                   trims, changes, restarts, reforms, hiOff>>
+                   trims, changes, restarts, reforms, hiOff, stored>>
+
+\* A group write that takes no offset past the offset-rule marker and folds
+\* into the tables.
+ProposeGroupWrite ==
+    /\ Switch /\ AllowGroupWrite
+    /\ Cardinality({i \in 1..Len(log) : log[i].kind = "grp"}) < 2
+    /\ AppendEntry(Grp)
+    /\ UNCHANGED <<commit, leader, live, purged, pend, applied, floor, hdr, tbl,
+                   snap, cpFloor, reused, installed, given, hiFloor, trimF, post,
+                   trims, changes, restarts, reforms, hiOff, stored>>
 
 \* The leader's retention driver proposes a floor above the floor it has
 \* applied and at most the trim's own offset (proposed.rs allows a floor
@@ -337,7 +370,7 @@ ProposeTrim(f) ==
     /\ post' = post \cup Mid("trimMid")
     /\ UNCHANGED <<commit, leader, live, purged, pend, applied, floor, hdr, tbl,
                    snap, cpFloor, reused, installed, given, hiFloor,
-                   changes, restarts, reforms, hiOff>>
+                   changes, restarts, reforms, hiOff, stored>>
 
 \* The leader sends a follower its next entry, which it still holds.
 Replicate(n) ==
@@ -348,7 +381,7 @@ Replicate(n) ==
     /\ given' = [given EXCEPT ![n] = Max({@, Min({len[n] + 1, commit})})]
     /\ UNCHANGED <<log, commit, leader, live, purged, pend, applied, floor, hdr,
                    tbl, snap, cpFloor, reused, installed, hiFloor, trimF, post,
-                   trims, changes, restarts, reforms, hiOff>>
+                   trims, changes, restarts, reforms, hiOff, stored>>
 
 \* The leader has purged the follower's next entry: it sends its snapshot.
 \* The member compares against its own log end; with terms, the code must
@@ -378,6 +411,12 @@ Install(n) ==
           THEN [s EXCEPT !.floor = floor'[n], !.hdr = hdr'[n],
                          !.mx = @ \/ s.floor < floor[n]]
           ELSE s]
+    /\ stored' = IF FloorFromStorage
+                 THEN [stored EXCEPT ![n] =
+                       IF InstallFloor = "replace"
+                       THEN [f |-> s.floor, h |-> s.hdr]
+                       ELSE [f |-> floor'[n], h |-> hdr'[n]]]
+                 ELSE stored
     /\ installed' = installed \cup {n}
     /\ post' = post \cup (IF s.floor < floor[n] THEN {"lowInst"} ELSE {})
                     \cup (IF s.mx THEN {"instMx"} ELSE {})
@@ -396,7 +435,7 @@ Commit(i) ==
     /\ hiOff' = HiOffTo(i)
     /\ UNCHANGED <<log, leader, live, len, purged, pend, applied, floor, hdr,
                    tbl, snap, cpFloor, reused, installed, hiFloor, trimF, post,
-                   trims, changes, restarts, reforms>>
+                   trims, changes, restarts, reforms, stored>>
 
 \* The leader proposes the switch's marker. A second one, as a later leader
 \* that has not seen the first committed proposes it, changes nothing.
@@ -406,15 +445,16 @@ ProposeMarker ==
     /\ AppendEntry(Marker)
     /\ UNCHANGED <<commit, leader, live, purged, pend, applied, floor, hdr, tbl,
                    snap, cpFloor, reused, installed, given, hiFloor, trimF, post,
-                   trims, changes, restarts, reforms, hiOff>>
+                   trims, changes, restarts, reforms, hiOff, stored>>
 
 \* A leader reports its commit to the control plane.
 ReportFloor ==
+    /\ MaxReforms > 0
     /\ cpFloor < commit
     /\ cpFloor' = commit
     /\ UNCHANGED <<log, commit, leader, live, len, purged, pend, applied, floor,
                    hdr, tbl, snap, reused, installed, given, hiFloor, trimF,
-                   post, trims, changes, restarts, reforms, hiOff>>
+                   post, trims, changes, restarts, reforms, hiOff, stored>>
 
 \* The tables fold against their own floor. With SnapFloorAtP off they fold
 \* against the member's floor, which an install or restart sets to the
@@ -435,7 +475,7 @@ Apply(m) ==
     /\ post' = IF raise THEN post \cup Mid("raiseMid") ELSE post
     /\ UNCHANGED <<log, commit, leader, live, len, purged, pend, snap, cpFloor,
                    reused, installed, given, trimF, trims, changes,
-                   restarts, reforms, hiOff>>
+                   restarts, reforms, hiOff, stored>>
 
 \* Where a member may purge to.
 PurgeOK(m, p) ==
@@ -472,18 +512,36 @@ WriteSnap(m, p) ==
     /\ post' = IF ~DropFirst /\ reforms > 0 THEN post \cup {"purge"} ELSE post
     /\ UNCHANGED <<log, commit, leader, live, len, purged, applied, floor, hdr,
                    tbl, cpFloor, reused, installed, given, hiFloor, trimF,
-                   trims, changes, restarts, reforms, hiOff>>
+                   trims, changes, restarts, reforms, hiOff, stored>>
 
-\* A purge, step two: drop the log up to p.
+\* Persist the floor in force to raft-floor before dropping a purged range
+\* that may contain the trim entry that set it.
+StorePurgeFloor(m) ==
+    /\ FloorFromStorage /\ PurgeStoresFloor
+    /\ m \in live /\ pend[m] # 0
+    /\ stored[m].f < floor[m]
+    /\ stored' = [stored EXCEPT ![m] = [f |-> floor[m], h |-> hdr[m]]]
+    /\ UNCHANGED <<log, commit, leader, live, len, purged, pend, applied, floor,
+                   hdr, tbl, snap, cpFloor, reused, installed, given, hiFloor,
+                   trimF, post, trims, changes, restarts, reforms, hiOff>>
+
+\* A purge, step two (or step three once StorePurgeFloor runs): drop the log up to p.
 DropLog(m, p) ==
     /\ IF DropFirst THEN PurgeOK(m, p)
                     ELSE m \in live /\ pend[m] # 0 /\ p = pend[m]
+    /\ (FloorFromStorage /\ PurgeStoresFloor /\ ~DropFirst) => stored[m].f >= floor[m]
     /\ purged' = [purged EXCEPT ![m] = p]
     /\ pend' = [pend EXCEPT ![m] = IF DropFirst THEN p ELSE 0]
+    /\ floor' = IF FloorFromStorage
+                THEN [floor EXCEPT ![m] = DiskFloorFAt(m, p + 1, Min({commit, len[m]}))]
+                ELSE floor
+    /\ hdr' = IF FloorFromStorage
+              THEN [hdr EXCEPT ![m] = DiskFloorHAt(m, p + 1, Min({commit, len[m]}))]
+              ELSE hdr
     /\ post' = IF DropFirst /\ reforms > 0 THEN post \cup {"purge"} ELSE post
-    /\ UNCHANGED <<log, commit, leader, live, len, applied, floor, hdr, tbl,
+    /\ UNCHANGED <<log, commit, leader, live, len, applied, tbl,
                    snap, cpFloor, reused, installed, given, hiFloor, trimF,
-                   trims, changes, restarts, reforms, hiOff>>
+                   trims, changes, restarts, reforms, hiOff, stored>>
 
 \* A member restarts: its state machine is its snapshot again, and it
 \* applies its log from there. A durable snapshot above the log's start
@@ -492,14 +550,18 @@ Restart(m) ==
     /\ restarts < MaxRestarts
     /\ m \in live
     /\ applied' = [applied EXCEPT ![m] = snap[m].idx]
-    /\ floor' = [floor EXCEPT ![m] = snap[m].floor]
-    /\ hdr' = [hdr EXCEPT ![m] = snap[m].hdr]
+    /\ floor' = [floor EXCEPT ![m] =
+          IF FloorFromStorage THEN DiskFloorFAt(m, purged[m] + 1, Min({commit, len[m]}))
+          ELSE snap[m].floor]
+    /\ hdr' = [hdr EXCEPT ![m] =
+          IF FloorFromStorage THEN DiskFloorHAt(m, purged[m] + 1, Min({commit, len[m]}))
+          ELSE snap[m].hdr]
     /\ tbl' = [tbl EXCEPT ![m] = snap[m].tbl]
     /\ pend' = [pend EXCEPT ![m] = IF DropFirst THEN 0 ELSE @]
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<log, commit, leader, live, len, purged, snap, cpFloor, reused,
                    installed, given, hiFloor, trimF, post, trims, changes,
-                   reforms, hiOff>>
+                   reforms, hiOff, stored>>
 
 \* A voter holding the committed log is elected. Entries past its log are
 \* dropped; they were never committed.
@@ -517,21 +579,25 @@ ChangeLeader(n) ==
     /\ changes' = changes + 1
     /\ UNCHANGED <<commit, live, purged, pend, applied, floor, hdr, tbl, snap,
                    cpFloor, reused, installed, given, hiFloor, trimF, post,
-                   trims, restarts, reforms, hiOff>>
+                   trims, restarts, reforms, hiOff, stored>>
 
 \* What a re-form reads as the last offset a copy vouches for. A floor f
 \* vouches for f itself: the trim that named it is at offset f or above,
 \* and it was committed. With Switch the base is an index and f an offset;
 \* no entry takes more than one offset, so the trim's index is f or above.
 ReadLast(m) ==
+    LET mf == IF FloorFromStorage
+              THEN DiskFloorFAt(m, purged[m] + 1, Min({commit, len[m]}))
+              ELSE floor[m]
+    IN
     CASE ReformReads = "full" ->
-           Max({len[m], purged[m], IF floor[m] > 1 THEN floor[m] ELSE 0})
+           Max({len[m], purged[m], IF mf > 1 THEN mf ELSE 0})
       [] ReformReads = "purged" ->
            Max({len[m], purged[m]})
       [] ReformReads = "logged" ->
            Max({len[m], purged[m],
-                IF floor[m] > 1 /\ (m \in installed \/ len[m] >= floor[m])
-                THEN floor[m] ELSE 0})
+                IF mf > 1 /\ (m \in installed \/ len[m] >= mf)
+                THEN mf ELSE 0})
       [] ReformReads = "entries" ->
            IF len[m] > purged[m] THEN len[m] ELSE 0
 
@@ -542,9 +608,15 @@ ReadLast(m) ==
 \* read copy's floor may be in no copy's log, so the new epoch starts at
 \* the highest floor read, with its headers.
 Reform(R, l) ==
-    LET b == Max({cpFloor} \cup {ReadLast(m) : m \in R})
-        F == Max({floor[k] : k \in R})
-        H == Max({hdr[k] : k \in {j \in R : floor[j] = F}})
+    LET rf(k) == IF FloorFromStorage
+                 THEN DiskFloorFAt(k, purged[k] + 1, Min({commit, len[k]}))
+                 ELSE floor[k]
+        rh(k) == IF FloorFromStorage
+                 THEN DiskFloorHAt(k, purged[k] + 1, Min({commit, len[k]}))
+                 ELSE hdr[k]
+        b == Max({cpFloor} \cup {ReadLast(m) : m \in R})
+        F == Max({rf(k) : k \in R})
+        H == Max({rh(k) : k \in {j \in R : rf(j) = F}})
         keep == Min({len[l], b})
         nf(m) == IF ReformCarriesFloor /\ m \in R THEN F ELSE floor[m]
         nh(m) == IF ReformCarriesFloor /\ m \in R THEN H ELSE hdr[m]
@@ -575,6 +647,9 @@ Reform(R, l) ==
                                            !.hdr = IF SnapCarriesHeaders THEN H ELSE 0]
                       ELSE snap[m]]
               ELSE snap
+    /\ stored' = IF FloorFromStorage /\ ReformCarriesFloor /\ ReformStoresFloor
+                 THEN [m \in Members |-> IF m \in R THEN [f |-> F, h |-> H] ELSE stored[m]]
+                 ELSE stored
     /\ reforms' = reforms + 1
     \* Committed records past b sit on copies the operator chose not to read,
     \* so the history restarts from what the re-form kept (OffsetNeverReused
@@ -588,12 +663,13 @@ Reform(R, l) ==
 
 Next ==
     \/ Write
+    \/ ProposeGroupWrite
     \/ ProposeMarker
     \/ \E f \in 1..MaxIndex : ProposeTrim(f)
     \/ \E n \in Members : Replicate(n) \/ Install(n)
     \/ \E i \in 1..MaxIndex : Commit(i)
     \/ ReportFloor
-    \/ \E m \in Members : Apply(m) \/ Restart(m)
+    \/ \E m \in Members : Apply(m) \/ Restart(m) \/ StorePurgeFloor(m)
     \/ \E m \in Members, p \in 1..MaxIndex : WriteSnap(m, p) \/ DropLog(m, p)
     \/ \E n \in Members : ChangeLeader(n)
     \/ \E R \in SUBSET Members, l \in Members : Reform(R, l)
@@ -602,7 +678,7 @@ Spec == Init /\ [][Next]_vars
 
 ----------------------------------------------------------------------------
 
-Entries == {Rec, Gap, Marker, Blank} \cup {Trim(f, h) : f \in 1..MaxIndex, h \in 1..MaxTrims}
+Entries == {Rec, Gap, Marker, Blank, Grp} \cup {Trim(f, h) : f \in 1..MaxIndex, h \in 1..MaxTrims}
 
 TypeOK ==
     /\ Len(log) <= MaxIndex
@@ -745,5 +821,17 @@ NeverInstallsLowerFloor == "lowInst" \notin post
 
 \* A member installs a snapshot that such an install rewrote under "max".
 NeverInstallsRewrittenSnap == "instMx" \notin post
+
+\* A member purges a trim or group entry sitting at the floor after at least
+\* one record, past the offset-rule marker.
+NeverPurgesAtFloor ==
+    Switch => ~\E m \in live :
+        /\ purged[m] > 0
+        /\ floor[m] > 1
+        /\ \E i \in 1..purged[m] :
+            /\ GSw(i)
+            /\ log[i].kind \in {"trim", "grp"}
+            /\ GOff(i) = floor[m]
+            /\ \E r \in 1..(i - 1) : log[r].kind = "rec"
 
 =============================================================================

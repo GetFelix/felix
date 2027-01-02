@@ -482,6 +482,9 @@ expectations=(
   "FelixRaftStreamPurgeMarkerReachReform violates NeverWritesSwitchedAfterReform"
   "FelixRaftStreamPurgeMarkerReachTrim violates NeverPurgesBySwitchedTrim"
   "FelixRaftStreamPurgeMarkerFloorEntry violates NoAckedLoss"
+  "FelixRaftStreamPurgeMarkerStoredFloor pass"
+  "FelixRaftStreamPurgeMarkerNoStoredFloor violates PurgeBelowFloor"
+  "FelixRaftStreamPurgeMarkerReachAtFloor violates NeverPurgesAtFloor"
   "FelixRaftCondTwoTerms pass"
   "FelixRaftCondLeaderDecides violates CondKeptAtExpected"
   "FelixRaftCondLeaderDecidesNoMembers pass"
@@ -1323,6 +1326,7 @@ weights=(
   "FelixRaftStreamPurgeMarkerSmall 80"
   # 19.7M distinct, 13 min on four local cores.
   "FelixRaftStreamPurgeMarkerReform 30"
+  "FelixRaftStreamPurgeMarkerStoredFloor 25"
   "FelixRaftReformMarkerAlone 33"
   # 12.8M distinct, 10 min (dispatch 49043915072).
   "FelixRaftReformMarkerKept 10"

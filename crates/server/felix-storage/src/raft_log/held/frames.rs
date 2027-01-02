@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 
 use crate::disk_log::carried_floor::CarriedFloor;
+use crate::encryption::OpenKeyring;
 use crate::log::{Index, Offset};
 use crate::raft_log::frame_log::{segment_firsts, segment_path, unfinished};
 use crate::segment::frame::reader::FrameReader;
@@ -62,15 +63,15 @@ impl<'a> FrameSegments<'a> {
 
     /// Every frame of every segment whose last index is at or above `from`,
     /// in index order.
-    fn frames_from(&self, from: Index) -> io::Result<Vec<Frame>> {
+    fn frames_from(&self, from: Index, keys: Option<&OpenKeyring>) -> io::Result<Vec<Frame>> {
         let mut out = Vec::new();
         for (first, path) in &self.files {
             let scanned = self.scan(*first, path)?;
             if scanned.last_header.is_none_or(|last| last.index < from) {
                 continue;
             }
-            let reader =
-                FrameReader::open(path, first.get(), self.label).map_err(io::Error::other)?;
+            let reader = FrameReader::open_with(path, first.get(), self.label, keys)
+                .map_err(io::Error::other)?;
             out.extend(
                 reader
                     .read_index_range(&scanned.index, from, Index::MAX, scanned.valid_bytes)
@@ -156,9 +157,10 @@ pub(super) fn next_offset_at(
 pub(super) fn trim_floor(
     segments: &FrameSegments<'_>,
     through: Index,
+    keys: Option<&OpenKeyring>,
 ) -> io::Result<Option<CarriedFloor>> {
     let mut highest: Option<CarriedFloor> = None;
-    for frame in segments.frames_from(Index::ZERO)? {
+    for frame in segments.frames_from(Index::ZERO, keys)? {
         if frame.index > through {
             break;
         }
@@ -179,9 +181,10 @@ pub(super) fn trim_floor(
 pub(super) fn memberships(
     segments: &FrameSegments<'_>,
     from: Index,
+    keys: Option<&OpenKeyring>,
 ) -> io::Result<Vec<(Index, Bytes)>> {
     Ok(segments
-        .frames_from(from)?
+        .frames_from(from, keys)?
         .into_iter()
         .filter_map(|frame| match (frame.kind, frame.body) {
             (FrameKind::Membership, FrameBody::Opaque(payload)) => Some((frame.index, payload)),

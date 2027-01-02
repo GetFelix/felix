@@ -272,6 +272,8 @@ impl<K, S: RaftStore> Shared<K, S> {
         // Refused once closed: the directory may already be another log's.
         let writer = log.clone();
         felix_common::blocking::spawn(move || {
+            // Outside `write_while_open` so the fence is not acquired twice.
+            writer.carry_floor_before_purge()?;
             writer.write_while_open(|| {
                 purged::store(&dir, &purged)?;
                 // After the id: the base is never shown without it.

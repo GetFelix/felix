@@ -291,7 +291,13 @@ pub(crate) fn read_copy_with_keys(
         }
     }
     let recorded = match kept.committed {
-        Some(through) => held::trim_floor(path, &label, index_spacing_bytes, Index::new(through))?,
+        Some(through) => held::trim_floor_with_keys(
+            path,
+            &label,
+            index_spacing_bytes,
+            Index::new(through),
+            keys,
+        )?,
         None => None,
     };
     let floor = [crate::disk_log::carried_floor::load(path, keys)?, recorded]

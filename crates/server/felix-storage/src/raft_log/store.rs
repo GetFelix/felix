@@ -179,6 +179,11 @@ pub trait RaftStore: Clone + Send + Sync + 'static {
         first_index: Index,
         first_offset: Offset,
     ) -> impl Future<Output = Result<()>> + Send;
+    /// Persist the head trim floor in force before recording a purged id or
+    /// removing segments, so a purge that drops the trim entry keeps it.
+    fn carry_floor_before_purge(&self) -> Result<()> {
+        Ok(())
+    }
     /// Remove segments wholly below `before`.
     fn trim_before(&self, before: Index) -> impl Future<Output = Result<()>> + Send;
 

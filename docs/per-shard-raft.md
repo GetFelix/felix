@@ -3041,20 +3041,19 @@ applies the floor at the trim's entry, so every member hides the same
 records. The size bound counts the hidden segments too, until a purge
 deletes them, so it keeps about that many bytes readable.
 
-The trim only hides records. The same timer then has every member purge
-its log below the floor, which is what frees the disk, once the fleet has
-finalized `raft_stream_purge`; until then the hidden records stay on disk.
-A trim needs the fleet to have finalized `raft_head_trim`; until then the
-log grows as before. A pass that cannot trim counts
-`felix_broker_raft_retention_trims_refused_total` and logs a warning when
-its reason changes. A leader deposed mid-pass says nothing, and the next
-one runs its own pass. A zero retention interval, valid while no stream
-sets retention, starts no timer. The pass judges only segments above the
-floor: the ones already hidden are taken as dropped without reading them,
-so an age bound does not reread them on every tick. A stream holding atomic commits
-refuses trims, so retention does not hide its records either. A commit still
-in flight refuses only the pass it overlaps ("Atomic commits" below). A Raft log
-never offloads, since only a purge may drop its segments, and a broker refuses
+The trim only hides records. The same timer then seals any trim-covered active
+segment of at least 1 MiB past the offset-rule marker and purges below the
+floor, freeing the disk once the fleet finalizes `raft_stream_purge`; until
+then hidden records stay on disk. Trims wait for `raft_head_trim`; until then
+the log grows as before. A refused pass counts
+`felix_broker_raft_retention_trims_refused_total` and warns when its reason
+changes; a deposed leader says nothing. A zero retention interval leaves
+retention off while keeping a 60-second timer to seal and purge freed space.
+The pass judges only segments above the floor (hidden ones drop without
+reading, so age bounds do not reread them). A stream holding atomic commits
+refuses trims, so retention does not hide its records either; an in-flight
+commit refuses only the overlapping pass ("Atomic commits" below). A Raft log
+never offloads, since only a purge drops its segments, and a broker refuses
 to start with `FELIX_DURABLE_OFFLOAD_DIR` set.
 
 With the purge on, a member's segment files stay near the bound: the bound
@@ -3172,7 +3171,12 @@ entries above it, so its log is cut to the snapshot:
   the blocking threads that disk flushes need.
 - The member then purges the entries the snapshot covers, except the newest
   `cache_log_keep` (1,024, `FELIX_SHARD_RAFT_CACHE_LOG_KEEP`). A member a
-  little behind still catches up from the log.
+  little behind still catches up from the log. On the retention tick (or the
+  60-second reclaim tick when retention is off), a durable member also checks
+  whether uncovered log bytes plus snapshot size exceed live state by at least
+  `max(1 MiB, live state)`; respecting any backup hold, it seals an active
+  segment of at least 1 MiB, snapshots, and purges via `purge_log` (capped on
+  the leader by live members' matches) without keeping `cache_log_keep`.
 - A member behind its leader's purge is sent the leader's snapshot and
   installs it. The snapshot goes in pieces, each sized like an append, and
   the member installs it when the last piece arrives, and counts
@@ -3182,8 +3186,7 @@ entries above it, so its log is cut to the snapshot:
   (felix-cluster, `raft_shards`) runs this through three brokers.
 
 A shard's log therefore holds at most about `cache_snapshot_every` plus
-`cache_log_keep` entries, whatever the shard has written, plus what is written
-during a backup's hold.
+`cache_log_keep` entries (less after a reclaim tick), plus backup-hold writes.
 
 Each group has a small state machine that keeps the last applied entry and
 the membership in memory. A shard's state is its log. A membership record's
@@ -5329,38 +5332,31 @@ freed by that purge, below, on the storage's retention timer. Retention on a
 Raft shard is a trim the leader proposes, so the same holds for it
 ("Retention", above).
 
-**Purging below the floor** (gated by the `raft_stream_purge` fleet
-feature, which needs `head_trim` and `raft_head_trim`). The design is checked in
-`docs/formal/FelixRaftStreamPurge.tla`. A member purges in two steps: it
-writes and fsyncs a stream snapshot at a point P below its floor, with the
-forgotten producers and group table as of P and the floor and headers it serves,
-then drops its log up to P. A member behind the purge installs that
-snapshot only when P ends at or below the floor the snapshot carries. Where
-P ends is the next offset the snapshot carries once the fleet finalizes
-`raft_snapshot_offsets` (`FLSO` in `docs/storage-format.md`), and one past
-P's index in a snapshot without one. A member that installs it resumes
-there. On install it
-keeps the higher of its own floor and the snapshot's, with that floor's
-headers, in the raise-only `raft-floor` file (`docs/storage-format.md`), and
-stores the snapshot with that higher floor in place of the one it was sent,
-so the snapshot it sends as leader passes the higher floor on. Without it, a later snapshot
-from a leader that had not applied the newest trim would lower the floor at
-the next restart, and a re-form reading that copy could give out an offset
-again. A re-form reads every copy's floor, from `raft-floor` or a trim
-record at or below its saved commit, starts the new epoch past the highest
-floor's trim, and raises that floor and its headers into every started
-copy's `raft-floor`, so reads below it stay refused even when no copy still
-holds the trim. A leader purges no further than the lowest match among
-the members that answered it lately (within the time after which a peer
-counts as silent, at least two idle heartbeats). A member that is down is
-not waited for, so it cannot keep the leader's disk; when it is back it is
-behind the purge and installs the snapshot. openraft itself holds a
-leader's purge while a replication stream still reads the range, a stream
-to a down member included, and runs it on that stream's next answer or
-error; a purge pass reports a purge only once openraft has run it. The
-model's leader cap ranges
-over live members the same way, and the design passes without the cap
-(`FelixRaftStreamPurgeNoCap.cfg`): the cap only saves sending a snapshot.
+**Purging below the floor** (gated by `raft_stream_purge`, which needs
+`head_trim` and `raft_head_trim`, checked in
+`docs/formal/FelixRaftStreamPurge.tla`). Each member seals a trim-covered
+active segment of at least 1 MiB once the offset-rule marker is in place,
+writes and fsyncs a stream snapshot at a point P ending at or below its floor
+(including zero-offset trim and group entries at the floor, carrying the
+forgotten producers, group table, floor, and headers), persists the floor in
+force and its headers to `raft-floor` before recording `raft-purged` or
+dropping segments, and drops its log up to P. Passes that would drop neither a
+sealed segment nor an offset-consuming entry skip snapshotting. A member
+behind the purge installs that snapshot only when P ends at or below the
+snapshot's floor (`FLSO` in `docs/storage-format.md` once
+`raft_snapshot_offsets` is finalized, else one past P's index), keeps the
+higher of its own floor and the snapshot's in raise-only `raft-floor` with
+its headers, and stores the snapshot with that higher floor so later leaders
+pass it on. A re-form reads every copy's floor from `raft-floor` or a trim
+record at or below its saved commit (opening sealed files with the keyring),
+starts the new epoch past the highest floor's trim, and raises that floor and
+headers into every started copy's `raft-floor`. A leader purges no further
+than the lowest match among live members (within the peer silence window); a
+down member is not waited for and installs the snapshot when back. openraft
+holds a leader's purge while a replication stream reads the range and runs it
+on that stream's next answer or error; a pass reports a purge only once
+openraft runs it. The model passes without the cap
+(`FelixRaftStreamPurgeNoCap.cfg`): it only saves sending a snapshot.
 
 A purge is not a log entry and no read waits for one. What keeps a follower
 that still holds the purged records from serving them is the trim that set the

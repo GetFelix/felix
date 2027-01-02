@@ -2071,6 +2071,16 @@ impl GroupRuntime {
         self.group(shard)?.purge_below_floor().await
     }
 
+    /// Reclaim space on a durable cache shard by sealing, snapshotting, and
+    /// purging when uncovered log bytes plus snapshot size exceed live state
+    /// by at least `max(1 MiB, live state)`. Returns `None` for memory groups
+    /// or when nothing was purged.
+    pub async fn reclaim_cache_space(&self, shard: &ShardKey) -> Option<u64> {
+        self.group(shard)?
+            .reclaim_cache_space(&self.inner.backup_hold)
+            .await
+    }
+
     pub(crate) fn group(&self, shard: &ShardKey) -> Option<Arc<Group>> {
         self.inner.registry.get(shard)
     }

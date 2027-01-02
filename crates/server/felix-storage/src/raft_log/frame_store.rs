@@ -170,6 +170,31 @@ impl From<&LogConfig> for FrameStoreConfig {
     }
 }
 
+/// Minimum active segment size before a reclaim tick seals it for purging.
+pub const MIN_RECLAIM_SEAL_BYTES: u64 = 1 << 20;
+
+/// Space usage of a cache shard's log relative to its last stored snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheLogSpace {
+    pub pending_seal: bool,
+    pub uncovered_bytes: u64,
+    pub active_bytes: u64,
+    pub active_covered: bool,
+    pub has_purgeable_sealed: bool,
+}
+
+impl CacheLogSpace {
+    fn pending() -> Self {
+        Self {
+            pending_seal: true,
+            uncovered_bytes: 0,
+            active_bytes: 0,
+            active_covered: false,
+            has_purgeable_sealed: false,
+        }
+    }
+}
+
 /// A Raft log of batch frames. Cheap to clone; every clone is the same log.
 #[derive(Clone)]
 pub struct FrameStore {
@@ -1021,6 +1046,11 @@ impl FrameStore {
             .map(|frame| frame.switched))
     }
 
+    /// Whether the next entry appended comes after the offset-rule marker.
+    pub fn next_switched(&self) -> bool {
+        self.inner.log.read().next_switched()
+    }
+
     /// The index of the entry holding `offset`, or of the first entry
     /// after it that holds a record, below the purged id too. The log's
     /// next index when nothing at or past `offset` is held. May read the
@@ -1028,6 +1058,150 @@ impl FrameStore {
     pub fn index_at_offset(&self, offset: Offset) -> Result<Index> {
         let log = self.inner.log.read();
         first_index_at(&log, offset)
+    }
+
+    /// The index of the last entry whose end offset is at or below `offset`,
+    /// including zero-offset entries sitting at `offset` after the offset-rule
+    /// marker, or the index before the first entry ending past `offset`.
+    /// Searches the whole held log, including a re-formed base below the
+    /// purged id.
+    /// Returns `None` when the log is empty or index 0 already ends past
+    /// `offset`.
+    pub fn last_index_ending_by(&self, offset: Offset) -> Result<Option<Index>> {
+        let log = self.inner.log.read();
+        log.held_last_index_ending_by(offset)
+    }
+
+    /// Whether purging through `through` drops at least one sealed segment or
+    /// advances the log's readable start offset.
+    pub fn purge_frees_record_or_segment(&self, through: Index) -> bool {
+        self.inner.log.read().purge_frees_record_or_segment(through)
+    }
+
+    /// Space usage of a cache shard's log relative to `last_snapshot`.
+    pub fn cache_log_space(&self, last_snapshot: Option<Index>) -> CacheLogSpace {
+        let (pending_seal, space) = {
+            let log = self.inner.log.read();
+            if let Some(seal) = log.sealing() {
+                (Some(seal), CacheLogSpace::pending())
+            } else {
+                let (sealed, active) = log.sealed_sizes();
+                let holds_any = log.active_holds_any();
+                let next = log.next_index();
+                let covered_next = last_snapshot.map(Index::saturating_next);
+                let has_purgeable_sealed = sealed
+                    .first()
+                    .is_some_and(|(seg_next, _)| covered_next.is_some_and(|c| c >= *seg_next));
+                let uncovered_sealed: u64 = sealed
+                    .iter()
+                    .filter(|(seg_next, _)| covered_next.is_none_or(|c| c < *seg_next))
+                    .map(|(_, bytes)| *bytes)
+                    .sum();
+                let active_covered = holds_any && covered_next.is_some_and(|c| c >= next);
+                let active_bytes = if holds_any { active } else { 0 };
+                let uncovered_bytes = uncovered_sealed
+                    + if holds_any && !active_covered {
+                        active
+                    } else {
+                        0
+                    };
+                (
+                    None,
+                    CacheLogSpace {
+                        pending_seal: false,
+                        uncovered_bytes,
+                        active_bytes,
+                        active_covered,
+                        has_purgeable_sealed,
+                    },
+                )
+            }
+        };
+        if let Some(seal) = pending_seal {
+            let store = self.clone();
+            tokio::spawn(async move {
+                let _ = store.settle_seal(seal).await;
+            });
+        }
+        space
+    }
+
+    /// Seal a switched stream shard's active segment when it holds at least
+    /// [`MIN_RECLAIM_SEAL_BYTES`] and the applied trim floor covers every
+    /// record in it. If a seal is already pending, nudges it to settle and
+    /// returns `Ok(false)`.
+    pub async fn seal_trimmed_active(&self) -> Result<bool> {
+        if let Some(seal) = self.inner.log.read().sealing() {
+            let store = self.clone();
+            tokio::spawn(async move {
+                let _ = store.settle_seal(seal).await;
+            });
+            return Ok(false);
+        }
+        let pending_seal = self
+            .blocking(move |inner| {
+                inner.check_usable()?;
+                let hidden_below = inner.head_floor();
+                let _fence = inner.fence.read();
+                let mut log = inner.log.write();
+                if log.sealing().is_some()
+                    || !log.next_switched()
+                    || !log.active_holds_any()
+                    || log.active_size_bytes() < MIN_RECLAIM_SEAL_BYTES
+                    || hidden_below < log.next_offset()
+                {
+                    return Ok(None);
+                }
+                let next = log.next_index();
+                let seal = log.roll_active_if_at(next)?;
+                if seal.is_some() {
+                    inner.moved(&log);
+                }
+                Ok(seal)
+            })
+            .await?;
+        if let Some(seal) = pending_seal {
+            self.settle_seal(seal).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Seal the active segment when it holds at least `min_bytes` and no seal
+    /// is pending. If a seal is already pending, nudges it to settle and
+    /// returns `Ok(false)`.
+    pub async fn seal_active_at_least(&self, min_bytes: u64) -> Result<bool> {
+        if let Some(seal) = self.inner.log.read().sealing() {
+            let store = self.clone();
+            tokio::spawn(async move {
+                let _ = store.settle_seal(seal).await;
+            });
+            return Ok(false);
+        }
+        let pending_seal = self
+            .blocking(move |inner| {
+                inner.check_usable()?;
+                let _fence = inner.fence.read();
+                let mut log = inner.log.write();
+                if log.sealing().is_some()
+                    || !log.active_holds_any()
+                    || log.active_size_bytes() < min_bytes
+                {
+                    return Ok(None);
+                }
+                let next = log.next_index();
+                let seal = log.roll_active_if_at(next)?;
+                if seal.is_some() {
+                    inner.moved(&log);
+                }
+                Ok(seal)
+            })
+            .await?;
+        if let Some(seal) = pending_seal {
+            self.settle_seal(seal).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Whether the log was closed.
@@ -1947,6 +2121,28 @@ impl Inner {
         self.head_floor.load(Ordering::Acquire)
     }
 
+    /// Persist the applied head trim floor to `raft-floor` when the file does
+    /// not yet hold it, so a purge that drops the trim entry keeps the floor
+    /// and its headers. Caller must hold `self.fence` shared (not `self.log`).
+    fn carry_floor_in_force(&self) -> Result<()> {
+        let mut head = self.head.lock();
+        self.apply_head(&mut head);
+        if let Some(trim) = head.trim()
+            && head
+                .carried()
+                .is_none_or(|carried| carried.floor < trim.floor)
+        {
+            let carried = head.carry(CarriedFloor {
+                offset: trim.offset,
+                floor: trim.floor,
+                headers: trim.headers,
+            });
+            self.poison_on_sync_failure("the carried floor", carried)?;
+            self.apply_head(&mut head);
+        }
+        Ok(())
+    }
+
     fn written_commit(&self) -> bool {
         self.config.fsync_mode != FsyncMode::OnCommit
     }
@@ -2367,6 +2563,7 @@ impl RaftStore for FrameStore {
     ) -> impl Future<Output = Result<()>> + Send {
         self.blocking(move |inner| {
             let _fence = inner.fenced()?;
+            inner.carry_floor_in_force()?;
             let _seal = inner.seal.lock();
             let mut log = inner.log.write();
             if base == log.next_index() && log.last_held().is_none() {
@@ -2437,6 +2634,11 @@ impl RaftStore for FrameStore {
         })
     }
 
+    fn carry_floor_before_purge(&self) -> Result<()> {
+        let _fence = self.inner.fenced()?;
+        self.inner.carry_floor_in_force()
+    }
+
     fn trim_before(&self, before: Index) -> impl Future<Output = Result<()>> + Send {
         let store = self.clone();
         async move {
@@ -2449,6 +2651,7 @@ impl RaftStore for FrameStore {
                     // Held through the unlinks, so a poison or a close waits
                     // for them.
                     let _fence = inner.fenced()?;
+                    inner.carry_floor_in_force()?;
                     let Some(purged) = before.prev() else {
                         return Ok(());
                     };
