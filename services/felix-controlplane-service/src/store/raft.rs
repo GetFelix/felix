@@ -249,6 +249,10 @@ pub(crate) const JOINT_TOP_UP_LEVEL: u16 = 72;
 /// and carry checkpointed shard storage usage in Raft snapshots (#2804).
 pub(crate) const STORAGE_USAGE_CHECKPOINT_LEVEL: u16 = 73;
 
+/// The metadata level whose members store cluster-default, tenant, and
+/// namespace storage limits and gate `storage_quotas` finalization (#2804).
+pub(crate) const STORAGE_LIMITS_LEVEL: u16 = 74;
+
 use crate::store::memory::InMemoryStore;
 use crate::store::propose::{Propose, unexpected_shape};
 use crate::store::raft::command::{

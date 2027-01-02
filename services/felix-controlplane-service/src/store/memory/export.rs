@@ -192,6 +192,31 @@ impl InMemoryStore {
                 .filter(|(_, kids)| !kids.is_empty())
                 .map(|(tenant, kids)| (tenant.clone(), kids.iter().cloned().collect()))
                 .collect(),
+            default_storage_limit: self.storage_limits.read().await.default_bytes,
+            tenant_storage_limits: self
+                .storage_limits
+                .read()
+                .await
+                .tenants
+                .iter()
+                .map(|(tenant, limit)| (tenant.clone(), *limit))
+                .collect(),
+            namespace_storage_limits: self
+                .storage_limits
+                .read()
+                .await
+                .namespaces
+                .iter()
+                .map(|((tenant_id, namespace), bytes)| {
+                    (
+                        NamespaceKey {
+                            tenant_id: tenant_id.clone(),
+                            namespace: namespace.clone(),
+                        },
+                        *bytes,
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -324,6 +349,15 @@ impl InMemoryStore {
         *self.revocations.write().await =
             super::revocations::Revocations::from_rows(state.principal_revocations);
         *self.used_jtis.write().await = crate::auth::jti::UsedJtis::import(state.used_jtis);
+        *self.storage_limits.write().await = crate::model::StorageLimits {
+            default_bytes: state.default_storage_limit,
+            tenants: state.tenant_storage_limits.into_iter().collect(),
+            namespaces: state
+                .namespace_storage_limits
+                .into_iter()
+                .map(|(key, bytes)| ((key.tenant_id, key.namespace), bytes))
+                .collect(),
+        };
         // The derived-key cache may hold keys the imported state replaced —
         // an --overwrite restore in a live process would otherwise keep
         // verifying tokens against a world that no longer exists.

@@ -391,6 +391,7 @@ Broker membership and the stream, cache and tenant catalog.
 | `felix_caches_total` | gauge | - | Caches in the catalog. |
 | `felix_cache_changes_total` | counter | `op` | Cache catalog changes, by `op`. |
 | `felix_tenant_storage_used_bytes` | gauge | `tenant_id` | Reported durable storage used by each tenant across replicas. |
+| `felix_tenant_storage_limit_bytes` | gauge | `tenant_id` | Effective durable storage limit in bytes for each limited tenant. |
 
 ## Control plane: authentication
 

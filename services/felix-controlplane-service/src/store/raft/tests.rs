@@ -5355,3 +5355,125 @@ async fn storage_usage_checkpoint_survives_leader_change_and_snapshot_not_backup
         0
     );
 }
+
+/// **Storage limits require metadata level 74 and the `storage_quotas` fleet
+/// feature finalized, and export/import preserves them**: setting a default,
+/// tenant, or namespace limit fails with `Conflict` below level 74 and before
+/// `storage_quotas` is finalized; once both gates are satisfied, limits commit,
+/// appear in `ExportedState`, and survive restore into a fresh Raft store.
+#[tokio::test]
+async fn storage_limits_require_level_74_and_storage_quotas_and_survive_export_import() {
+    use crate::model::{Tenant, TenantStorageLimit};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, ver) = store_with_member_at(dir.path(), super::STORAGE_LIMITS_LEVEL - 1).await;
+    store
+        .create_tenant(Tenant {
+            tenant_id: "t2".into(),
+            display_name: "T2".into(),
+        })
+        .await
+        .expect("t2");
+    let mut node_a = crate::store::contract::nodes::node("broker-a", 7601);
+    node_a.status.features = felix_common::fleet::IMPLEMENTED
+        .iter()
+        .map(|f| f.name().to_string())
+        .collect();
+    store.register_node(node_a).await.expect("register");
+
+    // 1. Below level 74: setting limits and finalizing storage_quotas are refused.
+    assert!(matches!(
+        store.set_default_storage_limit(Some(10_000_000)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store
+            .set_tenant_storage_limit("t1", Some(TenantStorageLimit::Bytes { bytes: 5_000_000 }))
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store
+            .set_namespace_storage_limit("t1", "ns", Some(2_000_000))
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store
+            .finalize_fleet_feature(felix_common::fleet::STORAGE_QUOTAS.name())
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+
+    // 2. Raise peer to level 74, BEFORE finalizing storage_quotas -> still 409 Conflict!
+    ver.store(
+        super::STORAGE_LIMITS_LEVEL,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.member().group_level().await.unwrap_or(0) < super::STORAGE_LIMITS_LEVEL {
+        assert!(std::time::Instant::now() < deadline, "level 74 never read");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(matches!(
+        store.set_default_storage_limit(Some(10_000_000)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store
+            .set_tenant_storage_limit("t1", Some(TenantStorageLimit::Bytes { bytes: 5_000_000 }))
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store
+            .set_namespace_storage_limit("t1", "ns", Some(2_000_000))
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+
+    // 3. Finalize prerequisites and storage_quotas -> limits now commit.
+    for feature in [
+        felix_common::fleet::STORAGE_REFUSALS.name(),
+        felix_common::fleet::RAFT_SNAPSHOT_OFFSETS.name(),
+        felix_common::fleet::STORAGE_QUOTAS.name(),
+    ] {
+        store.finalize_fleet_feature(feature).await.expect(feature);
+    }
+    store
+        .set_default_storage_limit(Some(10_000_000))
+        .await
+        .expect("default limit");
+    store
+        .set_tenant_storage_limit("t1", Some(TenantStorageLimit::Bytes { bytes: 5_000_000 }))
+        .await
+        .expect("t1 limit");
+    store
+        .set_tenant_storage_limit("t2", Some(TenantStorageLimit::Unlimited))
+        .await
+        .expect("t2 unlimited");
+    store
+        .set_namespace_storage_limit("t1", "ns", Some(2_000_000))
+        .await
+        .expect("ns limit");
+
+    let limits = store.storage_limits().await.expect("limits");
+    assert_eq!(limits.default_bytes, Some(10_000_000));
+    assert_eq!(limits.effective_tenant_limit("t1"), Some(5_000_000));
+    assert_eq!(limits.effective_tenant_limit("t2"), None);
+    assert_eq!(limits.namespace_limit("t1", "ns"), Some(2_000_000));
+
+    // 4. Export and import into a fresh store preserves every limit.
+    let exported = crate::store::export::export_state_from(&store)
+        .await
+        .expect("export");
+    let fresh_dir = tempfile::tempdir().expect("fresh dir");
+    let (fresh_store, _fresh_ver) =
+        store_with_member_at(fresh_dir.path(), super::STORAGE_LIMITS_LEVEL).await;
+    fresh_store
+        .import_state(exported, true)
+        .await
+        .expect("import");
+    let restored = fresh_store.storage_limits().await.expect("restored limits");
+    assert_eq!(restored, limits);
+}

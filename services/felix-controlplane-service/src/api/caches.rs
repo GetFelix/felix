@@ -103,6 +103,21 @@ pub(crate) async fn create_cache(
     ensure_tenant_namespace(&state, &tenant_id, &namespace).await?;
     let asked = body.consistency;
     let cache = cache_to_create(&state, tenant_id, namespace, body).await?;
+    if state.store.get_cache(&cache_key(&cache)).await.is_err() {
+        let min_bytes = crate::store::storage_usage::MIN_SHARD_STORAGE_BYTES
+            .saturating_mul(u64::from(cache.shards.max(1)))
+            .saturating_mul(u64::from(cache.replication_factor.max(1)));
+        if let Err(err) = state
+            .store
+            .check_storage_quota_for_create(&cache.tenant_id, &cache.namespace, min_bytes)
+            .await
+        {
+            if let Some(refusal) = crate::store::storage_quota_refusal(&err) {
+                return Err(api_conflict("storage_quota_exceeded", refusal));
+            }
+            return Err(api_internal("failed to check storage quota", &err));
+        }
+    }
     match state.store.create_cache(cache.clone()).await {
         Ok(created) => Ok((StatusCode::CREATED, Json(created))),
         Err(ref err) if let Some(refusal) = crate::store::reused_name_refusal(err) => {

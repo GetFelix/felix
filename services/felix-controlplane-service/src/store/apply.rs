@@ -930,6 +930,25 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             hooks.node_reset(None);
             Ok(MetaResponse::Unit)
         }
+        MetaCommand::SetDefaultStorageLimit { bytes } => store
+            .apply_set_default_storage_limit(bytes)
+            .await
+            .map(|()| MetaResponse::Unit)
+            .map_err(Into::into),
+        MetaCommand::SetTenantStorageLimit { tenant_id, limit } => store
+            .apply_set_tenant_storage_limit(&tenant_id, limit)
+            .await
+            .map(|()| MetaResponse::Unit)
+            .map_err(Into::into),
+        MetaCommand::SetNamespaceStorageLimit {
+            tenant_id,
+            namespace,
+            bytes,
+        } => store
+            .apply_set_namespace_storage_limit(&tenant_id, &namespace, bytes)
+            .await
+            .map(|()| MetaResponse::Unit)
+            .map_err(Into::into),
     }
 }
 

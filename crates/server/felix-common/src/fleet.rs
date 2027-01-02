@@ -96,6 +96,7 @@ pub const IMPLEMENTED: &[FleetFeature] = &[
     RAFT_CACHE_BATCH_ENTRIES,
     ENCRYPTED_STORAGE,
     STORAGE_REFUSALS,
+    STORAGE_QUOTAS,
 ];
 
 /// What every 0.8 broker reports and uses from the start: every feature in
@@ -444,6 +445,13 @@ pub const ENCRYPTED_STORAGE: FleetFeature = FleetFeature::new("encrypted_storage
 /// forwards nothing. See `docs/internal-protocol.md`.
 pub const STORAGE_REFUSALS: FleetFeature = FleetFeature::new("storage_refusals");
 
+/// Every broker enforces tenant and namespace storage limits and reports
+/// storage usage. A limit cannot be set on the control plane until this
+/// feature is finalized. Needs [`STORAGE_REFUSALS`] (typed refusal wire codes)
+/// and [`RAFT_SNAPSHOT_OFFSETS`] (offset-rule marker so trimmed shards can
+/// free space). See `docs/tenant-storage-quotas-design.md`.
+pub const STORAGE_QUOTAS: FleetFeature = FleetFeature::new("storage_quotas");
+
 /// Not a feature: how a broker reports that it keeps a tenant key version
 /// the control plane retired until a census of its own, started after it
 /// saw the retire, finds nothing under it. The control plane retires a
@@ -536,6 +544,8 @@ pub fn prerequisites(feature: &str) -> &'static [FleetFeature] {
             RAFT_REFORM_OFFSETS,
             RAFT_BATCH_ENTRIES,
         ]
+    } else if feature == STORAGE_QUOTAS.name() {
+        &[STORAGE_REFUSALS, RAFT_SNAPSHOT_OFFSETS]
     } else if feature == SHARD_RAFT.name() {
         &[GENERATION_START]
     } else if feature == LEASE_FREE_READS.name() || feature == FENCED_CACHES.name() {

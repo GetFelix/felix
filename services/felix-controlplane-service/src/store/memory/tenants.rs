@@ -72,6 +72,7 @@ pub(super) async fn delete_tenant(
     store.rbac_policies.write().await.remove(tenant_id);
     store.rbac_groupings.write().await.remove(tenant_id);
     store.auth_bootstrapped.write().await.remove(tenant_id);
+    store.storage_limits.write().await.remove_tenant(tenant_id);
     // Cascading delete: remove dependent namespaces, streams, and caches.
     // We emit delete changes for dependents so incremental consumers can evict their caches.
     let mut namespaces = store.namespaces.write().await;

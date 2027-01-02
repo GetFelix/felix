@@ -145,6 +145,18 @@ impl Propose for InMemoryStore {
                 }
                 Some(MetaResponse::Count { count })
             }
+            LeaderRequest::CheckStorageQuotaForCreate {
+                tenant_id,
+                namespace,
+                added_min_bytes,
+            } => {
+                let catalog = self.storage_catalog_view().await;
+                self.storage_usage
+                    .lock()
+                    .expect("storage usage lock")
+                    .check_create_quota(&tenant_id, &namespace, added_min_bytes, &catalog)?;
+                Some(MetaResponse::Unit)
+            }
             // Nothing a leader knows that this copy does not.
             LeaderRequest::Heartbeat { .. }
             | LeaderRequest::ExpireStaleNodes { .. }

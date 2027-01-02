@@ -379,4 +379,100 @@ impl MetadataStore {
     pub fn backend_name(&self) -> &'static str {
         self.port.backend_name()
     }
+
+    /// Snapshot of all configured storage limits (cluster default, tenant
+    /// overrides, and namespace limits).
+    pub async fn storage_limits(&self) -> StoreResult<crate::model::StorageLimits> {
+        Ok(self.applied()?.storage_limits().await)
+    }
+
+    /// Set (`Some(bytes)`) or clear (`None`) the cluster-wide default tenant
+    /// storage limit. Setting a limit requires metadata level 74 and the
+    /// `storage_quotas` fleet feature finalized.
+    pub async fn set_default_storage_limit(&self, bytes: Option<u64>) -> StoreResult<()> {
+        match self
+            .port()
+            .propose(crate::store::raft::command::MetaCommand::SetDefaultStorageLimit { bytes })
+            .await?
+        {
+            MetaResponse::Unit => Ok(()),
+            _ => Err(unexpected_shape("unit")),
+        }
+    }
+
+    /// Set, override to unlimited, or clear a tenant's storage limit.
+    /// Setting a limit requires metadata level 74 and `storage_quotas`
+    /// finalized.
+    pub async fn set_tenant_storage_limit(
+        &self,
+        tenant_id: &str,
+        limit: Option<crate::model::TenantStorageLimit>,
+    ) -> StoreResult<()> {
+        match self
+            .port()
+            .propose(
+                crate::store::raft::command::MetaCommand::SetTenantStorageLimit {
+                    tenant_id: tenant_id.to_string(),
+                    limit,
+                },
+            )
+            .await?
+        {
+            MetaResponse::Unit => Ok(()),
+            _ => Err(unexpected_shape("unit")),
+        }
+    }
+
+    /// Set (`Some(bytes)`) or clear (`None`) a namespace's storage limit.
+    /// Setting a limit requires metadata level 74 and `storage_quotas`
+    /// finalized.
+    pub async fn set_namespace_storage_limit(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        bytes: Option<u64>,
+    ) -> StoreResult<()> {
+        match self
+            .port()
+            .propose(
+                crate::store::raft::command::MetaCommand::SetNamespaceStorageLimit {
+                    tenant_id: tenant_id.to_string(),
+                    namespace: namespace.to_string(),
+                    bytes,
+                },
+            )
+            .await?
+        {
+            MetaResponse::Unit => Ok(()),
+            _ => Err(unexpected_shape("unit")),
+        }
+    }
+
+    /// Ask the control-plane leader whether a newly created durable stream or
+    /// cache whose minimum footprint is `added_min_bytes` (`shards *
+    /// replication_factor * 1 MiB`) fits within the tenant's effective limit
+    /// and the namespace's limit.
+    pub async fn check_storage_quota_for_create(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        added_min_bytes: u64,
+    ) -> StoreResult<()> {
+        if added_min_bytes == 0 {
+            return Ok(());
+        }
+        match self
+            .port
+            .ask_leader(LeaderRequest::CheckStorageQuotaForCreate {
+                tenant_id: tenant_id.to_string(),
+                namespace: namespace.to_string(),
+                added_min_bytes,
+            })
+            .await?
+        {
+            Some(MetaResponse::Unit) => Ok(()),
+            Some(_) => Err(unexpected_shape("unit")),
+            None => Ok(()),
+        }
+    }
 }

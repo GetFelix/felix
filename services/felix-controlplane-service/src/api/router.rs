@@ -81,8 +81,19 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::delete(api::tenants::delete_tenant),
         )
         .route(
+            "/v1/storage-limit",
+            axum::routing::get(api::storage_limits::get_default_storage_limit)
+                .put(api::storage_limits::set_default_storage_limit)
+                .delete(api::storage_limits::clear_default_storage_limit),
+        )
+        .route(
             "/v1/tenants/{tenant_id}/storage",
             axum::routing::get(api::tenants::get_tenant_storage),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/storage-limit",
+            axum::routing::put(api::storage_limits::set_tenant_storage_limit)
+                .delete(api::storage_limits::clear_tenant_storage_limit),
         )
         .route(
             "/v1/tenants/snapshot",
@@ -100,6 +111,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/tenants/{tenant_id}/namespaces/{namespace}",
             axum::routing::delete(api::namespaces::delete_namespace),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/namespaces/{namespace}/storage-limit",
+            axum::routing::put(api::storage_limits::set_namespace_storage_limit)
+                .delete(api::storage_limits::clear_namespace_storage_limit),
         )
         .route(
             "/v1/namespaces/snapshot",

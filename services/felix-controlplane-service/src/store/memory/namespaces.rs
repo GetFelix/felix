@@ -78,6 +78,11 @@ pub(super) async fn delete_namespace(
             namespace: None,
         });
     drop(namespaces);
+    store
+        .storage_limits
+        .write()
+        .await
+        .remove_namespace(&key.tenant_id, &key.namespace);
     // Cascading delete: removing a namespace also removes its streams and caches.
     let mut streams = store.streams.write().await;
     let mut stream_keys: Vec<_> = streams
