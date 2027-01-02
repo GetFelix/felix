@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798763776821,
+  "lastUpdate": 1798855337258,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -119064,6 +119064,72 @@ window.BENCHMARK_DATA = {
             "range": "555.40",
             "unit": "us",
             "extra": "trials: 5\nmedian: 791.00\nmean: 997.40\nstdev: 555.40\ncv: 55.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ecc20f1aaa8279e4fd53fe6188b173a92e2041f1",
+          "message": "feat(raft): top up short formed sets in one joint change (#3296) (#4247)\n\nAt metadata level 72, keep at least half of the smaller of the new set\nand the reported voters (and at least one) when settling or moving a\nformed Raft group's set, and add all missing live brokers in one write\nwhen no member is leaving.\n\nThis lets a 1-voter RF 3 shard grow directly to 3 members in one joint\nchange without passing through a 2-voter stage where a stalling newcomer\nstops writes. Below level 72, or while another member is leaving, top-up\nstill adds one live broker at a time.\n\nAlso allow copy id reports for formed shrunk sets and epochs past 0\n(such as an abandoned RF 3 shard placed on one leader) while keeping\nunformed epoch-0 short sets refused on both broker and control plane.\n\nVerified FelixRaftFormedSet.tla and FelixRaftFormedSetTopUp.cfg with TLC.\n\nCloses #3296\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T01:53:52Z",
+          "tree_id": "68964c4efa6f43c65d88bd1a500498282426523f",
+          "url": "https://github.com/GetFelix/felix/commit/ecc20f1aaa8279e4fd53fe6188b173a92e2041f1"
+        },
+        "date": 1798855318216,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 65,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 65.00\nmean: 65.40\nstdev: 0.55\ncv: 0.84%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 115,
+            "range": "1.67",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 115.00\nmean: 114.60\nstdev: 1.67\ncv: 1.46%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 143,
+            "range": "5.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 142.60\nstdev: 5.59\ncv: 3.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "7.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 85.60\nstdev: 7.30\ncv: 8.53%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 206,
+            "range": "710.36",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 206.00\nmean: 599.40\nstdev: 710.36\ncv: 118.51%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 1564,
+            "range": "1108.43",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1564.00\nmean: 1513.00\nstdev: 1108.43\ncv: 73.26%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
