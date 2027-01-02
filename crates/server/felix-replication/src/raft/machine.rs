@@ -15,6 +15,7 @@ use felix_storage::log::Index;
 use felix_storage::log::position::one_per_entry;
 use std::io;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
@@ -39,7 +40,7 @@ use super::cache::{CacheState, CacheWatch, Cut, Writes, cache_snapshot_end};
 use super::codec::{ShardCodec, StoredMembership, invalid};
 use super::commit::{self, Commits, Holds, Skips};
 use super::stream_snapshot::StreamSnapshot;
-use super::types::{Command, ShardTypes};
+use super::types::{Command, MemberId, Membership, ShardTypes};
 use crate::ShardKind;
 
 /// A cache group's projection, shared by its state machine, which writes
@@ -117,6 +118,10 @@ pub(crate) struct Machine {
     /// folds from to get there.
     purge_at: PurgeAt,
     reader: Option<LogReader<ShardTypes, ShardCodec, felix_storage::raft_log::FrameStore>>,
+    /// Tracks whether this member has appeared in any applied membership entry
+    /// or installed snapshot, so `Group::removal_basis` distinguishes a
+    /// removed member from a catching-up newcomer (#3195).
+    seen_member: Option<(MemberId, Arc<AtomicBool>)>,
     /// Held by a test to keep this member from applying.
     #[cfg(test)]
     pub(crate) hold: Arc<tokio::sync::Mutex<()>>,
@@ -217,6 +222,7 @@ impl Machine {
             raft_log: log.cloned(),
             purge_at: PurgeAt::default(),
             reader: None,
+            seen_member: None,
             #[cfg(test)]
             hold: Arc::default(),
             #[cfg(test)]
@@ -1409,6 +1415,7 @@ impl Machine {
                 _ => Holds::Nothing,
             };
             if let EntryPayload::Membership(membership) = entry.payload {
+                self.note_membership_seen(&membership);
                 self.state.membership =
                     StoredMembershipOf::<ShardTypes>::new(Some(entry.log_id), membership);
             }
@@ -1617,6 +1624,7 @@ impl Machine {
         if let (Some(live), Some(groups)) = (&self.groups, groups) {
             live.write().reset(groups);
         }
+        self.note_membership_seen(meta.last_membership.membership());
         self.state = State {
             last_applied: meta.last_log_id,
             membership: meta.last_membership.clone(),
@@ -1654,5 +1662,34 @@ impl Machine {
         };
         metrics::counter!(INSTALLED_TOTAL, "kind" => kind).increment(1);
         Ok(())
+    }
+}
+
+impl Machine {
+    /// Record `flag` as true whenever an applied membership entry or installed
+    /// snapshot includes `member`. Also checks any membership restored from a
+    /// stored snapshot on open.
+    pub(crate) fn track_member_seen(&mut self, member: MemberId, flag: Arc<AtomicBool>) {
+        let membership = self.state.membership.membership();
+        if membership
+            .voter_ids()
+            .chain(membership.learner_ids())
+            .any(|id| id == member)
+        {
+            flag.store(true, Ordering::Release);
+        }
+        self.seen_member = Some((member, flag));
+    }
+
+    fn note_membership_seen(&self, membership: &Membership) {
+        if let Some((member, flag)) = &self.seen_member
+            && !flag.load(Ordering::Relaxed)
+            && membership
+                .voter_ids()
+                .chain(membership.learner_ids())
+                .any(|id| id == *member)
+        {
+            flag.store(true, Ordering::Release);
+        }
     }
 }

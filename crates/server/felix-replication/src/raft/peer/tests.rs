@@ -1261,6 +1261,110 @@ async fn a_removed_member_never_stands_for_election() {
     removed_broker.stop().await;
 }
 
+/// **A catching-up newcomer replaying pre-addition membership entries is not
+/// declared locally removed until after it has appeared in membership.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catching_up_newcomer_is_not_locally_removed_on_pre_addition_membership() {
+    let root = tempfile::tempdir().expect("dir");
+    let book = Book::default();
+    let broker = Broker::start("c", &book, true).await;
+    broker.admit(&shard(), &BROKERS, &BROKERS);
+    broker
+        .runtime
+        .open(GroupId::new(shard(), 0), 1, open_log(&root, "c"))
+        .await
+        .expect("open blank member");
+    let group = broker.runtime.group(&shard()).expect("group");
+    assert_eq!(group.removal_basis().await, Some((false, None)));
+
+    use openraft::entry::RaftEntry;
+    let leader = openraft::impls::leader_id_std::LeaderId::new(1, MemberId::new("a", 1));
+    let vote = VoteOf::<ShardTypes>::from_leader_id(leader.clone(), true);
+    let log_id = |index: u64| {
+        openraft::type_config::alias::LogIdOf::<ShardTypes>::new(leader.to_committed(), index)
+    };
+    let foreign = crate::raft::types::Membership::new(
+        vec![BTreeSet::from([
+            MemberId::new("a", 1),
+            MemberId::new("b", 1),
+        ])],
+        std::collections::BTreeSet::new(),
+        crate::raft::TargetVersion::default(),
+    );
+    // Entry 0: pre-addition committed membership omitting `c`.
+    let e0 = openraft::type_config::alias::EntryOf::<ShardTypes>::new_membership(
+        log_id(0),
+        foreign.clone(),
+    );
+    let r0 = group
+        .raft()
+        .append_entries(openraft::raft::AppendEntriesRequest {
+            vote: vote.clone(),
+            prev_log_id: None,
+            entries: vec![e0],
+            leader_commit: Some(log_id(0)),
+        })
+        .await
+        .expect("append e0");
+    assert!(r0.is_ok(), "e0 rejected: {r0:?}");
+    assert_eq!(
+        group.removal_basis().await,
+        Some((false, None)),
+        "pre-addition membership must not mark a catching-up newcomer removed"
+    );
+
+    // Entry 1: joint membership adding `c` as a voter.
+    let joint = crate::raft::types::Membership::new(
+        vec![
+            BTreeSet::from([MemberId::new("a", 1), MemberId::new("b", 1)]),
+            BTreeSet::from([MemberId::new("a", 1), MemberId::new("c", 1)]),
+        ],
+        std::collections::BTreeSet::new(),
+        crate::raft::TargetVersion {
+            incarnation: 0,
+            counter: 1,
+        },
+    );
+    let e1 = openraft::type_config::alias::EntryOf::<ShardTypes>::new_membership(log_id(1), joint);
+    let r1 = group
+        .raft()
+        .append_entries(openraft::raft::AppendEntriesRequest {
+            vote: vote.clone(),
+            prev_log_id: Some(log_id(0)),
+            entries: vec![e1],
+            leader_commit: Some(log_id(1)),
+        })
+        .await
+        .expect("append e1");
+    assert!(r1.is_ok(), "e1 rejected: {r1:?}");
+    assert_eq!(
+        group.removal_basis().await,
+        Some((false, Some(1))),
+        "member in joint config reports its voter membership index"
+    );
+
+    // Entry 2: committed membership removing `c` again.
+    let e2 =
+        openraft::type_config::alias::EntryOf::<ShardTypes>::new_membership(log_id(2), foreign);
+    let r2 = group
+        .raft()
+        .append_entries(openraft::raft::AppendEntriesRequest {
+            vote,
+            prev_log_id: Some(log_id(1)),
+            entries: vec![e2],
+            leader_commit: Some(log_id(2)),
+        })
+        .await
+        .expect("append e2");
+    assert!(r2.is_ok(), "e2 rejected: {r2:?}");
+    assert_eq!(
+        group.removal_basis().await,
+        Some((true, None)),
+        "once previously seen in membership, subsequent removal is reported"
+    );
+    broker.stop().await;
+}
+
 fn heartbeat_for(shard: u32, to: &str) -> RaftRequest {
     let leader = openraft::impls::leader_id_std::LeaderId::new(1, MemberId::new("a", 1));
     let mut key = self::shard();
