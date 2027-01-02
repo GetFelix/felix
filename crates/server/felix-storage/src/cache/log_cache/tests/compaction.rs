@@ -296,8 +296,7 @@ async fn a_crash_mid_compaction_replays_to_the_same_cache() {
         }
         // No shutdown: the process dies here, and its background passes
         // with it.
-        cache.compactor.kill().await;
-        (expected, crate::disk_log::dir_lock::crash_image(dir.path()))
+        (expected, cache.crash_image().await)
     };
     let (expected, dir) = expected;
 

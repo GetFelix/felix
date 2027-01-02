@@ -362,6 +362,17 @@ impl CounterStore {
         Ok(())
     }
 
+    /// Stop background writers without flushing dirty state, then copy the
+    /// directory as a process crash at this instant would leave it.
+    #[cfg(test)]
+    pub(crate) async fn crash_image(&self) -> tempfile::TempDir {
+        self.compactor.kill().await;
+        for shard in self.shards.open_values() {
+            shard.current_log().await.quiesce_for_crash_image().await;
+        }
+        crate::disk_log::dir_lock::crash_image(&self.root)
+    }
+
     fn shard(
         &self,
         tenant_id: &str,

@@ -346,6 +346,7 @@ async fn the_commit_offset_is_written_behind_every_advance_under_on_commit() {
         // Without waiting for an interval or another advance.
         on_disk(&dir, 3).await;
         // A crash here: the disk as it is, with the log still open.
+        log.quiesce_for_crash_image().await;
         crate::disk_log::dir_lock::crash_image(dir.path())
     };
     assert_eq!(open(&image, FsyncMode::OnCommit).commit_offset(), 3);
@@ -393,6 +394,7 @@ async fn an_advance_does_not_wait_on_a_replica_state_write() {
     drop(held);
     on_disk(&dir, 2).await;
     // A crash here: the disk as it is, with the log still open.
+    log.quiesce_for_crash_image().await;
     let image = crate::disk_log::dir_lock::crash_image(dir.path());
     drop(log);
     let reopened = open(&image, FsyncMode::OnCommit);

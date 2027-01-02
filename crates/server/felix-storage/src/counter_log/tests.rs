@@ -192,8 +192,7 @@ async fn a_crash_mid_compaction_keeps_every_sum() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         pass.abort();
         let _ = pass.await;
-        store.compactor.kill().await;
-        crate::disk_log::dir_lock::crash_image(dir.path())
+        store.crash_image().await
     };
 
     let expected = |key: usize| 3 + 3 * key as i64;

@@ -63,3 +63,23 @@ fn payload_bytes_uses_the_segment_header_size() {
     };
     assert_eq!(payload_bytes(&segment), 50);
 }
+
+#[tokio::test]
+async fn kill_stops_compactor_and_rejects_further_spawns() {
+    let compactor = std::sync::Arc::new(Compactor::with_budget(0));
+    compactor.hold();
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let flag = std::sync::Arc::clone(&started);
+    let c = std::sync::Arc::clone(&compactor);
+    assert!(compactor.spawn(async move {
+        flag.notify_one();
+        let _ = c.spend(1).await;
+    }));
+    started.notified().await;
+    compactor.kill().await;
+    assert!(compactor.stopping(), "kill must mark the compactor stopped");
+    assert!(
+        !compactor.spawn(async {}),
+        "no compaction pass may start after kill"
+    );
+}

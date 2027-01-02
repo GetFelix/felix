@@ -325,6 +325,7 @@ async fn crash_at(stop: Stop) {
     log.enforce_retention_now()
         .await
         .expect_err("the armed stop fires");
+    log.quiesce_for_crash_image().await;
     let image = crash_image(dir.path());
     // A stop once the segment is off the list stops the log, as a failed
     // unlink does, so its shutdown reports it.
