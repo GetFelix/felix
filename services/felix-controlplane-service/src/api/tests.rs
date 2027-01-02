@@ -963,3 +963,180 @@ async fn storage_limit_api_enforces_rbac_feature_gate_and_create_quota_checks() 
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
+
+#[tokio::test]
+async fn stream_creation_enforces_shard_rf_and_tenant_stream_caps() {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let store = Arc::new(MetadataStore::in_memory(crate::store::StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: None,
+    }));
+    let keys = crate::auth::keys::generate_signing_keys().expect("keys");
+    for tenant in ["t1", "t2"] {
+        store
+            .create_tenant(crate::model::Tenant {
+                tenant_id: tenant.to_string(),
+                display_name: tenant.to_string(),
+            })
+            .await
+            .expect("tenant");
+        store
+            .create_namespace(crate::model::Namespace {
+                tenant_id: tenant.to_string(),
+                namespace: "ns".to_string(),
+                display_name: "ns".to_string(),
+            })
+            .await
+            .expect("ns");
+        store
+            .set_tenant_signing_keys(tenant, keys.clone())
+            .await
+            .expect("keys");
+    }
+
+    let make_state = || {
+        let mut state = crate::test_support::app_state_ready(Arc::clone(&store));
+        state.stream_limits = crate::config::StreamLimitsConfig {
+            max_shards_per_stream: 4,
+            max_replication_factor: 3,
+            max_streams_per_tenant: 2,
+        };
+        state
+    };
+    let post = |uri: &str, token: &str, body: serde_json::Value| {
+        let router = build_router(make_state());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("request");
+        async move {
+            let response = router.oneshot(request).await.expect("response");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let json = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .unwrap_or(serde_json::Value::Null);
+            (status, json)
+        }
+    };
+    let stream_req = |name: &str, shards: u32, rf: u32| {
+        serde_json::json!({
+            "stream": name,
+            "kind": "Stream",
+            "shards": shards,
+            "replication_factor": rf,
+            "retention": { "max_age_seconds": null, "max_size_bytes": null },
+            "consistency": "Leader",
+            "delivery": "AtLeastOnce",
+            "durable": true
+        })
+    };
+
+    let t1_tok = token_for(&keys, "t1", &["stream.create:stream:t1/ns/*"]);
+    let t2_tok = token_for(&keys, "t2", &["stream.create:stream:t2/ns/*"]);
+
+    // 1. Single create: shards == 0, shards > max, rf == 0, rf > max -> 400.
+    for bad in [
+        stream_req("s-zero-shards", 0, 1),
+        stream_req("s-many-shards", 5, 1),
+        stream_req("s-zero-rf", 1, 0),
+        stream_req("s-high-rf", 1, 4),
+    ] {
+        let (status, body) = post("/v1/tenants/t1/namespaces/ns/streams", &t1_tok, bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "validation_error");
+    }
+
+    // 2. Single create up to per-tenant ceiling (2) succeeds, third -> 409 limit_exceeded.
+    let (status, body) = post(
+        "/v1/tenants/t1/namespaces/ns/streams",
+        &t1_tok,
+        stream_req("s1", 4, 3),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Batch create with invalid shards -> 400 and creates nothing.
+    let (status, body) = post(
+        "/v1/tenants/t1/namespaces/ns/resources",
+        &t1_tok,
+        serde_json::json!({
+            "streams": [stream_req("s2", 1, 1), stream_req("s-bad", 5, 1)],
+            "caches": []
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(store.count_tenant_streams("t1").await.expect("count"), 1);
+
+    // Batch create that would push t1 from 1 to 3 (> 2) -> 409 limit_exceeded and creates nothing.
+    let (status, body) = post(
+        "/v1/tenants/t1/namespaces/ns/resources",
+        &t1_tok,
+        serde_json::json!({
+            "streams": [stream_req("s2", 1, 1), stream_req("s3", 1, 1)],
+            "caches": []
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "limit_exceeded");
+    assert_eq!(store.count_tenant_streams("t1").await.expect("count"), 1);
+
+    // Batch create adding s2 (bringing t1 to 2) + idempotent s1 -> 201 Created.
+    let (status, body) = post(
+        "/v1/tenants/t1/namespaces/ns/resources",
+        &t1_tok,
+        serde_json::json!({
+            "streams": [stream_req("s1", 4, 3), stream_req("s2", 1, 1)],
+            "caches": []
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(store.count_tenant_streams("t1").await.expect("count"), 2);
+
+    // Single create at ceiling -> 409 limit_exceeded.
+    let (status, body) = post(
+        "/v1/tenants/t1/namespaces/ns/streams",
+        &t1_tok,
+        stream_req("s3", 1, 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "limit_exceeded");
+
+    // Idempotent repeat of s1 (single and batch) while at ceiling -> 200 OK.
+    let (status, body) = post(
+        "/v1/tenants/t1/namespaces/ns/streams",
+        &t1_tok,
+        stream_req("s1", 4, 3),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post(
+        "/v1/tenants/t1/namespaces/ns/resources",
+        &t1_tok,
+        serde_json::json!({
+            "streams": [stream_req("s1", 4, 3), stream_req("s2", 1, 1)],
+            "caches": []
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Another tenant (t2) has its own quota and can still create streams.
+    let (status, body) = post(
+        "/v1/tenants/t2/namespaces/ns/streams",
+        &t2_tok,
+        stream_req("other", 1, 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}

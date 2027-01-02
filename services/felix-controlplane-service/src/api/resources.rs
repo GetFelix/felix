@@ -20,8 +20,8 @@ use crate::api::error::{
     ApiError, api_conflict, api_error, api_internal, api_not_found, api_validation_error,
 };
 use crate::api::streams::{
-    Asked, StreamCreators, jump_hash_finalized, new_stream, proposes_incarnation, same_stream,
-    stream_key, validate_stream_request,
+    Asked, StreamCreators, check_tenant_stream_limit, jump_hash_finalized, new_stream,
+    proposes_incarnation, same_stream, stream_key, validate_stream_request,
 };
 use crate::api::types::{
     BatchCache, BatchItemStatus, BatchStream, ResourceBatchRequest, ResourceBatchResponse,
@@ -50,10 +50,10 @@ const ATTEMPTS: usize = 3;
     responses(
         (status = 201, description = "At least one item was created; the rest already existed as asked", body = ResourceBatchResponse),
         (status = 200, description = "Every item already existed as asked; nothing changed", body = ResourceBatchResponse),
-        (status = 400, description = "Empty, too large, an invalid item, or a name given twice; nothing created", body = crate::api::types::ErrorResponse),
+        (status = 400, description = "Empty, too large, an invalid item (including `shards` or `replication_factor` outside configured bounds), or a name given twice; nothing created", body = crate::api::types::ErrorResponse),
         (status = 403, description = "Missing `stream.manage` or `cache.manage` over an item; nothing created", body = crate::api::types::ErrorResponse),
         (status = 404, description = "Tenant or namespace not found", body = crate::api::types::ErrorResponse),
-        (status = 409, description = "An item exists with a different configuration, `jump_hash` routing was asked for before the fleet finalized it, or a `mount` overlaps another stream's; nothing created", body = crate::api::types::ErrorResponse),
+        (status = 409, description = "An item exists with a different configuration, the batch would push the tenant past the configured stream count limit (`limit_exceeded`), `jump_hash` routing was asked for before the fleet finalized it, or a `mount` overlaps another stream's; nothing created", body = crate::api::types::ErrorResponse),
         (status = 503, description = "`upgrade_in_progress`: a control-plane member has not been upgraded to a release with batch creates. `unavailable`: no quorum committed the write in time, and it may still land. `not_ready`: the Raft group has not recorded its identity yet", body = crate::api::types::ErrorResponse)
     )
 )]
@@ -78,7 +78,7 @@ pub(crate) async fn create_resources(
 
     let mut names = HashSet::default();
     for item in &body.streams {
-        validate_stream_request(item)?;
+        validate_stream_request(item, &state.stream_limits)?;
         if !names.insert(item.stream.as_str()) {
             return Err(api_validation_error(&format!(
                 "stream {} is in the batch twice",
@@ -141,6 +141,9 @@ pub(crate) async fn create_resources(
         let plan = plan(&state, &streams, &caches).await?;
         if plan.new_streams.is_empty() && plan.new_caches.is_empty() {
             return Ok((StatusCode::OK, Json(plan.response)));
+        }
+        if !plan.new_streams.is_empty() {
+            check_tenant_stream_limit(&state, &tenant_id, plan.new_streams.len()).await?;
         }
         // A level that cannot be read is the store's retryable 503
         // `unavailable`, not an upgrade.

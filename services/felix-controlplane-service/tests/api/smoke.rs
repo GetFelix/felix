@@ -79,6 +79,7 @@ async fn harness(region_id: &str) -> Harness {
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     };
     Harness {
         app: build_router(state).into_service(),

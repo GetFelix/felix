@@ -10,6 +10,7 @@ mod file;
 mod liveness;
 mod shard_engine;
 mod storage;
+mod stream_limits;
 
 pub use api_tls::ApiTlsConfig;
 pub use api_ui::{ApiUi, DEFAULT_API_UI_PATH};
@@ -17,6 +18,10 @@ pub use bootstrap::{BootstrapConfig, BootstrapTlsConfig};
 pub use liveness::NodeLivenessConfig;
 pub(crate) use shard_engine::RAFT_ENGINE;
 pub use storage::{RaftBackendConfig, StorageBackend};
+pub use stream_limits::{
+    DEFAULT_MAX_REPLICATION_FACTOR, DEFAULT_MAX_SHARDS_PER_STREAM, DEFAULT_MAX_STREAMS_PER_TENANT,
+    StreamLimitsConfig,
+};
 
 use std::fs;
 use std::net::SocketAddr;
@@ -111,6 +116,9 @@ pub struct ControlPlaneConfig {
     /// of the public key file. The control plane only seals under it.
     /// `FELIX_ENCRYPTION_TRANSIT_ADDR` and its companions.
     pub encryption_transit: Option<felix_keys::TransitSettings>,
+    /// Ceilings enforced on stream creation (shards, replication factor, and
+    /// streams per tenant).
+    pub stream_limits: StreamLimitsConfig,
 }
 
 impl ControlPlaneConfig {
@@ -185,6 +193,7 @@ impl ControlPlaneConfig {
             tls.validate()?;
         }
         self.node_liveness.validate()?;
+        self.stream_limits.validate()?;
         Ok(())
     }
 }

@@ -91,6 +91,7 @@ impl ControlPlane {
             new_cluster: Default::default(),
             audit: Default::default(),
             encryption_root: None,
+            stream_limits: Default::default(),
         };
 
         let refuse = Arc::new(AtomicBool::new(false));

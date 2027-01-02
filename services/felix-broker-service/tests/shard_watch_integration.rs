@@ -82,6 +82,7 @@ impl Cluster {
             new_cluster: Default::default(),
             audit: Default::default(),
             encryption_root: None,
+            stream_limits: Default::default(),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

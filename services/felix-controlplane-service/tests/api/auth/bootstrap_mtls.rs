@@ -89,6 +89,7 @@ fn state_with_token() -> AppState {
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     }
 }
 

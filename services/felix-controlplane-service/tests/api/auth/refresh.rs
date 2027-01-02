@@ -117,6 +117,7 @@ async fn fixture() -> (AppState, Arc<MetadataStore>) {
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     };
     (state, store)
 }

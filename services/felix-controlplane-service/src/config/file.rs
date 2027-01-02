@@ -47,6 +47,15 @@ pub(super) struct ControlPlaneConfigOverride {
     shutdown_drain_timeout_ms: Option<u64>,
     shutdown_predrain_ms: Option<u64>,
     encryption_root_public_key_file: Option<std::path::PathBuf>,
+    stream_limits: Option<StreamLimitsOverride>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamLimitsOverride {
+    max_shards_per_stream: Option<u32>,
+    max_replication_factor: Option<u32>,
+    max_streams_per_tenant: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -210,6 +219,17 @@ impl ControlPlaneConfig {
             }
             if let Some(dev_tokens) = bootstrap_override.dev_tokens {
                 config.bootstrap.dev_tokens = dev_tokens;
+            }
+        }
+        if let Some(limits) = override_cfg.stream_limits {
+            if let Some(value) = limits.max_shards_per_stream {
+                config.stream_limits.max_shards_per_stream = value;
+            }
+            if let Some(value) = limits.max_replication_factor {
+                config.stream_limits.max_replication_factor = value;
+            }
+            if let Some(value) = limits.max_streams_per_tenant {
+                config.stream_limits.max_streams_per_tenant = value;
             }
         }
         Ok(())

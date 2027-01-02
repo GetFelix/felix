@@ -304,6 +304,7 @@ impl ControlPlane {
             new_cluster: Default::default(),
             audit: Default::default(),
             encryption_root: None,
+            stream_limits: Default::default(),
         };
         let placement_wakes = Arc::clone(&state.placement_wakes);
 

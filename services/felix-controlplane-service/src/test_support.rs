@@ -35,6 +35,7 @@ pub(crate) fn app_state(store: Arc<MetadataStore>, probe: Arc<dyn HealthProbe>) 
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     }
 }
 

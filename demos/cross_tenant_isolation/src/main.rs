@@ -374,6 +374,7 @@ async fn spawn_controlplane(store: Arc<MetadataStore>) -> Result<(SocketAddr, Jo
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     };
 
     let app = build_router(state.clone()).merge(build_bootstrap_router(state));

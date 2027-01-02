@@ -441,6 +441,7 @@ impl Group {
                     new_cluster: Default::default(),
                     audit: felix_controlplane_service::audit::AuditSink::new(id.to_string()),
                     encryption_root: None,
+                    stream_limits: Default::default(),
                 };
                 let api_listener = bind(api, held_api).await.context("bind api")?;
                 tasks.push(tokio::spawn(async move {
