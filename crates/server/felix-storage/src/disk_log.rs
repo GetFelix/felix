@@ -1391,12 +1391,12 @@ impl DiskLog {
         // A rollover in flight owns the retired segment and is the only thing
         // that will ever flush it. Dropping the runtime here would abandon it
         // half-installed, so wait it out first — it is bounded by two fsyncs.
-        let roll = self.inner.roll_task.lock().take();
-        if let Some(roll) = roll {
-            // A panicked rollover has already recorded itself as `Failed`; the
-            // `sync` below is what reports the problem.
-            let _ = roll.await;
-        }
+        // A panicked rollover has already recorded itself as `Failed`; the
+        // `sync` below is what reports the problem. Waiting through
+        // `wait_for_roll` covers both background rolls and `roll_now` tasks
+        // whose caller was aborted before or after storing `roll_task`, so
+        // no rollover continues mutating the directory after this returns.
+        self.wait_for_roll().await;
         self.inner.check_healthy()
     }
 
@@ -3261,6 +3261,53 @@ fn now_micros() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
+}
+
+impl DiskLog {
+    /// Wait out any in-flight background or `roll_now` rollover so no rollover
+    /// task keeps mutating files in the log directory after shutdown or
+    /// crash-image quiescing.
+    async fn wait_for_roll(&self) {
+        loop {
+            let roll = self.inner.roll_task.lock().take();
+            if let Some(roll) = roll {
+                if roll.await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            if !self.inner.roll_pending() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Stop background tasks without flushing dirty writes or closing the log,
+    /// so `crash_image` copies a quiet directory instead of racing a rename or
+    /// unlink in flight.
+    #[cfg(test)]
+    pub(crate) async fn quiesce_for_crash_image(&self) {
+        if let Some(offloader) = &self.inner.offloader {
+            offloader.halt();
+        }
+        let retention = self.inner.retention.lock().take();
+        if let Some(retention) = retention {
+            retention.shutdown().await;
+        }
+        let syncer = self.inner.syncer.lock().take();
+        if let Some(syncer) = syncer {
+            syncer.shutdown().await;
+        }
+        self.wait_for_roll().await;
+        // Wait for any in-flight background block reservation extension.
+        drop(self.inner.extending.write());
+        // Wait for any in-flight background replica-state write to finish its
+        // temporary-file rename.
+        while self.inner.commit_writer.load(Ordering::Acquire) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
 }
 
 #[cfg(test)]

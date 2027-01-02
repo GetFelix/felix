@@ -62,13 +62,13 @@ impl Compactor {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if *self.stop.borrow() {
-            return false;
-        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return false;
         };
         let mut tasks = self.tasks.lock();
+        if *self.stop.borrow() {
+            return false;
+        }
         tasks.retain(|task| !task.is_finished());
         tasks.push(runtime.spawn(work));
         true
@@ -138,6 +138,7 @@ impl Compactor {
     /// can open the logs again with nothing still writing to them.
     #[cfg(test)]
     pub(crate) async fn kill(&self) {
+        self.stop.send_replace(true);
         let tasks = std::mem::take(&mut *self.tasks.lock());
         for task in tasks {
             task.abort();

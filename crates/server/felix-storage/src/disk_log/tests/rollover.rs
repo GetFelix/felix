@@ -321,3 +321,33 @@ async fn sealing_reports_a_descriptor_and_checksum() {
     assert!(log.segments().len() > 1);
     assert_eq!(read_all(&log, 0).await, vec!["a", "b", "c"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiesce_waits_for_an_aborted_roll_now_before_crash_image() {
+    let dir = tempdir().expect("dir");
+    let log = open(&dir, FsyncMode::OnCommit);
+    log.append(&records(&["a", "b", "c"]))
+        .await
+        .expect("append");
+
+    let roller = log.clone();
+    let rolling = tokio::spawn(async move { roller.roll_now().await });
+    // Let roll_now claim the roll slot and spawn its background rollover task,
+    // then abort the caller as an aborted compaction pass does.
+    while !log.inner.roll_pending() && !rolling.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    rolling.abort();
+    let _ = rolling.await;
+
+    log.quiesce_for_crash_image().await;
+    assert!(
+        !log.inner.roll_pending(),
+        "an aborted roll_now task kept running after quiesce_for_crash_image"
+    );
+    let image = crate::disk_log::dir_lock::crash_image(dir.path());
+    let reopened = open(&image, FsyncMode::OnCommit);
+    assert_eq!(read_all(&reopened, 0).await, vec!["a", "b", "c"]);
+    reopened.close().await.expect("close");
+    log.close().await.expect("close");
+}

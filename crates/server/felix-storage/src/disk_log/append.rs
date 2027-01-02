@@ -928,10 +928,13 @@ impl LogInner {
             }
         }
         // In its own task: a caller that stops waiting must not leave the roll
-        // slot taken, or a failure before the seal unrecorded.
+        // slot taken, or a failure before the seal unrecorded. Store the handle
+        // in `roll_task` so shutdown and crash-image quiescing still wait it
+        // out if the caller is aborted mid-roll.
         let roller = Arc::clone(&self);
-        tokio::spawn(async move {
-            match Arc::clone(&roller).roll_in_background().await {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let outcome = match Arc::clone(&roller).roll_in_background().await {
                 Ok(()) => {
                     roller
                         .roll_state
@@ -942,10 +945,13 @@ impl LogInner {
                     roller.record_roll_failure(&err);
                     Err(err)
                 }
-            }
-        })
-        .await
-        .map_err(|err| StorageError::Io(std::io::Error::other(err)))??;
+            };
+            let _ = done_tx.send(outcome);
+        });
+        *self.roll_task.lock() = Some(handle);
+        done_rx
+            .await
+            .map_err(|err| StorageError::Io(std::io::Error::other(err)))??;
         Ok(self.segments.read().active().base_offset())
     }
 
@@ -973,7 +979,7 @@ impl LogInner {
     }
 
     /// Whether a background rollover is between its start and its completion.
-    fn roll_pending(&self) -> bool {
+    pub(super) fn roll_pending(&self) -> bool {
         matches!(
             RollState::from_u8(self.roll_state.load(Ordering::Acquire)),
             RollState::Preparing | RollState::Sealing
