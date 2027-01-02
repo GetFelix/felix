@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798911363404,
+  "lastUpdate": 1798911874389,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -94380,6 +94380,58 @@ window.BENCHMARK_DATA = {
             "range": "5556.88",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1250727.80\nmean: 1248586.43\nstdev: 5556.88\ncv: 0.45%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "74f925e5ce378ed4138cbf2e7e20f0fb1195cde4",
+          "message": "feat(placement): give up leader seat in same zone when balancing Raft leaders (#4257)\n\nWhen balanced_outside needs to move a leader onto a broker in the leader's\nown zone and no follower can give up its seat without breaking zone spread,\nfall back to replacing the leader's own seat via seat_moved (growing voters\nto target plus leader, transferring to a kept voter, and shrinking) while\nkeeping the existing balances() no-return and potential-decrease rules.\n\nWith three zones and RF 3, balancing_across_zones_keeps_each_shard_spread\nnow settles evenly at [2, 2, 2, 2, 2, 2] instead of [4, 2, 2, 0, 2, 2],\nand all 256 balance_sweep fixtures settle with no leader returned and all\nuncapped RF > 1 zoned streams within their share.\n\nSpec-Unaffected: only changes which eligible member seat balanced_outside selects to replace, reusing the existing seat_moved placement transition without changing the Raft membership change, promotion, lease, quorum-mark, or handover protocol modelled under docs/formal/.\n\nCloses #3586\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T17:33:33Z",
+          "tree_id": "0ce9c8c25199e692dee47029d809b985115efb30",
+          "url": "https://github.com/GetFelix/felix/commit/74f925e5ce378ed4138cbf2e7e20f0fb1195cde4"
+        },
+        "date": 1798911873523,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 437579.17,
+            "range": "8489.61",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 437579.17\nmean: 439887.05\nstdev: 8489.61\ncv: 1.93%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 437579.17,
+            "range": "8489.61",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 437579.17\nmean: 439887.05\nstdev: 8489.61\ncv: 1.93%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 99368.61,
+            "range": "1013.79",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 99368.61\nmean: 99160.77\nstdev: 1013.79\ncv: 1.02%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 993686.1,
+            "range": "10137.93",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 993686.10\nmean: 991607.76\nstdev: 10137.93\ncv: 1.02%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
