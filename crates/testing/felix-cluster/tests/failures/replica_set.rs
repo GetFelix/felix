@@ -4,7 +4,7 @@
 //! Run with `cargo test -p felix-cluster --test failures replica_set::`.
 use std::time::{Duration, Instant};
 
-use felix_cluster::{Cluster, ClusterConfig, Fault, StreamSpec};
+use felix_cluster::{Cluster, ClusterConfig, Endpoint, Fault, StreamSpec};
 use serial_test::serial;
 
 const STREAM: &str = "orders";
@@ -77,15 +77,16 @@ async fn replay(cluster: &Cluster, node: &str, want: usize) -> Vec<String> {
 }
 
 /// The Raft form. Four brokers, RF 3. A follower is cut off from every other
-/// broker, drained and replaced by the spare, so it never hears that it was
-/// removed and its member still counts the old voters. Once it can reach
-/// the others again the leader dies: by its own list, the departed member
-/// and the follower that stayed are a majority. The departed member is never
-/// elected, the new set elects among itself, and it holds every record.
+/// broker and the control plane, drained and replaced by the spare, so it never
+/// hears that it was removed and its member still counts the old voters. Once
+/// it can reach the others again the leader dies: by its own list, the departed
+/// member and the follower that stayed are a majority. The departed member is
+/// never elected, the new set elects among itself, and it holds every record.
 async fn raft_a_removed_member_is_not_elected_on_the_old_voters() {
     let mut cluster = Cluster::start(ClusterConfig {
         nodes: 4,
         streams: vec![StreamSpec::quorum(STREAM, 1, 3)],
+        proxy_links: true,
         inherit_output: std::env::var("FELIX_TEST_BROKER_OUTPUT").is_ok(),
         ..Default::default()
     })
@@ -143,6 +144,15 @@ async fn raft_a_removed_member_is_not_elected_on_the_old_voters() {
     let cut = cut_off(&departed, &others);
     for fault in &cut {
         cluster.inject(fault).await.expect("cut the follower off");
+    }
+    // Also cut the departed broker off from the control plane so it never
+    // learns of its removal from reported_voters and closes its member early.
+    let cp_cut = Fault::partition(Endpoint::node(&departed), Endpoint::ControlPlane);
+    for fault in &cp_cut {
+        cluster
+            .inject(fault)
+            .await
+            .expect("cut the follower off from the control plane");
     }
     cluster.drain_node(&departed).await.expect("drain");
     let mut new_set = vec![leader.clone(), kept.clone(), joiner.clone()];
@@ -209,6 +219,12 @@ async fn raft_a_removed_member_is_not_elected_on_the_old_voters() {
         .await
         .expect("the shard still serves");
     assert_eq!(replay(&cluster, &serving, acked.len()).await, acked);
+    for fault in &cp_cut {
+        cluster
+            .heal(fault)
+            .await
+            .expect("heal control plane partition");
+    }
     cluster.shutdown().await;
 }
 
