@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798856755795,
+  "lastUpdate": 1798864419310,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93912,6 +93912,58 @@ window.BENCHMARK_DATA = {
             "range": "50364.37",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1022923.20\nmean: 1001899.63\nstdev: 50364.37\ncv: 5.03%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9abd13069b372a33f4cb926544d852a2feb68c3d",
+          "message": "feat(storage): reclaim trimmed stream and cache log space (#4250)\n\nPart of #2804 (Slice 2: freeing space):\n- Pass OpenKeyring through held::trim_floor_with_keys and held::memberships_with_keys\n  so re-form and copy surveys read encrypted sealed segments.\n- Persist raft-floor via carry_floor_before_purge before writing raft-purged or\n  removing segments so purging through a trim entry never drops the floor or headers.\n- Widen stream purge bound below_floor to include zero-offset entries ending at the\n  floor (last_index_ending_by), while skipping empty purge snapshots when neither a\n  record nor a sealed segment would be freed.\n- Seal trim-covered stream active segments >= 1 MiB (MIN_RECLAIM_SEAL_BYTES) and\n  nudge pending seals via settle_seal without requiring a new publish.\n- Run a 60s reclaim loop even when retention_check_interval == 0, and reclaim\n  durable cache shard log space (cache_log_space, seal_active_at_least,\n  reclaim_cache_space) respecting BackupHold.\n- Model stored-floor purge safety in FelixRaftStreamPurge.tla and add unit,\n  replication, and broker-service tests plus design/doc updates.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T04:22:51Z",
+          "tree_id": "b4bb7a7f749ff9d5fb3e1c120eb70b8adbd3e443",
+          "url": "https://github.com/GetFelix/felix/commit/9abd13069b372a33f4cb926544d852a2feb68c3d"
+        },
+        "date": 1798864418718,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 533593.18,
+            "range": "12866.04",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 533593.18\nmean: 534356.25\nstdev: 12866.04\ncv: 2.41%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 533593.18,
+            "range": "12866.04",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 533593.18\nmean: 534356.25\nstdev: 12866.04\ncv: 2.41%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 127023.89,
+            "range": "7821.81",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 127023.89\nmean: 124344.85\nstdev: 7821.81\ncv: 6.29%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1270238.87,
+            "range": "78218.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1270238.87\nmean: 1243448.49\nstdev: 78218.13\ncv: 6.29%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
