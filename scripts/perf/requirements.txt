@@ -7,4 +7,4 @@ matplotlib>=3.11.2
 # Optional: enables parquet output alongside CSV in normalize_and_aggregate.py.
 # Silently skipped if not installed.
 pandas>=3.1.2
-pyarrow>=26.0.1
+pyarrow>=27.0.0
