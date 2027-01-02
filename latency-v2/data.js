@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798911359080,
+  "lastUpdate": 1798911870301,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -119856,6 +119856,72 @@ window.BENCHMARK_DATA = {
             "range": "955.17",
             "unit": "us",
             "extra": "trials: 5\nmedian: 372.00\nmean: 801.80\nstdev: 955.17\ncv: 119.13%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "74f925e5ce378ed4138cbf2e7e20f0fb1195cde4",
+          "message": "feat(placement): give up leader seat in same zone when balancing Raft leaders (#4257)\n\nWhen balanced_outside needs to move a leader onto a broker in the leader's\nown zone and no follower can give up its seat without breaking zone spread,\nfall back to replacing the leader's own seat via seat_moved (growing voters\nto target plus leader, transferring to a kept voter, and shrinking) while\nkeeping the existing balances() no-return and potential-decrease rules.\n\nWith three zones and RF 3, balancing_across_zones_keeps_each_shard_spread\nnow settles evenly at [2, 2, 2, 2, 2, 2] instead of [4, 2, 2, 0, 2, 2],\nand all 256 balance_sweep fixtures settle with no leader returned and all\nuncapped RF > 1 zoned streams within their share.\n\nSpec-Unaffected: only changes which eligible member seat balanced_outside selects to replace, reusing the existing seat_moved placement transition without changing the Raft membership change, promotion, lease, quorum-mark, or handover protocol modelled under docs/formal/.\n\nCloses #3586\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T17:33:33Z",
+          "tree_id": "0ce9c8c25199e692dee47029d809b985115efb30",
+          "url": "https://github.com/GetFelix/felix/commit/74f925e5ce378ed4138cbf2e7e20f0fb1195cde4"
+        },
+        "date": 1798911809758,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 107,
+            "range": "0.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 107.00\nmean: 107.00\nstdev: 0.71\ncv: 0.66%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 154,
+            "range": "2.59",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 154.00\nmean: 154.80\nstdev: 2.59\ncv: 1.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 216,
+            "range": "525.66",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 216.00\nmean: 484.40\nstdev: 525.66\ncv: 108.52%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 136,
+            "range": "13.20",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 136.00\nmean: 141.40\nstdev: 13.20\ncv: 9.34%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 296,
+            "range": "428.42",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 296.00\nmean: 482.80\nstdev: 428.42\ncv: 88.74%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 534,
+            "range": "1052.25",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 534.00\nmean: 949.40\nstdev: 1052.25\ncv: 110.83%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
