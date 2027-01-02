@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798856751176,
+  "lastUpdate": 1798864415516,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -119262,6 +119262,72 @@ window.BENCHMARK_DATA = {
             "range": "151.83",
             "unit": "us",
             "extra": "trials: 5\nmedian: 396.00\nmean: 471.40\nstdev: 151.83\ncv: 32.21%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9abd13069b372a33f4cb926544d852a2feb68c3d",
+          "message": "feat(storage): reclaim trimmed stream and cache log space (#4250)\n\nPart of #2804 (Slice 2: freeing space):\n- Pass OpenKeyring through held::trim_floor_with_keys and held::memberships_with_keys\n  so re-form and copy surveys read encrypted sealed segments.\n- Persist raft-floor via carry_floor_before_purge before writing raft-purged or\n  removing segments so purging through a trim entry never drops the floor or headers.\n- Widen stream purge bound below_floor to include zero-offset entries ending at the\n  floor (last_index_ending_by), while skipping empty purge snapshots when neither a\n  record nor a sealed segment would be freed.\n- Seal trim-covered stream active segments >= 1 MiB (MIN_RECLAIM_SEAL_BYTES) and\n  nudge pending seals via settle_seal without requiring a new publish.\n- Run a 60s reclaim loop even when retention_check_interval == 0, and reclaim\n  durable cache shard log space (cache_log_space, seal_active_at_least,\n  reclaim_cache_space) respecting BackupHold.\n- Model stored-floor purge safety in FelixRaftStreamPurge.tla and add unit,\n  replication, and broker-service tests plus design/doc updates.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T04:22:51Z",
+          "tree_id": "b4bb7a7f749ff9d5fb3e1c120eb70b8adbd3e443",
+          "url": "https://github.com/GetFelix/felix/commit/9abd13069b372a33f4cb926544d852a2feb68c3d"
+        },
+        "date": 1798864377496,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 63,
+            "range": "1.34",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 63.00\nmean: 63.60\nstdev: 1.34\ncv: 2.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 113,
+            "range": "2.07",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 113.00\nmean: 113.60\nstdev: 2.07\ncv: 1.83%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 141,
+            "range": "40.83",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 141.00\nmean: 161.20\nstdev: 40.83\ncv: 25.33%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 80.60\nstdev: 0.55\ncv: 0.68%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 174,
+            "range": "23.22",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 174.00\nmean: 183.60\nstdev: 23.22\ncv: 12.65%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 277,
+            "range": "1151.64",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 277.00\nmean: 772.40\nstdev: 1151.64\ncv: 149.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
