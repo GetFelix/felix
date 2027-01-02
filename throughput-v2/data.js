@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798893280174,
+  "lastUpdate": 1798911363404,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -94328,6 +94328,58 @@ window.BENCHMARK_DATA = {
             "range": "9031.57",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1188939.78\nmean: 1189029.56\nstdev: 9031.57\ncv: 0.76%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dda13d82b9b1e2f532b9107b49fd0bcedc8ef6d8",
+          "message": "feat(mqtt,wire): carry RecordHeaders on StreamRead and support clean-session Will Messages (#4260)\n\nSpec-Unaffected: stream_read.rs only forwards already-read LogRecord.headers into StreamRecord when EXT_RECORD_HEADERS is negotiated; it does not change leases, read barriers, quorum marks, reports, promotion, or handoff.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T17:27:07Z",
+          "tree_id": "2feabd3a02183c9fe03095e016b95b6fa9492d35",
+          "url": "https://github.com/GetFelix/felix/commit/dda13d82b9b1e2f532b9107b49fd0bcedc8ef6d8"
+        },
+        "date": 1798911362566,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 517388.96,
+            "range": "57212.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 517388.96\nmean: 506787.04\nstdev: 57212.21\ncv: 11.29%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 517388.96,
+            "range": "57212.21",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 517388.96\nmean: 506787.04\nstdev: 57212.21\ncv: 11.29%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 125072.78,
+            "range": "555.69",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 125072.78\nmean: 124858.64\nstdev: 555.69\ncv: 0.45%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1250727.8,
+            "range": "5556.88",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1250727.80\nmean: 1248586.43\nstdev: 5556.88\ncv: 0.45%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
