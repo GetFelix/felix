@@ -3043,6 +3043,19 @@ impl EngineShards for RaftShards {
         Some(Arc::clone(&self.unplaced))
     }
 
+    fn admit_as_of(&self, as_of: Option<tokio::time::Instant>) {
+        if let Some(as_of) = as_of {
+            self.runtime.extend_admit_until(as_of + ADMITTED_FOR);
+        }
+    }
+
+    fn admit_refresher(&self) -> Option<Arc<dyn Fn(tokio::time::Instant) + Send + Sync>> {
+        let runtime = self.runtime.clone();
+        Some(Arc::new(move |started| {
+            runtime.extend_admit_until(started + ADMITTED_FOR);
+        }))
+    }
+
     fn memory_reads(
         &self,
         key: &ShardKey,
@@ -3069,8 +3082,9 @@ impl EngineShards for RaftShards {
         {
             wake.notify_one();
         }
-        self.runtime
-            .admit_until(as_of.map(|as_of| as_of + ADMITTED_FOR));
+        if let Some(as_of) = as_of {
+            self.runtime.extend_admit_until(as_of + ADMITTED_FOR);
+        }
         let Some(lease) = self.leading.lease.get() else {
             return;
         };

@@ -72,6 +72,19 @@ impl GroupRuntime {
         *self.inner.admitted_until.lock() = until;
     }
 
+    /// Advance [`Self::admit_until`] to at least `until` without moving a
+    /// fresher deadline backwards (#2927).
+    pub fn extend_admit_until(&self, until: tokio::time::Instant) {
+        let mut guard = self.inner.admitted_until.lock();
+        *guard = Some(guard.map_or(until, |was| was.max(until)));
+    }
+
+    /// Current admission deadline set by [`Self::admit_until`] or
+    /// [`Self::extend_admit_until`].
+    pub fn admitted_until(&self) -> Option<tokio::time::Instant> {
+        *self.inner.admitted_until.lock()
+    }
+
     /// Hand a message that came on a connection bound to broker `from` to
     /// the member it names, once [`Self::admit_message`] lets it in.
     pub(crate) async fn handle_from(

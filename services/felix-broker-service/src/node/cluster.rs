@@ -921,6 +921,15 @@ where
                         );
                     }
                 }
+                if let Some(refresh) = engine_shards.admit_refresher() {
+                    if let Ok(mut owned) = ownership.try_write() {
+                        owned.set_admit_refresh(refresh);
+                    } else {
+                        tracing::warn!(
+                            "could not register Raft admission refresher on shard watch"
+                        );
+                    }
+                }
             }
             let watch = tokio::spawn(shard_watch::run(
                 link.clone(),
