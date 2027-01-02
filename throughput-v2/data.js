@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798885813388,
+  "lastUpdate": 1798892430513,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -94172,6 +94172,58 @@ window.BENCHMARK_DATA = {
             "range": "6399.13",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 779234.68\nmean: 778170.31\nstdev: 6399.13\ncv: 0.82%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "71fd07400260e1cde61b43f0410b59a41c4590e2",
+          "message": "test(cluster): partition departed broker from control plane in replica_set (#4261)\n\nWith #4255, an off-placement broker that still receives shard watches\ncloses its removed Raft member once reported_voters advances past its\nmembership index. The replica_set test intends to keep the departed\nmember open on the old voter set while the leader is replaced so it can\nverify the stale member cannot win an election on the old voters.\n\nEnable proxy_links and partition the departed broker from the control\nplane as well as peer brokers until after the election check completes.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T12:12:54Z",
+          "tree_id": "c4fe28aa0f8c7914b9ec3b4d973f2805a2097b01",
+          "url": "https://github.com/GetFelix/felix/commit/71fd07400260e1cde61b43f0410b59a41c4590e2"
+        },
+        "date": 1798892429805,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 737471.66,
+            "range": "48253.86",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 737471.66\nmean: 732157.50\nstdev: 48253.86\ncv: 6.59%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 737471.66,
+            "range": "48253.86",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 737471.66\nmean: 732157.50\nstdev: 48253.86\ncv: 6.59%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 169301.1,
+            "range": "7601.75",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 169301.10\nmean: 166232.44\nstdev: 7601.75\ncv: 4.57%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1693011.02,
+            "range": "76017.44",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1693011.02\nmean: 1662324.37\nstdev: 76017.44\ncv: 4.57%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
