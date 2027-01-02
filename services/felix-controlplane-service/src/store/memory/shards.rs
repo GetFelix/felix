@@ -19,6 +19,9 @@ pub(crate) struct SetHold {
     /// ([`ShardAssignment::carry_raft_target`]). Here so it takes the same
     /// level gate as the holds.
     pub(crate) counter: bool,
+    /// Level 72: formed-set changes keep at least half of reported voters
+    /// (and at least one) instead of half of the next set (#3296).
+    pub(crate) joint_top_up: bool,
 }
 
 impl SetHold {
@@ -27,6 +30,7 @@ impl SetHold {
         unformed: false,
         formed: false,
         counter: false,
+        joint_top_up: false,
     };
 }
 
@@ -215,10 +219,9 @@ pub(super) async fn write_shard_assignment(
     // majority of, so the brokers it never reached cannot form a second
     // group (#2905).
     if hold.formed
-        && state
-            .records
-            .get(&assignment.key)
-            .is_some_and(|existing| existing.moves_formed_set(&assignment, incarnation))
+        && state.records.get(&assignment.key).is_some_and(|existing| {
+            existing.moves_formed_set_with(&assignment, incarnation, hold.joint_top_up)
+        })
     {
         return Err(StoreError::Conflict(
             "the shard's Raft group has not reported voters that keep a majority of the \

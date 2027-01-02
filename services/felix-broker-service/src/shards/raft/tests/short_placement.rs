@@ -199,3 +199,54 @@ async fn a_set_over_the_replica_count_counts_as_full() {
     );
     assert_eq!(gauge(&gauges), Some(0.0));
 }
+
+/// **An unformed epoch-0 short set reports no copy id, while a formed shrunk
+/// set and an abandoned epoch past 0 do (#3296).**
+#[tokio::test(flavor = "current_thread")]
+async fn a_formed_or_past_epoch_short_set_is_held_for_copy_id_report() {
+    use crate::shards::watch::{PlacedEpoch, RaftBases, RaftEpochBase, RaftFormed};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker_of(root.path(), 3).await;
+    let shards = unbound_shards(&broker);
+    let orders = key("orders", 0);
+
+    // Unformed epoch-0 short placement: never reported.
+    shards
+        .take(&mut assignments([assigned(orders.clone(), INCARNATION)]))
+        .await;
+    assert!(shards.held_copies().is_empty());
+
+    // Formed epoch-0 set shrunk below RF 3: still reported so target settles.
+    let mut formed = assigned(orders.clone(), INCARNATION);
+    formed.raft_formed = Some(RaftFormed {
+        incarnation: INCARNATION,
+        epoch: 0,
+    });
+    shards.take(&mut assignments([formed])).await;
+    assert_eq!(shards.held_copies().len(), 1);
+
+    // Fresh blank shard at abandoned epoch 1 (no raft_formed mark): reported
+    // once its blank copy takes raft-epoch from raft_bases.
+    let root2 = tempfile::tempdir().expect("tempdir");
+    let broker2 = broker_of(root2.path(), 3).await;
+    let shards2 = unbound_shards(&broker2);
+    let mut abandoned = assigned(orders, INCARNATION);
+    abandoned.placed = Some(PlacedEpoch {
+        epoch: 1,
+        ..Default::default()
+    });
+    abandoned.raft_bases = Some(RaftBases {
+        incarnation: INCARNATION,
+        bases: vec![RaftEpochBase {
+            base_last: None,
+            first_index: 1 << 30,
+            first_offset: None,
+            lost_end: None,
+        }],
+    });
+    shards2.take(&mut assignments([abandoned])).await;
+    assert_eq!(shards2.held_copies().len(), 1);
+    shards.shutdown().await;
+    shards2.shutdown().await;
+}

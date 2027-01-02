@@ -686,6 +686,7 @@ expectations=(
   "FelixRaftFormedSetByBroker violates OneGroup"
   "FelixRaftFormedSetEven pass"
   "FelixRaftFormedSetKeepOne violates OneGroup"
+  "FelixRaftFormedSetTopUp pass"
   "FelixRaftReform pass"
   "FelixRaftReformTwoRotated pass"
   "FelixRaftReformTwoRotatedOffsets pass"

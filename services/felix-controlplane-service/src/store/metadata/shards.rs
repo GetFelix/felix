@@ -316,6 +316,18 @@ impl MetadataStore {
         .await
     }
 
+    /// Whether the metadata group is at or above level 72 (`JOINT_TOP_UP_LEVEL`),
+    /// or this store is standalone, so formed-set changes keep at least half of
+    /// reported voters instead of half of the next set (#3296).
+    pub async fn allows_joint_top_up(&self) -> bool {
+        !self.port().in_group()
+            || self
+                .port()
+                .cluster_version_if_known()
+                .await
+                .is_some_and(|level| level >= crate::store::raft::JOINT_TOP_UP_LEVEL)
+    }
+
     /// Raise each reported shard's offset floor
     /// (`ShardAssignment` raft floor) where the report is
     /// above it, and return how many moved. Decided per entry against the

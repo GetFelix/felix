@@ -940,6 +940,7 @@ async fn a_copy_id_from_another_group_epoch_is_refused() {
                 epoch,
                 epochs,
                 false,
+                true,
             )
         };
         for stale in [None, Some(0), Some(2)] {

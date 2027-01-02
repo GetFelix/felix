@@ -548,7 +548,8 @@ fn plan_once(
             );
             // Not beside a write, which may change the set the id is for.
             if !matches!(decision, Decision::Move(..))
-                && let Some((node_id, copy_id)) = raft_leaders::vouched_copy(existing, &is_serving)
+                && let Some((node_id, copy_id)) =
+                    raft_leaders::vouched_copy(existing, &is_serving, moves.joint_top_up())
                 && let Some(node) = nodes.iter().find(|node| node.node_id == node_id)
             {
                 vouched.push(VouchedCopy {
@@ -625,8 +626,12 @@ fn plan_once(
         // And a formed group's step its reported voters do not keep a
         // majority of (#2905).
         let held = match &plan.decision {
-            Decision::Move(_, next) => existing.moves_formed_set(next, existing.incarnation),
-            Decision::Place(leader, followers) => existing.holds_formed_set_from(leader, followers),
+            Decision::Move(_, next) => {
+                existing.moves_formed_set_with(next, existing.incarnation, moves.joint_top_up())
+            }
+            Decision::Place(leader, followers) => {
+                existing.holds_formed_set_from_with(leader, followers, moves.joint_top_up())
+            }
             _ => false,
         };
         if held {

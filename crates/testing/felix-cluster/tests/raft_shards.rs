@@ -4277,3 +4277,118 @@ async fn a_raft_move_cut_short_by_kills_keeps_what_was_acknowledged() {
     }
     cluster.shutdown().await;
 }
+
+/// **A 1-voter RF 3 shard tops up to 3 members in one joint change and stays
+/// writable when one newcomer cannot catch up (#3296).** Shrinking `{a, b, c}`
+/// to `{a, b}` then `{a}` produces a real formed one-voter group on an RF 3
+/// stream. Isolating `b` from its peers before topping up ensures `a` keeps
+/// serving writes while waiting for `b` as a learner, then healing lets both
+/// newcomers promote together in one joint change.
+#[tokio::test]
+#[serial]
+async fn a_short_raft_set_tops_up_in_one_joint_change_and_stays_writable_if_a_newcomer_stops() {
+    if !opted_in() {
+        return;
+    }
+    let converged_within = Duration::from_secs(180);
+    let cluster = Cluster::start(raft_cluster()).await.expect("start cluster");
+    allow_follower_reads(&cluster).await;
+    let (leader, followers, _) = stored_set(&cluster).await;
+    let mut members = followers.clone();
+    members.push(leader.clone());
+    assert_eq!(members.len(), 3);
+    voters_become(&cluster, &members, converged_within).await;
+
+    let store = cluster
+        .control_plane
+        .as_ref()
+        .expect("control plane running")
+        .live_store();
+    let shard_key = store
+        .list_shard_assignments()
+        .await
+        .expect("assignments")
+        .into_iter()
+        .find(|a| a.key.stream == STREAM && a.key.shard == 0)
+        .expect("shard 0")
+        .key;
+
+    // Shrink {a, b, c} -> {a, b} -> {a}, waiting for reported voters each step.
+    let (b, c) = (followers[0].clone(), followers[1].clone());
+    for replicas in [vec![b.clone()], Vec::new()] {
+        let mut assignment = store
+            .get_shard_assignment(&shard_key)
+            .await
+            .expect("shard 0");
+        assignment.leader = leader.clone();
+        assignment.replicas = replicas.clone();
+        store
+            .put_shard_assignment(assignment)
+            .await
+            .expect("shrink shard");
+        let mut expected = replicas;
+        expected.push(leader.clone());
+        voters_become(&cluster, &expected, converged_within).await;
+    }
+
+    let mut sent = Sent::default();
+    publish_tried(&cluster, &leader, "before-top-up", &mut sent).await;
+
+    // Cut `b` off from `leader` and `c` so it cannot catch up as a learner.
+    for peer in [&leader, &c] {
+        cluster
+            .inject(&Fault::Refuse {
+                node: peer.clone(),
+                peers: vec![b.clone()],
+            })
+            .await
+            .expect("isolate b from peer");
+        cluster
+            .inject(&Fault::Refuse {
+                node: b.clone(),
+                peers: vec![peer.clone()],
+            })
+            .await
+            .expect("isolate peer from b");
+    }
+
+    // One placement pass must grow {a} directly to 3 members (no 2-voter stage).
+    refill_pass(&cluster).await;
+    let (now_leader, now_replicas, voters_before_heal) = stored_set(&cluster).await;
+    assert_eq!(now_leader, leader);
+    assert_eq!(
+        now_replicas.len(),
+        2,
+        "joint top-up adds both missing members in one write: {now_replicas:?}"
+    );
+    assert_eq!(voters_before_heal, vec![leader.clone()]);
+
+    // Wait for `c` to report its copy id and for the target to settle on all 3.
+    felix_cluster::wait::until(
+        Duration::from_secs(60),
+        "the 3-member target to settle",
+        || async {
+            store
+                .get_shard_assignment(&shard_key)
+                .await
+                .is_ok_and(|a| a.raft.target().is_some_and(|t| t.members.len() == 3))
+        },
+    )
+    .await
+    .expect("target settles with 3 members");
+
+    // While `b` is unreachable as a learner, `leader` stays the sole voter and
+    // continues acknowledging writes without stalling.
+    for i in 0..10 {
+        publish_tried(&cluster, &leader, &format!("during-top-up-{i}"), &mut sent).await;
+    }
+    assert_eq!(stored_set(&cluster).await.2, vec![leader.clone()]);
+
+    cluster.heal_all().await.expect("heal");
+    voters_become(&cluster, &members, converged_within).await;
+    publish_tried(&cluster, &leader, "after-top-up", &mut sent).await;
+    for node in &members {
+        assert_holds_acknowledged(&cluster, node, &sent).await;
+    }
+    cluster.shutdown().await;
+}

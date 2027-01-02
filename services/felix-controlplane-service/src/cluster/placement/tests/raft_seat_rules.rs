@@ -133,7 +133,10 @@ fn the_top_up(plan: &Plan) -> String {
     let moves: Vec<_> = plan.moves().collect();
     assert_eq!(moves.len(), 1, "{plan:?}");
     match moves[0].1 {
-        MoveStep::RaftTopUp { to } => to.clone(),
+        MoveStep::RaftTopUp { to } => {
+            assert_eq!(to.len(), 1, "{to:?}");
+            to[0].clone()
+        }
         other => panic!("expected a top-up, got {other:?}"),
     }
 }

@@ -1619,7 +1619,7 @@ copy has to move:
 | Follower on a draining broker | Replaced: one write swaps it for a live node outside the set |
 | Follower on an internal node | Replaced, the same way |
 | Follower lost past `restore_after_millis` | Replaced, the same way |
-| Set short of the replication factor | One write adds a live node outside the set (`raft_top_up`), one member at a time |
+| Set short of the replication factor | One write adds the missing live nodes outside the set (`raft_top_up`) from metadata level 72 so the group promotes them together in one joint change; one member at a time below 72 |
 | Set placed short, group never formed | One write names the full set (`raft_fill`) once enough brokers are live |
 
 A set change is one write that swaps one member for a live node outside the

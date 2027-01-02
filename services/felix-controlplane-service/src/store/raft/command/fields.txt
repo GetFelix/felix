@@ -2210,3 +2210,6 @@
 70 import_state.state.deleted_tenant_encryption_keys
 70 snapshot.state.deleted_tenant_encryption_keys
 71 record_raft_copy_id.if_unreported
+72 put_shard_assignment.joint_top_up
+72 put_shard_assignment_fenced.joint_top_up
+72 record_raft_copy_id.joint_top_up

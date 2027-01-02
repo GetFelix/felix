@@ -2613,10 +2613,12 @@ impl EngineShards for RaftShards {
                 })
                 .collect();
             *self.targets.lock() = targets;
-            // A short set forms nothing, so it gets no target either: one
-            // naming only the brokers placed so far would form that group.
-            // A member placement moved off stays open a while, but the
-            // control plane refuses a broker outside the set.
+            // An unformed epoch-0 short set forms nothing, so it gets no
+            // target either: one naming only the brokers placed so far would
+            // form that group. A formed shrunk set or an epoch past 0 (such
+            // as an abandon) still reports its copy ids so its target can
+            // settle. A member placement moved off stays open a while, but
+            // the control plane refuses a broker outside the set.
             let mut meta_changed = false;
             let held: Vec<copy_id::Held> = {
                 let mut recorded = self.recorded_epochs.lock();
@@ -2664,7 +2666,15 @@ impl EngineShards for RaftShards {
                 }
                 let epochs = self.epochs.lock();
                 fed.iter()
-                    .filter(|(_, (_, full))| *full)
+                    .filter(|(_, (assignment, full))| {
+                        *full
+                            || assignment.group_epoch() > 0
+                            || assignment.raft_formed
+                                == Some(super::watch::RaftFormed {
+                                    incarnation: assignment.incarnation,
+                                    epoch: assignment.group_epoch(),
+                                })
+                    })
                     .filter(|(_, (assignment, _))| {
                         brokers_of(assignment).contains(self.local.as_str())
                     })

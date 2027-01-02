@@ -47,6 +47,10 @@ pub struct MovePolicy {
     /// only to a node that reports an encryption root key. Not configuration:
     /// each pass reads it from the store.
     pub encrypting: Arc<BTreeSet<String>>,
+    /// Whether the metadata group is at or above level 72 (`JOINT_TOP_UP_LEVEL`),
+    /// letting a short formed Raft set top up in one joint change (#3296).
+    /// Not configuration: each pass reads it from the store.
+    pub joint_top_up: bool,
 }
 
 impl Default for MovePolicy {
@@ -58,6 +62,7 @@ impl Default for MovePolicy {
             departed: BTreeSet::new(),
             regions: Arc::new(RegionRouter::new(String::new())),
             encrypting: Arc::default(),
+            joint_top_up: true,
         }
     }
 }
@@ -94,5 +99,10 @@ impl Moves {
     /// Whether placement is paused.
     pub(super) fn paused(&self) -> bool {
         self.policy.paused
+    }
+
+    /// Whether formed-set changes keep half of reported voters (level 72, #3296).
+    pub(super) fn joint_top_up(&self) -> bool {
+        self.policy.joint_top_up
     }
 }

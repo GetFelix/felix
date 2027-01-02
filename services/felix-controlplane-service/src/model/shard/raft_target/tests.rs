@@ -453,3 +453,48 @@ fn a_kept_voters_report_releases_a_held_target() {
     assert!(!record.holds_formed_target(&copies));
     assert_eq!(record.settle_raft_target(true), Ok(true));
 }
+
+/// **Joint top-up keeps at least half of reported voters (level 72, #3296).**
+/// A formed one-voter group refuses `{1, 2, 3}` under the pre-72 rule (half
+/// of the next set), accepts `{1, 2, 3}` and a dead-learner swap `{1, 3, 4}`
+/// at level 72, and still refuses target settlement if the lone voter
+/// reopened empty under a new copy id.
+#[test]
+fn a_short_set_tops_up_keeping_half_of_reported_voters() {
+    let mut record = formed(&["1"]);
+    assert!(report(&mut record, 5, &["1"]));
+    let three = set(&["1", "2", "3"]);
+    assert!(
+        record.holds_formed_set_with(&three, false),
+        "below level 72 one voter is less than half of three"
+    );
+    assert!(
+        !record.holds_formed_set_with(&three, true),
+        "at level 72 one voter keeps half of reported voters"
+    );
+
+    place(&mut record, &["1", "2", "3"]);
+    assert_eq!(
+        record.settle_raft_target_with(true, false),
+        Ok(false),
+        "below level 72 the three-member target is held"
+    );
+    assert_eq!(
+        record.settle_raft_target_with(true, true),
+        Ok(true),
+        "at level 72 the three-member target settles"
+    );
+    assert!(
+        !record.holds_formed_set_with(&set(&["1", "3", "4"]), true),
+        "replacing a dead learner keeps the lone voter"
+    );
+
+    // If the lone voter wiped and reopened empty under a new copy id, even
+    // level 72 holds the target so no all-empty set forms a second group.
+    let mut wiped = formed(&["1"]);
+    assert!(report(&mut wiped, 5, &["1"]));
+    place(&mut wiped, &["1", "2", "3"]);
+    wiped.raft.copy_ids.insert("broker-1".to_string(), 2);
+    assert!(wiped.holds_formed_target_with(&wiped.raft.copy_ids, true));
+    assert_eq!(wiped.settle_raft_target_with(true, true), Ok(false));
+}

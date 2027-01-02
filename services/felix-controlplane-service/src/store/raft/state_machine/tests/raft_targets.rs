@@ -25,6 +25,7 @@ async fn copy_id(
         group_epoch: None,
         keep_seed: false,
         if_unreported: false,
+        joint_top_up: false,
     }
 }
 
@@ -275,6 +276,7 @@ async fn a_held_set_stays_held_when_a_proposer_sees_a_lower_level() {
             start_placed: true,
             hold_unformed: false,
             keep_counter: false,
+            joint_top_up: false,
         });
         let refused = decode_result(&machine.apply(&unflagged).await).expect("result");
         assert!(
@@ -337,6 +339,7 @@ async fn a_finalize_at_level_45_holds_later_sets() {
             start_placed: true,
             hold_unformed: false,
             keep_counter: false,
+            joint_top_up: false,
         });
         let refused = decode_result(&machine.apply(&unflagged).await).expect("result");
         assert!(

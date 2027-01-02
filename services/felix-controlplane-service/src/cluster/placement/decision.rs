@@ -55,9 +55,10 @@ pub enum MoveStep {
     /// is never below its replication factor.
     RaftReplace { from: String, to: String },
     /// A Raft shard's set, short of its replication factor, grows by `to`,
-    /// a live broker outside it. The group's leader adds `to` as a learner
-    /// and makes it a voter once it catches up.
-    RaftTopUp { to: String },
+    /// live brokers outside it. The group's leader adds them as learners and
+    /// promotes them together once they catch up (or one at a time below
+    /// metadata level 72, #3296).
+    RaftTopUp { to: Vec<String> },
     /// A Raft shard placed on fewer brokers than its replication factor,
     /// whose group never formed, is placed in full: `to` joins the set in
     /// one write, and the brokers form the group on it.

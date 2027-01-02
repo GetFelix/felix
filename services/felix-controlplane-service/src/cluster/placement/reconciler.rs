@@ -263,6 +263,8 @@ pub struct PlacementRead {
     /// Tenants of [`Self::streams`] and [`Self::caches`] with an encryption
     /// key.
     pub encrypting: std::collections::BTreeSet<String>,
+    /// Whether the metadata group is at or above level 72 (`JOINT_TOP_UP_LEVEL`).
+    pub joint_top_up: bool,
 }
 
 impl PlacementRead {
@@ -300,6 +302,7 @@ impl PlacementRead {
         let now_millis = store.now_millis().await?;
         let (nodes, departed) = fence_departed(nodes, liveness, now_millis);
         let paused = store.moves_paused().await?;
+        let joint_top_up = store.allows_joint_top_up().await;
         Ok(Self {
             streams,
             caches,
@@ -310,6 +313,7 @@ impl PlacementRead {
             enabled,
             departed,
             encrypting,
+            joint_top_up,
         })
     }
 
@@ -319,6 +323,7 @@ impl PlacementRead {
             paused: self.paused,
             departed: self.departed.clone(),
             encrypting: std::sync::Arc::new(self.encrypting.clone()),
+            joint_top_up: self.joint_top_up,
             ..policy
         }
     }

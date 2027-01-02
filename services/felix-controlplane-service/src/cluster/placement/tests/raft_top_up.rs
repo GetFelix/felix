@@ -12,8 +12,8 @@ fn short(leader: &str, followers: &[&str]) -> ShardAssignment {
     assignment
 }
 
-/// The one top-up the plan makes, as (broker added, the write).
-fn the_top_up(plan: &Plan) -> (String, ShardAssignment) {
+/// The one top-up the plan makes, as (brokers added, the write).
+fn the_top_up(plan: &Plan) -> (Vec<String>, ShardAssignment) {
     let moves: Vec<_> = plan.moves().collect();
     assert_eq!(moves.len(), 1, "{plan:?}");
     match moves[0] {
@@ -22,15 +22,76 @@ fn the_top_up(plan: &Plan) -> (String, ShardAssignment) {
     }
 }
 
-/// **A shard left on one copy at RF 3 gets its copies back.** An abandon
-/// places the leader alone, and nothing else adds a member, so `Quorum`
-/// writes were acknowledged on that one copy for good. Each pass adds one
-/// broker, only once the group has taken the last change, and the set
-/// stops at the factor.
+/// **A shard left on one copy at RF 3 gets its copies back in one joint
+/// change (#3296).** An abandon places the leader alone, and nothing else adds
+/// a member, so `Quorum` writes were acknowledged on that one copy for good.
+/// From metadata level 72 one write adds both missing live brokers so the
+/// group promotes them together with no two-voter stage, and the set stops at
+/// the factor.
 #[test]
 fn a_raft_shard_on_one_copy_at_rf_3_grows_back_to_three_voters() {
     let streams = vec![replicated_stream("orders", 1, 3)];
     let nodes = live(&["broker-a", "broker-b", "broker-c", "broker-d"]);
+    let current = short("broker-a", &[]);
+
+    let plan = plan_with(
+        &streams,
+        &[],
+        &nodes,
+        std::slice::from_ref(&current),
+        &NothingCaughtUp,
+        raft(),
+    );
+    let (added, written) = the_top_up(&plan);
+    assert_eq!(added.len(), 2, "both missing members added together");
+    let mut expected = set_of(&current);
+    for to in &added {
+        assert!(expected.insert(to.clone()), "{to} was already a member");
+    }
+    assert_eq!(set_of(&written), expected);
+    assert_eq!(written.nodes().count(), 3);
+    assert_eq!(written.leader, "broker-a", "the leader keeps its seat");
+
+    // Not settled yet: the next pass must not stack a second change.
+    let held = plan_with(
+        &streams,
+        &[],
+        &nodes,
+        std::slice::from_ref(&written),
+        &NothingCaughtUp,
+        raft(),
+    );
+    assert_eq!(held.moves().count(), 0, "{held:?}");
+
+    let mut settled = written;
+    settle(&mut settled);
+    let voters = &settled.raft.voters().unwrap().members;
+    assert_eq!(voters.len(), 3, "{settled:?}");
+    let full = plan_with(
+        &streams,
+        &[],
+        &nodes,
+        std::slice::from_ref(&settled),
+        &NothingCaughtUp,
+        raft(),
+    );
+    assert!(
+        full.moves()
+            .all(|(_, step, _)| !matches!(step, MoveStep::RaftTopUp { .. })),
+        "a full set grows no further: {full:?}"
+    );
+}
+
+/// Below metadata level 72 (`joint_top_up: false`), a short set still grows
+/// one member per write so older control-plane members accept every step.
+#[test]
+fn below_joint_top_up_level_a_short_set_grows_one_member_at_a_time() {
+    let streams = vec![replicated_stream("orders", 1, 3)];
+    let nodes = live(&["broker-a", "broker-b", "broker-c", "broker-d"]);
+    let policy = MovePolicy {
+        joint_top_up: false,
+        ..raft()
+    };
     let mut current = short("broker-a", &[]);
 
     for size in 2..=3 {
@@ -40,44 +101,78 @@ fn a_raft_shard_on_one_copy_at_rf_3_grows_back_to_three_voters() {
             &nodes,
             std::slice::from_ref(&current),
             &NothingCaughtUp,
-            raft(),
+            policy.clone(),
         );
-        let (to, written) = the_top_up(&plan);
-        let mut expected = set_of(&current);
-        assert!(expected.insert(to.clone()), "{to} was already a member");
-        assert_eq!(set_of(&written), expected, "one member a write");
+        let (added, written) = the_top_up(&plan);
+        assert_eq!(added.len(), 1, "one member a write below level 72");
         assert_eq!(written.nodes().count(), size);
-        assert_eq!(written.leader, "broker-a", "the leader keeps its seat");
-
-        // Not settled yet: the next pass must not stack a second change.
-        let held = plan_with(
-            &streams,
-            &[],
-            &nodes,
-            std::slice::from_ref(&written),
-            &NothingCaughtUp,
-            raft(),
-        );
-        assert_eq!(held.moves().count(), 0, "{held:?}");
-
         current = written;
         settle(&mut current);
     }
+}
 
-    let voters = &current.raft.voters().unwrap().members;
-    assert_eq!(voters.len(), 3, "{current:?}");
-    let full = plan_with(
-        &streams,
-        &[],
-        &nodes,
-        std::slice::from_ref(&current),
-        &NothingCaughtUp,
-        raft(),
+/// Joint top-up spreads multiple newcomers across distinct missing zones.
+#[test]
+fn a_joint_top_up_spreads_newcomers_across_missing_zones() {
+    let zoned = |id: &str, zone: &str| {
+        let mut n = node(id, NodeLifecycle::Live, None);
+        n.spec.zone = Some(zone.to_string());
+        n
+    };
+    let streams = vec![replicated_stream("orders", 1, 3)];
+    let nodes = vec![
+        zoned("broker-a", "z1"),
+        zoned("broker-b", "z1"),
+        zoned("broker-c", "z2"),
+        zoned("broker-d", "z3"),
+    ];
+    let existing = vec![short("broker-a", &[])];
+
+    let plan = plan_with(&streams, &[], &nodes, &existing, &NothingCaughtUp, raft());
+    let (added, _) = the_top_up(&plan);
+    let added: BTreeSet<String> = added.into_iter().collect();
+    assert_eq!(
+        added,
+        BTreeSet::from(["broker-c".to_string(), "broker-d".to_string()])
     );
-    assert!(
-        full.moves()
-            .all(|(_, step, _)| !matches!(step, MoveStep::RaftTopUp { .. })),
-        "a full set grows no further: {full:?}"
+}
+
+/// A learner added by a joint top-up that dies and is lost before voting can
+/// be replaced while keeping the lone original voter.
+#[test]
+fn a_dead_learner_on_a_joint_top_up_is_replaced_without_stalling() {
+    let streams = vec![replicated_stream("orders", 1, 3)];
+    let mut existing = short("broker-a", &["broker-b", "broker-c"]);
+    existing
+        .raft
+        .voters_mut()
+        .as_mut()
+        .unwrap()
+        .members
+        .retain(|node, _| node == "broker-a");
+
+    let mut nodes = live(&["broker-a", "broker-c", "broker-d"]);
+    let mut lost = node("broker-b", NodeLifecycle::Down, None);
+    lost.status.last_heartbeat_at_millis = 0;
+    nodes.push(lost);
+
+    let plan = plan_with(&streams, &[], &nodes, &[existing], &AsOf(NOW), raft());
+    let moves: Vec<_> = plan.moves().collect();
+    assert_eq!(moves.len(), 1, "{plan:?}");
+    assert_eq!(
+        moves[0].1,
+        &MoveStep::RaftReplace {
+            from: "broker-b".to_string(),
+            to: "broker-d".to_string(),
+        }
+    );
+    assert_eq!(
+        set_of(moves[0].2),
+        BTreeSet::from([
+            "broker-a".to_string(),
+            "broker-c".to_string(),
+            "broker-d".to_string(),
+        ])
     );
 }
 
@@ -140,7 +235,7 @@ fn a_short_raft_set_grows_into_a_zone_it_lacks() {
 
     let plan = plan_with(&streams, &[], &nodes, &existing, &NothingCaughtUp, raft());
 
-    assert_eq!(the_top_up(&plan).0, "broker-d");
+    assert_eq!(the_top_up(&plan).0, vec!["broker-d".to_string()]);
 }
 
 /// `orders` shard 0 on `broker-a` and `broker-d`, with the target stored

@@ -18,10 +18,12 @@
 (* new group, and is not modeled.                                          *)
 (*                                                                         *)
 (* Hold = TRUE is the fix: a move and a target each keep at least half of  *)
-(* the new set among the reported voters (Rule = "half"). Rule = "one"     *)
-(* keeps only one, which an empty voter defeats. ByCopy = TRUE counts a    *)
-(* broker only under the copy the report names, as the code does; FALSE   *)
-(* counts brokers, which a wiped voter defeats.                            *)
+(* the new set among the reported voters (Rule = "half"), or at least half *)
+(* of the reported voters and at least one (Rule = "half_reported", issue  *)
+(* 3296, letting a short set top up directly without a two-voter stage).   *)
+(* Rule = "one" keeps only one, which an empty voter defeats. ByCopy =     *)
+(* TRUE counts a broker only under the copy the report names, as the code  *)
+(* does; FALSE counts brokers, which a wiped voter defeats.                *)
 EXTENDS FiniteSets, Naturals
 
 CONSTANTS Brokers, Sets, Init0, Blank0, Hold, Rule, ByCopy, MaxWipes
@@ -29,7 +31,7 @@ CONSTANTS Brokers, Sets, Init0, Blank0, Hold, Rule, ByCopy, MaxWipes
 ASSUME Sets \subseteq SUBSET Brokers
 ASSUME Init0 \in Sets
 ASSUME Blank0 \subseteq Init0 /\ 2 * Cardinality(Blank0) < Cardinality(Init0)
-ASSUME Rule \in {"half", "one"}
+ASSUME Rule \in {"half", "half_reported", "one"}
 
 Copies == 0..MaxWipes
 None == MaxWipes + 1
@@ -50,7 +52,12 @@ Live(p) == copy[p[1]] = p[2] /\ data[p[1]] = "g1"
 Open(p) == copy[p[1]] = p[2] /\ data[p[1]] # "g2"
 Majority(S, P(_)) == 2 * Cardinality({p \in S : P(p)}) > Cardinality(S)
 Counted(p) == IF ByCopy THEN p \in reported ELSE \E c \in Copies : <<p[1], c>> \in reported
-KeepsHalf(n, k) == IF Rule = "half" THEN 2 * k >= n ELSE k >= 1
+Min(a, b) == IF a <= b THEN a ELSE b
+ReplicaCount == CHOOSE m \in {Cardinality(s) : s \in Sets} : \A s \in Sets : Cardinality(s) <= m
+KeepsHalf(n, k) ==
+    IF Rule = "half" THEN 2 * k >= n
+    ELSE IF Rule = "half_reported" THEN 2 * k >= Min(n, Cardinality(reported)) /\ k >= 1
+    ELSE k >= 1
 
 \* A move counts only brokers of the current set, under the copy it has.
 MoveKeeps(s) ==
@@ -118,9 +125,11 @@ Wipe(b) ==
     /\ UNCHANGED <<placed, voters, reported, cpCopy, target>>
 
 \* The first form, on a set it should never see: every member empty and
-\* named by the stored target under the copy it has.
+\* named by the stored target under the copy it has. A broker forms only a
+\* set as large as the replica count.
 Form ==
     /\ target # {}
+    /\ Cardinality(placed) = ReplicaCount
     /\ {p[1] : p \in target} = placed
     /\ \A p \in target : copy[p[1]] = p[2] /\ data[p[1]] = "blank"
     /\ data' = [b \in Brokers |-> IF b \in placed THEN "g2" ELSE data[b]]
