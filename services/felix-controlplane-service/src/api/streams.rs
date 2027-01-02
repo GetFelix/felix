@@ -96,8 +96,8 @@ pub(crate) async fn list_streams(
         (status = 201, description = "Stream created. `warnings` is present when `replication_factor` exceeds the live brokers: the stream exists, but no Raft group forms until that many brokers are placed", body = StreamCreateResponse),
         (status = 200, description = "Stream already exists with this configuration; nothing changed", body = StreamCreateResponse),
         (status = 404, description = "Tenant or namespace not found", body = crate::api::types::ErrorResponse),
-        (status = 400, description = "Invalid request, such as a `mount` that is not a valid topic prefix or is set on a stream that is not durable", body = crate::api::types::ErrorResponse),
-        (status = 409, description = "Stream already exists with a different configuration, `jump_hash` routing was asked for before the fleet finalized it, a stream of this name was deleted before the fleet finalized `stream_incarnations`, `mount` overlaps the mount of another stream of the tenant, or a mount needs a newer metadata level than the group has reached", body = crate::api::types::ErrorResponse),
+        (status = 400, description = "Invalid request, such as `shards` or `replication_factor` outside the configured bounds, or a `mount` that is not a valid topic prefix or is set on a stream that is not durable", body = crate::api::types::ErrorResponse),
+        (status = 409, description = "Stream already exists with a different configuration, the tenant has reached the configured stream count limit (`limit_exceeded`), `jump_hash` routing was asked for before the fleet finalized it, a stream of this name was deleted before the fleet finalized `stream_incarnations`, `mount` overlaps the mount of another stream of the tenant, or a mount needs a newer metadata level than the group has reached", body = crate::api::types::ErrorResponse),
         (status = 503, description = "`unavailable`: no quorum committed the write in time, and it may still land, so do not blindly retry; `not_ready`: the Raft group has not recorded its identity yet, retry; or `deleting`: a stream of this name is deleted but its Raft groups have not all stopped, so retry its delete, then the create", body = crate::api::types::ErrorResponse)
     )
 )]
@@ -110,10 +110,28 @@ pub(crate) async fn create_stream(
     StreamCreators::of(&state, &tenant_id, &headers)
         .await?
         .check(&tenant_id, &namespace, &body)?;
-    validate_stream_request(&body)?;
+    validate_stream_request(&body, &state.stream_limits)?;
     ensure_tenant_namespace(&state, &tenant_id, &namespace).await?;
     let asked = Asked::of(&body);
     let stream = prepare_stream_create(&state, tenant_id, namespace, body).await?;
+    // Allow idempotent repeats of an existing stream even when the tenant is at
+    // its stream count ceiling; enforce the ceiling only for a new stream.
+    match state.store.get_stream(&stream_key(&stream)).await {
+        Ok(existing) if same_stream(&existing, &stream, asked) => {
+            let warnings = short_of_brokers(&state, &existing).await;
+            return Ok((StatusCode::OK, Json(response(existing, warnings))));
+        }
+        Ok(_) => {
+            return Err(api_conflict(
+                "conflict",
+                "stream already exists with a different configuration",
+            ));
+        }
+        Err(StoreError::NotFound(_)) => {
+            check_tenant_stream_limit(&state, &stream.tenant_id, 1).await?;
+        }
+        Err(err) => return Err(api_internal("failed to fetch stream", &err)),
+    }
     match state.store.create_stream(stream.clone()).await {
         Ok(created) => {
             let warnings = short_of_brokers(&state, &created).await;
@@ -216,8 +234,31 @@ pub(crate) fn short_warning(stream: &Stream, live: usize) -> Option<String> {
 }
 
 /// The checks a create request must pass before anything is read.
-pub(crate) fn validate_stream_request(body: &StreamCreateRequest) -> Result<(), ApiError> {
+pub(crate) fn validate_stream_request(
+    body: &StreamCreateRequest,
+    limits: &crate::config::StreamLimitsConfig,
+) -> Result<(), ApiError> {
     validate_identifier("stream", &body.stream).map_err(|err| api_validation_error(&err))?;
+    if body.shards == 0 {
+        return Err(api_validation_error("shards must be at least 1"));
+    }
+    if body.shards > limits.max_shards_per_stream {
+        return Err(api_validation_error(&format!(
+            "shards ({}) exceeds configured maximum ({})",
+            body.shards, limits.max_shards_per_stream
+        )));
+    }
+    if body.replication_factor == 0 {
+        return Err(api_validation_error(
+            "replication_factor must be at least 1",
+        ));
+    }
+    if body.replication_factor > limits.max_replication_factor {
+        return Err(api_validation_error(&format!(
+            "replication_factor ({}) exceeds configured maximum ({})",
+            body.replication_factor, limits.max_replication_factor
+        )));
+    }
     body.retention
         .validate()
         .map_err(|err| api_validation_error(&err))?;
@@ -235,6 +276,31 @@ pub(crate) fn validate_stream_request(body: &StreamCreateRequest) -> Result<(), 
                 "only a durable stream can be mounted; set durable to true",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Refuse adding `adding` new streams when doing so would push `tenant_id`
+/// above `state.stream_limits.max_streams_per_tenant` (#2948).
+pub(crate) async fn check_tenant_stream_limit(
+    state: &AppState,
+    tenant_id: &str,
+    adding: usize,
+) -> Result<(), ApiError> {
+    let existing = state
+        .store
+        .count_tenant_streams(tenant_id)
+        .await
+        .map_err(|err| api_internal("failed to count tenant streams", &err))?;
+    let total = (existing as u64).saturating_add(adding as u64);
+    let max = state.stream_limits.max_streams_per_tenant;
+    if total > max {
+        return Err(api_conflict(
+            "limit_exceeded",
+            &format!(
+                "tenant {tenant_id} has {existing} streams; adding {adding} exceeds limit ({max})"
+            ),
+        ));
     }
     Ok(())
 }

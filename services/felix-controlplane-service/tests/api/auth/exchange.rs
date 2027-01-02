@@ -228,6 +228,7 @@ async fn exchange_returns_tenant_scoped_token() {
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     };
     let app: axum::routing::RouterIntoService<axum::body::Body, ()> =
         build_router(state.clone()).into_service();
@@ -411,6 +412,7 @@ async fn stream_trim_is_minted_only_once_head_trim_is_finalized() {
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     };
     let exchange = || async {
         let request = Request::builder()
@@ -557,6 +559,7 @@ async fn exchange_forbidden_without_policies() {
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     };
     let app: axum::routing::RouterIntoService<axum::body::Body, ()> =
         build_router(state).into_service();
@@ -687,6 +690,7 @@ async fn exchange_supports_group_claim_based_rbac() {
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     };
     let app: axum::routing::RouterIntoService<axum::body::Body, ()> =
         build_router(state).into_service();
@@ -834,6 +838,7 @@ async fn exchange_group_claim_rbac_requires_groups_claim_mapping() {
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     };
     let app: axum::routing::RouterIntoService<axum::body::Body, ()> =
         build_router(state).into_service();
@@ -963,6 +968,7 @@ async fn exchange_does_not_map_a_prefixed_group_claim_onto_the_bare_group() {
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     };
     let app: axum::routing::RouterIntoService<axum::body::Body, ()> =
         build_router(state).into_service();
@@ -1073,6 +1079,7 @@ async fn a_bound_exchange_binds_the_resolved_principal() {
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     };
     // The certificate the TLS listener would have put on the request.
     let exchange_as = |san: String| {
@@ -1263,6 +1270,7 @@ async fn revocable_app(issuer: &str) -> (axum::Router, Arc<MetadataStore>, Strin
         new_cluster: Default::default(),
         audit: Default::default(),
         encryption_root: None,
+        stream_limits: Default::default(),
     };
     (build_router(state), store, principal)
 }

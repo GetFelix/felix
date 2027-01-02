@@ -40,4 +40,7 @@ pub struct AppState {
     /// sealed under. The control plane never holds the private half. `None`
     /// turns tenant encryption keys off.
     pub encryption_root: Option<Arc<dyn felix_keys::KeyCustody>>,
+    /// Ceilings enforced on stream creation (shards, replication factor, and
+    /// streams per tenant).
+    pub stream_limits: crate::config::StreamLimitsConfig,
 }

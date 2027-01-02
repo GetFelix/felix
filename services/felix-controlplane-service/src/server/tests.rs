@@ -37,6 +37,7 @@ fn config() -> ControlPlaneConfig {
         readiness_cache_ttl_ms: DEFAULT_READINESS_CACHE_TTL_MS,
         encryption_root_public_key_file: None,
         encryption_transit: None,
+        stream_limits: Default::default(),
     }
 }
 

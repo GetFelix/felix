@@ -105,6 +105,7 @@ pub(super) async fn build_state(
             )),
             audit: crate::audit::AuditSink::new(member),
             encryption_root,
+            stream_limits: config.stream_limits,
         },
         raft,
     ))

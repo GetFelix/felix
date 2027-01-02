@@ -925,6 +925,10 @@ impl InMemoryStore {
         streams::list_streams(self, tenant_id, namespace).await
     }
 
+    pub(crate) async fn count_tenant_streams(&self, tenant_id: &str) -> StoreResult<usize> {
+        streams::count_tenant_streams(self, tenant_id).await
+    }
+
     pub(crate) async fn list_streams_page(
         &self,
         tenant_id: &str,

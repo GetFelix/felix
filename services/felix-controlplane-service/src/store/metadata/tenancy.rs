@@ -68,6 +68,11 @@ impl MetadataStore {
         self.applied()?.list_streams(tenant_id, namespace).await
     }
 
+    /// Number of streams currently held by `tenant_id` across all namespaces.
+    pub async fn count_tenant_streams(&self, tenant_id: &str) -> StoreResult<usize> {
+        self.applied()?.count_tenant_streams(tenant_id).await
+    }
+
     /// A namespace's streams in name order, one page at a time.
     pub async fn list_streams_page(
         &self,

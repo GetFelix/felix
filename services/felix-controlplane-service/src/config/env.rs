@@ -142,6 +142,7 @@ impl ControlPlaneConfig {
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from),
             encryption_transit: felix_keys::TransitSettings::from_env()?,
+            stream_limits: super::stream_limits::stream_limits_from_env()?,
         };
         config.validate()?;
         Ok(config)

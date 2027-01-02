@@ -22,6 +22,20 @@ pub(super) async fn list_streams(
     Ok(items)
 }
 
+pub(super) async fn count_tenant_streams(
+    store: &InMemoryStore,
+    tenant_id: &str,
+) -> StoreResult<usize> {
+    let count = store
+        .streams
+        .read()
+        .await
+        .values()
+        .filter(|stream| stream.tenant_id == tenant_id)
+        .count();
+    Ok(count)
+}
+
 pub(super) async fn get_stream(store: &InMemoryStore, key: &StreamKey) -> StoreResult<Stream> {
     store
         .streams

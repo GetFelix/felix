@@ -658,6 +658,14 @@ while either broker is down: a `"Leader"` publish is answered for at most about
 a second more, and such a record can be lost if the remaining broker stops leading
 before the other returns.
 
+`shards` and `replication_factor` must be at least 1 and at most the configured
+ceilings (`FELIX_CONTROLPLANE_MAX_SHARDS_PER_STREAM`, default `1024`, and
+`FELIX_CONTROLPLANE_MAX_REPLICATION_FACTOR`, default `7`), or the single or
+batch create is refused with `400`. Adding new streams past a tenant's
+configured stream limit (`FELIX_CONTROLPLANE_MAX_STREAMS_PER_TENANT`, default
+`10000`) is refused with `409` (`limit_exceeded`), while idempotent retries of
+already-existing streams continue to return `200`.
+
 `retention` bounds a durable stream's logs on every broker that holds one:
 `max_size_bytes` per shard log, `max_age_seconds` by the newest record of each
 segment. A bound left `null` is the broker's own (`FELIX_DURABLE_RETENTION_BYTES`,

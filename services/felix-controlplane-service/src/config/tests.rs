@@ -1126,3 +1126,54 @@ fn operator_token_digests_must_be_sha256_hex() {
         "not hex"
     );
 }
+
+#[serial]
+#[test]
+fn stream_limits_config_from_env_yaml_and_validation() {
+    let _restore = clear_felix_env();
+    // Defaults when unset.
+    let defaults = ControlPlaneConfig::from_env().expect("defaults");
+    assert_eq!(defaults.stream_limits.max_shards_per_stream, 1024);
+    assert_eq!(defaults.stream_limits.max_replication_factor, 7);
+    assert_eq!(defaults.stream_limits.max_streams_per_tenant, 10_000);
+
+    // Env overrides.
+    unsafe {
+        env::set_var("FELIX_CONTROLPLANE_MAX_SHARDS_PER_STREAM", "64");
+        env::set_var("FELIX_CONTROLPLANE_MAX_REPLICATION_FACTOR", "5");
+        env::set_var("FELIX_CONTROLPLANE_MAX_STREAMS_PER_TENANT", "250");
+    }
+    let mut from_env = ControlPlaneConfig::from_env().expect("env");
+    assert_eq!(from_env.stream_limits.max_shards_per_stream, 64);
+    assert_eq!(from_env.stream_limits.max_replication_factor, 5);
+    assert_eq!(from_env.stream_limits.max_streams_per_tenant, 250);
+
+    // YAML override folds over env.
+    let yaml: ControlPlaneConfigOverride = felix_common::yaml::from_str(
+        "stream_limits:\n  max_shards_per_stream: 32\n  max_replication_factor: 3\n  max_streams_per_tenant: 100\n",
+    )
+    .expect("yaml");
+    from_env.apply(yaml).expect("apply");
+    from_env.validate().expect("valid");
+    assert_eq!(from_env.stream_limits.max_shards_per_stream, 32);
+    assert_eq!(from_env.stream_limits.max_replication_factor, 3);
+    assert_eq!(from_env.stream_limits.max_streams_per_tenant, 100);
+
+    // Zero is refused for any ceiling.
+    for key in [
+        "FELIX_CONTROLPLANE_MAX_SHARDS_PER_STREAM",
+        "FELIX_CONTROLPLANE_MAX_REPLICATION_FACTOR",
+        "FELIX_CONTROLPLANE_MAX_STREAMS_PER_TENANT",
+    ] {
+        unsafe {
+            env::set_var("FELIX_CONTROLPLANE_MAX_SHARDS_PER_STREAM", "64");
+            env::set_var("FELIX_CONTROLPLANE_MAX_REPLICATION_FACTOR", "5");
+            env::set_var("FELIX_CONTROLPLANE_MAX_STREAMS_PER_TENANT", "250");
+            env::set_var(key, "0");
+        }
+        assert!(
+            ControlPlaneConfig::from_env().is_err(),
+            "{key}=0 should be rejected"
+        );
+    }
+}
