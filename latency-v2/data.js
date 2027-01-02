@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798892427029,
+  "lastUpdate": 1798892837453,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -119658,6 +119658,72 @@ window.BENCHMARK_DATA = {
             "range": "215.01",
             "unit": "us",
             "extra": "trials: 5\nmedian: 248.00\nmean: 339.60\nstdev: 215.01\ncv: 63.31%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "77e098d8d4bb0ec893e13853c07e7c8be8e02cf9",
+          "message": "feat(storage-quotas): add storage limits metadata, API, CLI, and create checks (Part of #2804) (#4258)\n\n* feat(storage-quotas): add storage limits metadata, API, CLI, and create checks\n\nPart of #2804 (Slice 4: Limits).\n\n- Add fleet feature storage_quotas (prerequisites: storage_refusals and\n  raft_snapshot_offsets; enabled automatically for new clusters).\n- Add metadata level 74 (STORAGE_LIMITS_LEVEL) with SetDefaultStorageLimit,\n  SetTenantStorageLimit, and SetNamespaceStorageLimit commands, persisted in\n  Raft snapshots and backups, gated on level 74 and finalized storage_quotas.\n- Add control-plane HTTP API endpoints and OpenAPI entries for cluster default,\n  tenant, and namespace storage limits with RBAC enforcement.\n- Enforce minimum-footprint create quota checks on durable stream and cache\n  creation (returning 409 storage_quota_exceeded) and emit\n  felix_tenant_storage_limit_bytes.\n- Add felixctl tenant storage and namespace storage commands with retention\n  headroom warnings and full help/examples coverage.\n\n* test(controlplane): use single-shard stream in storage usage checkpoint test\n\n* docs: regenerate felixctl reference page for tenant storage commands\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T12:13:05Z",
+          "tree_id": "bbf1cb39e9ba1740a09bf7bb1b985c33c3c0d0c7",
+          "url": "https://github.com/GetFelix/felix/commit/77e098d8d4bb0ec893e13853c07e7c8be8e02cf9"
+        },
+        "date": 1798892814443,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 95,
+            "range": "0.45",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 95.00\nmean: 94.80\nstdev: 0.45\ncv: 0.47%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 132,
+            "range": "2.65",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 132.00\nmean: 133.00\nstdev: 2.65\ncv: 1.99%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 220,
+            "range": "473.79",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 220.00\nmean: 485.60\nstdev: 473.79\ncv: 97.57%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 127,
+            "range": "0.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 127.00\nmean: 127.20\nstdev: 0.84\ncv: 0.66%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 263,
+            "range": "8.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 263.00\nmean: 261.40\nstdev: 8.14\ncv: 3.11%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 567,
+            "range": "282.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 567.00\nmean: 703.80\nstdev: 282.48\ncv: 40.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
