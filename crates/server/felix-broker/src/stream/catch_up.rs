@@ -1,10 +1,10 @@
-//! A subscriber's place against the pass over an engine's log.
+//! A subscriber's place against the fanout of a durable stream.
 //!
-//! The pass hands a follower's subscribers everything its member applied
-//! since the last pass, so after the member lagged a whole backlog arrives at
-//! once. A subscriber whose queue fills on it leaves the pass and reads the
-//! rest from the log on a task of its own, at its own pace, then rejoins at
-//! the live tail. See `broker/publish/completion/catch_up.rs`.
+//! A follower's log pass and a leader's release of held batches both hand
+//! subscribers a backlog all at once. A subscriber whose queue fills on it
+//! leaves the fanout and reads the rest from the log on a task of its own,
+//! at its own pace, then rejoins at the live tail. See
+//! `broker/publish/completion/catch_up.rs`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
