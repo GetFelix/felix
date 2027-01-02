@@ -90,6 +90,10 @@ pub(super) struct Snapshot {
     /// a non-empty field it does not know.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(super) levels_used: u16,
+    /// Checkpointed shard storage usage rows (level 73), sorted by canonical
+    /// shard key. Excluded from `ExportedState` so backups do not carry it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) storage_usage: Vec<crate::store::storage_usage::StorageUsageCheckpoint>,
 }
 
 fn is_zero(level: &u16) -> bool {
@@ -104,6 +108,15 @@ const RELEASED_LEVEL: u16 = 8;
 pub struct MetadataStateMachine {
     store: Arc<InMemoryStore>,
     applied: tokio::sync::RwLock<AppliedIds>,
+    /// Checkpointed shard storage usage rows applied from
+    /// `MetaCommand::CheckpointStorageUsage`, kept ordered for deterministic
+    /// Raft snapshots and excluded from backup exports.
+    storage_usage: tokio::sync::RwLock<
+        BTreeMap<
+            crate::store::storage_usage::StorageUsageShardKey,
+            crate::store::storage_usage::StorageUsageCheckpoint,
+        >,
+    >,
     /// The highest level any applied entry needed, counting only levels
     /// above [`RELEASED_LEVEL`]. Derived from the entries alone, so every
     /// replica holds the same mark, and carried in the snapshot.
@@ -112,11 +125,17 @@ pub struct MetadataStateMachine {
     /// the replication path reads it without touching the store.
     floor: std::sync::atomic::AtomicU16,
     node_reset: std::sync::OnceLock<NodeReset>,
+    usage_prune: std::sync::OnceLock<UsagePrune>,
 }
 
 /// Called with a node id when that node's record is replaced or removed, and
 /// with `None` when the whole state is.
 pub(crate) type NodeReset = Box<dyn Fn(Option<&str>) + Send + Sync>;
+
+/// Called when deleted resources or a full import invalidate soft-state
+/// storage usage rows.
+pub(crate) type UsagePrune =
+    Box<dyn Fn(&crate::store::storage_usage::StorageUsagePrune) + Send + Sync>;
 
 impl MetadataStateMachine {
     pub fn new(store: Arc<InMemoryStore>) -> Self {
@@ -126,9 +145,11 @@ impl MetadataStateMachine {
         Self {
             store,
             applied: tokio::sync::RwLock::new(AppliedIds::default()),
+            storage_usage: tokio::sync::RwLock::new(BTreeMap::new()),
             levels_used: std::sync::atomic::AtomicU16::new(0),
             floor: std::sync::atomic::AtomicU16::new(0),
             node_reset: std::sync::OnceLock::new(),
+            usage_prune: std::sync::OnceLock::new(),
         }
     }
 
@@ -140,10 +161,24 @@ impl MetadataStateMachine {
         let _ = self.node_reset.set(reset);
     }
 
+    /// Have `prune` told when a tenant, namespace, stream, cache, or whole
+    /// state is deleted or replaced so the leader's soft-state usage table
+    /// drops stale rows immediately.
+    pub(crate) fn on_storage_usage_prune(&self, prune: UsagePrune) {
+        let _ = self.usage_prune.set(prune);
+    }
+
     fn node_reset(&self, node_id: Option<&str>) {
         if let Some(reset) = self.node_reset.get() {
             reset(node_id);
         }
+    }
+
+    /// Checkpointed shard storage usage rows in canonical key order.
+    pub(crate) async fn storage_usage_checkpoints(
+        &self,
+    ) -> Vec<crate::store::storage_usage::StorageUsageCheckpoint> {
+        self.storage_usage.read().await.values().cloned().collect()
     }
 
     /// The applied state, for serving reads. Reads need no consensus hop —
@@ -246,10 +281,12 @@ impl AppStateMachine for MetadataStateMachine {
         // could interleave with a concurrent apply and snapshot a `responses`
         // entry with no matching `order` entry (or the reverse).
         let applied = self.applied.read().await.clone();
+        let storage_usage = self.storage_usage_checkpoints().await;
         serde_json::to_vec(&Snapshot {
             state: self.store.export_state().await,
             applied,
             levels_used: self.levels_used(),
+            storage_usage,
         })
         .expect("exported state serializes by construction")
     }
@@ -258,21 +295,39 @@ impl AppStateMachine for MetadataStateMachine {
         // Two shapes: this build's, and one from before applied ids were
         // carried. A rolling upgrade installs the older one, and refusing it
         // would make the upgrade the outage.
-        let (state, applied, levels_used) = match serde_json::from_slice::<Snapshot>(snapshot) {
-            Ok(snapshot) => (snapshot.state, snapshot.applied, snapshot.levels_used),
-            Err(_) => (
-                serde_json::from_slice(snapshot).expect("snapshot produced by export_state"),
-                AppliedIds::default(),
-                0,
-            ),
-        };
-        refuse_unknown_fields(snapshot, &state, &applied, levels_used);
+        let (state, applied, levels_used, storage_usage) =
+            match serde_json::from_slice::<Snapshot>(snapshot) {
+                Ok(snapshot) => (
+                    snapshot.state,
+                    snapshot.applied,
+                    snapshot.levels_used,
+                    snapshot.storage_usage,
+                ),
+                Err(_) => (
+                    serde_json::from_slice(snapshot).expect("snapshot produced by export_state"),
+                    AppliedIds::default(),
+                    0,
+                    Vec::new(),
+                ),
+            };
+        refuse_unknown_fields(snapshot, &state, &applied, levels_used, &storage_usage);
         refuse_renumbered_keys(snapshot, levels_used);
         self.store
             .import_state(state)
             .await
             .expect("snapshot version produced by this cluster");
         *self.applied.write().await = applied;
+        {
+            let mut map = self.storage_usage.write().await;
+            map.clear();
+            for row in storage_usage {
+                let key = crate::store::storage_usage::StorageUsageShardKey::from_shard_key(
+                    &row.key,
+                    row.incarnation,
+                );
+                map.insert(key, row);
+            }
+        }
         self.levels_used
             .store(levels_used, std::sync::atomic::Ordering::SeqCst);
         // A snapshot from before the level holds no history, and the members
@@ -367,6 +422,7 @@ fn refuse_unknown_fields(
     state: &crate::store::export::ExportedState,
     applied: &AppliedIds,
     levels_used: u16,
+    storage_usage: &[crate::store::storage_usage::StorageUsageCheckpoint],
 ) {
     let mut original: serde_json::Value = serde_json::from_slice(raw).expect("snapshot is JSON");
     // A retired field is known, not new: an older snapshot may carry it, and
@@ -385,6 +441,10 @@ fn refuse_unknown_fields(
         let mut decoded = serde_json::json!({ "state": state, "applied": applied });
         if levels_used != 0 {
             decoded["levels_used"] = levels_used.into();
+        }
+        if !storage_usage.is_empty() {
+            decoded["storage_usage"] = serde_json::to_value(storage_usage)
+                .expect("storage usage checkpoints serialize by construction");
         }
         decoded
     } else {
@@ -455,5 +515,33 @@ impl crate::store::apply::ApplyHooks for MetadataStateMachine {
     }
     async fn recompute_floor(&self) {
         MetadataStateMachine::recompute_floor(self).await;
+    }
+    async fn checkpoint_storage_usage(
+        &self,
+        rows: Vec<crate::store::storage_usage::StorageUsageCheckpoint>,
+    ) {
+        let mut map = self.storage_usage.write().await;
+        for row in rows {
+            let key = crate::store::storage_usage::StorageUsageShardKey::from_shard_key(
+                &row.key,
+                row.incarnation,
+            );
+            let bytes = row
+                .bytes
+                .max(crate::store::storage_usage::MIN_SHARD_STORAGE_BYTES);
+            map.insert(
+                key,
+                crate::store::storage_usage::StorageUsageCheckpoint { bytes, ..row },
+            );
+        }
+    }
+    async fn prune_storage_usage(&self, scope: &crate::store::storage_usage::StorageUsagePrune) {
+        self.storage_usage
+            .write()
+            .await
+            .retain(|k, _| !scope.matches(k));
+        if let Some(prune) = self.usage_prune.get() {
+            prune(scope);
+        }
     }
 }

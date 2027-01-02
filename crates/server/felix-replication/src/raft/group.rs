@@ -4483,4 +4483,21 @@ impl Group {
             .ok()?;
         Some(at)
     }
+
+    /// Current term and counted storage bytes (`max(log + snapshot, 1 MiB)`)
+    /// when this member is open and leading its Raft group.
+    pub(crate) fn led_storage_bytes(&self) -> Option<(u64, u64)> {
+        use openraft::async_runtime::watch::WatchReceiver;
+        if self.stopped.load(Ordering::Relaxed) {
+            return None;
+        }
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.state != ServerState::Leader {
+            return None;
+        }
+        Some((
+            metrics.current_term,
+            self.log.frame_store().counted_storage_bytes(),
+        ))
+    }
 }

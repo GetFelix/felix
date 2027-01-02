@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 72;
+pub const METADATA_VERSION: u16 = 73;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -503,6 +503,13 @@ pub enum MetaCommand {
     /// Never moves a stored time backwards, and never changes a lifecycle.
     CheckpointHeartbeats {
         beats: Vec<HeartbeatSeen>,
+    },
+    /// Checkpointed shard storage usage rows written periodically by the
+    /// control-plane leader (level 73, at most 1024 rows per entry) so a new
+    /// leader starts from the last known sizes even for shards whose brokers
+    /// are down (#2804).
+    CheckpointStorageUsage {
+        rows: Vec<crate::store::storage_usage::StorageUsageCheckpoint>,
     },
     /// `RegisterNode` that keeps the node's fleet features and refuses one
     /// lacking an enabled feature ([`crate::cluster::fleet::admit`]).
@@ -991,6 +998,8 @@ impl MetaCommand {
             // A member before level 68 cannot decode it, and would keep a
             // sealed version the others removed.
             Self::RetireTenantEncryptionKey { .. } => super::TENANT_KEY_RETIRE_LEVEL,
+            // A member before level 73 cannot decode storage usage checkpoints.
+            Self::CheckpointStorageUsage { .. } => super::STORAGE_USAGE_CHECKPOINT_LEVEL,
             // Listed, not a wildcard: a new variant must pick its level.
             Self::CreateTenant { .. }
             | Self::DeleteTenant { .. }
@@ -1180,6 +1189,14 @@ pub enum MetaResponse {
     /// A re-form plan request's answer. Leader requests only.
     Reform {
         reply: crate::store::reform::ReformReply,
+    },
+    /// A broker storage-usage report's answer. Leader requests only.
+    StorageUsageReport {
+        response: crate::store::storage_usage::StorageUsageReportResponse,
+    },
+    /// One tenant's storage usage breakdown. Leader requests only.
+    TenantStorageUsage {
+        usage: crate::store::storage_usage::TenantStorageUsageResponse,
     },
 }
 

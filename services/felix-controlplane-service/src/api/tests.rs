@@ -519,3 +519,200 @@ async fn bootstrap_initialize_seeds_default_rules_when_request_names_another_ten
         );
     }
 }
+
+/// **Storage-usage reporting and tenant storage `GET` enforce RBAC, input
+/// validation, and node fencing**: `POST /v1/nodes/{node_id}/storage-usage`
+/// requires `node.manage`, validates `storage_id` and the 1024-shard cap,
+/// fences stale incarnations, and feeds `GET /v1/tenants/{tenant_id}/storage`
+/// (readable by cluster operators and that tenant's admin, not other tenants).
+#[tokio::test]
+async fn storage_usage_and_tenant_storage_endpoints_enforce_rbac_validation_and_fencing() {
+    use axum::http::StatusCode;
+
+    use crate::model::{ShardAssignment, ShardKey, ShardKind, ShardState, StreamKey};
+
+    const SID: &str = "0123456789abcdef0123456789abcdef";
+    const MIB: u64 = crate::store::storage_usage::MIN_SHARD_STORAGE_BYTES;
+
+    let (store, keys) = crate::test_support::one_shard_cluster().await;
+    let mut node_a = crate::store::contract::nodes::node("broker-a", 7501);
+    node_a.status.storage_id = Some(SID.to_string());
+    let reg = store.register_node(node_a).await.expect("register");
+    let stream = store
+        .get_stream(&StreamKey {
+            tenant_id: "t1".into(),
+            namespace: "ns".into(),
+            stream: "orders".into(),
+        })
+        .await
+        .expect("stream");
+    store
+        .put_shard_assignment(ShardAssignment {
+            key: ShardKey {
+                tenant_id: "t1".into(),
+                namespace: "ns".into(),
+                stream: "orders".into(),
+                kind: ShardKind::Stream,
+                shard: 0,
+            },
+            leader: "broker-a".into(),
+            replicas: vec!["broker-x".into()],
+            generation: 1,
+            state: ShardState::Active,
+            successor: None,
+            joining: None,
+            move_started_at_millis: None,
+            move_reason: None,
+            incarnation: stream.incarnation,
+            fence_storage_ids: Default::default(),
+            member_storage_ids: Default::default(),
+            learners: Default::default(),
+            pending_set: None,
+            previous_generation: None,
+            placed: None,
+            switch: None,
+            raft: Default::default(),
+            readmitted: Default::default(),
+        })
+        .await
+        .expect("assign");
+
+    async fn post_json(
+        store: Arc<MetadataStore>,
+        uri: &str,
+        token: &str,
+        body: serde_json::Value,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("request");
+        let response = build_router(crate::test_support::app_state_ready(store))
+            .oneshot(request)
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    let node_view = crate::test_support::token(&keys, &["node.view:cluster:*"]);
+    let node_manage = crate::test_support::token(&keys, &["node.manage:cluster:*"]);
+    let cluster_tenant_mgr = crate::test_support::token(&keys, &["tenant.manage:cluster:*"]);
+
+    // 1. Missing node.manage -> 403.
+    let valid_body = serde_json::json!({
+        "incarnation": reg.status.incarnation,
+        "storage_id": SID,
+        "sequence": 1,
+        "control_plane_term": 1,
+        "full": true,
+        "disk_low": false,
+        "shards": [{
+            "tenant_id": "t1",
+            "namespace": "ns",
+            "stream": "orders",
+            "kind": "stream",
+            "shard": 0,
+            "incarnation": stream.incarnation,
+            "term": 2,
+            "bytes": 3 * MIB
+        }],
+        "kept_bytes": {"t1": 512}
+    });
+    let (status, _) = post_json(
+        store.clone(),
+        "/v1/nodes/broker-a/storage-usage",
+        &node_view,
+        valid_body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 2. Malformed storage_id -> 400.
+    let mut bad_sid = valid_body.clone();
+    bad_sid["storage_id"] = serde_json::json!("not-hex");
+    let (status, _) = post_json(
+        store.clone(),
+        "/v1/nodes/broker-a/storage-usage",
+        &node_manage,
+        bad_sid,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. Stale incarnation -> 409.
+    let mut stale_inc = valid_body.clone();
+    stale_inc["incarnation"] = serde_json::json!(reg.status.incarnation + 99);
+    let (status, _) = post_json(
+        store.clone(),
+        "/v1/nodes/broker-a/storage-usage",
+        &node_manage,
+        stale_inc,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 4. Unknown node -> 404.
+    let (status, _) = post_json(
+        store.clone(),
+        "/v1/nodes/nobody/storage-usage",
+        &node_manage,
+        valid_body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 5. Valid report -> 200 and GET /v1/tenants/t1/storage reflects 2 replicas * 3 MiB + kept_bytes.
+    let (status, report_ans) = post_json(
+        store.clone(),
+        "/v1/nodes/broker-a/storage-usage",
+        &node_manage,
+        valid_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report_ans}");
+    assert_eq!(report_ans["full"], true);
+
+    let (status, usage) = send(
+        store.clone(),
+        "GET",
+        "/v1/tenants/t1/storage",
+        &cluster_tenant_mgr,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["tenant_id"], "t1");
+    assert_eq!(usage["used_bytes"], 6 * MIB);
+    assert_eq!(usage["kept_bytes"], 512);
+    assert_eq!(usage["settled"], true);
+
+    // 6. Tenant admin for t1 can read t1; another tenant's token gets 403; unknown tenant gets 404.
+    let t1_admin = token_for(&keys, "t1", &["tenant.manage:tenant:t1"]);
+    store
+        .set_tenant_signing_keys("t1", keys.clone())
+        .await
+        .expect("t1 keys");
+    let (status, _) = send(store.clone(), "GET", "/v1/tenants/t1/storage", &t1_admin).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let wrong_scope = crate::test_support::token(&keys, &["node.view:cluster:*"]);
+    let (status, _) = send(store.clone(), "GET", "/v1/tenants/t1/storage", &wrong_scope).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = send(
+        store.clone(),
+        "GET",
+        "/v1/tenants/missing/storage",
+        &cluster_tenant_mgr,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

@@ -3277,5 +3277,37 @@ fn held_page(
     log.read_page(from, from.forward(STEP), warm)
 }
 
+/// Minimum size counted for a durable shard (1 MiB): a segment reserves up to
+/// 1 MiB when created, so empty shards still count toward tenant storage usage.
+pub const MIN_SHARD_STORAGE_BYTES: u64 = 1024 * 1024;
+
+impl FrameStore {
+    /// Bytes held by the log's sealed segments plus its active segment, as
+    /// retention weighs them.
+    pub fn log_bytes(&self) -> u64 {
+        let (sealed, active) = self.inner.log.read().sealed_sizes();
+        sealed
+            .into_iter()
+            .map(|(_, bytes)| bytes)
+            .fold(active, u64::saturating_add)
+    }
+
+    /// Exact bytes held by this shard's log segments plus its `raft-snapshot`
+    /// file, before applying [`MIN_SHARD_STORAGE_BYTES`].
+    pub fn storage_bytes(&self) -> u64 {
+        let log = self.log_bytes();
+        let snapshot = crate::fs::metadata(self.inner.dir.join(super::snapshot::FILE_NAME))
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        log.saturating_add(snapshot)
+    }
+
+    /// Bytes counted for this shard in tenant storage usage reports:
+    /// `max(log_bytes + snapshot_bytes, 1 MiB)`.
+    pub fn counted_storage_bytes(&self) -> u64 {
+        self.storage_bytes().max(MIN_SHARD_STORAGE_BYTES)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

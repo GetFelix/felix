@@ -202,3 +202,42 @@ pub(crate) async fn tenant_changes(
         group_id: crate::api::identity::group_id(&state).await?,
     }))
 }
+
+#[utoipa::path(
+    get,
+    path = "/v1/tenants/{tenant_id}/storage",
+    tag = "tenants",
+    params(
+        ("tenant_id" = String, Path, description = "Tenant identifier")
+    ),
+    responses(
+        (status = 200, description = "Tenant storage usage and limits", body = crate::store::storage_usage::TenantStorageUsageResponse),
+        (status = 401, description = "Missing or invalid bearer token", body = crate::api::types::ErrorResponse),
+        (status = 403, description = "Missing tenant.manage:cluster:* or tenant.manage:tenant:{tenant_id}", body = crate::api::types::ErrorResponse),
+        (status = 404, description = "Tenant not found", body = crate::api::types::ErrorResponse)
+    )
+)]
+/// Return a tenant's storage usage, settled flag, per-namespace breakdown,
+/// kept-copy bytes, and configured limit (if any).
+pub(crate) async fn get_tenant_storage(
+    Path(tenant_id): Path<String>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::store::storage_usage::TenantStorageUsageResponse>, ApiError> {
+    crate::auth::bearer::require_tenant_or_cluster_action(
+        &state,
+        &tenant_id,
+        &headers,
+        ACTION_TENANT_MANAGE,
+    )
+    .await?;
+    let usage = state
+        .store
+        .tenant_storage_usage(&tenant_id)
+        .await
+        .map_err(|err| match err {
+            StoreError::NotFound(_) => api_not_found("tenant not found"),
+            ref other => api_internal("failed to read tenant storage usage", other),
+        })?;
+    Ok(Json(usage))
+}

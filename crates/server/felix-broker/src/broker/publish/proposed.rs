@@ -245,7 +245,7 @@ impl Broker {
         // Before anything is taken for the batch. A trim passes: it is how a
         // tenant frees space.
         if trim.is_none() {
-            self.storage_guard().admit_write(&state.tenant)?;
+            self.admit_stream_write(handle)?;
         }
         let timestamp_micros = crate::append_time_now();
         let handed = state
@@ -943,6 +943,18 @@ async fn finish<E>(
         in_view: in_view.filter(|_| outcome.is_ok()),
         outcome,
         release: start.then_some(handle),
+    }
+}
+
+impl Broker {
+    fn admit_stream_write(&self, handle: &StreamHandle) -> Result<()> {
+        self.storage_guard().admit_write_for_shard(
+            &handle.state.tenant,
+            &handle.namespace,
+            &handle.stream,
+            false,
+            handle.shard,
+        )
     }
 }
 

@@ -110,5 +110,5 @@ pub use commit_order::{CommitSequencer, CommitTurn, Superseded};
 pub use counter_log::CounterStore;
 pub use disk_log::{DiskLog, DiskLogProvider, inspect};
 pub use error::{Corruption, CorruptionKind, CorruptionSite, Result, StorageError};
-pub use incarnation::{MarkerRead, StreamMarker};
+pub use incarnation::{MarkerRead, StreamMarker, kept_bytes_by_tenant};
 pub use storage_identity::StorageId;

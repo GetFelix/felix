@@ -681,6 +681,16 @@ where
             sync_shutdown.clone(),
             run.writers(),
         );
+        cluster::report_storage_usage(
+            &raft_shards,
+            link.clone(),
+            membership.node_id.clone(),
+            storage_id,
+            credential.clone(),
+            root_sequence.clone(),
+            sync_shutdown.clone(),
+            run.writers(),
+        );
         cluster::answer_stream_fences(&raft_shards, &root_sequence);
         cluster::answer_reform_surveys(
             &raft_shards,

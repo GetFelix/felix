@@ -151,7 +151,13 @@ fn admit(
     };
     match request {
         CacheRequest::Put { .. } | CacheRequest::PutIf { .. } | CacheRequest::CounterAdd { .. } => {
-            match guard.admit_write(&shard.tenant_id) {
+            match guard.admit_write_for_shard(
+                &shard.tenant_id,
+                &shard.namespace,
+                &shard.stream,
+                true,
+                shard.shard,
+            ) {
                 Err(BrokerError::StorageRefused { limit }) => Err(NotServed::Storage(limit)),
                 Err(other) => Err(NotServed::Unexpected(other.to_string())),
                 Ok(()) => Ok(()),

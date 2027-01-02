@@ -5157,3 +5157,201 @@ async fn a_group_and_a_standalone_store_apply_the_same_writes_alike() {
         comparable_state(&alone).await
     );
 }
+
+/// **Storage usage checkpoints survive control-plane snapshots and leader
+/// changes even with every broker down, do not appear in backup exports, wait
+/// for metadata level 73, and are pruned when a stream is deleted** (#2804).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_usage_checkpoint_survives_leader_change_and_snapshot_not_backup() {
+    use crate::model::{ShardAssignment, ShardKey, ShardKind, ShardState, StreamKey};
+    use crate::store::storage_usage::{
+        MIN_SHARD_STORAGE_BYTES, ShardStorageReport, StorageUsageReportRequest,
+    };
+
+    const MIB: u64 = MIN_SHARD_STORAGE_BYTES;
+    const SID: &str = "0123456789abcdef0123456789abcdef";
+
+    // 1. Below level 73, reports work in memory without writing a checkpoint.
+    let old_dir = tempfile::tempdir().expect("tempdir");
+    let (old_store, old_ver) =
+        store_with_member_at(old_dir.path(), super::STORAGE_USAGE_CHECKPOINT_LEVEL - 1).await;
+    let mut orders = routed_stream("orders", Default::default());
+    orders.durable = true;
+    orders.replication_factor = 3;
+    old_store.create_stream(orders).await.expect("stream");
+    let mut node_x = crate::store::contract::nodes::node("broker-x", 7401);
+    node_x.status.storage_id = Some(SID.to_string());
+    let reg = old_store.register_node(node_x).await.expect("register x");
+    old_store
+        .register_node(crate::store::contract::nodes::node("broker-y", 7402))
+        .await
+        .expect("register y");
+    old_store
+        .register_node(crate::store::contract::nodes::node("broker-z", 7403))
+        .await
+        .expect("register z");
+    let stream = old_store
+        .get_stream(&StreamKey {
+            tenant_id: "t1".into(),
+            namespace: "ns".into(),
+            stream: "orders".into(),
+        })
+        .await
+        .expect("stream");
+    old_store
+        .put_shard_assignment(ShardAssignment {
+            key: ShardKey {
+                tenant_id: "t1".into(),
+                namespace: "ns".into(),
+                stream: "orders".into(),
+                kind: ShardKind::Stream,
+                shard: 0,
+            },
+            leader: "broker-x".into(),
+            replicas: vec!["broker-y".into(), "broker-z".into()],
+            generation: 1,
+            state: ShardState::Active,
+            successor: None,
+            joining: None,
+            move_started_at_millis: None,
+            move_reason: None,
+            incarnation: stream.incarnation,
+            fence_storage_ids: Default::default(),
+            member_storage_ids: Default::default(),
+            learners: Default::default(),
+            pending_set: None,
+            previous_generation: None,
+            placed: None,
+            switch: None,
+            raft: Default::default(),
+            readmitted: Default::default(),
+        })
+        .await
+        .expect("assign");
+    old_store
+        .report_storage_usage(
+            "broker-x",
+            StorageUsageReportRequest {
+                incarnation: reg.status.incarnation,
+                storage_id: SID.to_string(),
+                sequence: 1,
+                control_plane_term: 0,
+                full: true,
+                disk_low: false,
+                answer_version: None,
+                answers_after: None,
+                shards: vec![ShardStorageReport {
+                    tenant_id: "t1".into(),
+                    namespace: "ns".into(),
+                    stream: "orders".into(),
+                    kind: ShardKind::Stream,
+                    shard: 0,
+                    incarnation: stream.incarnation,
+                    term: 1,
+                    bytes: 4 * MIB,
+                }],
+                kept_bytes: Default::default(),
+            },
+        )
+        .await
+        .expect("report below 73");
+    assert_eq!(
+        old_store
+            .tenant_storage_usage("t1")
+            .await
+            .expect("usage")
+            .used_bytes,
+        12 * MIB
+    );
+    assert_eq!(
+        old_store
+            .checkpoint_storage_usage_now()
+            .await
+            .expect("checkpoint below 73"),
+        0,
+        "below level 73, no checkpoint entry is written"
+    );
+
+    // 2. Raise peer to level 73 -> checkpoint commits, appears in Raft snapshot,
+    //    and is excluded from backup export_state().
+    old_ver.store(
+        super::STORAGE_USAGE_CHECKPOINT_LEVEL,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while old_store.member().group_level().await.unwrap_or(0)
+        < super::STORAGE_USAGE_CHECKPOINT_LEVEL
+    {
+        assert!(std::time::Instant::now() < deadline, "level 73 never read");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        old_store
+            .checkpoint_storage_usage_now()
+            .await
+            .expect("checkpoint at 73"),
+        1
+    );
+    let raft_snap = old_store.member().machine.snapshot().await;
+    let snap_json: serde_json::Value = serde_json::from_slice(&raft_snap).expect("snap json");
+    assert!(
+        snap_json["storage_usage"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1),
+        "Raft snapshot carries checkpointed storage_usage"
+    );
+    let backup = crate::store::export::export_state_from(&old_store)
+        .await
+        .expect("export");
+    let backup_json = serde_json::to_value(&backup).expect("backup json");
+    assert!(
+        backup_json.get("storage_usage").is_none(),
+        "backup export must not carry storage_usage checkpoint"
+    );
+
+    // Restoring the Raft snapshot into a fresh state machine preserves the
+    // checkpointed row, so a new control-plane leader still counts the shard
+    // even while every broker is down (and marks settled = false).
+    let restored = MetadataStateMachine::new(Arc::new(InMemoryStore::new(StoreConfig {
+        changes_limit: 100,
+        change_retention_max_rows: Some(1_000),
+    })));
+    restored.restore(&raft_snap).await;
+    let carried = restored.storage_usage_checkpoints().await;
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].bytes, 4 * MIB);
+    let new_leader_table = crate::store::storage_usage::StorageUsageTable::new(99, carried);
+    let catalog = restored.store().storage_catalog_view().await;
+    let after_failover = new_leader_table.tenant_usage("t1", &catalog);
+    assert_eq!(after_failover.used_bytes, 12 * MIB);
+    assert!(
+        !after_failover.settled,
+        "after a control-plane leader change with brokers silent, usage is not settled yet"
+    );
+
+    // 3. Deleting the stream removes the row from both live table and checkpoints.
+    old_store
+        .delete_stream(&StreamKey {
+            tenant_id: "t1".into(),
+            namespace: "ns".into(),
+            stream: "orders".into(),
+        })
+        .await
+        .expect("delete stream");
+    assert!(
+        old_store
+            .member()
+            .machine
+            .storage_usage_checkpoints()
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        old_store
+            .tenant_storage_usage("t1")
+            .await
+            .expect("usage after delete")
+            .used_bytes,
+        0
+    );
+}

@@ -6,13 +6,18 @@
 //! an entry. The guard holds only what the node tells it: a broker with no
 //! disk reserve and no quotas refuses nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 
 use crate::error::{BrokerError, Result};
+
+/// How long a leader remembers which other nodes reported a low disk before
+/// falling back to its own disk alone (docs/tenant-storage-quotas-design.md).
+pub(crate) const PEER_LOW_DISK_EXPIRY: Duration = Duration::from_secs(30);
 
 /// The most a tenant is short of its limit when it counts as full.
 const MAX_FULL_MARGIN: u64 = 64 * 1024 * 1024;
@@ -70,10 +75,24 @@ pub enum GroupRequest {
 
 type RefusalObserver = Box<dyn Fn(&str, StorageLimit) + Send + Sync>;
 
+#[derive(Default)]
+struct PeerDiskState {
+    low_nodes: HashSet<String>,
+    updated_at: Option<Instant>,
+}
+
+type ShardDiskKey = (String, String, String, bool, u32);
+
 /// See the module docs. Shared by everything on a broker that starts a write.
 #[derive(Default)]
 pub struct StorageGuard {
     disk: AtomicU8,
+    self_node: OnceLock<String>,
+    /// Whether `peer_disk` holds any low-disk peer nodes, so the hot publish
+    /// path takes no lock when every peer has room.
+    any_peer_low: AtomicBool,
+    peer_disk: RwLock<PeerDiskState>,
+    shard_members: RwLock<HashMap<ShardDiskKey, Vec<String>>>,
     /// Whether `tenants` holds a full tenant or namespace, so a group request
     /// on a broker without one takes no lock.
     any_full: AtomicBool,
@@ -108,6 +127,7 @@ impl std::fmt::Debug for StorageGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StorageGuard")
             .field("disk", &self.disk_room())
+            .field("any_peer_low", &self.any_peer_low.load(Ordering::Relaxed))
             .field("any_full", &self.any_full.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -118,6 +138,53 @@ impl StorageGuard {
     /// the first call counts.
     pub fn observe_refusals(&self, observer: impl Fn(&str, StorageLimit) + Send + Sync + 'static) {
         let _ = self.refused.set(Box::new(observer));
+    }
+
+    /// Record this broker's node id so peer low-disk majority checks consult
+    /// local disk state for this broker itself.
+    pub fn set_self_node(&self, node_id: String) {
+        let _ = self.self_node.set(node_id);
+    }
+
+    /// Record the member node ids assigned to one durable shard for peer
+    /// low-disk majority checks.
+    pub fn set_shard_members(
+        &self,
+        tenant: &str,
+        namespace: &str,
+        stream: &str,
+        is_cache: bool,
+        shard: u32,
+        members: Vec<String>,
+    ) {
+        self.shard_members.write().insert(
+            (
+                tenant.to_owned(),
+                namespace.to_owned(),
+                stream.to_owned(),
+                is_cache,
+                shard,
+            ),
+            members,
+        );
+    }
+
+    /// Remove the member record for a closed or unassigned shard.
+    pub fn remove_shard_members(
+        &self,
+        tenant: &str,
+        namespace: &str,
+        stream: &str,
+        is_cache: bool,
+        shard: u32,
+    ) {
+        self.shard_members.write().remove(&(
+            tenant.to_owned(),
+            namespace.to_owned(),
+            stream.to_owned(),
+            is_cache,
+            shard,
+        ));
     }
 
     /// What the last look at the disk found.
@@ -133,13 +200,114 @@ impl StorageGuard {
         }
     }
 
-    /// Refuse new data for `tenant` while the disk is low. Ask before the
-    /// write has any effect: a refusal must take no offset and no sequence.
+    /// Record the nodes the control plane's latest storage-usage answer named
+    /// as low on disk, stamped at `at`.
+    pub fn set_low_disk_peers(&self, low_nodes: impl IntoIterator<Item = String>, at: Instant) {
+        let set: HashSet<String> = low_nodes.into_iter().collect();
+        let any = !set.is_empty();
+        let mut peer = self.peer_disk.write();
+        peer.low_nodes = set;
+        peer.updated_at = Some(at);
+        self.any_peer_low.store(any, Ordering::Relaxed);
+    }
+
+    /// Whether fewer than a majority of `members` are not low on disk, using
+    /// the latest answer while it is younger than [`PEER_LOW_DISK_EXPIRY`].
+    /// Once the answer ages past 30 s, other nodes are forgotten and this
+    /// returns `false` so the leader relies on its own disk alone.
+    pub fn peer_disk_low_for(
+        &self,
+        members: &[String],
+        self_node: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        if !self.any_peer_low.load(Ordering::Relaxed) || members.is_empty() {
+            return false;
+        }
+        let peer = self.peer_disk.read();
+        let Some(updated_at) = peer.updated_at else {
+            return false;
+        };
+        if now.saturating_duration_since(updated_at) >= PEER_LOW_DISK_EXPIRY {
+            return false;
+        }
+        let self_low = self.disk_room() != DiskRoom::Enough;
+        let not_low = members
+            .iter()
+            .filter(|member| {
+                if self_node == Some(member.as_str()) {
+                    !self_low
+                } else {
+                    !peer.low_nodes.contains(member.as_str())
+                }
+            })
+            .count();
+        let majority = members.len() / 2 + 1;
+        not_low < majority
+    }
+
+    /// Refuse new data for `tenant` while this broker's disk is low. Ask
+    /// before the write has any effect: a refusal must take no offset and no
+    /// sequence.
     pub fn admit_write(&self, tenant: &str) -> Result<()> {
         if self.disk_room() == DiskRoom::Enough {
             return Ok(());
         }
         Err(self.refuse(tenant, StorageLimit::Disk))
+    }
+
+    /// Refuse new data for `tenant` on a shard with `members` when this
+    /// broker's own disk is low or when fewer than a majority of `members`
+    /// are not low on disk.
+    pub fn admit_write_for_members(
+        &self,
+        tenant: &str,
+        members: &[String],
+        self_node: Option<&str>,
+    ) -> Result<()> {
+        self.admit_write(tenant)?;
+        if self.peer_disk_low_for(members, self_node, Instant::now()) {
+            return Err(self.refuse(tenant, StorageLimit::Disk));
+        }
+        Ok(())
+    }
+
+    /// Refuse new data on one durable shard when this broker's own disk is low
+    /// or fewer than a majority of the shard's known members are not low on
+    /// disk. Takes no lock when every peer has room.
+    pub fn admit_write_for_shard(
+        &self,
+        tenant: &str,
+        namespace: &str,
+        stream: &str,
+        is_cache: bool,
+        shard: u32,
+    ) -> Result<()> {
+        self.admit_write(tenant)?;
+        if !self.any_peer_low.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let members = self
+            .shard_members
+            .read()
+            .get(&(
+                tenant.to_owned(),
+                namespace.to_owned(),
+                stream.to_owned(),
+                is_cache,
+                shard,
+            ))
+            .cloned();
+        if let Some(members) = members
+            && self.peer_disk_low_for(
+                &members,
+                self.self_node.get().map(String::as_str),
+                Instant::now(),
+            )
+        {
+            return Err(self.refuse(tenant, StorageLimit::Disk));
+        }
+        Ok(())
     }
 
     /// Whether a group request on a durable shard may start. Ask before it

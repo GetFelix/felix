@@ -2076,7 +2076,7 @@ impl EngineShards for RaftShards {
                 }
                 fed.insert(key, (assignment, full));
             }
-            *self.placed.lock() = placed;
+            self.update_placed(placed, &fed, &open);
             *self.formable.lock() = fed
                 .iter()
                 .filter(|(_, (_, full))| *full)
@@ -3465,4 +3465,64 @@ pub(crate) mod tests;
 pub(crate) fn packs_cache_writes(fleet: &FleetGate) -> bool {
     fleet.supports(felix_common::fleet::RAFT_BATCH_ENTRIES)
         && fleet.supports(felix_common::fleet::RAFT_CACHE_BATCH_ENTRIES)
+}
+
+pub(crate) mod storage_usage;
+
+impl RaftShards {
+    /// Every durable group this broker leads, with its current term and
+    /// counted storage bytes (`max(log + snapshot, 1 MiB)`).
+    pub(crate) fn led_storage_usage(&self) -> Vec<(GroupId, u64, u64)> {
+        self.runtime.led_storage_usage()
+    }
+
+    /// Every open durable shard on this broker, for `.kept/` attribution.
+    pub(crate) fn known_shard_tenants(&self) -> Vec<(ShardKey, u64)> {
+        self.runtime.known_shard_tenants()
+    }
+
+    /// Durable storage root path for this broker, if configured.
+    pub(crate) fn durable_root(&self) -> Option<std::path::PathBuf> {
+        self.broker
+            .durable_storage()
+            .map(|storage| storage.root().to_path_buf())
+    }
+
+    /// Update the placed map and synchronize peer low-disk shard membership in
+    /// the broker's `StorageGuard`.
+    fn update_placed<V>(
+        &self,
+        placed: HashMap<ShardKey, Placed>,
+        fed: &HashMap<ShardKey, (ShardAssignment, bool)>,
+        open: &HashMap<ShardKey, V>,
+    ) {
+        *self.placed.lock() = placed;
+        let guard = self.broker.storage_guard();
+        guard.set_self_node(self.local.clone());
+        for (key, (assignment, _)) in fed {
+            let members: Vec<String> = brokers_of(assignment)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            guard.set_shard_members(
+                &key.tenant_id,
+                &key.namespace,
+                &key.stream,
+                key.kind == ShardKind::Cache,
+                key.shard,
+                members,
+            );
+        }
+        for key in open.keys() {
+            if !fed.contains_key(key) {
+                guard.remove_shard_members(
+                    &key.tenant_id,
+                    &key.namespace,
+                    &key.stream,
+                    key.kind == ShardKind::Cache,
+                    key.shard,
+                );
+            }
+        }
+    }
 }

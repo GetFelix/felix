@@ -607,6 +607,33 @@ pub(super) fn report_raft_floors<L: ControlPlaneLink>(
     ));
 }
 
+/// Report the storage sizes of every durable Raft group this broker leads and
+/// its local `disk_low` flag to the control plane every 5 seconds until `stop`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn report_storage_usage<L: ControlPlaneLink>(
+    shards: &RaftShards,
+    link: Option<L>,
+    node_id: String,
+    storage_id: felix_storage::StorageId,
+    credential: Option<NodeCredential>,
+    registration: crate::cluster::membership::RootSequenceSlot,
+    stop: CancellationToken,
+    writers: &tokio_util::task::TaskTracker,
+) {
+    let (Some(members), Some(link)) = (shards.members.clone(), link) else {
+        return;
+    };
+    writers.spawn(crate::shards::raft::storage_usage::run(
+        members,
+        link,
+        node_id,
+        storage_id,
+        credential,
+        registration,
+        stop,
+    ));
+}
+
 /// Report the copy id of every Raft member open here, so the control plane
 /// can write each shard's target. Only a broker that runs Raft shards and is
 /// a cluster member has any to report.

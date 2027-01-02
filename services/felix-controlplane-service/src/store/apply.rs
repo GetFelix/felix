@@ -32,6 +32,14 @@ pub(crate) trait ApplyHooks: Send + Sync {
     fn decide(&self, incarnations: bool, names: bool) -> Decide {
         decide(incarnations, names)
     }
+    /// Persist checkpointed shard storage usage rows in the state machine.
+    async fn checkpoint_storage_usage(
+        &self,
+        _rows: Vec<crate::store::storage_usage::StorageUsageCheckpoint>,
+    ) {
+    }
+    /// Drop checkpointed and live storage usage rows for deleted resources.
+    async fn prune_storage_usage(&self, _scope: &crate::store::storage_usage::StorageUsagePrune) {}
 }
 
 /// A store with no group applies every command as the newest build does.
@@ -153,18 +161,22 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             fence,
             fence_memory,
             retire_keys,
-        } => store
-            .apply_delete_tenant(
-                &tenant_id,
-                cleanup(take_shards, unassign),
-                hooks.decide(incarnations, names),
-                fence,
-                fence_memory,
-                retire_keys,
-            )
-            .await
-            .map(|()| MetaResponse::Unit)
-            .map_err(Into::into),
+        } => {
+            store
+                .apply_delete_tenant(
+                    &tenant_id,
+                    cleanup(take_shards, unassign),
+                    hooks.decide(incarnations, names),
+                    fence,
+                    fence_memory,
+                    retire_keys,
+                )
+                .await?;
+            let scope = crate::store::storage_usage::StorageUsagePrune::Tenant(tenant_id);
+            store.prune_storage_usage(&scope);
+            hooks.prune_storage_usage(&scope).await;
+            Ok(MetaResponse::Unit)
+        }
         MetaCommand::CreateNamespace { namespace } => store
             .apply_create_namespace(namespace)
             .await
@@ -178,17 +190,24 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             names,
             fence,
             fence_memory,
-        } => store
-            .apply_delete_namespace(
-                &key,
-                cleanup(take_shards, unassign),
-                hooks.decide(incarnations, names),
-                fence,
-                fence_memory,
-            )
-            .await
-            .map(|()| MetaResponse::Unit)
-            .map_err(Into::into),
+        } => {
+            store
+                .apply_delete_namespace(
+                    &key,
+                    cleanup(take_shards, unassign),
+                    hooks.decide(incarnations, names),
+                    fence,
+                    fence_memory,
+                )
+                .await?;
+            let scope = crate::store::storage_usage::StorageUsagePrune::Namespace {
+                tenant_id: key.tenant_id,
+                namespace: key.namespace,
+            };
+            store.prune_storage_usage(&scope);
+            hooks.prune_storage_usage(&scope).await;
+            Ok(MetaResponse::Unit)
+        }
         MetaCommand::CreateStream {
             stream,
             incarnations,
@@ -215,17 +234,26 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             names,
             fence,
             fence_memory,
-        } => store
-            .apply_delete_stream(
-                &key,
-                cleanup(take_reports, unassign),
-                hooks.decide(incarnations, names),
-                fence,
-                fence_memory,
-            )
-            .await
-            .map(|()| MetaResponse::Unit)
-            .map_err(Into::into),
+        } => {
+            store
+                .apply_delete_stream(
+                    &key,
+                    cleanup(take_reports, unassign),
+                    hooks.decide(incarnations, names),
+                    fence,
+                    fence_memory,
+                )
+                .await?;
+            let scope = crate::store::storage_usage::StorageUsagePrune::Resource {
+                tenant_id: key.tenant_id,
+                namespace: key.namespace,
+                name: key.stream,
+                kind: crate::model::ShardKind::Stream,
+            };
+            store.prune_storage_usage(&scope);
+            hooks.prune_storage_usage(&scope).await;
+            Ok(MetaResponse::Unit)
+        }
         MetaCommand::CreateCache {
             cache,
             incarnations,
@@ -251,16 +279,25 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             unassign,
             names,
             fence,
-        } => store
-            .apply_delete_cache(
-                &key,
-                cleanup(take_reports, unassign),
-                hooks.decide(incarnations, names),
-                fence,
-            )
-            .await
-            .map(|()| MetaResponse::Unit)
-            .map_err(Into::into),
+        } => {
+            store
+                .apply_delete_cache(
+                    &key,
+                    cleanup(take_reports, unassign),
+                    hooks.decide(incarnations, names),
+                    fence,
+                )
+                .await?;
+            let scope = crate::store::storage_usage::StorageUsagePrune::Resource {
+                tenant_id: key.tenant_id,
+                namespace: key.namespace,
+                name: key.cache,
+                kind: crate::model::ShardKind::Cache,
+            };
+            store.prune_storage_usage(&scope);
+            hooks.prune_storage_usage(&scope).await;
+            Ok(MetaResponse::Unit)
+        }
         MetaCommand::RegisterNode { node } => {
             let registered = store
                 .apply_register_node(node, FleetRule::Ignore, DeadRule::default())
@@ -816,6 +853,10 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
             }
             Ok(MetaResponse::Unit)
         }
+        MetaCommand::CheckpointStorageUsage { rows } => {
+            hooks.checkpoint_storage_usage(rows).await;
+            Ok(MetaResponse::Unit)
+        }
         MetaCommand::ImportState {
             state,
             overwrite,
@@ -882,6 +923,9 @@ pub(crate) async fn apply<H: ApplyHooks + ?Sized>(
                     })
                     .await;
             }
+            let scope = crate::store::storage_usage::StorageUsagePrune::All;
+            store.prune_storage_usage(&scope);
+            hooks.prune_storage_usage(&scope).await;
             hooks.recompute_floor().await;
             hooks.node_reset(None);
             Ok(MetaResponse::Unit)
