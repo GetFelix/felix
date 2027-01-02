@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798864415516,
+  "lastUpdate": 1798873366837,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -119328,6 +119328,72 @@ window.BENCHMARK_DATA = {
             "range": "1151.64",
             "unit": "us",
             "extra": "trials: 5\nmedian: 277.00\nmean: 772.40\nstdev: 1151.64\ncv: 149.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "71afee539191746adb3cbe46c08d28dc124d37b7",
+          "message": "fix(raft): close removed off-placement Raft members on drain (#4255)\n\nHold election timers on members excluded from their group's voting set\nand close removed off-placement Raft members once local membership or a\nnewer reported voter set omits this broker, keeping them closed for the\nsame (incarnation, epoch) and tracking unplaced shards for watch re-read.\n\nStill-voting off-placement members keep their election timers so a\npartitioned replacement cannot deadlock leadership if the leader dies\nbefore the membership change commits.\n\nCloses #3195\n\nSpec-Unaffected: closing removed off-placement Raft members and holding election timers only once excluded from voters does not change modelled quorum or placement invariants\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T06:53:49Z",
+          "tree_id": "424da8a1f77fc438080fb7036337bf1c3b8f186c",
+          "url": "https://github.com/GetFelix/felix/commit/71afee539191746adb3cbe46c08d28dc124d37b7"
+        },
+        "date": 1798873343960,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 93,
+            "range": "1.14",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 93.00\nmean: 93.40\nstdev: 1.14\ncv: 1.22%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 137,
+            "range": "8.76",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 137.00\nmean: 136.80\nstdev: 8.76\ncv: 6.40%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 205,
+            "range": "92.92",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 205.00\nmean: 231.40\nstdev: 92.92\ncv: 40.15%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 124,
+            "range": "1.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 124.00\nmean: 124.80\nstdev: 1.10\ncv: 0.88%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 248,
+            "range": "9.84",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 248.00\nmean: 251.60\nstdev: 9.84\ncv: 3.91%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 367,
+            "range": "777.90",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 367.00\nmean: 782.80\nstdev: 777.90\ncv: 99.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
