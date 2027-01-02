@@ -840,6 +840,18 @@ pub trait EngineShards: Send + Sync {
         None
     }
 
+    /// Refresh Raft admission liveness at the start of a feed pass so a slow
+    /// `take` pass does not let blank-copy admissions lapse (#2927).
+    fn admit_as_of(&self, as_of: Option<tokio::time::Instant>) {
+        let _ = as_of;
+    }
+
+    /// Callback the shard watch invokes whenever a poll reaches the control
+    /// plane, keeping Raft admissions live while `take` is in flight (#2927).
+    fn admit_refresher(&self) -> Option<Arc<dyn Fn(tokio::time::Instant) + Send + Sync>> {
+        None
+    }
+
     /// Serve the in-memory stream shards in `assignments`, every one of
     /// this pass's feed, and close any other it serves. Called every pass.
     fn serve_memory<'a>(
@@ -1049,10 +1061,11 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                 .as_ref()
                 .is_some_and(|fleet| fleet.supports(felix_common::fleet::JOINT_FENCE));
             let newest = Arc::clone(&fetched.borrow_and_update());
-            let (mut assignments, priors, as_of, checkpoint, ownership_seq) = {
+            let (mut assignments, priors, as_of, admitted, checkpoint, ownership_seq) = {
                 let owned = ownership.read().await;
                 let ownership_seq = owned.changes().load(std::sync::atomic::Ordering::Acquire);
                 let as_of = owned.as_of();
+                let admitted = owned.admitted_as_of();
                 let checkpoint = owned.checkpoint();
                 if !woken
                     && Arc::ptr_eq(&newest, &catalog)
@@ -1063,6 +1076,7 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                 {
                     drop(owned);
                     if let Some(engine) = &engine_shards {
+                        engine.admit_as_of(admitted);
                         engine.answered(as_of, checkpoint);
                     }
                     if let (Some(lease), Some(as_of)) = (ingress.lease(), as_of) {
@@ -1078,6 +1092,7 @@ pub fn spawn_feed<L: ControlPlaneLink>(
                         HashMap::default()
                     },
                     as_of,
+                    admitted,
                     checkpoint,
                     ownership_seq,
                 )
@@ -1085,6 +1100,7 @@ pub fn spawn_feed<L: ControlPlaneLink>(
             let taken = match &engine_shards {
                 Some(engine_shards) => {
                     engine_shards.begin_pass(ownership_seq, &newest);
+                    engine_shards.admit_as_of(admitted);
                     let taken = engine_shards.take(&mut assignments).await;
                     engine_shards.answered(as_of, checkpoint);
                     taken

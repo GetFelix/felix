@@ -2074,3 +2074,91 @@ async fn an_encrypting_tenant_is_told_before_its_assignment_is_taken() {
         [("a".to_owned(), before), ("b".to_owned(), seeded)]
     );
 }
+
+/// A `Progress::Behind` poll reached the control plane, so it refreshes
+/// `admitted_as_of` and invokes the admission refresher without advancing
+/// `as_of` or `checkpoint` (#2927).
+#[tokio::test]
+async fn a_behind_poll_refreshes_admissions_without_advancing_as_of() {
+    use axum::{Json, Router, routing::get};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    let behind_hits = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/v1/shard-assignments/snapshot",
+            get(|| async { Json(serde_json::json!({ "items": [], "next_seq": 10 })) }),
+        )
+        .route(
+            "/v1/shard-assignments/changes",
+            get({
+                let behind_hits = Arc::clone(&behind_hits);
+                move || async move {
+                    behind_hits.fetch_add(1, Ordering::SeqCst);
+                    // Lower than the snapshot's next_seq (10): watch classifies as Progress::Behind.
+                    Json(serde_json::json!({ "items": [], "next_seq": 5 }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let refreshes: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::default();
+    let ownership = Arc::new(RwLock::new(ShardOwnership::default()));
+    ownership.write().await.set_admit_refresh(Arc::new({
+        let refreshes = Arc::clone(&refreshes);
+        move |started| refreshes.lock().expect("refreshes").push(started)
+    }));
+    let shutdown = CancellationToken::new();
+    let watch = tokio::spawn(run(
+        felix_replication::controlplane_link::HttpControlPlaneLink::new(
+            reqwest::Client::new(),
+            &format!("http://{addr}"),
+        ),
+        None,
+        Arc::clone(&ownership),
+        Arc::new(Notify::new()),
+        Duration::from_millis(15),
+        None,
+        true,
+        None,
+        shutdown.clone(),
+    ));
+
+    // Wait for the initial snapshot (seq 10) plus at least two Behind polls.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if behind_hits.load(Ordering::SeqCst) >= 2
+                && refreshes.lock().expect("refreshes").len() >= 3
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Behind polls should keep refreshing admissions");
+
+    shutdown.cancel();
+    let _ = watch.await;
+    server.abort();
+
+    let owned = ownership.read().await;
+    let first_as_of = owned.as_of().expect("snapshot recorded as_of");
+    let admitted = owned.admitted_as_of().expect("admitted_as_of");
+    assert_eq!(
+        owned.checkpoint(),
+        Some(10),
+        "Behind must not change checkpoint"
+    );
+    assert!(
+        admitted > first_as_of,
+        "Behind poll must advance admitted_as_of ({admitted:?}) past snapshot as_of ({first_as_of:?})"
+    );
+}

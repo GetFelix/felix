@@ -447,6 +447,17 @@ struct ChangesResponse {
     encrypting_tenants_seq: Option<u64>,
 }
 
+/// Callback invoked whenever a watch poll reaches the control plane, so Raft
+/// blank-copy admissions stay live during slow `take` passes and `Behind` polls
+/// (#2927).
+struct AdmitRefresh(Arc<dyn Fn(tokio::time::Instant) + Send + Sync>);
+
+impl std::fmt::Debug for AdmitRefresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdmitRefresh(..)")
+    }
+}
+
 /// What this broker currently believes about shard ownership.
 ///
 /// Shared, so the ingress path can ask "do I own this shard?" without touching
@@ -463,6 +474,12 @@ pub struct ShardOwnership {
     seeded: bool,
     /// When the request behind the newest answer applied here started.
     as_of: Option<tokio::time::Instant>,
+    /// When the newest poll that reached the control plane started (including
+    /// `Progress::Behind`), used to keep Raft admissions live (#2927).
+    admitted_as_of: Option<tokio::time::Instant>,
+    /// Optional live refresher wired to the Raft runtime so admissions do not
+    /// lapse while a long `take` pass is still running (#2927).
+    admit_refresh: Option<AdmitRefresh>,
     /// The feed seq the newest answer applied here brought this view to.
     checkpoint: Option<u64>,
     /// Bumped after every change to `assignments` or `seeded`, so a reader
@@ -491,14 +508,42 @@ impl ShardOwnership {
         self.as_of
     }
 
+    /// When the newest poll that reached the control plane started, for Raft
+    /// admission liveness (#2927).
+    pub(crate) fn admitted_as_of(&self) -> Option<tokio::time::Instant> {
+        self.admitted_as_of.or(self.as_of)
+    }
+
+    /// Register a callback invoked whenever a poll reaches the control plane
+    /// so Raft admissions are extended even while a `take` pass is running.
+    pub(crate) fn set_admit_refresh(
+        &mut self,
+        refresh: Arc<dyn Fn(tokio::time::Instant) + Send + Sync>,
+    ) {
+        if let Some(started) = self.admitted_as_of() {
+            refresh(started);
+        }
+        self.admit_refresh = Some(AdmitRefresh(refresh));
+    }
+
     /// The feed seq this view is caught up to, as of the same answer.
     pub(crate) fn checkpoint(&self) -> Option<u64> {
         self.checkpoint
     }
 
+    /// Record that a poll started at `started` reached the control plane (e.g.
+    /// `Progress::Behind`) without advancing `as_of` or `checkpoint` (#2927).
+    pub(crate) fn reached(&mut self, started: tokio::time::Instant) {
+        self.admitted_as_of = Some(self.admitted_as_of.map_or(started, |was| was.max(started)));
+        if let Some(refresh) = &self.admit_refresh {
+            (refresh.0)(started);
+        }
+    }
+
     pub(crate) fn answered(&mut self, started: tokio::time::Instant, seq: u64) {
         self.as_of = Some(self.as_of.map_or(started, |was| was.max(started)));
         self.checkpoint = Some(seq);
+        self.reached(started);
     }
 
     /// Apply a change, ignoring one that would move a shard backwards.
@@ -1096,6 +1141,10 @@ pub async fn run(
             }
             Ok(Progress::Behind) => {
                 failures = 0;
+                // Reached the control plane even though the answer was behind:
+                // keep Raft blank-copy admissions live without advancing
+                // `as_of` or `checkpoint` (#2927).
+                ownership.write().await.reached(started);
                 match behind.judge(true, tokio::time::Instant::now()) {
                     Verdict::Stale => {
                         tracing::debug!(

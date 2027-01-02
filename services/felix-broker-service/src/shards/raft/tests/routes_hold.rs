@@ -44,3 +44,47 @@ async fn a_start_from_the_view_opens_members_only_on_routes_the_control_plane_an
     );
     assert!(EngineShards::shutdown(&*member.shards).await);
 }
+
+/// `admit_refresher` advances the Raft runtime's admission deadline immediately
+/// and a subsequent `answered` call with an older timestamp does not rewind it
+/// (#2927).
+#[tokio::test]
+async fn raft_shards_admit_refresher_does_not_rewind_on_older_answer() {
+    let net = Arc::new(Loopback::default());
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker_at(
+        root.path(),
+        3,
+        INCARNATION,
+        ConsistencyLevel::Quorum,
+        FsyncMode::OnCommit,
+    )
+    .await;
+    let member = Member::assemble(&net, BROKERS[0], root, broker, Arc::new(fleet_of_one()));
+
+    let base = tokio::time::Instant::now();
+    let refresher = member
+        .shards
+        .admit_refresher()
+        .expect("RaftShards provides admit_refresher");
+    refresher(base);
+    let first = member
+        .shards
+        .runtime()
+        .admitted_until()
+        .expect("deadline set");
+
+    let later = base + Duration::from_secs(40);
+    refresher(later);
+    let second = member
+        .shards
+        .runtime()
+        .admitted_until()
+        .expect("deadline extended");
+    assert!(second > first);
+
+    // An older answered() completing after a slow take must not rewind the deadline.
+    member.shards.answered(Some(base), Some(1));
+    assert_eq!(member.shards.runtime().admitted_until(), Some(second));
+    assert!(EngineShards::shutdown(&*member.shards).await);
+}

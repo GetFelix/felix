@@ -977,6 +977,113 @@ mod feed {
             .expect("the feed should stop when cancelled")
             .expect("join");
     }
+
+    /// Admissions refresh at the start of a pass before `take()` runs, and a
+    /// fresher admission recorded while `take()` is blocked is never rewound
+    /// when `answered()` runs at the end of the pass (#2927).
+    #[tokio::test]
+    async fn admission_refreshes_before_take_and_does_not_rewind() {
+        use tokio::sync::Notify;
+
+        struct SlowTake {
+            in_take: Arc<Notify>,
+            release_take: Arc<Notify>,
+            admitted_before_take: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+            admitted: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+            answered_done: Arc<Notify>,
+        }
+
+        impl EngineShards for SlowTake {
+            fn take<'a>(
+                &'a self,
+                _assignments: &'a mut HashMap<ShardKey, ShardAssignment>,
+            ) -> std::pin::Pin<Box<dyn Future<Output = Taken> + Send + 'a>> {
+                Box::pin(async move {
+                    *self.admitted_before_take.lock().unwrap() = *self.admitted.lock().unwrap();
+                    self.in_take.notify_one();
+                    self.release_take.notified().await;
+                    Taken::new()
+                })
+            }
+
+            fn admit_as_of(&self, as_of: Option<tokio::time::Instant>) {
+                if let Some(t) = as_of {
+                    let mut guard = self.admitted.lock().unwrap();
+                    *guard = Some(guard.map_or(t, |was| was.max(t)));
+                }
+            }
+
+            fn answered(&self, as_of: Option<tokio::time::Instant>, _checkpoint: Option<u64>) {
+                if let Some(t) = as_of {
+                    let mut guard = self.admitted.lock().unwrap();
+                    *guard = Some(guard.map_or(t, |was| was.max(t)));
+                }
+                self.answered_done.notify_one();
+            }
+        }
+
+        let (mut state, _router) = state(&[assignment(0, "broker-a", 1)]);
+        let initial = tokio::time::Instant::now();
+        state.ownership.write().await.answered(initial, 1);
+
+        let engine = Arc::new(SlowTake {
+            in_take: Arc::new(Notify::new()),
+            release_take: Arc::new(Notify::new()),
+            admitted_before_take: Arc::new(std::sync::Mutex::new(None)),
+            admitted: Arc::new(std::sync::Mutex::new(None)),
+            answered_done: Arc::new(Notify::new()),
+        });
+        let admitted_handle = Arc::clone(&engine.admitted);
+        state
+            .ownership
+            .write()
+            .await
+            .set_admit_refresh(Arc::new(move |started| {
+                let mut guard = admitted_handle.lock().unwrap();
+                *guard = Some(guard.map_or(started, |was| was.max(started)));
+            }));
+        let ownership = Arc::clone(&state.ownership);
+        state.engine_shards = Some(Arc::clone(&engine) as Arc<dyn EngineShards>);
+
+        let shutdown = CancellationToken::new();
+        let feed = spawn_feed(
+            state,
+            no_catalog(),
+            Duration::from_secs(60),
+            shutdown.clone(),
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), engine.in_take.notified())
+            .await
+            .expect("feed entered take");
+        assert_eq!(
+            *engine.admitted_before_take.lock().unwrap(),
+            Some(initial),
+            "admit_as_of must run before take() blocks"
+        );
+
+        // Simulate a watch poll arriving while take() is still blocked.
+        let fresher = initial + Duration::from_secs(45);
+        ownership.write().await.reached(fresher);
+        assert_eq!(
+            *engine.admitted.lock().unwrap(),
+            Some(fresher),
+            "watch poll during slow take() must extend admissions immediately"
+        );
+
+        engine.release_take.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), engine.answered_done.notified())
+            .await
+            .expect("answered after take");
+        assert_eq!(
+            *engine.admitted.lock().unwrap(),
+            Some(fresher),
+            "answered() with the pass's older as_of must not rewind the fresher admission"
+        );
+
+        shutdown.cancel();
+        let _ = feed.await;
+    }
 }
 
 /// A leader in a region this broker has no bridge to is refused with its own
