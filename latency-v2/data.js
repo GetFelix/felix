@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798911870301,
+  "lastUpdate": 1798912325672,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -119922,6 +119922,72 @@ window.BENCHMARK_DATA = {
             "range": "1052.25",
             "unit": "us",
             "extra": "trials: 5\nmedian: 534.00\nmean: 949.40\nstdev: 1052.25\ncv: 110.83%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "34bf45dab6a02f8d489ccb9747a47f942a8869f5",
+          "message": "feat(storage): enforce tenant storage quotas for streams (Part of #2804) (#4262)\n\nImplements Slice 5 of the tenant storage quotas design\n(docs/tenant-storage-quotas-design.md):\n- Broker-side O(1) incremental running storage estimate per tenant and\n  namespace with pending write accounting (RAII PendingWrite), exact\n  encoded frame + commit-op + seal-tag cost calculation, and\n  control-plane leader-change hold-high snapshots.\n- Zero-cost fast path when no storage quota or disk reserve pressure is\n  active.\n- Persisted storage-usage-answer.json file (atomic write + sync + rename)\n  loaded on startup so quotas survive broker restarts without waiting for\n  the control plane, with corrupt files ignored.\n- Immediate usage report wake when a broker begins leading a shard of a\n  tenant with an active limit, and purge credit refilling the consumer\n  group allowance when trims free log space.\n- Per-tenant publish rate limit charging encoded frame bytes.\n- Comprehensive unit and broker-service tests covering QUIC, Kafka,\n  MQTT, exact encoded cost vs log growth, leadership takeover/ping-pong\n  with control plane down, failover hold-high, purge allowance refill,\n  simulated cluster overshoot bound, restart persistence, and wake.\n\nSpec-Unaffected: Pre-proposal storage quota admission and encoded-byte\nrate limiting refuse writes before entering Raft and do not change any\nRaft, replication, lease, or delivery protocol modeled in TLA+.\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T17:42:20Z",
+          "tree_id": "df3ceed416170fd16a67d22ca284e314f5ef9bba",
+          "url": "https://github.com/GetFelix/felix/commit/34bf45dab6a02f8d489ccb9747a47f942a8869f5"
+        },
+        "date": 1798912285823,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 67,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 67.00\nmean: 66.20\nstdev: 1.30\ncv: 1.97%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 117,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 117.00\nmean: 116.60\nstdev: 1.52\ncv: 1.30%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 142,
+            "range": "4.12",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 142.00\nmean: 141.00\nstdev: 4.12\ncv: 2.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 81,
+            "range": "0.55",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 81.00\nmean: 81.40\nstdev: 0.55\ncv: 0.67%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 174,
+            "range": "9.73",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 174.00\nmean: 175.80\nstdev: 9.73\ncv: 5.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 276,
+            "range": "171.76",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 276.00\nmean: 370.00\nstdev: 171.76\ncv: 46.42%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
