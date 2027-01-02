@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798763781422,
+  "lastUpdate": 1798855341143,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93756,6 +93756,58 @@ window.BENCHMARK_DATA = {
             "range": "53634.17",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 833588.18\nmean: 802989.35\nstdev: 53634.17\ncv: 6.68%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ecc20f1aaa8279e4fd53fe6188b173a92e2041f1",
+          "message": "feat(raft): top up short formed sets in one joint change (#3296) (#4247)\n\nAt metadata level 72, keep at least half of the smaller of the new set\nand the reported voters (and at least one) when settling or moving a\nformed Raft group's set, and add all missing live brokers in one write\nwhen no member is leaving.\n\nThis lets a 1-voter RF 3 shard grow directly to 3 members in one joint\nchange without passing through a 2-voter stage where a stalling newcomer\nstops writes. Below level 72, or while another member is leaving, top-up\nstill adds one live broker at a time.\n\nAlso allow copy id reports for formed shrunk sets and epochs past 0\n(such as an abandoned RF 3 shard placed on one leader) while keeping\nunformed epoch-0 short sets refused on both broker and control plane.\n\nVerified FelixRaftFormedSet.tla and FelixRaftFormedSetTopUp.cfg with TLC.\n\nCloses #3296\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T01:53:52Z",
+          "tree_id": "68964c4efa6f43c65d88bd1a500498282426523f",
+          "url": "https://github.com/GetFelix/felix/commit/ecc20f1aaa8279e4fd53fe6188b173a92e2041f1"
+        },
+        "date": 1798855340647,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 564896.58,
+            "range": "35229.17",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 564896.58\nmean: 568910.03\nstdev: 35229.17\ncv: 6.19%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 564896.58,
+            "range": "35229.17",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 564896.58\nmean: 568910.03\nstdev: 35229.17\ncv: 6.19%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 129148.91,
+            "range": "918.76",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 129148.91\nmean: 128938.77\nstdev: 918.76\ncv: 0.71%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1291489.08,
+            "range": "9187.58",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1291489.08\nmean: 1289387.70\nstdev: 9187.58\ncv: 0.71%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
