@@ -1013,6 +1013,132 @@ felixctl tenant rm acme
 felixctl tenant rm acme --yes
 ```
 
+### `felixctl tenant storage`
+
+Inspect tenant storage usage and manage tenant or cluster-default storage limits.
+
+```text
+felixctl tenant storage [OPTIONS] <COMMAND>
+```
+
+Examples:
+
+```bash
+felixctl tenant storage show acme
+felixctl tenant storage set acme 107374182400
+felixctl tenant storage set acme --unlimited
+felixctl tenant storage clear acme
+felixctl tenant storage default-set 107374182400
+```
+
+#### `felixctl tenant storage show`
+
+Show a tenant's counted storage bytes, settled state, kept-copy bytes, effective limit, and per-namespace usage and limits.
+
+```text
+felixctl tenant storage show [OPTIONS] [TENANT]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `TENANT` | no | Tenant id [default: the current context's tenant] |
+
+Examples:
+
+```bash
+felixctl tenant storage show acme
+felixctl tenant storage show --json
+```
+
+#### `felixctl tenant storage set`
+
+Set a tenant's durable storage byte limit or exempt the tenant from the cluster default limit with --unlimited. Requires the storage_quotas fleet feature to be finalized.
+
+```text
+felixctl tenant storage set [OPTIONS] <TENANT> [BYTES]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `TENANT` | yes | Tenant id |
+| `BYTES` | no | Byte ceiling across all durable shard copies of the tenant |
+
+| Option | Value | Default | Description |
+| --- | --- | --- | --- |
+| `--unlimited` | - | - | Exempt this tenant from the cluster default storage limit |
+
+Examples:
+
+```bash
+felixctl tenant storage set acme 107374182400
+felixctl tenant storage set acme --unlimited
+```
+
+#### `felixctl tenant storage clear`
+
+Clear a tenant's explicit storage limit override so it falls back to the cluster default storage limit.
+
+```text
+felixctl tenant storage clear [OPTIONS] <TENANT>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `TENANT` | yes | Tenant id |
+
+Examples:
+
+```bash
+felixctl tenant storage clear acme
+```
+
+#### `felixctl tenant storage default-show`
+
+Show the cluster-wide default storage limit applied to tenants without an explicit override.
+
+```text
+felixctl tenant storage default-show [OPTIONS]
+```
+
+Examples:
+
+```bash
+felixctl tenant storage default-show
+felixctl tenant storage default-show --json
+```
+
+#### `felixctl tenant storage default-set`
+
+Set the cluster-wide default storage limit in bytes applied to every tenant that does not have its own override. Requires the storage_quotas fleet feature to be finalized.
+
+```text
+felixctl tenant storage default-set [OPTIONS] <BYTES>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `BYTES` | yes | Byte ceiling applied to tenants without their own override |
+
+Examples:
+
+```bash
+felixctl tenant storage default-set 107374182400
+```
+
+#### `felixctl tenant storage default-clear`
+
+Clear the cluster-wide default storage limit so tenants without an explicit override have no cluster default ceiling.
+
+```text
+felixctl tenant storage default-clear [OPTIONS]
+```
+
+Examples:
+
+```bash
+felixctl tenant storage default-clear
+```
+
 ## `felixctl namespace`
 
 Create, list, inspect and delete the namespaces of the current tenant.
@@ -1107,6 +1233,80 @@ Examples:
 ```bash
 felixctl namespace rm payments
 felixctl namespace rm payments --yes
+```
+
+### `felixctl namespace storage`
+
+Inspect namespace storage usage and manage per-namespace storage limits.
+
+```text
+felixctl namespace storage [OPTIONS] <COMMAND>
+```
+
+Examples:
+
+```bash
+felixctl namespace storage show payments
+felixctl namespace storage set payments 53687091200
+felixctl namespace storage clear payments
+```
+
+#### `felixctl namespace storage show`
+
+Show a namespace's counted storage bytes and configured storage limit within the current tenant.
+
+```text
+felixctl namespace storage show [OPTIONS] <NAMESPACE>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `NAMESPACE` | yes | Namespace name |
+
+Examples:
+
+```bash
+felixctl namespace storage show payments
+felixctl namespace storage show payments --tenant acme --json
+```
+
+#### `felixctl namespace storage set`
+
+Set a namespace's durable storage byte limit within the current tenant. Requires the storage_quotas fleet feature to be finalized.
+
+```text
+felixctl namespace storage set [OPTIONS] <NAMESPACE> <BYTES>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `NAMESPACE` | yes | Namespace name |
+| `BYTES` | yes | Byte ceiling across all durable shard copies in this namespace |
+
+Examples:
+
+```bash
+felixctl namespace storage set payments 53687091200
+felixctl namespace storage set payments 53687091200 --tenant acme
+```
+
+#### `felixctl namespace storage clear`
+
+Clear a namespace's explicit storage limit within the current tenant.
+
+```text
+felixctl namespace storage clear [OPTIONS] <NAMESPACE>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `NAMESPACE` | yes | Namespace name |
+
+Examples:
+
+```bash
+felixctl namespace storage clear payments
+felixctl namespace storage clear payments --tenant acme
 ```
 
 ## `felixctl stream`
