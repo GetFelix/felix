@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798892841297,
+  "lastUpdate": 1798893280174,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -94276,6 +94276,58 @@ window.BENCHMARK_DATA = {
             "range": "60262.13",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1231447.47\nmean: 1215632.85\nstdev: 60262.13\ncv: 4.96%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "72af653a400aec8a22919134af143ed38e65e137",
+          "message": "fix(raft): widen read-index retry timeout after a slow majority answers (#4254)\n\nTrack the widest timeout requested by readers joining a read-index round and, when a round returns QuorumNotEnough before election_max expires, probe heartbeat quorum answer up to unanswered_by before retrying with the remaining budget instead of cutting the retry short at round_limit again.\n\nCloses #3080\n\nSpec-Unaffected: read-index retry timeout widening on slow majorities does not alter modelled quorum confirmation or linearizability invariants\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T12:23:13Z",
+          "tree_id": "c73d193cb60da844220135d54561f7a21cc5d989",
+          "url": "https://github.com/GetFelix/felix/commit/72af653a400aec8a22919134af143ed38e65e137"
+        },
+        "date": 1798893279405,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 498414.14,
+            "range": "44764.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 498414.14\nmean: 506606.50\nstdev: 44764.41\ncv: 8.84%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 498414.14,
+            "range": "44764.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 498414.14\nmean: 506606.50\nstdev: 44764.41\ncv: 8.84%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 118893.98,
+            "range": "903.16",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 118893.98\nmean: 118902.96\nstdev: 903.16\ncv: 0.76%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1188939.78,
+            "range": "9031.57",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1188939.78\nmean: 1189029.56\nstdev: 9031.57\ncv: 0.76%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
