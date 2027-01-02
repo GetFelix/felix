@@ -2105,9 +2105,7 @@ impl EngineShards for RaftShards {
             self.carried_over.lock().retain(|key| fed.contains_key(key));
             self.removed.lock().retain(|key, &mut (inc, epoch)| {
                 fed.get(key).is_some_and(|(a, _)| {
-                    a.incarnation == inc
-                        && a.group_epoch() == epoch
-                        && !brokers_of(a).contains(self.local.as_str())
+                    a.incarnation == inc && a.group_epoch() == epoch && !self.placed_or_targeted(a)
                 })
             });
             // A member whose placement dropped this broker stays open: it
@@ -2245,19 +2243,7 @@ impl EngineShards for RaftShards {
                 if member.incarnation != assignment.incarnation {
                     continue;
                 }
-                let brokers = brokers_of(assignment);
-                if brokers.contains(self.local.as_str())
-                    || assignment.successor.as_deref() == Some(self.local.as_str())
-                    || assignment
-                        .pending_set
-                        .as_ref()
-                        .is_some_and(|pending| pending.replicas.iter().any(|r| r == &self.local))
-                    || assignment
-                        .target
-                        .as_ref()
-                        .filter(|_| !assignment.targets_withheld)
-                        .is_some_and(|target| target.members.contains_key(&self.local))
-                {
+                if self.placed_or_targeted(assignment) {
                     continue;
                 }
                 let Some((locally_removed, voter_index)) = self.runtime.removal_basis(key).await
@@ -2267,7 +2253,7 @@ impl EngineShards for RaftShards {
                 let reported_removed = assignment.reported_voters().is_some_and(|voters| {
                     !voters.members.is_empty()
                         && !voters.members.contains_key(&self.local)
-                        && voter_index.is_none_or(|at| voters.index > at)
+                        && voter_index.is_some_and(|at| voters.index > at)
                 });
                 if locally_removed || reported_removed {
                     removed_now.push((
@@ -3605,5 +3591,21 @@ impl RaftShards {
                 );
             }
         }
+    }
+}
+
+impl RaftShards {
+    fn placed_or_targeted(&self, assignment: &ShardAssignment) -> bool {
+        brokers_of(assignment).contains(self.local.as_str())
+            || assignment.successor.as_deref() == Some(self.local.as_str())
+            || assignment
+                .pending_set
+                .as_ref()
+                .is_some_and(|pending| pending.replicas.iter().any(|r| r == &self.local))
+            || assignment
+                .target
+                .as_ref()
+                .filter(|_| !assignment.targets_withheld)
+                .is_some_and(|target| target.members.contains_key(&self.local))
     }
 }

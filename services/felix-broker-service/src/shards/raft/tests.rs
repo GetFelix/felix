@@ -876,6 +876,66 @@ async fn an_off_placement_member_closes_once_reported_voters_omit_it_and_stays_c
     shards.shutdown().await;
 }
 
+/// **A blank off-placement member (never a local voter) must not close on
+/// pre-move `reported_voters` that omit it, because the leader may still be
+/// replicating a joint membership to it before undoing a cancelled move.**
+#[tokio::test]
+async fn a_blank_off_placement_member_does_not_close_on_pre_move_reported_voters() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = broker(root.path()).await;
+    let shards = shards(&broker);
+    let orders = key("orders", 0);
+
+    // Open `broker-a` as a blank replacement alongside an already-formed group on `broker-b`.
+    let mut staged = assigned(orders.clone(), INCARNATION);
+    staged.leader = "broker-b".to_string();
+    staged.replicas = vec!["broker-b".to_string(), "broker-a".to_string()];
+    staged.raft_formed = Some(crate::shards::watch::RaftFormed {
+        incarnation: INCARNATION,
+        epoch: 0,
+    });
+    staged.raft_voters = Some(crate::shards::watch::RaftVoters {
+        incarnation: INCARNATION,
+        epoch: 0,
+        index: 0,
+        members: std::collections::BTreeMap::from([("broker-b".to_string(), 2)]),
+        starts: Default::default(),
+    });
+    shards.take(&mut assignments([staged])).await;
+    assert!(
+        shards.runtime.status(&orders).is_some(),
+        "blank replacement member should open"
+    );
+    assert_eq!(
+        shards.runtime.removal_basis(&orders).await,
+        Some((false, None)),
+        "blank member has no local voter membership index yet"
+    );
+
+    // Undo the move before `broker-a` ever becomes a local voter: pre-move
+    // `raft_voters` still names only `broker-b`, and must not close `broker-a`.
+    let mut undone = assigned(orders.clone(), INCARNATION);
+    undone.leader = "broker-b".to_string();
+    undone.replicas = vec!["broker-b".to_string()];
+    undone.raft_formed = Some(crate::shards::watch::RaftFormed {
+        incarnation: INCARNATION,
+        epoch: 0,
+    });
+    undone.raft_voters = Some(crate::shards::watch::RaftVoters {
+        incarnation: INCARNATION,
+        epoch: 0,
+        index: 0,
+        members: std::collections::BTreeMap::from([("broker-b".to_string(), 2)]),
+        starts: Default::default(),
+    });
+    shards.take(&mut assignments([undone])).await;
+    assert!(
+        shards.runtime.status(&orders).is_some(),
+        "blank member must stay open so a leader in joint config can finish shrinking"
+    );
+    shards.shutdown().await;
+}
+
 /// **No member opens on a data root the restore gate has not passed.** A
 /// held root may be a restored one, whose copies would vote a second time
 /// in a term they already voted in. The shard answers "not ready", and the

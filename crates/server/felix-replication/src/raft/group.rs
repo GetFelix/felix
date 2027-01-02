@@ -241,6 +241,16 @@ pub(crate) struct Group {
     /// Reads waiting in [`Self::read_index`]; the router sends heartbeats
     /// alone while there are any.
     reading: Arc<Reading>,
+    /// Set once `self.member` has appeared in any membership (open, applied,
+    /// installed snapshot, or queried core state), so `removal_basis` does not
+    /// confuse a catching-up newcomer replaying pre-addition entries with a
+    /// removed member (#3195).
+    seen_in_membership: Arc<AtomicBool>,
+    /// Deadline (`timers.now() + election_max`) for closing a member that
+    /// reopened with a non-empty committed+effective membership omitting
+    /// `self.member` and never saw itself in its log (e.g. restarted after
+    /// snapshotting past its own removal), provided no leader replicates to it.
+    foreign_open_grace_until: Option<u64>,
     /// Where the group's openraft core runs: its group thread, or else the
     /// runtime it was opened on. The publish task starts there, not on the
     /// first publisher's runtime, which may end while the group lives on.
@@ -970,6 +980,8 @@ impl Group {
             commit_hold: timers.commit_hold,
             cold_damage: Arc::clone(&cold_damage),
         };
+        let seen_in_membership = Arc::new(AtomicBool::new(false));
+        machine.track_member_seen(member.clone(), Arc::clone(&seen_in_membership));
         let lag_threshold = config.replication_lag_threshold;
         let started = Raft::new(member.clone(), config, network, log.clone(), machine);
         // Started on its group thread, openraft spawns all its tasks there.
@@ -990,14 +1002,32 @@ impl Group {
         // still vote. The committed set is empty when the log holds only
         // the group's first set.
         let voter = member.clone();
-        let sole_voter = raft
+        let (sole_voter, seen_on_open, foreign_on_open) = raft
             .with_raft_state(move |state| {
                 let sets = &state.membership_state;
-                sets.effective().voter_ids().eq([voter.clone()])
-                    && sets.committed().voter_ids().all(|id| id == voter)
+                let eff_m = sets.effective().membership();
+                let com_m = sets.committed().membership();
+                let sole = sets.effective().voter_ids().eq([voter.clone()])
+                    && sets.committed().voter_ids().all(|id| id == voter);
+                let eff_non_empty =
+                    eff_m.voter_ids().next().is_some() || eff_m.learner_ids().next().is_some();
+                let com_non_empty =
+                    com_m.voter_ids().next().is_some() || com_m.learner_ids().next().is_some();
+                let has = |m: &crate::raft::types::Membership| {
+                    m.voter_ids().chain(m.learner_ids()).any(|id| id == voter)
+                };
+                let seen = has(eff_m) || has(com_m);
+                let foreign = eff_non_empty && com_non_empty && !seen;
+                (sole, seen, foreign)
             })
             .await
             .map_err(|err| OpenError::Raft(err.to_string()))?;
+        if seen_on_open {
+            seen_in_membership.store(true, Ordering::Release);
+        }
+        let foreign_open_grace_until = (foreign_on_open
+            && !seen_in_membership.load(Ordering::Acquire))
+        .then(|| timers.now() + timers.election_max);
         let until = timers.now() + timers.election_max;
         let hold = match stored {
             Some(vote) => Hold {
@@ -1089,6 +1119,8 @@ impl Group {
             stop,
             reads: Arc::default(),
             reading,
+            seen_in_membership,
+            foreign_open_grace_until,
             runtime,
             _thread: thread,
         })
@@ -4149,12 +4181,22 @@ impl Group {
     /// core state, or `None` if the core has stopped (#3195).
     ///
     /// `locally_removed` is `true` when both committed and effective
-    /// memberships are non-empty and neither lists `self.member` as a voter or
-    /// learner. `local_voter_membership_index` is the highest log index among
+    /// memberships are non-empty, neither lists `self.member` as a voter or
+    /// learner, and either `self.member` previously appeared in a membership
+    /// or this member reopened already holding a foreign membership and has
+    /// heard no leader for at least one `election_max`. This prevents a
+    /// catching-up newcomer replaying pre-addition log entries or snapshots
+    /// from closing while its leader is replicating a joint membership to it.
+    /// `local_voter_membership_index` is the highest log index among
     /// effective/committed memberships that name `self.member` as a voter, or
     /// `None` if neither does.
     pub(crate) async fn removal_basis(&self) -> Option<(bool, Option<u64>)> {
         let member = self.member.clone();
+        let seen_flag = Arc::clone(&self.seen_in_membership);
+        let foreign_grace = self.foreign_open_grace_until;
+        let now = self.pace.timers.now();
+        let heard = self.pace.heard.load(Ordering::Relaxed);
+        let election_max = self.pace.timers.election_max;
         self.raft
             .with_raft_state(move |state| {
                 let sets = &state.membership_state;
@@ -4169,8 +4211,15 @@ impl Group {
                 let has_member = |m: &crate::raft::types::Membership| {
                     m.voter_ids().chain(m.learner_ids()).any(|id| id == member)
                 };
-                let locally_removed =
+                if has_member(eff_m) || has_member(com_m) {
+                    seen_flag.store(true, Ordering::Release);
+                }
+                let omitted =
                     eff_non_empty && com_non_empty && !has_member(eff_m) && !has_member(com_m);
+                let seen = seen_flag.load(Ordering::Acquire);
+                let silent_foreign_open = foreign_grace
+                    .is_some_and(|until| now >= until && now.saturating_sub(heard) >= election_max);
+                let locally_removed = omitted && (seen || silent_foreign_open);
                 let eff_voter = eff_m.voter_ids().any(|id| id == member);
                 let com_voter = com_m.voter_ids().any(|id| id == member);
                 let voter_index = if eff_voter || com_voter {
