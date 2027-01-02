@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798876111246,
+  "lastUpdate": 1798885813388,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -94120,6 +94120,58 @@ window.BENCHMARK_DATA = {
             "range": "43334.88",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 937501.32\nmean: 927579.33\nstdev: 43334.88\ncv: 4.67%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "028dd48d40458744f98329a821237b482641dda7",
+          "message": "fix(raft): do not close off-placement members before membership is seen (#4259)\n\nFixes a regression from #4255 where a newly opened replacement member could close prematurely when a staged move was undone (raft_move_undone), wedging the leader's joint membership commit:\n\n- Require a local voter membership index (voter_index.is_some_and) before closing an off-placement member on reported_voters, so pre-move reported_voters cannot close a blank or learner member.\n- Track whether a Raft member has ever appeared in membership (on open, applied membership entries, installed snapshots, or core state) so removal_basis does not treat a catching-up newcomer replaying pre-addition log entries as locally removed. For members reopened already holding a foreign membership (e.g. restarted after snapshotting past their removal), allow closing after one election_max without leader contact.\n- Clear self.removed whenever placement, successor, pending_set, or target names this broker again.\n- Add regression tests in felix-replication and felix-broker-service and update shifted doc line citations.\n\nSpec-Unaffected: guarding off-placement close on prior local membership presence only prevents premature local teardown of catching-up members and does not change modelled quorum or placement invariants\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T10:16:17Z",
+          "tree_id": "4ab4fb3685b9de5b5b76c6841158fdead6d06883",
+          "url": "https://github.com/GetFelix/felix/commit/028dd48d40458744f98329a821237b482641dda7"
+        },
+        "date": 1798885812134,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 364632.17,
+            "range": "20820.18",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 364632.17\nmean: 353566.40\nstdev: 20820.18\ncv: 5.89%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 364632.17,
+            "range": "20820.18",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 364632.17\nmean: 353566.40\nstdev: 20820.18\ncv: 5.89%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 77923.47,
+            "range": "639.91",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 77923.47\nmean: 77817.03\nstdev: 639.91\ncv: 0.82%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 779234.68,
+            "range": "6399.13",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 779234.68\nmean: 778170.31\nstdev: 6399.13\ncv: 0.82%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
