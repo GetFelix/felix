@@ -7,9 +7,9 @@ A Felix broker can accept MQTT connections from devices, over MQTT 3.1.1 and
 5.0. A device can publish to a Felix stream with a stock MQTT client and read from
 it, with Felix's acknowledgements and durability behind every `PUBACK`.
 
-**Status: connections, mounts, publishing and subscribing.** Today a device can connect with
-a Felix token, publish at QoS 0 and 1 to a stream mounted at a topic prefix, and
-get a `PUBACK` once the message is in the stream. A device can also subscribe, with `+` and `#` wildcards, at QoS 0 and 1 in a clean session on the broker it connected to. Retained messages, persistent sessions, QoS 2 and reading shards other brokers own come later. The plan for the rest is in the
+**Status: connections, mounts, publishing, subscribing and clean-session wills.** Today a device can connect with
+a Felix token, register a non-retained QoS 0 or 1 Will Message on a mounted stream, publish at QoS 0 and 1 to a stream mounted at a topic prefix, and
+get a `PUBACK` once the message is in the stream. A device can also subscribe, with `+` and `#` wildcards, at QoS 0 and 1 in a clean session on the broker it connected to. Retained messages, persistent sessions (including delayed wills), QoS 2 and reading shards other brokers own come later. The plan for the rest is in the
 [design](https://github.com/GetFelix/felix/blob/main/docs/mqtt-design.md).
 
 ## Turn it on

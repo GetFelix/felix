@@ -1468,6 +1468,124 @@ async fn quic_stream_read_pages_a_range_without_subscribing() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[serial]
+async fn quic_stream_read_carries_record_headers_when_negotiated() -> Result<()> {
+    unsafe {
+        std::env::set_var("FELIX_ACK_ON_COMMIT", "false");
+    }
+    let dir = tempfile::tempdir()?;
+    let storage = felix_broker::DurableStorage::open(
+        dir.path(),
+        felix_storage::log::LogConfig {
+            fsync_mode: felix_storage::log::FsyncMode::None,
+            preallocate_segments: false,
+            ..Default::default()
+        },
+    )?;
+    let broker =
+        Arc::new(Broker::new(standalone::log_cache(dir.path())?).with_durable_storage(storage));
+    broker.record_headers_when(|| true);
+    broker.read_record_headers_when(|| true);
+    let groups = standalone::Standalone::start(&broker)?;
+    broker.register_tenant("t1").await?;
+    broker.register_namespace("t1", "default").await?;
+    broker
+        .register_stream(
+            "t1",
+            "default",
+            "telemetry",
+            StreamMetadata {
+                durable: true,
+                shards: 1,
+                replication_factor: Some(1),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let (server_config, cert) = build_server_config()?;
+    let server = Arc::new(QuicServer::bind(
+        "127.0.0.1:0".parse()?,
+        server_config,
+        TransportConfig::default(),
+    )?);
+    let addr = server.local_addr()?;
+    let config = felix_broker_service::config::BrokerConfig::from_env()?;
+    let auth = auth_fixture(
+        "t1",
+        vec![
+            "stream.publish:stream:t1/*/*".to_string(),
+            "stream.subscribe:stream:t1/*/*".to_string(),
+        ],
+    );
+    let (server_task, base) = serve_raft(
+        &server,
+        &broker,
+        config,
+        &auth,
+        groups,
+        &cert,
+        &["telemetry"],
+    )
+    .await?;
+
+    let with_headers_client =
+        Connection::connect(addr, "localhost", build_client_config(cert.clone(), &auth)?).await?;
+    let publisher = with_headers_client.publisher().await?;
+    let expected_headers = felix_wire::RecordHeaders {
+        key: Some(bytes::Bytes::from_static(b"plant/7/temp")),
+        headers: vec![("unit".to_string(), bytes::Bytes::from_static(b"C"))],
+    };
+    publisher
+        .publish_with_headers(
+            "t1",
+            "default",
+            "telemetry",
+            expected_headers.clone(),
+            b"21.5".to_vec(),
+            felix_wire::AckMode::PerMessage,
+        )
+        .await?;
+    publisher
+        .publish(
+            "t1",
+            "default",
+            "telemetry",
+            b"plain".to_vec(),
+            felix_wire::AckMode::PerMessage,
+        )
+        .await?;
+    wait_for_tail(&with_headers_client, "telemetry", base + 2).await?;
+
+    // A client that negotiated EXT_RECORD_HEADERS (the default) sees the
+    // stored key and headers, and `None` on plain records.
+    let page = with_headers_client
+        .read("t1", "default", "telemetry", 0, base, None, 10)
+        .await?;
+    assert_eq!(page.records.len(), 2);
+    assert_eq!(page.records[0].payload.as_ref(), b"21.5");
+    assert_eq!(page.records[0].record_headers()?, Some(expected_headers));
+    assert_eq!(page.records[1].payload.as_ref(), b"plain");
+    assert_eq!(page.records[1].headers, None);
+    assert_eq!(page.records[1].record_headers()?, None);
+
+    // A client that did not negotiate EXT_RECORD_HEADERS gets no headers.
+    let mut no_headers_cfg = build_client_config(cert.clone(), &auth)?;
+    no_headers_cfg.record_headers = false;
+    let without_headers_client = Connection::connect(addr, "localhost", no_headers_cfg).await?;
+    let legacy_page = without_headers_client
+        .read("t1", "default", "telemetry", 0, base, None, 10)
+        .await?;
+    assert_eq!(legacy_page.records.len(), 2);
+    assert_eq!(legacy_page.records[0].payload.as_ref(), b"21.5");
+    assert_eq!(legacy_page.records[0].headers, None);
+    assert_eq!(legacy_page.records[1].headers, None);
+
+    server_task.abort();
+    Ok(())
+}
+
 /// A subscription with an end delivers `[start, end)` and stops: from disk
 /// alone when the range is below the tail, through live delivery when it
 /// reaches past it. Either way it ends with `reached_end` rather than a lost

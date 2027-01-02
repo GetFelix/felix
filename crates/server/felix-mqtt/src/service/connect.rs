@@ -3,15 +3,17 @@
 
 use std::time::Duration;
 
-use felix_mqtt_wire::{ConnAck, Connect, Packet, Properties, QoS, ReasonCode, Utf8, Version};
+use felix_mqtt_wire::{ConnAck, Connect, Packet, Properties, QoS, ReasonCode, Utf8, Version, Will};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use super::Shared;
 use super::connection::{Connection, End};
+use super::publish::{RecordError, build_record};
 use crate::auth::{AuthError, Principal};
 use crate::settings::Settings;
+use crate::topic::check_topic_name;
 
 /// A connection that got past `CONNECT`.
 pub(super) struct Session {
@@ -29,6 +31,10 @@ pub(super) struct Session {
     pub(super) receive_maximum: u16,
     /// The largest packet the client accepts (5.0 `Maximum Packet Size`).
     pub(super) client_max_packet: Option<u32>,
+    /// The validated Will Message to publish on abnormal disconnect (or 5.0
+    /// `DISCONNECT` with `DisconnectWithWillMessage`). Cleared on a normal
+    /// `DISCONNECT`.
+    pub(super) will: Option<Will>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
@@ -79,11 +85,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 Some(CREDENTIAL_REQUIRED),
             );
         }
-        // A will is a publish deferred to when the client vanishes, and the
-        // listener does not send them yet. Refusing it now beats never
-        // sending it.
-        if connect.will.is_some() {
-            return self.reject(ReasonCode::NotAuthorized, "will_unsupported");
+        // Validate any Will Message up front so an unsupported QoS/retain,
+        // unmounted topic, missing publish grant, reserved header, or oversized
+        // record fails honestly at CONNECT rather than silently at disconnect.
+        // For clean sessions (session_expiry_interval == 0), MQTT 5.0 §3.1.3.2.2
+        // publishes the will at min(will_delay_interval, session_expiry_interval)
+        // = 0, so any will_delay_interval fires immediately on abnormal close.
+        if let Some(will) = &connect.will
+            && let Err((reason, metric)) = validate_will(shared, &principal, will)
+        {
+            return self.reject(reason, metric);
         }
         // 3.1.1 has no assigned identifier to hand back, so a client that
         // wants its session kept must name itself.
@@ -113,6 +124,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 .map_or(shared.settings.max_inflight, |max| {
                     max.min(shared.settings.max_inflight)
                 }),
+            will: connect.will,
         })
     }
 
@@ -218,13 +230,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     }
 
     /// [`Self::reject`], with a reason string for a 5.0 client. 3.1.1 has
-    /// nowhere to put one.
+    /// nowhere to put one, and when `reason` has no 3.1.1 `CONNACK` return
+    /// code (MQTT 3.1.1 §3.2.2.3) the connection closes without a `CONNACK`.
     fn reject_with<T>(
         &mut self,
         reason: ReasonCode,
         metric: &'static str,
         reason_string: Option<&'static str>,
     ) -> Result<T, End> {
+        if self.version == Some(Version::V311) && reason.to_v311_connack().is_none() {
+            return Err(End::Close(metric));
+        }
         let mut properties = Properties::default();
         if self.version == Some(Version::V5) {
             properties.reason_string = reason_string.and_then(|text| Utf8::new(text).ok());
@@ -236,6 +252,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         }))?;
         Err(End::Close(metric))
     }
+}
+
+/// Check a `CONNECT`'s Will Message against the same rules as a `PUBLISH`.
+fn validate_will(
+    shared: &Shared,
+    principal: &Principal,
+    will: &Will,
+) -> Result<(), (ReasonCode, &'static str)> {
+    if will.qos == QoS::ExactlyOnce {
+        return Err((ReasonCode::QosNotSupported, "qos2_unsupported"));
+    }
+    if will.retain {
+        return Err((ReasonCode::RetainNotSupported, "retain_unsupported"));
+    }
+    let topic = will.topic.as_str();
+    if check_topic_name(topic).is_err()
+        || topic.len() > shared.settings.max_topic_bytes
+        || topic.split('/').count() > shared.settings.max_topic_levels
+    {
+        return Err((ReasonCode::TopicNameInvalid, "invalid_topic_name"));
+    }
+    let Some(target) = shared.mounts.resolve(principal.tenant_id(), topic) else {
+        return Err((ReasonCode::TopicNameInvalid, "unmounted"));
+    };
+    if !principal.may_publish(&target.namespace, &target.stream) {
+        return Err((ReasonCode::NotAuthorized, "not_authorized"));
+    }
+    let record = match build_record(topic, will.qos, &will.properties, &will.payload) {
+        Ok(record) => record,
+        Err(RecordError::ReservedHeader) => {
+            return Err((ReasonCode::ImplementationSpecificError, "reserved_header"));
+        }
+        Err(RecordError::Encode) => {
+            return Err((ReasonCode::UnspecifiedError, "internal_error"));
+        }
+    };
+    if record.payload.len() + record.headers.len() > shared.writes.max_record_bytes() {
+        return Err((ReasonCode::PacketTooLarge, "record_too_large"));
+    }
+    Ok(())
 }
 
 /// Sent to a 5.0 client refused for having no credential to forward.

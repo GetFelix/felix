@@ -50,6 +50,7 @@ pub(super) async fn stream_read(
             Step::Close(false)
         });
     }
+    let headers_enabled = session.peer_flags_ext & felix_wire::EXT_RECORD_HEADERS != 0;
     let answer = match read(cx, session.peer_features, &target, &bounds).await {
         Ok(page) => Message::StreamRecords {
             records: page
@@ -62,6 +63,11 @@ pub(super) async fn stream_read(
                         .publisher
                         .map(|publisher| String::from_utf8_lossy(&publisher).into_owned()),
                     timestamp_micros: record.timestamp_micros,
+                    headers: if headers_enabled {
+                        record.headers.map(|h| *h)
+                    } else {
+                        None
+                    },
                 })
                 .collect(),
             next_offset: page.next_offset,

@@ -182,6 +182,16 @@ fn a_stream_read_round_trips() {
     let decoded = Message::decode(request.encode().expect("encode")).expect("decode");
     assert_eq!(request, decoded);
 
+    let encoded_headers = crate::RecordHeaders {
+        key: Some(bytes::Bytes::from_static(b"plant/7/temp")),
+        headers: vec![(
+            "felix.mqtt.qos".to_string(),
+            bytes::Bytes::from_static(b"1"),
+        )],
+    }
+    .encode()
+    .expect("encode headers");
+
     let answer = Message::StreamRecords {
         records: vec![
             crate::StreamRecord {
@@ -189,19 +199,57 @@ fn a_stream_read_round_trips() {
                 payload: bytes::Bytes::from_static(b"one"),
                 publisher: Some("alice".to_string()),
                 timestamp_micros: 1_700_000_000_000_000,
+                headers: Some(encoded_headers.clone()),
             },
             crate::StreamRecord {
                 offset: 12,
                 payload: bytes::Bytes::from_static(b"two"),
                 publisher: None,
                 timestamp_micros: 1_700_000_000_000_001,
+                headers: None,
             },
         ],
         next_offset: 13,
         request_id: 7,
     };
+    let json = serde_json::to_string(&answer).expect("serialize");
     let decoded = Message::decode(answer.encode().expect("encode")).expect("decode");
     assert_eq!(answer, decoded);
+
+    let Message::StreamRecords { records, .. } = decoded else {
+        panic!("expected StreamRecords");
+    };
+    let first_headers = records[0]
+        .record_headers()
+        .expect("decode headers")
+        .expect("present");
+    assert_eq!(
+        first_headers.key.as_deref(),
+        Some(b"plant/7/temp".as_slice())
+    );
+    assert_eq!(
+        first_headers.headers,
+        vec![(
+            "felix.mqtt.qos".to_string(),
+            bytes::Bytes::from_static(b"1")
+        )]
+    );
+    assert_eq!(records[1].record_headers().expect("none"), None);
+    // A record without headers keeps `"headers"` off the wire for older peers.
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
+    assert!(parsed["records"][0].get("headers").is_some());
+    assert!(parsed["records"][1].get("headers").is_none());
+
+    // Older brokers omit `"headers"`; decoding yields `None`.
+    let legacy: Message = serde_json::from_str(
+        r#"{"type":"stream_records","records":[{"offset":1,"payload":"YQ==","timestamp_micros":42}],"next_offset":2,"request_id":9}"#,
+    )
+    .expect("legacy decode");
+    let Message::StreamRecords { records, .. } = legacy else {
+        panic!("expected StreamRecords");
+    };
+    assert_eq!(records[0].headers, None);
+    assert_eq!(records[0].record_headers().expect("none"), None);
 }
 
 /// The optional fields stay off the wire when unset, so the shortest request

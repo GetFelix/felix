@@ -16,7 +16,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     pub(super) async fn handle(
         &mut self,
         shared: &Shared,
-        session: &Session,
+        session: &mut Session,
         publishing: &mut Publishing<'_>,
         subs: &mut Subscriptions,
         packet: Packet,
@@ -24,7 +24,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         let version = session.version;
         match packet {
             Packet::PingReq => self.queue(&Packet::PingResp),
-            Packet::Disconnect(_) => Err(End::Gone),
+            Packet::Disconnect(disconnect) => {
+                // MQTT 3.1.1 DISCONNECT always decodes as ReasonCode::Success
+                // (normal disconnect). MQTT 5.0 discards the will only on 0x00
+                // and publishes it on DisconnectWithWillMessage (0x04) or any
+                // other non-0x00 disconnect reason (MQTT-3.14.4-3).
+                if disconnect.reason == ReasonCode::Success {
+                    session.will = None;
+                }
+                Err(End::Gone)
+            }
             Packet::Publish(publish) => self.handle_publish(shared, session, publishing, publish),
             Packet::Subscribe(subscribe) if !shared.reads.available() => {
                 self.refuse_subscribe(&subscribe, version)

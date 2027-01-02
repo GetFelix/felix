@@ -58,7 +58,8 @@ What `CONNECT` does:
 | Wrong token or tenant | `CONNACK` 0x86 (3.1.1: 4), then the connection closes. |
 | No credentials | `CONNACK` 0x87 (3.1.1: 5), unless `FELIX_MQTT_ANONYMOUS_TENANT` is set and the broker is not in a cluster of more than one live broker. |
 | Token cannot be checked (control plane unreachable) | `CONNACK` 0x88 (3.1.1: 3). The client may retry. |
-| A will message | `CONNACK` 0x87 (3.1.1: 5). The listener does not send wills yet. |
+| A will message (QoS 0 or 1, non-retained, mounted and authorized) | Accepted. Published to its mounted stream on abnormal disconnect (EOF, keepalive timeout, protocol error, token expiry/revocation) or 5.0 `DISCONNECT` with reason 0x04 (`DisconnectWithWillMessage`). Discarded on a normal `DISCONNECT` (3.1.1, or 5.0 reason 0x00) and on graceful broker shutdown (`ServerShuttingDown`). Because sessions are clean (`session expiry` 0), any 5.0 `Will Delay Interval` fires immediately on abnormal disconnect (MQTT 5.0 §3.1.3.2.2). |
+| A will message with QoS 2, `retain`, an unmounted or unauthorized topic, a `felix.` user property, or a record over the broker limit | Refused at `CONNECT`: 5.0 gets `CONNACK` 0x9B / 0x9A / 0x90 / 0x87 / 0x83 / 0x95; 3.1.1 gets `CONNACK` 5 for unauthorized and closes without `CONNACK` for reasons 3.1.1 has no return code for. |
 | Empty client id, 3.1.1, `clean session` 0 | `CONNACK` 0x02. |
 | Empty client id otherwise | Accepted; a 5.0 client is told its assigned id. |
 | Protocol level other than 4 or 5 | `CONNACK` 0x01, then the connection closes. |
@@ -410,6 +411,7 @@ closed. Reading shards another broker owns is
 ## Not built yet
 
 QoS 2,
-retained messages, persistent sessions, will messages, shared subscriptions and
+retained messages, persistent sessions (including delayed wills past disconnect),
+shared subscriptions and
 topic-level grants. The order they land in is in
 [mqtt-design.md](mqtt-design.md#implementation-slices).
