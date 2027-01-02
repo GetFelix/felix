@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798876107278,
+  "lastUpdate": 1798885808022,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -119526,6 +119526,72 @@ window.BENCHMARK_DATA = {
             "range": "376.25",
             "unit": "us",
             "extra": "trials: 5\nmedian: 544.00\nmean: 686.00\nstdev: 376.25\ncv: 54.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "028dd48d40458744f98329a821237b482641dda7",
+          "message": "fix(raft): do not close off-placement members before membership is seen (#4259)\n\nFixes a regression from #4255 where a newly opened replacement member could close prematurely when a staged move was undone (raft_move_undone), wedging the leader's joint membership commit:\n\n- Require a local voter membership index (voter_index.is_some_and) before closing an off-placement member on reported_voters, so pre-move reported_voters cannot close a blank or learner member.\n- Track whether a Raft member has ever appeared in membership (on open, applied membership entries, installed snapshots, or core state) so removal_basis does not treat a catching-up newcomer replaying pre-addition log entries as locally removed. For members reopened already holding a foreign membership (e.g. restarted after snapshotting past their removal), allow closing after one election_max without leader contact.\n- Clear self.removed whenever placement, successor, pending_set, or target names this broker again.\n- Add regression tests in felix-replication and felix-broker-service and update shifted doc line citations.\n\nSpec-Unaffected: guarding off-placement close on prior local membership presence only prevents premature local teardown of catching-up members and does not change modelled quorum or placement invariants\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T10:16:17Z",
+          "tree_id": "4ab4fb3685b9de5b5b76c6841158fdead6d06883",
+          "url": "https://github.com/GetFelix/felix/commit/028dd48d40458744f98329a821237b482641dda7"
+        },
+        "date": 1798885744445,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 137,
+            "range": "1.30",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 137.00\nmean: 136.80\nstdev: 1.30\ncv: 0.95%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 500,
+            "range": "44.94",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 500.00\nmean: 511.80\nstdev: 44.94\ncv: 8.78%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 1202,
+            "range": "1359.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1202.00\nmean: 1958.40\nstdev: 1359.88\ncv: 69.44%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 158,
+            "range": "3.36",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 158.00\nmean: 157.40\nstdev: 3.36\ncv: 2.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 456,
+            "range": "258.71",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 456.00\nmean: 533.60\nstdev: 258.71\ncv: 48.48%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 1283,
+            "range": "568.48",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 1283.00\nmean: 1351.20\nstdev: 568.48\ncv: 42.07%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
