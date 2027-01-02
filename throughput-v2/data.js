@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798855831757,
+  "lastUpdate": 1798856755795,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93860,6 +93860,58 @@ window.BENCHMARK_DATA = {
             "range": "39843.37",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1268252.15\nmean: 1247261.82\nstdev: 39843.37\ncv: 3.19%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dd423f71d119ba48bdd44bfb4c69351f711916f6",
+          "message": "fix(delivery): merge adjoining generation_start_run and engine skipped_before (#4252)\n\nIn StreamState::append_batch_at, merge generation_start_run ([at - run, at))\nwith a released batch's own skipped prefix ([released_from, first)) when\nthey adjoin or overlap, without double-counting, and clear consumed runs\nonce start >= at.\n\nPreviously, a leader change that recorded one start entry in\ngeneration_start_run and the next in the engine's skipped_before returned\n0 from append_batch_at and fell back to max(0, 1) = 1 instead of 2.\n\nCloses #2869\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T02:12:46Z",
+          "tree_id": "0d580eef54b3885c17e3d4dc3f965652c59a9f6c",
+          "url": "https://github.com/GetFelix/felix/commit/dd423f71d119ba48bdd44bfb4c69351f711916f6"
+        },
+        "date": 1798856754697,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 432100.16,
+            "range": "30279.76",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 432100.16\nmean: 433583.12\nstdev: 30279.76\ncv: 6.98%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 432100.16,
+            "range": "30279.76",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 432100.16\nmean: 433583.12\nstdev: 30279.76\ncv: 6.98%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 102292.32,
+            "range": "5036.44",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 102292.32\nmean: 100189.96\nstdev: 5036.44\ncv: 5.03%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1022923.2,
+            "range": "50364.37",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1022923.20\nmean: 1001899.63\nstdev: 50364.37\ncv: 5.03%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
