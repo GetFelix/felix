@@ -5177,6 +5177,7 @@ async fn storage_usage_checkpoint_survives_leader_change_and_snapshot_not_backup
         store_with_member_at(old_dir.path(), super::STORAGE_USAGE_CHECKPOINT_LEVEL - 1).await;
     let mut orders = routed_stream("orders", Default::default());
     orders.durable = true;
+    orders.shards = 1;
     orders.replication_factor = 3;
     old_store.create_stream(orders).await.expect("stream");
     let mut node_x = crate::store::contract::nodes::node("broker-x", 7401);
