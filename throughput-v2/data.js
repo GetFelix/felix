@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798864419310,
+  "lastUpdate": 1798873371102,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -93964,6 +93964,58 @@ window.BENCHMARK_DATA = {
             "range": "78218.13",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1270238.87\nmean: 1243448.49\nstdev: 78218.13\ncv: 6.29%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1021-aws-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "71afee539191746adb3cbe46c08d28dc124d37b7",
+          "message": "fix(raft): close removed off-placement Raft members on drain (#4255)\n\nHold election timers on members excluded from their group's voting set\nand close removed off-placement Raft members once local membership or a\nnewer reported voter set omits this broker, keeping them closed for the\nsame (incarnation, epoch) and tracking unplaced shards for watch re-read.\n\nStill-voting off-placement members keep their election timers so a\npartitioned replacement cannot deadlock leadership if the leader dies\nbefore the membership change commits.\n\nCloses #3195\n\nSpec-Unaffected: closing removed off-placement Raft members and holding election timers only once excluded from voters does not change modelled quorum or placement invariants\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T06:53:49Z",
+          "tree_id": "424da8a1f77fc438080fb7036337bf1c3b8f186c",
+          "url": "https://github.com/GetFelix/felix/commit/71afee539191746adb3cbe46c08d28dc124d37b7"
+        },
+        "date": 1798873370205,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 480015.07,
+            "range": "25869.52",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 480015.07\nmean: 469814.69\nstdev: 25869.52\ncv: 5.51%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 480015.07,
+            "range": "25869.52",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 480015.07\nmean: 469814.69\nstdev: 25869.52\ncv: 5.51%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 123503.02,
+            "range": "3379.72",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 123503.02\nmean: 122260.64\nstdev: 3379.72\ncv: 2.76%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 1235030.23,
+            "range": "33797.16",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 1235030.23\nmean: 1222606.44\nstdev: 33797.16\ncv: 2.76%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
