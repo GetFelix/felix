@@ -1171,6 +1171,36 @@ async fn offsets_holding_no_record_are_reported_skipped() {
     assert_eq!(envelope.skipped_before(), 2);
 }
 
+/// **Live delivery reports both a leader-change start run and an engine skip
+/// right before the first publish (#2869).** `generation_start_run` holds
+/// offset 391 and the engine reports offset 392 skipped on the batch at 393;
+/// live delivery must report `skipped_before == 2`, matching a log re-read.
+#[tokio::test]
+async fn live_delivery_combines_generation_start_run_with_engine_skip() {
+    let (broker, handle, _) = broker(ReadBound::Unbounded).await;
+    handle.state.set_generation_start_run(392, 1);
+    let (mut receiver, _guard) = subscriber(&broker).await;
+    let engine = Arc::new(Engine::default());
+    *engine.next.lock() = 392;
+    let proposed = {
+        let engine = Arc::clone(&engine);
+        broker
+            .propose_publish(
+                &handle,
+                vec![Bytes::from_static(b"after-leader-change")],
+                Duration::MAX,
+                move |_| engine.propose_after(1, 1),
+            )
+            .expect("handed over")
+    };
+    let publish = tokio::spawn(proposed.complete());
+    engine.commit(0, Ok(()));
+    publish.await.expect("joined").expect("committed");
+    let envelope = next(&mut receiver).await;
+    assert_eq!(envelope.base_offset(), Some(393));
+    assert_eq!(envelope.skipped_before(), 2);
+}
+
 /// **A shard bounded at every level shows nothing until its engine states a
 /// bound.** Read as unbounded, a stream routed before the engine's bounds
 /// were installed would serve what no majority holds.

@@ -409,3 +409,65 @@ fn a_blanked_batch_of_three_releases_three_offsets() {
     assert_eq!(state.next_seq, 7);
     assert_eq!(state.generation_start_run, Some((7, 3)));
 }
+
+/// **A generation-start run adjoining a batch's own skipped prefix is counted
+/// whole without double-counting overlaps (#2869).** After a leader change,
+/// `lead_from` can hold offset 391 in `generation_start_run` while the new
+/// leader's first publish at 393 carries `released_from = 392` for offset 392.
+#[test]
+fn adjoining_and_overlapping_skip_runs_merge_without_double_counting() {
+    // Adjoining: [391, 392) in generation_start_run + [392, 393) on the batch.
+    let s = stream();
+    s.set_generation_start_run(392, 1);
+    let (_, skipped, start) = s
+        .append_batch_at(
+            &[Bytes::from_static(b"x")],
+            Some(393),
+            Some(392),
+            None,
+            16,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("appended");
+    assert_eq!((start, skipped), (393, 2));
+    assert_eq!(s.log_state.lock().generation_start_run, None);
+
+    // Overlapping: [391, 392) in generation_start_run and [391, 393) on batch.
+    let s = stream();
+    s.set_generation_start_run(392, 1);
+    let (_, skipped, _) = s
+        .append_batch_at(
+            &[Bytes::from_static(b"x")],
+            Some(393),
+            Some(391),
+            None,
+            16,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("appended");
+    assert_eq!(skipped, 2);
+
+    // Unaccounted gap between run end (392) and batch (393) must stay 0.
+    let s = stream();
+    s.set_generation_start_run(392, 1);
+    let (_, skipped, _) = s
+        .append_batch_at(
+            &[Bytes::from_static(b"x")],
+            Some(393),
+            Some(393),
+            None,
+            16,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("appended");
+    assert_eq!(skipped, 0);
+}

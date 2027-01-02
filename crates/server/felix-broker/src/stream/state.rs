@@ -767,11 +767,28 @@ impl StreamState {
             return None;
         }
 
+        // Merge `generation_start_run` (`[at - run, at)`) with the batch's own
+        // skipped prefix (`[released_from, first)`) when they adjoin or
+        // overlap, without double-counting. A leader change can record one
+        // start entry in `generation_start_run` and the next in the engine's
+        // `skipped_before` (#2869).
+        let own_skipped = first_seq
+            .zip(released_from)
+            .map_or(0, |(first, from)| first.saturating_sub(from));
         let skipped_before = match (first_seq, state.generation_start_run) {
-            (Some(first), Some((at, run))) if first == at => run,
-            _ => 0,
+            (Some(first), Some((at, run)))
+                if released_from.unwrap_or(first) <= at && at <= first =>
+            {
+                let start_of_run = at.saturating_sub(run);
+                let start_of_own = released_from.unwrap_or(first);
+                first.saturating_sub(start_of_run.min(start_of_own))
+            }
+            _ => own_skipped,
         };
         let start = first_seq.unwrap_or(state.next_seq);
+        if matches!(state.generation_start_run, Some((at, _)) if start >= at) {
+            state.generation_start_run = None;
+        }
         let mut seq = start;
         let bytes = payloads.iter().map(Bytes::len).sum::<usize>()
             + headers.map_or(0, |headers| {
