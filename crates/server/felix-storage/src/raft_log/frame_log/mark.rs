@@ -69,19 +69,35 @@ pub(super) struct MarkFile {
 }
 
 impl MarkFile {
-    /// Open the mark and set it to `mark`, durably. For an open, which has
-    /// just synced the newest segment through `mark`. A created file's name
-    /// is synced too: the repair rule rests on the mark being there after a
-    /// power cut.
-    pub(super) fn open(dir: &Path, mark: DurableMark) -> io::Result<Self> {
+    /// Open the mark, skipping any write or sync when the existing on-disk
+    /// mark already matches `mark` (clean reopen, #3443). Otherwise syncs
+    /// `ensure_active_synced` before recording `mark` durably and syncing
+    /// `dir` when the file was newly created.
+    pub(super) fn open(
+        dir: &Path,
+        mark: DurableMark,
+        ensure_active_synced: impl FnOnce() -> crate::Result<()>,
+    ) -> crate::Result<(Self, bool)> {
         let path = dir.join(FILE_NAME);
         let existed = crate::fs::try_exists(&path)?;
+        let existing = if existed { load(dir) } else { None };
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)?;
+        if existed && existing == Some(mark) {
+            return Ok((
+                Self {
+                    file,
+                    last: Some(mark),
+                    rewinds: 0,
+                },
+                true,
+            ));
+        }
+        ensure_active_synced()?;
         let mut opened = Self {
             file,
             last: None,
@@ -91,7 +107,30 @@ impl MarkFile {
         if !existed {
             sync_dir(dir)?;
         }
-        Ok(opened)
+        Ok((opened, false))
+    }
+
+    /// Open `durable.mark` for `active`, skipping the active sync, mark
+    /// rewrite, and directory flush when the on-disk mark already matches
+    /// (#3443).
+    pub(super) fn open_for_active(
+        dir: &Path,
+        active: &mut crate::segment::frame::writer::FrameWriter,
+    ) -> crate::Result<Self> {
+        let opening_mark = DurableMark {
+            segment: active.header().first_index.get(),
+            synced_bytes: active.size_bytes(),
+        };
+        let (mark, matched) = Self::open(dir, opening_mark, || {
+            if active.synced_bytes() < active.size_bytes() {
+                active.sync()?;
+            }
+            Ok(())
+        })?;
+        if matched {
+            active.synced_to(active.size_bytes());
+        }
+        Ok(mark)
     }
 
     pub(super) fn rewinds(&self) -> u64 {

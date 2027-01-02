@@ -133,7 +133,10 @@ pub(crate) fn write_temporary(
             (&file).write_all(&sealed)?;
         }
     }
-    crate::io::sync_all(&file)
+    // Sync the file's data (not full metadata) before the caller renames it
+    // over the previous snapshot, so a failed flush is retried without
+    // replacing a valid snapshot (#3443).
+    crate::io::sync_data(&file)
 }
 
 /// The file's bytes for `header` and sorted `entries`, written to `out`.

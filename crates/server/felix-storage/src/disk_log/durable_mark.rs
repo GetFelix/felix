@@ -117,6 +117,16 @@ pub(crate) fn load(dir: &Path) -> Option<DurableMark> {
     DurableMark::decode(&bytes)
 }
 
+/// Ensure `dir` exists durably on disk. Skips the parent directory flush on
+/// reopen when `dir` already exists and holds a valid `durable.mark`, since
+/// the first open already flushed `dir` before recording the mark (#3443).
+pub(super) fn ensure_dir_durable(dir: &Path) -> std::io::Result<()> {
+    if crate::fs::is_dir(dir) && load(dir).is_some() {
+        return Ok(());
+    }
+    crate::io::create_dir_all_durable(dir)
+}
+
 pub(crate) fn mark_file_name() -> &'static str {
     "durable.mark"
 }
@@ -255,22 +265,77 @@ impl MarkFile {
     /// Open or create the mark. A created mark's name is durable only once
     /// `dir` is synced, which the caller does before relying on it: the repair
     /// rule rests on the mark existing after a power loss.
+    #[cfg(test)]
     pub(super) fn open(dir: &Path) -> std::io::Result<Self> {
+        Ok(Self::open_existing(dir)?.0)
+    }
+
+    /// Open or create the mark, returning the handle, any valid mark already
+    /// on disk, and whether the file had to be created.
+    pub(super) fn open_existing(dir: &Path) -> std::io::Result<(Self, Option<DurableMark>, bool)> {
+        let path = dir.join(mark_file_name());
+        let existed = crate::fs::try_exists(&path)?;
+        let existing = if existed { load(dir) } else { None };
         let file = crate::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(dir.join(mark_file_name()))?;
-        Ok(Self {
-            file,
-            dir: dir.to_path_buf(),
-            state: Mutex::new(MarkState::default()),
-            #[cfg(test)]
-            fail_next_write: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(any(test, feature = "fault-injection"))]
-            fail_poison_marker: std::sync::atomic::AtomicBool::new(false),
-        })
+            .open(&path)?;
+        Ok((
+            Self {
+                file,
+                dir: dir.to_path_buf(),
+                state: Mutex::new(MarkState::default()),
+                #[cfg(test)]
+                fail_next_write: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(any(test, feature = "fault-injection"))]
+                fail_poison_marker: std::sync::atomic::AtomicBool::new(false),
+            },
+            existing,
+            !existed,
+        ))
+    }
+
+    /// Seed the in-memory mark state from an already durable on-disk mark
+    /// without rewriting or syncing the file (#3443).
+    pub(super) fn seed(&self, mark: DurableMark) {
+        let mut state = self.state.lock();
+        state.last = Some(mark);
+        state.synced = Some(mark);
+    }
+
+    /// Open `durable.mark` for `active`, skipping the active sync, mark
+    /// rewrite, and directory flush on a clean reopen whose on-disk mark
+    /// already matches `active` (#3443).
+    pub(super) fn open_for_log(
+        dir: &Path,
+        active: &mut crate::segment::SegmentWriter,
+        created_active: bool,
+        had_poison: bool,
+        truncated_bytes: u64,
+    ) -> crate::Result<Self> {
+        let opening_mark = DurableMark {
+            segment: active.id(),
+            synced_bytes: active.size_bytes(),
+        };
+        let (mark, existing_mark, mark_created) = Self::open_existing(dir)?;
+        let created_files = created_active || mark_created;
+        if !created_files
+            && !had_poison
+            && truncated_bytes == 0
+            && existing_mark == Some(opening_mark)
+        {
+            active.mark_synced(opening_mark.synced_bytes);
+            mark.seed(opening_mark);
+        } else {
+            active.sync()?;
+            mark.record_durably(opening_mark)?;
+            if created_files {
+                crate::io::sync_dir(dir).map_err(crate::StorageError::Io)?;
+            }
+        }
+        Ok(mark)
     }
 
     /// Leave a marker beside the mark saying the log was poisoned, with the

@@ -399,3 +399,23 @@ fn a_cut_after_a_roll_without_a_spare_opens() {
         assert!(provisional_files(&sim.dir()).is_empty(), "{at}");
     }
 }
+
+/// A cleanly synced `FrameLog` whose durable mark already matches its active
+/// segment reopens without issuing any file or directory sync (#3443).
+#[test]
+fn clean_reopen_issues_no_fsyncs() {
+    let sim = Sim::new("clean-reopen", 0);
+    {
+        let mut log = open(&sim.dir(), None).expect("open");
+        append(&mut log, &history(1, 5)).expect("append");
+        log.sync().expect("sync");
+    }
+
+    sim_fs::fail_flush(&sim.0, 0).expect("arm");
+    let log = open(&sim.dir(), None).expect("reopen");
+    assert!(
+        !sim_fs::flush_failed(&sim.0).expect("disarm"),
+        "clean FrameLog reopen issued a file or directory sync"
+    );
+    assert_eq!(entries(&log, 1, 6), history(1, 5));
+}

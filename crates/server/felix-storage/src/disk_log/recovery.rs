@@ -71,6 +71,9 @@ pub(super) struct Recovered {
     pub index_rebuilds: usize,
     /// Producer marks in the active segment, from its full scan.
     pub active_marks: Vec<(Offset, RecordMark, u64)>,
+    /// Whether recovery created a new active segment whose directory entry
+    /// still needs a directory sync.
+    pub created_active: bool,
 }
 
 /// Open, validate and repair every segment for one shard: plan what to do,
@@ -110,7 +113,7 @@ pub(super) fn recover_shard(
 fn apply(dir: &Path, label: &str, config: &LogConfig, plan: RecoveryPlan) -> Result<Recovered> {
     // The directory entry itself must be durable, or a crash could lose a shard
     // that already reported successful writes.
-    create_dir_all_durable(dir)?;
+    durable_mark::ensure_dir_durable(dir)?;
     for step in plan.steps {
         apply_step(dir, label, step)?;
     }
@@ -129,6 +132,7 @@ fn apply(dir: &Path, label: &str, config: &LogConfig, plan: RecoveryPlan) -> Res
             truncated_bytes: 0,
             index_rebuilds: 0,
             active_marks: Vec::new(),
+            created_active: true,
         }),
         End::Resume(resume) => resume_active(dir, label, config, *resume),
     }
@@ -290,6 +294,7 @@ fn resume_active(dir: &Path, label: &str, config: &LogConfig, resume: Resume) ->
         // always counts as a rebuild.
         index_rebuilds: sealed_index_rebuilds + 1,
         active_marks,
+        created_active: false,
     })
 }
 

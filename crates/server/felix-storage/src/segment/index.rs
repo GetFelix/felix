@@ -174,8 +174,9 @@ impl SparseIndex {
         for entry in &self.entries {
             writer.write_all(&entry.encode())?;
         }
+        // Indexes are derived and rebuilt from the segment whenever missing
+        // or stale, so flushing to the OS page cache is enough (#3443).
         writer.flush()?;
-        crate::io::sync_all(&writer.into_inner().map_err(|e| e.into_error())?)?;
         Ok(())
     }
 }
@@ -306,12 +307,10 @@ impl IndexWriter {
         Ok(())
     }
 
-    /// Durably persist the index. Used when sealing a segment, where the extra
-    /// sync is amortised over the whole segment.
+    /// Flush unwritten index entries to the OS. Indexes are derived and
+    /// rebuildable from the segment, so a device sync buys nothing (#3443).
     pub fn sync(&mut self) -> Result<()> {
-        self.flush()?;
-        crate::io::sync_all(&self.file)?;
-        Ok(())
+        self.flush()
     }
 
     pub fn into_index(self) -> SparseIndex {

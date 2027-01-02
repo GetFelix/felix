@@ -327,7 +327,6 @@ async fn opening_a_log_flushes_its_directory_once() {
     let placed = dir.path().join("placed");
     for (path, base, label) in [
         (&fresh, None, "a new log"),
-        (&fresh, None, "an existing log"),
         (&placed, Some(40), "a log placed at a base"),
     ] {
         let syncs = dir_syncs_opening(path, base);
@@ -339,6 +338,13 @@ async fn opening_a_log_flushes_its_directory_once() {
             );
         }
     }
+    // Reopening a cleanly stopped log needs no directory flush because its
+    // segment and durable mark entries are already durable (#3443).
+    let reopen_syncs = dir_syncs_opening(&fresh, None);
+    assert!(
+        reopen_syncs.is_empty(),
+        "clean reopen should not flush its directory: {reopen_syncs:?}"
+    );
 }
 
 /// `commit_now` answers what `commit` would without waiting, and nothing
@@ -840,4 +846,89 @@ async fn the_idle_check_cannot_tell_while_a_lock_is_held() {
         assert_eq!(log.inner.fully_durable_now(), None);
     }
     assert_eq!(log.inner.fully_durable_now(), Some(true));
+}
+
+/// A cleanly shut down `DiskLog` whose durable mark already matches its active
+/// segment reopens without issuing any file or directory sync (#3443).
+#[cfg(feature = "sim")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_reopen_issues_no_fsyncs() {
+    use crate::sim_fs;
+
+    let root = std::env::temp_dir().join(format!(
+        "felix-simfs-clean-reopen-disklog-{}",
+        std::process::id()
+    ));
+    sim_fs::register_root(&root);
+    let dir = root.join("log");
+    let active = {
+        let log = DiskLog::open(&dir, "t/ns/s/0", config(FsyncMode::OnCommit)).expect("open");
+        log.append(&records(&["a", "b"])).await.expect("append");
+        log.shutdown().await.expect("shutdown");
+        log.segments().pop().expect("active segment")
+    };
+    assert_eq!(
+        super::durable_mark::load(&dir),
+        Some(super::durable_mark::DurableMark {
+            segment: active.id,
+            synced_bytes: active.size_bytes,
+        }),
+        "clean shutdown must leave durable.mark at active end"
+    );
+
+    crate::io::SYNCS.with(|s| s.set(0));
+    crate::io::SYNC_SITES.with(|s| s.borrow_mut().clear());
+    crate::io::DIR_SYNCS.with(|s| s.borrow_mut().clear());
+    sim_fs::fail_flush(&root, 0).expect("arm");
+    let reopened = DiskLog::open(&dir, "t/ns/s/0", config(FsyncMode::OnCommit)).expect("reopen");
+    let flushed = sim_fs::flush_failed(&root).expect("disarm");
+    let syncs = crate::io::SYNCS.with(|s| s.get());
+    let sites = crate::io::SYNC_SITES.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let dirs = crate::io::DIR_SYNCS.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    assert!(
+        !flushed && syncs == 0,
+        "clean DiskLog reopen issued syncs: flushed={flushed}, syncs={syncs}, sites={sites:?}, dirs={dirs:?}"
+    );
+    assert_eq!(read_all(&reopened, 0).await, vec!["a", "b"]);
+    reopened.shutdown().await.expect("shutdown");
+    sim_fs::unregister_root(&root);
+}
+
+/// Sealing an already-synced segment without preallocated tail issues zero
+/// syncs on the sealed segment or its derived index, and sealing an unsynced
+/// segment issues at most one `sync_data` (#3443).
+#[cfg(feature = "sim")]
+#[test]
+fn segment_seal_issues_at_most_one_sync() {
+    use crate::segment::SegmentWriter;
+    use crate::sim_fs;
+
+    let root =
+        std::env::temp_dir().join(format!("felix-simfs-segment-seal-{}", std::process::id()));
+    sim_fs::register_root(&root);
+    let dir = root.join("seg");
+    crate::fs::create_dir_all(&dir).expect("mkdir");
+
+    // Already-synced segment: seal must issue 0 flushes.
+    let mut synced_writer = SegmentWriter::create(&dir, 0, 0, 0, 0, 64).expect("create");
+    synced_writer.append(&records(&["a"])).expect("append");
+    synced_writer.sync().expect("sync");
+    sim_fs::fail_flush(&root, 0).expect("arm synced seal");
+    synced_writer.seal().expect("seal synced segment");
+    assert!(
+        !sim_fs::flush_failed(&root).expect("disarm synced seal"),
+        "sealing an already-synced segment issued an unnecessary flush"
+    );
+
+    // Unsynced segment: seal must issue exactly 1 flush (no second flush on index or set_len).
+    let mut unsynced_writer = SegmentWriter::create(&dir, 1, 1, 0, 0, 64).expect("create");
+    unsynced_writer.append(&records(&["b"])).expect("append");
+    sim_fs::fail_flush(&root, 1).expect("arm unsynced seal");
+    unsynced_writer.seal().expect("seal unsynced segment");
+    assert!(
+        !sim_fs::flush_failed(&root).expect("disarm unsynced seal"),
+        "sealing an unsynced segment issued more than one flush"
+    );
+
+    sim_fs::unregister_root(&root);
 }

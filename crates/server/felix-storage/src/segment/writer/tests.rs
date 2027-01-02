@@ -690,12 +690,9 @@ fn a_segment_data_flush_is_tagged_as_a_segment_flush() {
     writer.seal().expect("seal");
     let sites = take_sync_sites();
     assert_eq!(
-        sites
-            .iter()
-            .filter(|site| **site == crate::io::IoSite::Segment)
-            .count(),
-        2,
-        "the sync before the seal and the one after the trim: {sites:?}"
+        sites,
+        [crate::io::IoSite::Segment],
+        "seal consolidates into a single segment data sync with no index sync: {sites:?}"
     );
 }
 
