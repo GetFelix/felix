@@ -1254,11 +1254,37 @@ fn a_raft_leader_balances_outside_its_set_by_swapping_the_busiest_follower() {
     assert_eq!(leader, "broker-d");
 }
 
-/// A swap that would put two of a set's three copies in one zone is not
-/// made, even for balance: nothing would spread the set again.
+/// A swap never puts two of a set's three copies in one zone, even when a
+/// follower in another zone holds more copies: `broker-d` in `z1` cannot take
+/// busier follower `broker-c`'s seat in `z3`, so it takes `broker-a`'s own
+/// seat in `z1` via `seat_moved` (#3586), keeping all three zones.
 #[test]
 fn a_raft_leader_balances_outside_its_set_only_where_the_set_keeps_its_zones() {
-    // `orders` alone: no broker leads two more in total than `broker-d`.
+    let (streams, existing) = three_of_four();
+    let nodes = vec![
+        zoned("broker-a", "z1"),
+        zoned("broker-b", "z2"),
+        zoned("broker-c", "z3"),
+        zoned("broker-d", "z1"),
+    ];
+
+    let plan = plan_with(&streams, &[], &nodes, &existing, &NothingCaughtUp, raft());
+
+    let (from, to, leader) = the_swap(&plan);
+    assert_eq!((from.as_str(), to.as_str()), ("broker-a", "broker-d"));
+    assert_eq!(leader, "broker-d");
+    let (_, _, written) = plan.moves().next().expect("one move");
+    assert_eq!(
+        written.replicas,
+        vec!["broker-b".to_string(), "broker-c".to_string()]
+    );
+}
+
+/// When the taker shares the leader's own zone and no follower can give up its
+/// seat without losing a zone, balance gives up the leader's own seat via
+/// `seat_moved` (#3586) even on a single stream, keeping all three zones.
+#[test]
+fn a_raft_leader_balances_outside_its_set_by_swapping_the_leader_in_its_zone() {
     let (mut streams, mut existing) = three_of_four();
     streams.retain(|stream| stream.stream == "orders");
     existing.retain(|assignment| assignment.key.stream == "orders");
@@ -1271,7 +1297,14 @@ fn a_raft_leader_balances_outside_its_set_only_where_the_set_keeps_its_zones() {
 
     let plan = plan_with(&streams, &[], &nodes, &existing, &NothingCaughtUp, raft());
 
-    assert_eq!(plan.moves().count(), 0, "{plan:?}");
+    let (from, to, leader) = the_swap(&plan);
+    assert_eq!((from.as_str(), to.as_str()), ("broker-a", "broker-d"));
+    assert_eq!(leader, "broker-d");
+    let (_, _, written) = plan.moves().next().expect("one move");
+    assert_eq!(
+        written.replicas,
+        vec!["broker-b".to_string(), "broker-c".to_string()]
+    );
 }
 
 /// The follower in the new broker's zone gives its seat up, though another

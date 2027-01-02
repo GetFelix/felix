@@ -263,11 +263,10 @@ fn zoned(id: &str, zone: &str) -> Node {
 }
 
 /// Six brokers in three zones, three copies a shard: balancing the stream's
-/// leaders keeps every shard in three zones. Every set starts as
-/// `a-0`/`b-0`/`c-0`, so `a-1` can only take the seat `a-0` holds, and only
-/// from a set another broker leads; that broker would have to go past its
-/// share first, and a later move could hand that leader back. So `a-0`
-/// keeps two over its share and `a-1` gets none (#3434).
+/// leaders keeps every shard in three zones and reaches the even layout.
+/// Every set starts as `a-0`/`b-0`/`c-0`, so `a-1` can only take `a-0`'s own
+/// seat without losing a zone; `balanced_outside` gives up the leader's seat
+/// through `seat_moved` while keeping the no-return property (#3586).
 #[test]
 fn balancing_across_zones_keeps_each_shard_spread() {
     let ids = ["a-0", "b-0", "c-0", "a-1", "b-1", "c-1"];
@@ -278,7 +277,7 @@ fn balancing_across_zones_keeps_each_shard_spread() {
     let moved = converge_on(&nodes, &streams, &[], &mut existing, 2_000);
 
     let counts = spread_on(&ids, &existing, None, Some("s"));
-    assert_eq!(counts, vec![4, 2, 2, 0, 2, 2], "after {moved:?}");
+    assert_eq!(counts, vec![2, 2, 2, 2, 2, 2], "after {moved:?}");
     assert_no_move_undone(&moved);
     for a in &existing {
         let zones: BTreeSet<&str> = a.nodes().map(|n| &n[..1]).collect();
