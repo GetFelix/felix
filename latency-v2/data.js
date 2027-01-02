@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798875577062,
+  "lastUpdate": 1798876107278,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -119460,6 +119460,72 @@ window.BENCHMARK_DATA = {
             "range": "982.26",
             "unit": "us",
             "extra": "trials: 5\nmedian: 2234.00\nmean: 1693.20\nstdev: 982.26\ncv: 58.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d56d0061e1e09d44fdb78efb539c3d3745613160",
+          "message": "fix(storage): track roll_now tasks and quiesce background writers before crash_image (#4256)\n\nThree fixes for the race where crash_image copied a live directory while a\nbackground writer renamed or unlinked a file underneath:\n\n1. Track the background rollover spawned by LogInner::roll_now in roll_task\n   and wait until roll_pending clears in DiskLog::wait_for_roll, so\n   aborting a compaction pass mid-roll_now no longer leaves a detached\n   rollover mutating files past shutdown or crash-image quiescing.\n2. Serialize Compactor::spawn with the stop flag under the tasks lock, and\n   mark the compactor stopped in Compactor::kill so no new compaction pass\n   can start after kill returns.\n3. Quiesce DiskLog background writers (without flushing dirty buffers)\n   before copying the directory in crash_image callers across counter_log,\n   log_cache, replica_state, and offload tests.\n\nSpec-Unaffected: only adds a test-only crash_image helper on LogCacheStore and fixes background rollover/compactor quiescing; no protocol or Raft state machine behavior changes.\nCloses #3605\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T07:32:44Z",
+          "tree_id": "24e33888b6c1404677f7bd527cd3f78ec384b6ad",
+          "url": "https://github.com/GetFelix/felix/commit/d56d0061e1e09d44fdb78efb539c3d3745613160"
+        },
+        "date": 1798876046423,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 106,
+            "range": "1.10",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 106.00\nmean: 106.20\nstdev: 1.10\ncv: 1.03%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 152,
+            "range": "4.67",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 152.00\nmean: 151.40\nstdev: 4.67\ncv: 3.08%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 199,
+            "range": "69.17",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 199.00\nmean: 232.80\nstdev: 69.17\ncv: 29.71%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 135,
+            "range": "0.89",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 135.00\nmean: 135.60\nstdev: 0.89\ncv: 0.66%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 286,
+            "range": "19.37",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 286.00\nmean: 293.40\nstdev: 19.37\ncv: 6.60%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 544,
+            "range": "376.25",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 544.00\nmean: 686.00\nstdev: 376.25\ncv: 54.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
