@@ -81,7 +81,7 @@ pub(crate) struct ReportRequest {
     pub(crate) kept_bytes: BTreeMap<String, u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TenantUsageAnswer {
     pub(crate) tenant_id: String,
     #[serde(default)]
@@ -90,7 +90,7 @@ pub(crate) struct TenantUsageAnswer {
     pub(crate) settled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NamespaceUsageAnswer {
     pub(crate) tenant_id: String,
     pub(crate) namespace: String,
@@ -99,7 +99,7 @@ pub(crate) struct NamespaceUsageAnswer {
     pub(crate) used_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ShardUsageAnswer {
     pub(crate) tenant_id: String,
     pub(crate) namespace: String,
@@ -129,6 +129,123 @@ pub(crate) struct ReportResponse {
     pub(crate) low_disk_nodes: Vec<String>,
 }
 
+/// Persisted on-disk copy of the last complete storage-usage answer so a
+/// broker restarted during a control-plane outage still enforces quotas.
+pub(crate) const ANSWER_FILE_NAME: &str = "storage-usage-answer.json";
+const ANSWER_TMP_NAME: &str = "storage-usage-answer.json.tmp";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PersistedAnswer {
+    pub(crate) control_plane_term: u64,
+    #[serde(default)]
+    pub(crate) answer_version: Option<String>,
+    #[serde(default)]
+    pub(crate) tenants: Vec<TenantUsageAnswer>,
+    #[serde(default)]
+    pub(crate) namespaces: Vec<NamespaceUsageAnswer>,
+    #[serde(default)]
+    pub(crate) shards: Vec<ShardUsageAnswer>,
+}
+
+impl PersistedAnswer {
+    pub(crate) fn to_guard_input(&self) -> felix_broker::StorageAnswerInput {
+        felix_broker::StorageAnswerInput {
+            control_plane_term: self.control_plane_term,
+            full: true,
+            tenants: self
+                .tenants
+                .iter()
+                .map(|t| felix_broker::TenantAnswerInput {
+                    tenant_id: t.tenant_id.clone(),
+                    limit_bytes: t.limit_bytes,
+                    used_bytes: t.used_bytes,
+                    settled: t.settled,
+                })
+                .collect(),
+            namespaces: self
+                .namespaces
+                .iter()
+                .map(|ns| felix_broker::NamespaceAnswerInput {
+                    tenant_id: ns.tenant_id.clone(),
+                    namespace: ns.namespace.clone(),
+                    limit_bytes: ns.limit_bytes,
+                    used_bytes: ns.used_bytes,
+                })
+                .collect(),
+            shards: self
+                .shards
+                .iter()
+                .map(|s| felix_broker::ShardAnswerInput {
+                    key: felix_broker::ShardQuotaKey::new(
+                        &s.tenant_id,
+                        &s.namespace,
+                        &s.stream,
+                        s.kind == ShardKind::Cache,
+                        s.shard,
+                    ),
+                    incarnation: s.incarnation,
+                    bytes: s.bytes,
+                    replicas: s.replicas,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Write `answer` atomically beside the existing file and rename it into place.
+/// On failure (e.g. a full disk), the previous file stays intact.
+pub(crate) fn persist_answer(
+    root: &std::path::Path,
+    answer: &PersistedAnswer,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(answer)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let tmp = root.join(ANSWER_TMP_NAME);
+    let target = root.join(ANSWER_FILE_NAME);
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &target)?;
+    Ok(())
+}
+
+/// Load the last persisted answer from `root`, or return `None` (logging why)
+/// when missing or unreadable.
+pub(crate) fn load_persisted_answer(root: &std::path::Path) -> Option<PersistedAnswer> {
+    let path = root.join(ANSWER_FILE_NAME);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!(
+                path = %path.display(),
+                "no persisted storage-usage answer file; enforcing quotas once first control-plane answer arrives"
+            );
+            return None;
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "could not read persisted storage-usage answer file; enforcing nothing until first control-plane answer arrives"
+            );
+            return None;
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(parsed) => Some(parsed),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "could not decode persisted storage-usage answer file; enforcing nothing until first control-plane answer arrives"
+            );
+            None
+        }
+    }
+}
+
 /// Complete usage answer assembled from one or more pages and applied locally.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct AppliedAnswer {
@@ -139,6 +256,20 @@ pub(crate) struct AppliedAnswer {
 }
 
 impl AppliedAnswer {
+    fn to_persisted(
+        &self,
+        control_plane_term: u64,
+        answer_version: Option<String>,
+    ) -> PersistedAnswer {
+        PersistedAnswer {
+            control_plane_term,
+            answer_version,
+            tenants: self.tenants.values().cloned().collect(),
+            namespaces: self.namespaces.values().cloned().collect(),
+            shards: self.shards.values().cloned().collect(),
+        }
+    }
+
     fn apply(&mut self, full: bool, pages: Vec<ReportResponse>) {
         if full {
             self.tenants.clear();
@@ -203,7 +334,8 @@ impl Reporter {
 
     /// Run one reporting round: send changed (or full) led shard sizes in
     /// batches of at most 1024, assemble any multi-page answer whole, apply
-    /// it, and update `guard`'s low-disk peer set.
+    /// it, and update `guard`'s low-disk peer set and quota estimates.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn round<L: ControlPlaneLink>(
         &mut self,
@@ -215,6 +347,35 @@ impl Reporter {
         led: &[ShardSample],
         kept_bytes: BTreeMap<String, u64>,
         guard: &StorageGuard,
+    ) -> bool {
+        self.round_with_local(
+            link,
+            node_id,
+            bearer,
+            incarnation,
+            storage_id,
+            led,
+            Vec::new(),
+            kept_bytes,
+            guard,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn round_with_local<L: ControlPlaneLink>(
+        &mut self,
+        link: &L,
+        node_id: &str,
+        bearer: Option<&str>,
+        incarnation: u64,
+        storage_id: &str,
+        led: &[ShardSample],
+        local_shards: Vec<felix_broker::LocalShardSample>,
+        kept_bytes: BTreeMap<String, u64>,
+        guard: &StorageGuard,
+        persist_dir: Option<&std::path::Path>,
     ) -> bool {
         if self.incarnation != Some(incarnation) {
             self.incarnation = Some(incarnation);
@@ -323,6 +484,24 @@ impl Reporter {
             let now = Instant::now();
             self.last_answer_at = Some(now);
             guard.set_low_disk_peers(self.applied.low_disk_nodes.iter().cloned(), now);
+            let persisted = self
+                .applied
+                .to_persisted(self.control_plane_term, self.last_answer_version.clone());
+            guard.apply_storage_answer(persisted.to_guard_input(), local_shards, now);
+            if let Some(dir) = persist_dir {
+                let dir = dir.to_path_buf();
+                let to_save = persisted;
+                if let Err(err) =
+                    tokio::task::spawn_blocking(move || persist_answer(&dir, &to_save))
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "could not persist storage-usage answer file; previous file remains in force"
+                    );
+                }
+            }
         }
         self.record_age_metric();
         true
@@ -405,7 +584,42 @@ fn measure_kept(
     })
 }
 
-/// Report this broker's led shard storage sizes every [`INTERVAL`] until `stop`.
+fn collect_usage(shards: &RaftShards) -> (Vec<ShardSample>, Vec<felix_broker::LocalShardSample>) {
+    let all = shards.all_storage_usage();
+    let mut led = Vec::new();
+    let mut local = Vec::with_capacity(all.len());
+    for (group, leading, term, bytes, voters) in all {
+        if leading {
+            led.push(ShardSample {
+                tenant_id: group.shard.tenant_id.clone(),
+                namespace: group.shard.namespace.clone(),
+                stream: group.shard.stream.clone(),
+                kind: group.shard.kind,
+                shard: group.shard.shard,
+                incarnation: group.epoch,
+                term,
+                bytes,
+            });
+        }
+        local.push(felix_broker::LocalShardSample {
+            key: felix_broker::ShardQuotaKey::new(
+                &group.shard.tenant_id,
+                &group.shard.namespace,
+                &group.shard.stream,
+                group.shard.kind == ShardKind::Cache,
+                group.shard.shard,
+            ),
+            incarnation: Some(group.epoch),
+            counted_bytes: bytes,
+            leading,
+            replicas: voters,
+        });
+    }
+    (led, local)
+}
+
+/// Report this broker's led shard storage sizes every [`INTERVAL`] (and at
+/// once when leadership starts on a shard of a limited tenant) until `stop`.
 pub(crate) async fn run<L: ControlPlaneLink>(
     shards: Arc<RaftShards>,
     link: L,
@@ -416,47 +630,55 @@ pub(crate) async fn run<L: ControlPlaneLink>(
     stop: CancellationToken,
 ) {
     let mut reporter = Reporter::default();
+    if let Some(root) = shards.durable_root() {
+        let dir = root.clone();
+        if let Ok(Some(persisted)) =
+            tokio::task::spawn_blocking(move || load_persisted_answer(&dir)).await
+        {
+            let (_, local) = collect_usage(&shards);
+            shards.storage_guard().apply_storage_answer(
+                persisted.to_guard_input(),
+                local,
+                Instant::now(),
+            );
+            reporter.control_plane_term = persisted.control_plane_term;
+            reporter.last_answer_version = persisted.answer_version;
+        }
+    }
     let storage_hex = storage_id.to_hex();
+    let wake = shards.storage_guard().leader_report_wake();
     let mut every = tokio::time::interval(INTERVAL);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
             _ = every.tick() => {}
+            () = wake.notified() => {}
         }
         let Some((incarnation, _)) = registration.registration() else {
             continue;
         };
         let bearer = credential.as_ref().map(|credential| credential.bearer());
-        let led: Vec<ShardSample> = shards
-            .led_storage_usage()
-            .into_iter()
-            .map(|(group, term, bytes)| ShardSample {
-                tenant_id: group.shard.tenant_id.clone(),
-                namespace: group.shard.namespace.clone(),
-                stream: group.shard.stream.clone(),
-                kind: group.shard.kind,
-                shard: group.shard.shard,
-                incarnation: group.epoch,
-                term,
-                bytes,
-            })
-            .collect();
+        let (led, local_shards) = collect_usage(&shards);
         let known = shards.known_shard_tenants();
         let root = shards.durable_root();
-        let kept_bytes = tokio::task::spawn_blocking(move || measure_kept(root.as_deref(), &known))
-            .await
-            .unwrap_or_default();
+        let root_for_kept = root.clone();
+        let kept_bytes =
+            tokio::task::spawn_blocking(move || measure_kept(root_for_kept.as_deref(), &known))
+                .await
+                .unwrap_or_default();
         let guard = shards.storage_guard();
-        let round = reporter.round(
+        let round = reporter.round_with_local(
             &link,
             &node_id,
             bearer.as_deref().map(String::as_str),
             incarnation,
             &storage_hex,
             &led,
+            local_shards,
             kept_bytes,
             guard,
+            root.as_deref(),
         );
         tokio::select! {
             () = stop.cancelled() => return,

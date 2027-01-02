@@ -32,6 +32,7 @@ pub use publish::{
     Attribution, ClaimedPublish, IdempotentClaim, IdempotentOutcome, IdempotentProposal,
     LogDelivery, OwedRecords, OwedSequences, ProducerTurn, ProposalCommitted, ProposalFailed,
     ProposedPublish, PublishOutcome, RECORD_SEQUENCE_WRAP, RecordsClaim, SequenceReuse,
+    encoded_stream_entry_bytes,
 };
 pub use read::ReadPage;
 pub use shard_logs::LogKind;

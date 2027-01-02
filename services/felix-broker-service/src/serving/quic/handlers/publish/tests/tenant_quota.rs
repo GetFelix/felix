@@ -520,3 +520,48 @@ async fn a_low_disk_refuses_a_publish_nobody_would_answer_later() {
     stop.cancel();
     groups.shutdown().await;
 }
+
+/// **The publish byte rate limit charges encoded frame bytes, not payload
+/// bytes**, so a flood of 1-byte records cannot multiply disk writes by 65x.
+#[tokio::test]
+async fn small_publishes_are_charged_encoded_frame_bytes() {
+    let (mut ctx, _rx, _tx) = make_publish_context(8);
+    // 100 bytes/sec with 1 s burst = 100 bytes capacity.
+    // A single 1-byte publish encodes to 44 (frame) + 20 (record) + 1 = 65 bytes.
+    ctx.tenant_rates = Arc::new(TenantRates::new(&LimitsConfig {
+        tenant_publish_default: TenantQuota {
+            bytes_per_sec: 100,
+            msgs_per_sec: 0,
+        },
+        tenant_publish_burst_ms: 1_000,
+        ..LimitsConfig::default()
+    }));
+    let one_byte = || PublishJob {
+        payloads: vec![Bytes::from_static(b"x")],
+        ..make_job()
+    };
+
+    // First 1-byte publish takes 65 bytes (35 bytes left).
+    assert!(
+        enqueue_tenant_publish(&ctx, "t1", one_byte(), EnqueuePolicy::Fail, None)
+            .await
+            .expect("first fits")
+    );
+    // Second 1-byte publish takes 65 bytes (goes -30 bytes into debt, still admitted).
+    assert!(
+        enqueue_tenant_publish(&ctx, "t1", one_byte(), EnqueuePolicy::Fail, None)
+            .await
+            .expect("second admitted into debt")
+    );
+    // Third 1-byte publish sees debt and is refused! Under payload-only
+    // charging, 100 1-byte publishes would have passed.
+    let err = enqueue_tenant_publish(&ctx, "t1", one_byte(), EnqueuePolicy::Fail, None)
+        .await
+        .expect_err("third must be rate-limited by encoded bytes");
+    let refusal = ClientError::not_enqueued(&err);
+    assert_eq!(refusal.code(), &felix_wire::ErrorCode::Overloaded);
+    assert_eq!(
+        refusal.detail().and_then(|d| d.reason.as_deref()),
+        Some(TENANT_QUOTA_REASON)
+    );
+}

@@ -201,7 +201,7 @@ async fn enqueue(
         fence_now(publish_ctx, &job.target)?;
         // Advisory: the write is asked again when it is proposed. This saves
         // the queue space, and tells a client that only hears of the enqueue.
-        if let Err(refused) = storage_now(publish_ctx, tenant, &job.target) {
+        if let Err(refused) = storage_now(publish_ctx, tenant, &job) {
             if job.acked_on_enqueue {
                 return Err(refused.into());
             }
@@ -392,7 +392,7 @@ pub(crate) async fn enqueue_acked_tenant_publish(
     pending: &mut Option<PendingAck>,
 ) -> Result<Enqueued> {
     let messages = job.payloads.len() as u64;
-    let bytes = job.payloads.iter().map(Bytes::len).sum::<usize>() as u64;
+    let bytes = encoded_publish_bytes(&job);
     let rates = &publish_ctx.tenant_rates;
     if let Err(wait) = rates.try_admit(tenant, messages, bytes) {
         match policy {
@@ -458,9 +458,10 @@ pub(crate) async fn admit_unqueued(
     messages: u64,
     bytes: usize,
 ) -> Result<AdmissionPermit, ClientError> {
+    let rate_bytes = crate::serving::limits::encoded_rate_bytes(messages, bytes as u64);
     if let Err(wait) = publish_ctx
         .tenant_rates
-        .try_admit(tenant, messages, bytes as u64)
+        .try_admit(tenant, messages, rate_bytes)
     {
         tenants::record_throttled(tenant, tenants::THROTTLE_REFUSED);
         return Err(ClientError::tenant_quota(wait));
@@ -554,14 +555,31 @@ fn fence_now(publish_ctx: &PublishContext, target: &PublishTarget) -> Result<()>
     }
 }
 
+/// Encoded log bytes charged to the publish rate limiter and advisory quota
+/// check for one `PublishJob`, treating the job as its own frame.
+fn encoded_publish_bytes(job: &PublishJob) -> u64 {
+    let idempotent = matches!(job.target, PublishTarget::Idempotent { .. });
+    let sealed = match &job.target {
+        PublishTarget::Resolved { handle, .. } | PublishTarget::Idempotent { handle, .. } => {
+            handle.log().is_some_and(felix_broker::StreamLog::is_sealed)
+        }
+        _ => false,
+    };
+    let attribution = felix_broker::Attribution {
+        publisher: job.publisher.clone(),
+        headers: job.headers.clone(),
+    };
+    felix_broker::encoded_stream_entry_bytes(&job.payloads, &attribution, None, idempotent, sealed)
+}
+
 /// Whether this broker takes new data for a local durable write. The owner
 /// decides for a forward, and an in-memory stream writes nothing to the disk.
 fn storage_now(
     publish_ctx: &PublishContext,
     tenant: &str,
-    target: &PublishTarget,
+    job: &PublishJob,
 ) -> felix_broker::Result<()> {
-    match (target, publish_ctx.engine.storage_guard()) {
+    match (&job.target, publish_ctx.engine.storage_guard()) {
         (
             PublishTarget::Resolved {
                 handle,
@@ -574,13 +592,26 @@ fn storage_now(
                 ..
             },
             Some(guard),
-        ) if handle.is_durable() => guard.admit_write_for_shard(
-            &shard.tenant_id,
-            &shard.namespace,
-            &shard.stream,
-            false,
-            shard.shard,
-        ),
+        ) if handle.is_durable() => {
+            if guard.has_any_quota() {
+                let key = felix_broker::ShardQuotaKey::new(
+                    &shard.tenant_id,
+                    &shard.namespace,
+                    &shard.stream,
+                    false,
+                    shard.shard,
+                );
+                guard.admit_advisory_with_cost(&key, encoded_publish_bytes(job))
+            } else {
+                guard.admit_write_for_shard(
+                    &shard.tenant_id,
+                    &shard.namespace,
+                    &shard.stream,
+                    false,
+                    shard.shard,
+                )
+            }
+        }
         (
             PublishTarget::Resolved { handle, .. } | PublishTarget::Idempotent { handle, .. },
             Some(guard),

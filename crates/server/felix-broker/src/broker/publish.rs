@@ -15,7 +15,7 @@ pub(crate) use completion::{deliver_from_log, spawn_release};
 pub use per_record::{OwedSequences, RECORD_SEQUENCE_WRAP, RecordsClaim};
 pub use proposed::{
     Attribution, IdempotentProposal, OwedRecords, ProducerTurn, ProposalCommitted, ProposalFailed,
-    ProposedPublish,
+    ProposedPublish, encoded_stream_entry_bytes,
 };
 pub(in crate::broker) use proposed::{Expected, HeldCommit, HeldTrim};
 

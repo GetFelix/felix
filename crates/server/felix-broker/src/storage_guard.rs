@@ -7,13 +7,20 @@
 //! disk reserve and no quotas refuses nothing.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::error::{BrokerError, Result};
+
+mod quota;
+use quota::TenantQuotaState;
+pub use quota::{
+    HOLD_HIGH_DURATION, LocalShardSample, MIN_SHARD_STORAGE_BYTES, NamespaceAnswerInput,
+    PendingWrite, ShardAnswerInput, ShardQuotaKey, StorageAnswerInput, TenantAnswerInput,
+};
 
 /// How long a leader remembers which other nodes reported a low disk before
 /// falling back to its own disk alone (docs/tenant-storage-quotas-design.md).
@@ -93,6 +100,13 @@ pub struct StorageGuard {
     any_peer_low: AtomicBool,
     peer_disk: RwLock<PeerDiskState>,
     shard_members: RwLock<HashMap<ShardDiskKey, Vec<String>>>,
+    /// Whether `quotas` holds at least one tenant or namespace with a limit,
+    /// so the hot publish path takes no lock when no storage quota is set.
+    any_quota: AtomicBool,
+    quotas: RwLock<HashMap<String, Arc<Mutex<TenantQuotaState>>>>,
+    /// Woken when this broker starts leading a shard of a tenant that has a
+    /// storage limit, so the usage reporter sends a report immediately.
+    leader_report_wake: Arc<tokio::sync::Notify>,
     /// Whether `tenants` holds a full tenant or namespace, so a group request
     /// on a broker without one takes no lock.
     any_full: AtomicBool,

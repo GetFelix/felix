@@ -1295,5 +1295,37 @@ fn read_error(err: felix_storage::StorageError) -> BrokerError {
     }
 }
 
+impl StreamLog {
+    /// Counted storage bytes (`max(log + snapshot, 1 MiB)`) for a Raft frame
+    /// log, or `None` for a non-Raft record log.
+    pub fn counted_storage_bytes(&self) -> Option<u64> {
+        match &self.log {
+            Backend::Disk(_) => None,
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => Some(frames.counted_storage_bytes()),
+        }
+    }
+
+    /// Raw bytes held by a Raft frame log's segments before applying the 1 MiB
+    /// minimum or snapshot size.
+    pub fn raw_log_bytes(&self) -> Option<u64> {
+        match &self.log {
+            Backend::Disk(_) => None,
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => Some(frames.log_bytes()),
+        }
+    }
+
+    /// Whether this stream log encrypts frames on disk (adding a 16-byte seal
+    /// tag per frame).
+    pub fn is_sealed(&self) -> bool {
+        match &self.log {
+            Backend::Disk(_) => false,
+            #[cfg(feature = "raft")]
+            Backend::Frames(frames) => frames.is_sealed(),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

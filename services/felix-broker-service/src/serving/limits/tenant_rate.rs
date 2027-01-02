@@ -62,12 +62,17 @@ impl TenantRates {
         self.try_admit_at(tenant, msgs, bytes, Instant::now())
     }
 
-    /// Take the cost of a publish that will happen regardless, and return how
-    /// long the tenant must wait for its balance to recover. How the Kafka
-    /// listener throttles: a Kafka client is slowed by holding its request,
-    /// not refused.
+    /// Take the cost of a publish that will happen regardless (in encoded frame
+    /// bytes), and return how long the tenant must wait for its balance to
+    /// recover. How the Kafka and MQTT listeners throttle: a client is slowed
+    /// by holding its request, not refused.
     pub(crate) fn charge(&self, tenant: &str, msgs: u64, bytes: u64) -> Duration {
-        self.charge_at(tenant, msgs, bytes, Instant::now())
+        self.charge_at(
+            tenant,
+            msgs,
+            encoded_rate_bytes(msgs, bytes),
+            Instant::now(),
+        )
     }
 
     pub(super) fn try_admit_at(
@@ -236,6 +241,18 @@ impl Bucket {
         let millis = (-self.tokens / self.rate * 1_000.0).ceil();
         Duration::from_millis(millis as u64)
     }
+}
+
+/// Encoded log bytes charged to the publish rate limiter for a batch of
+/// `msgs` records totaling `payload_bytes`, treating the batch as its own
+/// frame: 44-byte frame header plus 20-byte record header per record.
+pub(crate) fn encoded_rate_bytes(msgs: u64, payload_bytes: u64) -> u64 {
+    if msgs == 0 && payload_bytes == 0 {
+        return 0;
+    }
+    felix_storage::segment::frame::FRAME_HEADER_LEN
+        .saturating_add(msgs.saturating_mul(felix_storage::segment::frame::FRAME_RECORD_HEADER_LEN))
+        .saturating_add(payload_bytes)
 }
 
 #[cfg(test)]

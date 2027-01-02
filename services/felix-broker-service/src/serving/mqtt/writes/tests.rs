@@ -665,3 +665,82 @@ fn a_raft_failure_is_refused_only_when_nothing_was_written() {
         assert_eq!(raft_failure(failed), sent, "{named}");
     }
 }
+
+/// **A tenant storage quota refuses MQTT writes on a Raft shard with
+/// `Refusal::StorageQuota`**, does not retry them, and accepts writes once
+/// room returns.
+#[tokio::test]
+async fn a_storage_quota_refuses_mqtt_raft_writes_once_and_resumes_when_room_returns() {
+    use crate::shards::raft::tests as fixture;
+    use crate::shards::routing::EngineShards;
+    use felix_broker::{
+        LocalShardSample, MIN_SHARD_STORAGE_BYTES, ShardAnswerInput, ShardQuotaKey,
+        StorageAnswerInput, TenantAnswerInput,
+    };
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = fixture::broker(root.path()).await;
+    broker.record_headers_when(|| true);
+    broker.read_record_headers_when(|| true);
+    broker.allow_raft_record_headers_when(|| true);
+    let shards = fixture::shards(&broker);
+    let orders = fixture::key("orders", 0);
+    let assigned = fixture::assigned(orders.clone(), fixture::INCARNATION);
+    fixture::take_formed(&shards, assigned).await;
+    fixture::until("the term is served", || shards.leading(&orders).is_some()).await;
+    let writes = BrokerWrites::new(
+        Arc::clone(&broker),
+        Arc::new(fixture::engine(&shards)),
+        Duration::from_secs(1),
+    );
+    let producer = writes.new_producer_id();
+    let message = |seq, topics: &[&str]| {
+        let mut message = batch(seq, producer, topics);
+        message.tenant_id = "t1".into();
+        message.target.stream = "orders".into();
+        message
+    };
+
+    let qkey = ShardQuotaKey::new("t1", "ns", "orders", false, 0);
+    let guard = broker.storage_guard();
+    let set_limit = |limit: u64| {
+        guard.apply_storage_answer(
+            StorageAnswerInput {
+                control_plane_term: 1,
+                full: true,
+                tenants: vec![TenantAnswerInput {
+                    tenant_id: "t1".into(),
+                    limit_bytes: Some(limit),
+                    used_bytes: MIN_SHARD_STORAGE_BYTES,
+                    settled: true,
+                }],
+                namespaces: vec![],
+                shards: vec![ShardAnswerInput {
+                    key: qkey.clone(),
+                    incarnation: fixture::INCARNATION,
+                    bytes: MIN_SHARD_STORAGE_BYTES,
+                    replicas: 1,
+                }],
+            },
+            vec![LocalShardSample {
+                key: qkey.clone(),
+                incarnation: Some(fixture::INCARNATION),
+                counted_bytes: MIN_SHARD_STORAGE_BYTES,
+                leading: true,
+                replicas: 1,
+            }],
+            std::time::Instant::now(),
+        );
+    };
+
+    set_limit(MIN_SHARD_STORAGE_BYTES);
+    let refused = writes.write(message(0, &["plant/a"])).await;
+    assert_eq!(refused, Err(WriteError::Refused(Refusal::StorageQuota)));
+
+    set_limit(2 * MIN_SHARD_STORAGE_BYTES);
+    writes
+        .write(message(0, &["plant/b"]))
+        .await
+        .expect("refused sequence remains usable once room returns");
+    EngineShards::shutdown(&*shards).await;
+}

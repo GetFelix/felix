@@ -3354,7 +3354,7 @@ impl Lead {
 
 impl Leading {
     fn forget(&self, key: &ShardKey) {
-        self.terms.lock().remove(key);
+        self.forget_shard(key);
     }
 }
 
@@ -3373,9 +3373,9 @@ impl TermHook for Leading {
                 lease.want_view();
             }
         }
-        if let Some(wake) = self.wake.get() {
-            wake.notify_one();
-        }
+        // Wake the assignment feed and, when the tenant has a storage quota,
+        // update StorageGuard and wake the storage-usage reporter.
+        self.on_term_starting(key);
         // A cache group has no stream to bring to the tail: its reads wait
         // for the commit index themselves.
         if key.kind == ShardKind::Cache {
@@ -3445,6 +3445,7 @@ impl TermHook for Leading {
         // hands those records out again at once. A `durable` group's are in
         // the table, and the successor holds them until they lapse.
         self.groups.step_down(&groups::any_group_of(key), term);
+        self.on_term_ended(key);
         // The deposed term's subscribers are ended: a batch it was handed
         // may settle as a gap, which they would see as a drop. Ended after
         // the member stopped serving the term, on a task, so a reader that
@@ -3537,10 +3538,10 @@ pub(crate) fn packs_cache_writes(fleet: &FleetGate) -> bool {
 pub(crate) mod storage_usage;
 
 impl RaftShards {
-    /// Every durable group this broker leads, with its current term and
-    /// counted storage bytes (`max(log + snapshot, 1 MiB)`).
-    pub(crate) fn led_storage_usage(&self) -> Vec<(GroupId, u64, u64)> {
-        self.runtime.led_storage_usage()
+    /// Every open durable group (led and followed), as
+    /// `(group_id, leading, term, counted_bytes, voters)`.
+    pub(crate) fn all_storage_usage(&self) -> Vec<(GroupId, bool, u64, u64, u32)> {
+        self.runtime.all_storage_usage()
     }
 
     /// Every open durable shard on this broker, for `.kept/` attribution.
@@ -3607,5 +3608,70 @@ impl RaftShards {
                 .as_ref()
                 .filter(|_| !assignment.targets_withheld)
                 .is_some_and(|target| target.members.contains_key(&self.local))
+    }
+}
+
+impl Leading {
+    fn quota_key(key: &ShardKey) -> felix_broker::ShardQuotaKey {
+        felix_broker::ShardQuotaKey::new(
+            &key.tenant_id,
+            &key.namespace,
+            &key.stream,
+            key.kind == ShardKind::Cache,
+            key.shard,
+        )
+    }
+
+    fn forget_shard(&self, key: &ShardKey) {
+        self.terms.lock().remove(key);
+        self.broker
+            .storage_guard()
+            .remove_local_shard(&Self::quota_key(key));
+    }
+
+    fn on_term_starting(&self, key: &ShardKey) {
+        if let Some(wake) = self.wake.get() {
+            wake.notify_one();
+        }
+        let bytes = if key.kind == ShardKind::Stream {
+            self.broker.try_stream_counted_storage_bytes(
+                &key.tenant_id,
+                &key.namespace,
+                &key.stream,
+                key.shard,
+            )
+        } else {
+            None
+        };
+        self.broker.storage_guard().set_shard_leading(
+            &Self::quota_key(key),
+            true,
+            bytes,
+            None,
+            None,
+        );
+    }
+
+    fn on_term_ended(&self, key: &ShardKey) {
+        // Keep the local copy's bytes counted while no longer leading so
+        // writes this broker admitted stay counted even if the control plane
+        // is unreachable.
+        let bytes = if key.kind == ShardKind::Stream {
+            self.broker.try_stream_counted_storage_bytes(
+                &key.tenant_id,
+                &key.namespace,
+                &key.stream,
+                key.shard,
+            )
+        } else {
+            None
+        };
+        self.broker.storage_guard().set_shard_leading(
+            &Self::quota_key(key),
+            false,
+            bytes,
+            None,
+            None,
+        );
     }
 }

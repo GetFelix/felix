@@ -100,15 +100,17 @@ async fn a_produce_is_charged_to_the_tenants_quota() {
         ..LimitsConfig::default()
     }));
     let cluster = cluster().with_quotas(Arc::clone(&quotas));
+    // 1 record of 36 payload bytes = 44 (frame) + 20 (record) + 36 = 100 encoded bytes.
     assert_eq!(
-        cluster.admit_produce("t1", 1, 100),
+        cluster.admit_produce("t1", 1, 36),
         Duration::ZERO,
         "within the burst"
     );
+    // 1 record of 1 payload byte = 65 encoded bytes -> 650 ms at 100 B/s.
     assert_eq!(
-        cluster.admit_produce("t1", 1, 50),
-        Duration::from_millis(500),
-        "50 bytes over at 100 B/s"
+        cluster.admit_produce("t1", 1, 1),
+        Duration::from_millis(650),
+        "65 encoded bytes over at 100 B/s"
     );
     assert_eq!(cluster.admit_produce("t2", 1, 10), Duration::ZERO);
     // The QUIC side sees the same debt.
