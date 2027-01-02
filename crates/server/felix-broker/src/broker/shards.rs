@@ -127,7 +127,12 @@ impl Broker {
         if !state.active.load(Ordering::Acquire) {
             return Err(BrokerError::StreamHandleInactive(state.handle_id));
         }
-        Ok(StreamHandle { state })
+        Ok(StreamHandle {
+            state,
+            namespace: Arc::from(namespace),
+            stream: Arc::from(stream),
+            shard,
+        })
     }
 
     /// The log of a stream shard this broker already serves, whatever
@@ -295,6 +300,9 @@ impl Broker {
         if state.engine_log {
             let handle = StreamHandle {
                 state: Arc::clone(&state),
+                namespace: Arc::from(namespace),
+                stream: Arc::from(stream),
+                shard,
             };
             if super::publish::deliver_from_log(&handle).await? == LogDelivery::Waiting {
                 return Ok(false);
@@ -479,7 +487,12 @@ impl Broker {
         let state = self
             .install_stream_state(tenant_id, namespace, stream, shard, state, true)
             .await?;
-        Ok(StreamHandle { state })
+        Ok(StreamHandle {
+            state,
+            namespace: Arc::from(namespace),
+            stream: Arc::from(stream),
+            shard,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -788,6 +801,9 @@ impl Drop for LeadWanted<'_> {
 #[derive(Clone, Debug)]
 pub struct StreamHandle {
     pub(super) state: Arc<StreamState>,
+    pub(super) namespace: Arc<str>,
+    pub(super) stream: Arc<str>,
+    pub(super) shard: u32,
 }
 
 impl StreamHandle {

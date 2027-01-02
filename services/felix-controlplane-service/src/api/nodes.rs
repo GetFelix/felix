@@ -20,6 +20,7 @@ pub(crate) mod key_census;
 pub(crate) mod listing;
 pub(crate) mod reports;
 pub(crate) mod seals;
+pub(crate) mod storage_usage;
 
 use crate::store::MetadataStore;
 use std::sync::Arc;

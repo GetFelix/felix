@@ -224,6 +224,38 @@ pub(crate) async fn require_cluster_action(
     }
 }
 
+/// Require `action:cluster:*` (operator) or `action:tenant:{tenant_id}`
+/// (tenant administrator on a token issued for `tenant_id`).
+pub(crate) async fn require_tenant_or_cluster_action(
+    state: &AppState,
+    tenant_id: &str,
+    headers: &HeaderMap,
+    action: &str,
+) -> Result<(), ApiError> {
+    let (token_tenant, claims) = verified_claims(state, headers).await?;
+    let target = ParsedObject::Tenant {
+        tenant_id: tenant_id.to_string(),
+    };
+    let allowed = claims.perms.iter().any(|perm| {
+        let Ok(parsed) = parse_permission(perm, &token_tenant) else {
+            return false;
+        };
+        if parsed.action != action {
+            return false;
+        }
+        parsed.object == ParsedObject::Cluster
+            || (token_tenant == tenant_id && object_within_scope(&parsed.object, &target))
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(refused(
+            Refusal::Forbidden,
+            &format!("missing {action}:cluster:* or {action}:tenant:{tenant_id} permission"),
+        ))
+    }
+}
+
 /// This instance cannot say whether the token is good.
 ///
 /// Distinct from `401 invalid token` on purpose. A 401 is a statement about

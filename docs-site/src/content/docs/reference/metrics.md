@@ -115,6 +115,7 @@ Per-tenant usage. The `tenant` label is capped; once the cap is reached further 
 | `felix_tenant_publish_throttled_total` | counter | `tenant`, `action` | Publishes held back by the tenant's quota. `action` is `refused`, `dropped` or `delayed`. |
 | `felix_tenant_publish_queue_full_total` | counter | `tenant`, `action` | Publishes the publish queue had no room for. `action` is `refused` or `dropped`. |
 | `felix_tenant_storage_refused_total` | counter | `tenant_id`, `scope` | Requests this broker refused for want of storage. `scope` is `disk` for a disk below its reserve, `tenant` or `namespace` for a storage limit. No broker sets a storage limit yet. |
+| `felix_storage_usage_answer_age_seconds` | gauge | - | Seconds since this broker last received a storage-usage answer from the control plane. |
 | `felix_tenant_metrics_overflow_total` | counter | - | Recordings that went to the overflow label because the tenant cap was reached. |
 
 ## Broker: lifecycle, credentials and revocation
@@ -389,6 +390,7 @@ Broker membership and the stream, cache and tenant catalog.
 | `felix_stream_delete_fences_completed_total` | counter | | Stream deletes whose deleted Raft groups a majority of every voter set reported stopped. |
 | `felix_caches_total` | gauge | - | Caches in the catalog. |
 | `felix_cache_changes_total` | counter | `op` | Cache catalog changes, by `op`. |
+| `felix_tenant_storage_used_bytes` | gauge | `tenant_id` | Reported durable storage used by each tenant across replicas. |
 
 ## Control plane: authentication
 

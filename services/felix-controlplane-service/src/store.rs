@@ -16,6 +16,7 @@ pub use metadata::MetadataStore;
 pub(crate) mod propose;
 pub mod raft;
 pub mod reform;
+pub mod storage_usage;
 pub(crate) mod writes;
 
 #[cfg(test)]

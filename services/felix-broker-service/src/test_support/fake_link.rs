@@ -20,6 +20,7 @@ pub(crate) struct FakeLink {
     copy_ids: Arc<Mutex<Vec<felix_replication::controlplane_link::RaftCopyId>>>,
     reform_reports: Arc<Mutex<Vec<serde_json::Value>>>,
     reform_alone: Arc<Mutex<Vec<serde_json::Value>>>,
+    storage_usage: Arc<Mutex<Vec<serde_json::Value>>>,
     failing: Arc<Mutex<std::collections::HashSet<&'static str>>>,
     delays: Arc<Mutex<HashMap<&'static str, Duration>>>,
 }
@@ -194,5 +195,18 @@ impl ControlPlaneLink for FakeLink {
     ) -> Result<LinkResponse> {
         self.reform_alone.lock().unwrap().push(body.clone());
         self.answer("reform_alone")
+    }
+
+    async fn report_storage_usage(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        body: &(impl Serialize + Sync),
+        _: Duration,
+    ) -> Result<LinkResponse> {
+        if let Ok(value) = serde_json::to_value(body) {
+            self.storage_usage.lock().unwrap().push(value);
+        }
+        self.answer("report_storage_usage")
     }
 }

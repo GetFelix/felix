@@ -603,6 +603,12 @@ fn snapshot() -> Snapshot {
             responses: any_map(vec![1]),
         },
         levels_used: 10,
+        storage_usage: vec![crate::store::storage_usage::StorageUsageCheckpoint {
+            key: shard_key(),
+            incarnation: 1,
+            term: 1,
+            bytes: crate::store::storage_usage::MIN_SHARD_STORAGE_BYTES,
+        }],
     }
 }
 
@@ -950,6 +956,14 @@ fn commands() -> Vec<MetaCommand> {
                 at_millis: 1,
             }],
         },
+        MetaCommand::CheckpointStorageUsage {
+            rows: vec![crate::store::storage_usage::StorageUsageCheckpoint {
+                key: shard_key(),
+                incarnation: 1,
+                term: 1,
+                bytes: crate::store::storage_usage::MIN_SHARD_STORAGE_BYTES,
+            }],
+        },
         MetaCommand::RegisterNodeInFleet {
             node: node(),
             replaced_storage_id: Some(s("d")),
@@ -1103,6 +1117,7 @@ fn op_of(command: &MetaCommand) -> &'static str {
         MetaCommand::PurgeExpiredRefreshTokens { .. } => "purge_expired_refresh_tokens",
         MetaCommand::ExpireNodes { .. } => "expire_nodes",
         MetaCommand::CheckpointHeartbeats { .. } => "checkpoint_heartbeats",
+        MetaCommand::CheckpointStorageUsage { .. } => "checkpoint_storage_usage",
         MetaCommand::RegisterNodeInFleet { .. } => "register_node_in_fleet",
         MetaCommand::FinalizeFleetFeature { .. } => "finalize_fleet_feature",
         MetaCommand::CreateResources { .. } => "create_resources",

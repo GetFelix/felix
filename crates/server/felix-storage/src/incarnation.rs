@@ -25,6 +25,7 @@ use crate::io::{create_dir_all_durable, sync_dir};
 use crate::{Result, StorageError};
 
 pub(crate) mod kept_gauges;
+pub use kept_gauges::kept_bytes_by_tenant;
 pub(crate) mod marker;
 pub use marker::{MarkerRead, StreamMarker};
 

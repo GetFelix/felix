@@ -127,3 +127,33 @@ fn size_of(path: &Path) -> u64 {
     };
     entries.flatten().map(|entry| size_of(&entry.path())).sum()
 }
+
+/// Sum the bytes of kept shard copies under `root/.kept/`, attributed to
+/// tenants by `resolve_tenant(shard_dir_name)`.
+pub fn kept_bytes_by_tenant(
+    root: &Path,
+    mut resolve_tenant: impl FnMut(&str) -> Option<String>,
+) -> std::collections::BTreeMap<String, u64> {
+    let mut totals = std::collections::BTreeMap::new();
+    let kept = root.join(KEPT_DIR);
+    let Ok(entries) = crate::fs::read_dir(&kept) else {
+        return totals;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let shard_name = crate::disk_log::layout::kept_of(name)
+            .map(|(shard, _)| shard)
+            .unwrap_or(name);
+        let Some(tenant) = resolve_tenant(shard_name) else {
+            continue;
+        };
+        let bytes = size_of(&entry.path());
+        if bytes > 0 {
+            *totals.entry(tenant).or_insert(0) += bytes;
+        }
+    }
+    totals
+}

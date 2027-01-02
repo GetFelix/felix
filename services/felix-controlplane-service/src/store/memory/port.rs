@@ -108,6 +108,43 @@ impl Propose for InMemoryStore {
                 reply: crate::store::reform::answer(&self.reform_plans, self, self, request)
                     .await?,
             }),
+            LeaderRequest::StorageUsageReport { node_id, request } => {
+                let node = self.get_node(&node_id).await?;
+                let catalog = self.storage_catalog_view().await;
+                let response = self
+                    .storage_usage
+                    .lock()
+                    .expect("storage usage lock")
+                    .apply_report(&node_id, &node, &catalog, &request)?;
+                Some(MetaResponse::StorageUsageReport { response })
+            }
+            LeaderRequest::TenantStorageUsage { tenant_id } => {
+                if !self.tenant_exists(&tenant_id).await? {
+                    return Err(StoreError::NotFound("tenant".into()));
+                }
+                let catalog = self.storage_catalog_view().await;
+                let usage = self
+                    .storage_usage
+                    .lock()
+                    .expect("storage usage lock")
+                    .tenant_usage(&tenant_id, &catalog);
+                Some(MetaResponse::TenantStorageUsage { usage })
+            }
+            LeaderRequest::CheckpointStorageUsageNow => {
+                let batches = self
+                    .storage_usage
+                    .lock()
+                    .expect("storage usage lock")
+                    .collect_checkpoint_batches(std::time::Instant::now(), true);
+                let count = batches.len() as u64;
+                {
+                    let mut table = self.storage_usage.lock().expect("storage usage lock");
+                    for batch in &batches {
+                        table.mark_checkpointed(batch);
+                    }
+                }
+                Some(MetaResponse::Count { count })
+            }
             // Nothing a leader knows that this copy does not.
             LeaderRequest::Heartbeat { .. }
             | LeaderRequest::ExpireStaleNodes { .. }

@@ -202,6 +202,8 @@ pub struct InMemoryStore {
     shard_engine: String,
     /// Re-form plans, when this store serves the API alone.
     reform_plans: Arc<crate::store::reform::ReformPlans>,
+    /// Tenant storage usage table, when this store serves the API alone.
+    storage_usage: std::sync::Mutex<crate::store::storage_usage::StorageUsageTable>,
 }
 
 /// The placement incarnation and what each node has acknowledged of it.
@@ -655,7 +657,26 @@ impl InMemoryStore {
             placement: Default::default(),
             shard_engine: "hybrid".to_string(),
             reform_plans: Default::default(),
+            storage_usage: Default::default(),
         }
+    }
+
+    pub(crate) fn prune_storage_usage(
+        &self,
+        scope: &crate::store::storage_usage::StorageUsagePrune,
+    ) {
+        self.storage_usage
+            .lock()
+            .expect("storage usage lock")
+            .prune(scope);
+    }
+
+    pub(crate) async fn storage_catalog_view(&self) -> crate::store::storage_usage::CatalogView {
+        let assignments: Vec<ShardAssignment> =
+            self.shards.read().await.records.values().cloned().collect();
+        let streams: Vec<Stream> = self.streams.read().await.values().cloned().collect();
+        let caches: Vec<Cache> = self.caches.read().await.values().cloned().collect();
+        crate::store::storage_usage::CatalogView::from_parts(assignments, &streams, &caches)
     }
 
     /// Forget every shard assignment belonging to a stream or cache that has

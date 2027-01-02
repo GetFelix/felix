@@ -2180,3 +2180,27 @@ async fn check_holds(inner: std::sync::Weak<Inner>) {
         }
     }
 }
+
+impl GroupRuntime {
+    /// Every durable group this broker currently leads, as `(group_id, term, counted_bytes)`.
+    pub fn led_storage_usage(&self) -> Vec<(GroupId, u64, u64)> {
+        let ticked = self.inner.registry.ticked();
+        let mut out = Vec::new();
+        for group in ticked.iter() {
+            if let Some((term, bytes)) = group.led_storage_bytes() {
+                out.push((group.id.clone(), term, bytes));
+            }
+        }
+        out
+    }
+
+    /// Every durable shard currently open in this runtime, as `(shard_key, incarnation)`.
+    pub fn known_shard_tenants(&self) -> Vec<(ShardKey, u64)> {
+        self.inner
+            .registry
+            .ticked()
+            .iter()
+            .map(|group| ((*group.id.shard).clone(), group.id.epoch))
+            .collect()
+    }
+}

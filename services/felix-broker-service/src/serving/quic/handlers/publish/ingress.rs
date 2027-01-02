@@ -563,6 +563,25 @@ fn storage_now(
 ) -> felix_broker::Result<()> {
     match (target, publish_ctx.engine.storage_guard()) {
         (
+            PublishTarget::Resolved {
+                handle,
+                shard: Some(shard),
+                ..
+            }
+            | PublishTarget::Idempotent {
+                handle,
+                shard: Some(shard),
+                ..
+            },
+            Some(guard),
+        ) if handle.is_durable() => guard.admit_write_for_shard(
+            &shard.tenant_id,
+            &shard.namespace,
+            &shard.stream,
+            false,
+            shard.shard,
+        ),
+        (
             PublishTarget::Resolved { handle, .. } | PublishTarget::Idempotent { handle, .. },
             Some(guard),
         ) if handle.is_durable() => guard.admit_write(tenant),

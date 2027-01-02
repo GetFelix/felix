@@ -96,6 +96,20 @@ pub(crate) enum LeaderRequest {
     /// for a follower whose own lagging join floor would decide it. A leader
     /// that predates it fails to read it, and the asker uses its own level.
     ProposalLevel,
+    /// A broker's periodic storage-usage report and answer fetch. Answered by
+    /// the leader from its in-memory usage table, seeded from level-73
+    /// checkpoints.
+    StorageUsageReport {
+        node_id: String,
+        request: crate::store::storage_usage::StorageUsageReportRequest,
+    },
+    /// One tenant's storage usage breakdown, read from the leader's table.
+    TenantStorageUsage {
+        tenant_id: String,
+    },
+    /// Force an immediate checkpoint pass of dirty storage usage rows (for
+    /// tests and maintenance).
+    CheckpointStorageUsageNow,
 }
 
 /// The leader's soft state and the rules for judging by it.
@@ -110,6 +124,11 @@ pub(crate) struct SoftState {
     /// Re-form plans and the term they were made in. A new term starts
     /// with none: a plan is only good while its leader leads.
     reform: Mutex<(u64, Arc<crate::store::reform::ReformPlans>)>,
+    /// Leader-side storage usage table for the current term, seeded from the
+    /// state machine's checkpointed rows on term change.
+    storage_usage: Mutex<Option<crate::store::storage_usage::StorageUsageTable>>,
+    /// Serializes multi-batch storage usage checkpoint proposals.
+    usage_checkpoint_serial: tokio::sync::Mutex<()>,
     /// This state, for the group port [`Self::group`] builds.
     me: Weak<Self>,
 }
@@ -156,6 +175,8 @@ impl SoftState {
             serial: tokio::sync::Mutex::new(()),
             view: Mutex::new(None),
             reform: Mutex::new((0, Default::default())),
+            storage_usage: Mutex::new(None),
+            usage_checkpoint_serial: tokio::sync::Mutex::new(()),
             me: me.clone(),
         });
         // Weak: the machine outlives nothing it points at.
@@ -163,6 +184,12 @@ impl SoftState {
         machine.on_node_reset(Box::new(move |node_id| {
             if let Some(state) = weak.upgrade() {
                 state.forget(node_id);
+            }
+        }));
+        let weak_prune: Weak<Self> = Arc::downgrade(&state);
+        machine.on_storage_usage_prune(Box::new(move |scope| {
+            if let Some(state) = weak_prune.upgrade() {
+                state.prune_storage_usage(scope);
             }
         }));
         handle.set_leader_service(Arc::clone(&state) as Arc<dyn LeaderService>);
@@ -225,6 +252,9 @@ impl SoftState {
                 | LeaderRequest::ReleasePlacementLease { .. }
                 | LeaderRequest::Reform { .. }
                 | LeaderRequest::ProposalLevel
+                | LeaderRequest::StorageUsageReport { .. }
+                | LeaderRequest::TenantStorageUsage { .. }
+                | LeaderRequest::CheckpointStorageUsageNow
         );
         let needs = MetaCommand::ExpireNodes { nodes: Vec::new() }.version();
         if !exempt && self.handle.cluster_version().await < needs {
@@ -352,6 +382,17 @@ impl SoftState {
                         next_seq: head.unwrap_or_default(),
                     })
                     .map_err(Into::into))
+            }
+            LeaderRequest::StorageUsageReport { node_id, request } => {
+                self.report_storage_usage(term, &node_id, request).await
+            }
+            LeaderRequest::TenantStorageUsage { tenant_id } => {
+                self.tenant_storage_usage(term, &tenant_id).await
+            }
+            LeaderRequest::CheckpointStorageUsageNow => {
+                self.ensure_storage_usage(term).await?;
+                let count = self.maybe_checkpoint_storage_usage(term, true).await;
+                Ok(Ok(MetaResponse::Count { count }))
             }
         }
     }
@@ -538,7 +579,140 @@ impl SoftState {
                 tracing::debug!(?written, "could not checkpoint heartbeats");
             }
         }
+        let usage_due = {
+            let guard = self.storage_usage.lock().expect("soft state lock");
+            guard.as_ref().is_some_and(|table| {
+                table.term() == term && table.checkpoint_due(std::time::Instant::now())
+            })
+        };
+        if usage_due {
+            let _ = self.maybe_checkpoint_storage_usage(term, false).await;
+        }
         Ok(Ok(MetaResponse::Nodes { nodes: expired }))
+    }
+
+    async fn ensure_storage_usage(&self, term: u64) -> Result<(), NotLeader> {
+        {
+            let guard = self.storage_usage.lock().expect("soft state lock");
+            if guard.as_ref().is_some_and(|table| table.term() == term) {
+                self.leading_in(term)?;
+                return Ok(());
+            }
+        }
+        let checkpoints = self.machine.storage_usage_checkpoints().await;
+        let mut guard = self.storage_usage.lock().expect("soft state lock");
+        self.leading_in(term)?;
+        if !guard.as_ref().is_some_and(|table| table.term() == term) {
+            *guard = Some(crate::store::storage_usage::StorageUsageTable::new(
+                term,
+                checkpoints,
+            ));
+        }
+        Ok(())
+    }
+
+    async fn report_storage_usage(
+        &self,
+        term: u64,
+        node_id: &str,
+        request: crate::store::storage_usage::StorageUsageReportRequest,
+    ) -> Result<MetaResult, NotLeader> {
+        self.ensure_storage_usage(term).await?;
+        let node = match self.machine.store().get_node(node_id).await {
+            Ok(node) => node,
+            Err(err) => return Ok(Err(err.into())),
+        };
+        let catalog = self.machine.store().storage_catalog_view().await;
+        let (result, checkpoint_due) = {
+            let mut guard = self.storage_usage.lock().expect("soft state lock");
+            self.leading_in(term)?;
+            let table = guard.as_mut().expect("initialized for term");
+            let result = table.apply_report(node_id, &node, &catalog, &request);
+            let due = result.is_ok() && table.checkpoint_due(std::time::Instant::now());
+            (result, due)
+        };
+        if checkpoint_due {
+            let _ = self.maybe_checkpoint_storage_usage(term, false).await;
+        }
+        self.leading_in(term)?;
+        Ok(result
+            .map(|response| MetaResponse::StorageUsageReport { response })
+            .map_err(Into::into))
+    }
+
+    async fn tenant_storage_usage(
+        &self,
+        term: u64,
+        tenant_id: &str,
+    ) -> Result<MetaResult, NotLeader> {
+        self.confirm_read().await?;
+        self.ensure_storage_usage(term).await?;
+        match self.machine.store().tenant_exists(tenant_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(Err(
+                    crate::store::StoreError::NotFound("tenant".into()).into()
+                ));
+            }
+            Err(err) => return Ok(Err(err.into())),
+        }
+        let catalog = self.machine.store().storage_catalog_view().await;
+        let usage = {
+            let guard = self.storage_usage.lock().expect("soft state lock");
+            self.leading_in(term)?;
+            let table = guard.as_ref().expect("initialized for term");
+            table.tenant_usage(tenant_id, &catalog)
+        };
+        Ok(Ok(MetaResponse::TenantStorageUsage { usage }))
+    }
+
+    async fn maybe_checkpoint_storage_usage(&self, term: u64, force: bool) -> u64 {
+        if self.handle.cluster_version().await < super::STORAGE_USAGE_CHECKPOINT_LEVEL {
+            return 0;
+        }
+        let _serial = self.usage_checkpoint_serial.lock().await;
+        let batches = {
+            let mut guard = self.storage_usage.lock().expect("soft state lock");
+            if self.leading_in(term).is_err() {
+                return 0;
+            }
+            let Some(table) = guard.as_mut().filter(|table| table.term() == term) else {
+                return 0;
+            };
+            table.collect_checkpoint_batches(std::time::Instant::now(), force)
+        };
+        let mut written = 0u64;
+        for batch in batches {
+            match self
+                .propose(
+                    term,
+                    MetaCommand::CheckpointStorageUsage {
+                        rows: batch.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(Ok(_)) => {
+                    written += 1;
+                    let mut guard = self.storage_usage.lock().expect("soft state lock");
+                    if let Some(table) = guard.as_mut().filter(|table| table.term() == term) {
+                        table.mark_checkpointed(&batch);
+                    }
+                }
+                other => {
+                    tracing::debug!(?other, "could not checkpoint storage usage batch");
+                    break;
+                }
+            }
+        }
+        written
+    }
+
+    fn prune_storage_usage(&self, scope: &crate::store::storage_usage::StorageUsagePrune) {
+        let mut guard = self.storage_usage.lock().expect("soft state lock");
+        if let Some(table) = guard.as_mut() {
+            table.prune(scope);
+        }
     }
 
     /// Take or renew the placement lease. A renewal is soft state; only a
@@ -716,6 +890,10 @@ impl SoftState {
                     view.since_millis = crate::clock::now_millis();
                 }
             }
+        }
+        let mut usage = self.storage_usage.lock().expect("soft state lock");
+        if let Some(table) = usage.as_mut() {
+            table.forget_node(node_id);
         }
     }
 }

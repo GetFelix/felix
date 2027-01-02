@@ -81,6 +81,10 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::delete(api::tenants::delete_tenant),
         )
         .route(
+            "/v1/tenants/{tenant_id}/storage",
+            axum::routing::get(api::tenants::get_tenant_storage),
+        )
+        .route(
             "/v1/tenants/snapshot",
             axum::routing::get(api::tenants::tenant_snapshot),
         )
@@ -214,6 +218,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/nodes/{node_id}/tenant-key-census",
             axum::routing::put(api::nodes::key_census::report_tenant_key_census),
+        )
+        .route(
+            "/v1/nodes/{node_id}/storage-usage",
+            axum::routing::post(api::nodes::storage_usage::report_storage_usage),
         )
         .route(
             "/v1/nodes/{node_id}/seal-report",

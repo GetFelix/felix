@@ -497,3 +497,62 @@ async fn crash_states_around_floor_write_and_purge_keep_the_floor() {
     }
     store.close().await.expect("close");
 }
+
+/// **The reported storage size matches the segment and snapshot files on disk
+/// after writes, a roll, a purge, and a snapshot install, with the 1 MiB floor.**
+#[tokio::test]
+async fn storage_bytes_matches_files_across_writes_roll_purge_and_snapshot() {
+    use crate::raft_log::{MIN_SHARD_STORAGE_BYTES, SnapshotId, SnapshotStore, StoredSnapshot};
+
+    fn disk_bytes(dir: &std::path::Path) -> u64 {
+        std::fs::read_dir(dir)
+            .expect("dir")
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.ends_with(".frames") || name == "raft-snapshot"
+            })
+            .filter_map(|entry| entry.metadata().ok())
+            .map(|meta| meta.len())
+            .sum()
+    }
+
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open_store(dir.path(), FsyncMode::None);
+    let snapshots = SnapshotStore::open(dir.path()).expect("snapshots");
+
+    // Empty/small shard is floored at 1 MiB.
+    assert_eq!(store.storage_bytes(), disk_bytes(dir.path()));
+    assert_eq!(store.counted_storage_bytes(), MIN_SHARD_STORAGE_BYTES);
+
+    // Writes + segment rolls match disk files.
+    put(&store, 0, 24).await;
+    store.sync().await.expect("sync");
+    assert_eq!(store.storage_bytes(), disk_bytes(dir.path()));
+
+    // Installing a snapshot (e.g. cache snapshot) adds its file bytes.
+    let snap = StoredSnapshot {
+        last: Some(SnapshotId {
+            term: 1,
+            index: Index::new(15),
+        }),
+        meta: bytes::Bytes::from_static(b"meta"),
+        data: bytes::Bytes::from(vec![b'c'; 2048]),
+    };
+    assert!(snapshots.install(snap).await.expect("install snapshot"));
+    assert!(snapshots.file_bytes().await >= 2048);
+    assert_eq!(store.storage_bytes(), disk_bytes(dir.path()));
+
+    // Purging below the snapshot drops sealed segments and reduces storage_bytes to match disk.
+    let before_purge = store.storage_bytes();
+    store.trim_before(Index::new(15)).await.expect("purge");
+    let after_purge = store.storage_bytes();
+    assert!(after_purge < before_purge, "purge freed sealed segments");
+    assert_eq!(after_purge, disk_bytes(dir.path()));
+    assert_eq!(
+        store.counted_storage_bytes(),
+        after_purge.max(MIN_SHARD_STORAGE_BYTES)
+    );
+
+    store.close().await.expect("close");
+}

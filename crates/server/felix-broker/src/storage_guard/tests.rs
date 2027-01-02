@@ -173,3 +173,45 @@ fn every_refusal_is_observed_with_its_tenant_and_limit() {
         ]
     );
 }
+
+#[test]
+fn peer_low_disk_majority_rule_and_expiry() {
+    use std::time::{Duration, Instant};
+
+    let guard = StorageGuard::default();
+    let members = vec![
+        "broker-a".to_string(),
+        "broker-b".to_string(),
+        "broker-c".to_string(),
+    ];
+    let t0 = Instant::now();
+
+    // 1 of 3 members (follower b) low -> 2 of 3 not low (majority) -> admitted.
+    guard.set_low_disk_peers(["broker-b".to_string()], t0);
+    assert!(!guard.peer_disk_low_for(&members, Some("broker-a"), t0));
+    guard
+        .admit_write_for_members("t1", &members, Some("broker-a"))
+        .expect("one low follower of three still leaves a majority");
+
+    // 2 of 3 members (followers b and c) low -> only leader not low (< majority) -> refused.
+    guard.set_low_disk_peers(["broker-b".to_string(), "broker-c".to_string()], t0);
+    assert!(guard.peer_disk_low_for(&members, Some("broker-a"), t0));
+    assert_eq!(
+        limit_of(guard.admit_write_for_members("t1", &members, Some("broker-a"))),
+        StorageLimit::Disk
+    );
+
+    // After 30s without a fresh answer, other nodes are forgotten -> relies on own disk alone.
+    assert!(!guard.peer_disk_low_for(
+        &members,
+        Some("broker-a"),
+        t0 + PEER_LOW_DISK_EXPIRY + Duration::from_secs(1)
+    ));
+
+    // Own low disk still refuses regardless of peer answer age.
+    guard.set_disk_room(DiskRoom::Low);
+    assert_eq!(
+        limit_of(guard.admit_write_for_members("t1", &members, Some("broker-a"))),
+        StorageLimit::Disk
+    );
+}

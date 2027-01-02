@@ -140,7 +140,7 @@ impl std::fmt::Display for ShardKind {
 }
 
 /// Identifies one shard of one stream or cache.
-#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ShardKey {
     pub tenant_id: String,
     pub namespace: String,

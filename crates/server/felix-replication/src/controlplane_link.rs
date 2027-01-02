@@ -144,6 +144,17 @@ pub trait ControlPlaneLink: Send + Sync + 'static {
         node_id: &str,
         body: &serde_json::Value,
     ) -> impl Future<Output = Result<LinkResponse>> + Send;
+
+    /// `POST /v1/nodes/{node_id}/storage-usage`: report sizes of shards this
+    /// broker leads, kept-copy bytes, and local `disk_low`, and receive the
+    /// control-plane leader's usage answer and low-disk peer set.
+    fn report_storage_usage(
+        &self,
+        bearer: Option<&str>,
+        node_id: &str,
+        body: &(impl Serialize + Sync),
+        timeout: Duration,
+    ) -> impl Future<Output = Result<LinkResponse>> + Send;
 }
 
 /// A Raft group's committed log id as its leader reports it, the floor a
@@ -383,6 +394,21 @@ impl ControlPlaneLink for HttpControlPlaneLink {
         let request = self
             .client
             .post(self.url(&format!("/v1/nodes/{node_id}/reform/alone")))
+            .json(body);
+        finish(bearer_if(request, bearer)).await
+    }
+
+    async fn report_storage_usage(
+        &self,
+        bearer: Option<&str>,
+        node_id: &str,
+        body: &(impl Serialize + Sync),
+        timeout: Duration,
+    ) -> Result<LinkResponse> {
+        let request = self
+            .client
+            .post(self.url(&format!("/v1/nodes/{node_id}/storage-usage")))
+            .timeout(timeout)
             .json(body);
         finish(bearer_if(request, bearer)).await
     }

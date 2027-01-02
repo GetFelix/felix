@@ -27,6 +27,64 @@ impl MetadataStore {
         }
     }
 
+    /// Record a broker's storage-usage report on the control-plane leader and
+    /// return its usage answer.
+    pub async fn report_storage_usage(
+        &self,
+        node_id: &str,
+        request: crate::store::storage_usage::StorageUsageReportRequest,
+    ) -> StoreResult<crate::store::storage_usage::StorageUsageReportResponse> {
+        match self
+            .port
+            .ask_leader(LeaderRequest::StorageUsageReport {
+                node_id: node_id.to_string(),
+                request,
+            })
+            .await?
+        {
+            Some(MetaResponse::StorageUsageReport { response }) => Ok(response),
+            Some(_) => Err(unexpected_shape("storage usage report response")),
+            None => Err(StoreError::Conflict(
+                "the metadata Raft leader does not accept storage usage reports yet".to_string(),
+            )),
+        }
+    }
+
+    /// Read one tenant's storage usage breakdown from the control-plane leader.
+    pub async fn tenant_storage_usage(
+        &self,
+        tenant_id: &str,
+    ) -> StoreResult<crate::store::storage_usage::TenantStorageUsageResponse> {
+        match self
+            .port
+            .ask_leader(LeaderRequest::TenantStorageUsage {
+                tenant_id: tenant_id.to_string(),
+            })
+            .await?
+        {
+            Some(MetaResponse::TenantStorageUsage { usage }) => Ok(usage),
+            Some(_) => Err(unexpected_shape("tenant storage usage")),
+            None => Err(StoreError::Conflict(
+                "the metadata Raft leader does not serve tenant storage usage yet".to_string(),
+            )),
+        }
+    }
+
+    /// Force an immediate checkpoint pass of dirty storage usage rows to the
+    /// metadata log. Returns the number of checkpoint log entries proposed.
+    #[cfg(test)]
+    pub(crate) async fn checkpoint_storage_usage_now(&self) -> StoreResult<u64> {
+        match self
+            .port
+            .ask_leader(LeaderRequest::CheckpointStorageUsageNow)
+            .await?
+        {
+            Some(MetaResponse::Count { count }) => Ok(count),
+            Some(_) => Err(unexpected_shape("storage usage checkpoint count")),
+            None => Ok(0),
+        }
+    }
+
     /// Register a node, or revive the record a restarting node already has.
     ///
     /// `node_id` identifies a broker across restarts, so registering an id that
