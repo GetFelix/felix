@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798892837453,
+  "lastUpdate": 1798893276323,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -119724,6 +119724,72 @@ window.BENCHMARK_DATA = {
             "range": "282.48",
             "unit": "us",
             "extra": "trials: 5\nmedian: 567.00\nmean: 703.80\nstdev: 282.48\ncv: 40.14%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "72af653a400aec8a22919134af143ed38e65e137",
+          "message": "fix(raft): widen read-index retry timeout after a slow majority answers (#4254)\n\nTrack the widest timeout requested by readers joining a read-index round and, when a round returns QuorumNotEnough before election_max expires, probe heartbeat quorum answer up to unanswered_by before retrying with the remaining budget instead of cutting the retry short at round_limit again.\n\nCloses #3080\n\nSpec-Unaffected: read-index retry timeout widening on slow majorities does not alter modelled quorum confirmation or linearizability invariants\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T12:23:13Z",
+          "tree_id": "c73d193cb60da844220135d54561f7a21cc5d989",
+          "url": "https://github.com/GetFelix/felix/commit/72af653a400aec8a22919134af143ed38e65e137"
+        },
+        "date": 1798893233745,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 94,
+            "range": "4.72",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 94.00\nmean: 94.40\nstdev: 4.72\ncv: 5.00%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 143,
+            "range": "7.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 143.00\nmean: 144.00\nstdev: 7.52\ncv: 5.22%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 189,
+            "range": "158.09",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 189.00\nmean: 246.40\nstdev: 158.09\ncv: 64.16%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 99,
+            "range": "5.94",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 99.00\nmean: 101.60\nstdev: 5.94\ncv: 5.85%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 230,
+            "range": "134.88",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 230.00\nmean: 289.80\nstdev: 134.88\ncv: 46.54%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 370,
+            "range": "362.36",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 370.00\nmean: 525.80\nstdev: 362.36\ncv: 68.92%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
