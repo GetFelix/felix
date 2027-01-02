@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798875582425,
+  "lastUpdate": 1798876111246,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -94068,6 +94068,58 @@ window.BENCHMARK_DATA = {
             "range": "5191.68",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 832581.52\nmean: 832968.70\nstdev: 5191.68\ncv: 0.62%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d56d0061e1e09d44fdb78efb539c3d3745613160",
+          "message": "fix(storage): track roll_now tasks and quiesce background writers before crash_image (#4256)\n\nThree fixes for the race where crash_image copied a live directory while a\nbackground writer renamed or unlinked a file underneath:\n\n1. Track the background rollover spawned by LogInner::roll_now in roll_task\n   and wait until roll_pending clears in DiskLog::wait_for_roll, so\n   aborting a compaction pass mid-roll_now no longer leaves a detached\n   rollover mutating files past shutdown or crash-image quiescing.\n2. Serialize Compactor::spawn with the stop flag under the tasks lock, and\n   mark the compactor stopped in Compactor::kill so no new compaction pass\n   can start after kill returns.\n3. Quiesce DiskLog background writers (without flushing dirty buffers)\n   before copying the directory in crash_image callers across counter_log,\n   log_cache, replica_state, and offload tests.\n\nSpec-Unaffected: only adds a test-only crash_image helper on LogCacheStore and fixes background rollover/compactor quiescing; no protocol or Raft state machine behavior changes.\nCloses #3605\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T07:32:44Z",
+          "tree_id": "24e33888b6c1404677f7bd527cd3f78ec384b6ad",
+          "url": "https://github.com/GetFelix/felix/commit/d56d0061e1e09d44fdb78efb539c3d3745613160"
+        },
+        "date": 1798876110306,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 419012.91,
+            "range": "18925.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 419012.91\nmean: 420173.15\nstdev: 18925.41\ncv: 4.50%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 419012.91,
+            "range": "18925.41",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 419012.91\nmean: 420173.15\nstdev: 18925.41\ncv: 4.50%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 93750.13,
+            "range": "4333.49",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 93750.13\nmean: 92757.93\nstdev: 4333.49\ncv: 4.67%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 937501.32,
+            "range": "43334.88",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 937501.32\nmean: 927579.33\nstdev: 43334.88\ncv: 4.67%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
