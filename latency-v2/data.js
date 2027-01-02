@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798873366837,
+  "lastUpdate": 1798875577062,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix latency - batch=1, GitHub-hosted runner": [
@@ -119394,6 +119394,72 @@ window.BENCHMARK_DATA = {
             "range": "777.90",
             "unit": "us",
             "extra": "trials: 5\nmedian: 367.00\nmean: 782.80\nstdev: 777.90\ncv: 99.37%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "06d37d9ae748a7cfa7541892d0e7427a272e4e64",
+          "message": "feat(storage-quotas): measure shard usage, control-plane table, checkpoint, and peer low-disk guard (Part of #2804) (#4253)\n\n* feat(storage-quotas): measure shard usage, control-plane table, checkpoint, and peer low-disk guard\n\nImplements Slice 3 of tenant storage quotas (Part of #2804):\n\n- Storage sizing: FrameStore::{log_bytes, storage_bytes, counted_storage_bytes} with 1 MiB minimum, SnapshotStore::file_bytes, and kept_bytes_by_tenant.\n- Control plane: in-memory StorageUsageTable on the Raft leader with term/incarnation/sequence ordering, assignment membership checks, settled tracking, multi-page (>1024) frozen-snapshot pagination, answer_version deltas, kept-copy totals, low_disk_nodes, and tenant metrics.\n- Metadata level 73 (STORAGE_USAGE_CHECKPOINT_LEVEL): periodic 1024-row chunked CheckpointStorageUsage entries carried in Raft snapshots and excluded from backup exports; pruned on tenant/namespace/stream/cache delete and import.\n- API: POST /v1/nodes/{node_id}/storage-usage (node.manage + incarnation/storage_id fencing) and GET /v1/tenants/{tenant_id}/storage (tenant.manage:cluster:* or tenant.manage:tenant:{tenant_id}).\n- Broker reporter: 5s reporter loop with <=1024-shard batching, full send on registration or control-plane term change, paginated answer assembly, answer-age gauge, and peer low-disk majority guard with 30s expiry in StorageGuard.\n\nSpec-Unaffected: Pre-proposal storage-guard admission checks pass shard identity for peer low-disk majority evaluation; refused writes are never proposed and do not alter any Raft, lease, replication, or delivery protocol modeled in TLA+.\n\n* docs(metrics): document storage usage metrics for Slice 3\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T07:27:11Z",
+          "tree_id": "c2db8aef280df435db24b89617935aff9c5b16a1",
+          "url": "https://github.com/GetFelix/felix/commit/06d37d9ae748a7cfa7541892d0e7427a272e4e64"
+        },
+        "date": 1798875522796,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p50 (us)",
+            "value": 147,
+            "range": "1.52",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 147.00\nmean: 147.60\nstdev: 1.52\ncv: 1.03%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p99 (us)",
+            "value": 207,
+            "range": "13.61",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 207.00\nmean: 213.20\nstdev: 13.61\ncv: 6.38%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=1 batch=1 payload=256B - p999 (us)",
+            "value": 264,
+            "range": "233.51",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 264.00\nmean: 367.80\nstdev: 233.51\ncv: 63.49%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 3aece2726b89\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p50 (us)",
+            "value": 191,
+            "range": "10.80",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 191.00\nmean: 198.20\nstdev: 10.80\ncv: 5.45%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p99 (us)",
+            "value": 443,
+            "range": "284.03",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 443.00\nmean: 603.00\nstdev: 284.03\ncv: 47.10%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
+          },
+          {
+            "name": "balanced/P1_hash fanout=10 batch=1 payload=256B - p999 (us)",
+            "value": 2234,
+            "range": "982.26",
+            "unit": "us",
+            "extra": "trials: 5\nmedian: 2234.00\nmean: 1693.20\nstdev: 982.26\ncv: 58.01%\ndirection: lower is better\nsemantics: publish-to-delivery latency\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 8a4105d7bbc8\nbinary: false"
           }
         ]
       }
