@@ -298,6 +298,26 @@ pub struct StreamRecord {
     pub publisher: Option<String>,
     /// When the record was appended, in microseconds since the Unix epoch.
     pub timestamp_micros: u64,
+    /// The record's encoded key and headers block ([`RecordHeaders`](crate::RecordHeaders)),
+    /// when the peer negotiated [`EXT_RECORD_HEADERS`](crate::EXT_RECORD_HEADERS)
+    /// and the record was stored with them.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::client::message::base64_serde::base64_option_bytes"
+    )]
+    pub headers: Option<Bytes>,
+}
+
+impl StreamRecord {
+    /// Decode [`Self::headers`] as a [`RecordHeaders`](crate::RecordHeaders)
+    /// block, when present.
+    pub fn record_headers(&self) -> crate::Result<Option<crate::RecordHeaders>> {
+        self.headers
+            .as_ref()
+            .map(|block| crate::RecordHeaders::decode(block.clone()))
+            .transpose()
+    }
 }
 
 fn is_zero(value: &u64) -> bool {

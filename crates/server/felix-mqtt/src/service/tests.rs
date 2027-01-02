@@ -714,23 +714,343 @@ async fn unsupported_protocol_level_is_answered_then_closed() {
     assert!(h.client.closed().await);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_will_is_refused_because_none_is_sent_yet() {
-    let mut h = start(Settings::default(), None);
-    let mut c = connect(Version::V311);
-    c.will = Some(Will {
-        topic: Utf8::new("last/words").unwrap(),
-        payload: Bytes::from_static(b"bye"),
-        qos: QoS::AtMostOnce,
+fn will(topic: &str, payload: &'static [u8], qos: QoS) -> Will {
+    Will {
+        topic: Utf8::new(topic.to_string()).unwrap(),
+        payload: Bytes::from_static(payload),
+        qos,
         retain: false,
         properties: Properties::default(),
-    });
-    h.client.send(Packet::Connect(c), Version::V311).await;
-    assert_eq!(
-        connack(h.client.recv().await).reason,
-        ReasonCode::NotAuthorized
-    );
+    }
+}
+
+async fn wait_for_end(ended: &Arc<AtomicBool>) {
+    for _ in 0..64 {
+        if ended.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("connection task did not finish");
+}
+
+#[tokio::test(start_paused = true)]
+async fn will_is_published_on_abnormal_eof_with_topic_payload_and_headers() {
+    for (version, qos) in [
+        (Version::V311, QoS::AtMostOnce),
+        (Version::V5, QoS::AtLeastOnce),
+    ] {
+        let writes = FakeWrites::new();
+        let mut h = start_with(Settings::default(), None, Arc::clone(&writes));
+        h.client.version = Some(version);
+        let mut c = connect(version);
+        let mut w = will("plant/dev-1/status", b"offline", qos);
+        if version == Version::V5 {
+            w.properties.content_type = Some(Utf8::new("text/plain").unwrap());
+            w.properties.response_topic = Some(Utf8::new("plant/dev-1/resp").unwrap());
+            w.properties.correlation_data = Some(Bytes::from_static(b"cid-1"));
+            w.properties.payload_format_indicator = Some(true);
+            w.properties.message_expiry_interval = Some(60);
+            w.properties.will_delay_interval = Some(300);
+            w.properties.user_properties = vec![(
+                Utf8::new("reason").unwrap(),
+                Utf8::new("power_loss").unwrap(),
+            )];
+        }
+        c.will = Some(w);
+        h.client.send(Packet::Connect(c), version).await;
+        assert_eq!(connack(h.client.recv().await).reason, ReasonCode::Success);
+
+        // Drop the socket without DISCONNECT. Because sessions are clean
+        // (session_expiry_interval == 0), even a non-zero will_delay_interval
+        // publishes immediately on abnormal close (MQTT 5.0 §3.1.3.2.2).
+        let ended = Arc::clone(&h.client.ended);
+        drop(h.client);
+        wait_for_end(&ended).await;
+
+        let batches = writes.batches();
+        assert_eq!(batches.len(), 1, "version={version:?}");
+        let batch = &batches[0];
+        assert_eq!(batch.target.namespace.as_ref(), "ns");
+        assert_eq!(batch.target.stream.as_ref(), "plant");
+        assert_eq!(batch.acknowledged, qos == QoS::AtLeastOnce);
+        assert_eq!(batch.records.len(), 1);
+        assert_eq!(batch.records[0].payload.as_ref(), b"offline");
+
+        let headers = felix_wire::RecordHeaders::decode(batch.records[0].headers.clone()).unwrap();
+        assert_eq!(
+            headers.key.as_deref(),
+            Some(b"plant/dev-1/status".as_slice())
+        );
+        let want_qos = if qos == QoS::AtMostOnce {
+            &b"0"[..]
+        } else {
+            &b"1"[..]
+        };
+        assert!(
+            headers
+                .headers
+                .iter()
+                .any(|(k, v)| k == "felix.mqtt.qos" && v.as_ref() == want_qos)
+        );
+        if version == Version::V5 {
+            assert!(
+                headers
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "felix.mqtt.content_type" && v.as_ref() == b"text/plain")
+            );
+            assert!(headers.headers.iter().any(
+                |(k, v)| k == "felix.mqtt.response_topic" && v.as_ref() == b"plant/dev-1/resp"
+            ));
+            assert!(
+                headers
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "felix.mqtt.correlation_data" && v.as_ref() == b"cid-1")
+            );
+            assert!(
+                headers
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "felix.mqtt.payload_format" && v.as_ref() == b"1")
+            );
+            assert!(
+                headers
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k == "felix.mqtt.expiry")
+            );
+            assert!(
+                headers
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "reason" && v.as_ref() == b"power_loss")
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn will_is_published_on_keepalive_timeout_and_revocation() {
+    // Keepalive timeout
+    let writes = FakeWrites::new();
+    let mut h = start_with(Settings::default(), None, Arc::clone(&writes));
+    h.client.version = Some(Version::V5);
+    let mut c = connect(Version::V5);
+    c.keep_alive = 10;
+    c.will = Some(will("plant/dev-1/status", b"timeout", QoS::AtLeastOnce));
+    h.client.send(Packet::Connect(c), Version::V5).await;
+    assert_eq!(connack(h.client.recv().await).reason, ReasonCode::Success);
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    assert!(matches!(
+        h.client.recv().await,
+        Some(Packet::Disconnect(d)) if d.reason == ReasonCode::KeepAliveTimeout
+    ));
     assert!(h.client.closed().await);
+    assert_eq!(writes.batches().len(), 1);
+    assert_eq!(writes.batches()[0].records[0].payload.as_ref(), b"timeout");
+
+    // Token revocation
+    let writes = FakeWrites::new();
+    let mut h = start_with(Settings::default(), None, Arc::clone(&writes));
+    h.client.version = Some(Version::V5);
+    let mut c = connect(Version::V5);
+    c.will = Some(will("plant/dev-1/status", b"revoked", QoS::AtMostOnce));
+    h.client.send(Packet::Connect(c), Version::V5).await;
+    assert_eq!(connack(h.client.recv().await).reason, ReasonCode::Success);
+    h.revoke.end();
+    assert!(matches!(
+        h.client.recv().await,
+        Some(Packet::Disconnect(d)) if d.reason == ReasonCode::NotAuthorized
+    ));
+    assert!(h.client.closed().await);
+    assert_eq!(writes.batches().len(), 1);
+    assert_eq!(writes.batches()[0].records[0].payload.as_ref(), b"revoked");
+}
+
+#[tokio::test(start_paused = true)]
+async fn normal_disconnect_suppresses_will_and_disconnect_with_will_publishes_it() {
+    // 3.1.1 DISCONNECT and 5.0 DISCONNECT 0x00 suppress the will.
+    for version in [Version::V311, Version::V5] {
+        let writes = FakeWrites::new();
+        let mut h = start_with(Settings::default(), None, Arc::clone(&writes));
+        h.client.version = Some(version);
+        let mut c = connect(version);
+        c.will = Some(will("plant/dev-1/status", b"bye", QoS::AtLeastOnce));
+        h.client.send(Packet::Connect(c), version).await;
+        assert_eq!(connack(h.client.recv().await).reason, ReasonCode::Success);
+        h.client
+            .send(
+                Packet::Disconnect(Disconnect::new(ReasonCode::Success)),
+                version,
+            )
+            .await;
+        assert!(h.client.closed().await);
+        assert!(
+            writes.batches().is_empty(),
+            "normal DISCONNECT must suppress will for {version:?}"
+        );
+    }
+
+    // 5.0 DISCONNECT with DisconnectWithWillMessage (0x04) publishes the will.
+    let writes = FakeWrites::new();
+    let mut h = start_with(Settings::default(), None, Arc::clone(&writes));
+    h.client.version = Some(Version::V5);
+    let mut c = connect(Version::V5);
+    c.will = Some(will(
+        "plant/dev-1/status",
+        b"explicit-lwt",
+        QoS::AtLeastOnce,
+    ));
+    h.client.send(Packet::Connect(c), Version::V5).await;
+    assert_eq!(connack(h.client.recv().await).reason, ReasonCode::Success);
+    h.client
+        .send(
+            Packet::Disconnect(Disconnect::new(ReasonCode::DisconnectWithWillMessage)),
+            Version::V5,
+        )
+        .await;
+    assert!(h.client.closed().await);
+    let batches = writes.batches();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].records[0].payload.as_ref(), b"explicit-lwt");
+}
+
+#[tokio::test(start_paused = true)]
+async fn graceful_server_shutdown_does_not_publish_will() {
+    let writes = FakeWrites::new();
+    let mut h = start_with(Settings::default(), None, Arc::clone(&writes));
+    h.client.version = Some(Version::V5);
+    let mut c = connect(Version::V5);
+    c.will = Some(will("plant/dev-1/status", b"offline", QoS::AtLeastOnce));
+    h.client.send(Packet::Connect(c), Version::V5).await;
+    assert_eq!(connack(h.client.recv().await).reason, ReasonCode::Success);
+    h.shutdown.cancel();
+    assert!(matches!(
+        h.client.recv().await,
+        Some(Packet::Disconnect(d)) if d.reason == ReasonCode::ServerShuttingDown
+    ));
+    assert!(h.client.closed().await);
+    assert!(writes.batches().is_empty());
+}
+
+#[test]
+fn invalid_or_unsupported_wills_are_rejected_at_connect() {
+    let refusals = counting(async {
+        // 1. Unmounted topic: 5.0 gets CONNACK TopicNameInvalid; 3.1.1 closes.
+        let mut h = start(Settings::default(), None);
+        h.client.version = Some(Version::V5);
+        let mut c = connect(Version::V5);
+        c.will = Some(will("last/words", b"bye", QoS::AtMostOnce));
+        h.client.send(Packet::Connect(c), Version::V5).await;
+        assert_eq!(
+            connack(h.client.recv().await).reason,
+            ReasonCode::TopicNameInvalid
+        );
+        assert!(h.client.closed().await);
+
+        let mut h = start(Settings::default(), None);
+        let mut c = connect(Version::V311);
+        c.will = Some(will("last/words", b"bye", QoS::AtMostOnce));
+        h.client.send(Packet::Connect(c), Version::V311).await;
+        assert!(h.client.closed().await);
+
+        // 2. Unauthorized principal: both 5.0 and 3.1.1 get CONNACK NotAuthorized.
+        for version in [Version::V311, Version::V5] {
+            let mut h = start(Settings::default(), None);
+            h.client.version = Some(version);
+            let mut c = connect(version);
+            c.password = Some(Bytes::from_static(b"reader"));
+            c.will = Some(will("plant/dev-1/status", b"bye", QoS::AtLeastOnce));
+            h.client.send(Packet::Connect(c), version).await;
+            assert_eq!(
+                connack(h.client.recv().await).reason,
+                ReasonCode::NotAuthorized
+            );
+            assert!(h.client.closed().await);
+        }
+
+        // 3. Retained will: 5.0 gets CONNACK RetainNotSupported; 3.1.1 closes.
+        let mut h = start(Settings::default(), None);
+        h.client.version = Some(Version::V5);
+        let mut c = connect(Version::V5);
+        let mut w = will("plant/dev-1/status", b"bye", QoS::AtMostOnce);
+        w.retain = true;
+        c.will = Some(w.clone());
+        h.client.send(Packet::Connect(c), Version::V5).await;
+        assert_eq!(
+            connack(h.client.recv().await).reason,
+            ReasonCode::RetainNotSupported
+        );
+        assert!(h.client.closed().await);
+
+        let mut h = start(Settings::default(), None);
+        let mut c = connect(Version::V311);
+        c.will = Some(w);
+        h.client.send(Packet::Connect(c), Version::V311).await;
+        assert!(h.client.closed().await);
+
+        // 4. QoS 2 will: 5.0 gets CONNACK QosNotSupported; 3.1.1 closes.
+        let mut h = start(Settings::default(), None);
+        h.client.version = Some(Version::V5);
+        let mut c = connect(Version::V5);
+        c.will = Some(will("plant/dev-1/status", b"bye", QoS::ExactlyOnce));
+        h.client.send(Packet::Connect(c), Version::V5).await;
+        assert_eq!(
+            connack(h.client.recv().await).reason,
+            ReasonCode::QosNotSupported
+        );
+        assert!(h.client.closed().await);
+
+        let mut h = start(Settings::default(), None);
+        let mut c = connect(Version::V311);
+        c.will = Some(will("plant/dev-1/status", b"bye", QoS::ExactlyOnce));
+        h.client.send(Packet::Connect(c), Version::V311).await;
+        assert!(h.client.closed().await);
+
+        // 5. Reserved `felix.` user property on will (5.0).
+        let mut h = start(Settings::default(), None);
+        h.client.version = Some(Version::V5);
+        let mut c = connect(Version::V5);
+        let mut w = will("plant/dev-1/status", b"bye", QoS::AtLeastOnce);
+        w.properties.user_properties = vec![(
+            Utf8::new("felix.mqtt.qos").unwrap(),
+            Utf8::new("0").unwrap(),
+        )];
+        c.will = Some(w);
+        h.client.send(Packet::Connect(c), Version::V5).await;
+        assert_eq!(
+            connack(h.client.recv().await).reason,
+            ReasonCode::ImplementationSpecificError
+        );
+        assert!(h.client.closed().await);
+
+        // 6. Oversized will (> max_record_bytes): 5.0 gets PacketTooLarge.
+        let writes = FakeWrites::new();
+        writes.max_record.store(16, Ordering::SeqCst);
+        let mut h = start_with(Settings::default(), None, writes);
+        h.client.version = Some(Version::V5);
+        let mut c = connect(Version::V5);
+        c.will = Some(will(
+            "plant/dev-1/status",
+            b"too-big-payload",
+            QoS::AtMostOnce,
+        ));
+        h.client.send(Packet::Connect(c), Version::V5).await;
+        assert_eq!(
+            connack(h.client.recv().await).reason,
+            ReasonCode::PacketTooLarge
+        );
+        assert!(h.client.closed().await);
+    });
+
+    assert_eq!(refusals.get("unmounted"), 2);
+    assert_eq!(refusals.get("not_authorized"), 2);
+    assert_eq!(refusals.get("retain_unsupported"), 2);
+    assert_eq!(refusals.get("qos2_unsupported"), 2);
+    assert_eq!(refusals.get("reserved_header"), 1);
+    assert_eq!(refusals.get("record_too_large"), 1);
 }
 
 #[tokio::test(start_paused = true)]

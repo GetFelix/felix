@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::Shared;
 use super::connect::Session;
-use super::publish::{MAX_QUOTA_HOLD, Publishing};
+use super::publish::{MAX_QUOTA_HOLD, Publishing, publish_will};
 use super::subscribe::Subscriptions;
 use crate::auth::Principal;
 use crate::metrics;
@@ -36,6 +36,16 @@ pub(super) enum End {
     Close(&'static str),
     /// Tell a 5.0 client why, count it if a reason is given, and close.
     Disconnect(ReasonCode, Option<&'static str>),
+}
+
+/// Whether a connection ending with `end` should publish the session's stored
+/// Will Message (if one was not already discarded by a normal `DISCONNECT`).
+///
+/// Graceful broker shutdown (`ServerShuttingDown`) closes connections cleanly
+/// without publishing wills so a rolling restart does not mark healthy devices
+/// offline or race with broker drain.
+fn should_publish_will(end: &End) -> bool {
+    !matches!(end, End::Disconnect(ReasonCode::ServerShuttingDown, _))
 }
 
 /// When the credential behind a connection ends, watched on a task of its
@@ -132,10 +142,18 @@ pub(super) async fn serve<S>(
         version: None,
     };
     let end = match conn.accept(shared, &peer_certs, &shutdown).await {
-        Ok(session) => match conn.run(shared, session, &shutdown).await {
-            Err(end) => end,
-            Ok(never) => match never {},
-        },
+        Ok(mut session) => {
+            let end = match conn.run(shared, &mut session, &shutdown).await {
+                Err(end) => end,
+                Ok(never) => match never {},
+            };
+            if let Some(will) = session.will.take()
+                && should_publish_will(&end)
+            {
+                publish_will(shared, &session.principal, will, &shutdown).await;
+            }
+            end
+        }
         Err(end) => end,
     };
     conn.finish(end).await;
@@ -146,7 +164,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     async fn run(
         &mut self,
         shared: &Shared,
-        session: Session,
+        session: &mut Session,
         shutdown: &CancellationToken,
     ) -> Result<Infallible, End> {
         let limits = shared.settings.limits();
@@ -157,8 +175,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         let end = EndWatch::spawn(&session.principal);
         let silent = sleep_until(Instant::now() + keepalive);
         tokio::pin!(silent);
-        let mut publishing = Publishing::new(shared, &session);
-        let mut subs = Subscriptions::new(shared, &session);
+        let mut publishing = Publishing::new(shared, session);
+        let mut subs = Subscriptions::new(shared, session);
         // Reading stops until then, to hold the tenant to its publish quota.
         let mut muted_until: Option<Instant> = None;
 
@@ -173,7 +191,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 if let Some(reason) = end.reason() {
                     return Err(End::Disconnect(ReasonCode::NotAuthorized, Some(reason)));
                 }
-                self.handle(shared, &session, &mut publishing, &mut subs, packet)
+                self.handle(shared, session, &mut publishing, &mut subs, packet)
                     .await?;
             }
             if let Some(hold) = publishing.start(&shared.writes)

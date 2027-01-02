@@ -534,7 +534,7 @@ fn shard_key(target: &MountedTopic) -> ShardKey {
     )
 }
 
-enum RecordError {
+pub(super) enum RecordError {
     /// A user property named in the `felix.` namespace, which is the
     /// listener's own.
     ReservedHeader,
@@ -545,11 +545,27 @@ enum RecordError {
 /// `felix.mqtt.*` headers, user properties name for name, and the payload
 /// as it came. Names and values are in `docs/mqtt-compatibility.md`.
 fn record(publish: &Publish) -> Result<Record, RecordError> {
-    let properties = &publish.properties;
+    build_record(
+        publish.topic.as_str(),
+        publish.qos,
+        &publish.properties,
+        &publish.payload,
+    )
+}
+
+/// Build the Felix record for an MQTT PUBLISH or Will Message: the topic as the
+/// key, the message's fields as `felix.mqtt.*` headers, user properties name
+/// for name, and the payload untouched.
+pub(super) fn build_record(
+    topic: &str,
+    qos: QoS,
+    properties: &felix_mqtt_wire::Properties,
+    payload: &Bytes,
+) -> Result<Record, RecordError> {
     let text = |value: &str| Bytes::copy_from_slice(value.as_bytes());
     let mut headers: Vec<(String, Bytes)> =
         Vec::with_capacity(6 + properties.user_properties.len());
-    let qos = match publish.qos {
+    let qos = match qos {
         QoS::AtMostOnce => "0",
         _ => "1",
     };
@@ -586,13 +602,126 @@ fn record(publish: &Publish) -> Result<Record, RecordError> {
         headers.push((name.as_str().to_owned(), text(value.as_str())));
     }
     let block = RecordHeaders {
-        key: Some(text(publish.topic.as_str())),
+        key: Some(text(topic)),
         headers,
     }
     .encode()
     .map_err(|_| RecordError::Encode)?;
     Ok(Record {
-        payload: publish.payload.clone(),
+        payload: payload.clone(),
         headers: block,
     })
+}
+
+/// Publish a clean-session Will Message to its mounted stream on abnormal
+/// disconnect or MQTT 5.0 `DISCONNECT` with `DisconnectWithWillMessage`.
+pub(super) async fn publish_will(
+    shared: &Shared,
+    principal: &crate::auth::Principal,
+    will: felix_mqtt_wire::Will,
+    shutdown: &tokio_util::sync::CancellationToken,
+) {
+    let topic = will.topic.as_str();
+    let Some(target) = shared.mounts.resolve(principal.tenant_id(), topic) else {
+        metrics::refused(TOPIC_UNMOUNTED.label);
+        tracing::debug!(
+            tenant = principal.tenant_id(),
+            "mqtt will not published: topic is no longer mounted"
+        );
+        return;
+    };
+    if !principal.may_publish(&target.namespace, &target.stream) {
+        metrics::refused(NOT_AUTHORIZED.label);
+        tracing::debug!(
+            tenant = principal.tenant_id(),
+            namespace = %target.namespace,
+            stream = %target.stream,
+            "mqtt will not published: principal is not authorized"
+        );
+        return;
+    }
+    let record = match build_record(topic, will.qos, &will.properties, &will.payload) {
+        Ok(record) => record,
+        Err(RecordError::ReservedHeader) => {
+            metrics::refused(RESERVED_HEADER.label);
+            return;
+        }
+        Err(RecordError::Encode) => {
+            metrics::refused("internal_error");
+            return;
+        }
+    };
+    if record.payload.len() + record.headers.len() > shared.writes.max_record_bytes() {
+        metrics::refused(describe(Refusal::TooLarge).1);
+        return;
+    }
+    let qos_label = match will.qos {
+        QoS::AtMostOnce => "0",
+        _ => "1",
+    };
+    let acknowledged = will.qos == QoS::AtLeastOnce;
+    let payload_len = record.payload.len() as u64;
+    let tenant: Arc<str> = principal.tenant_id().into();
+    let _ = shared.writes.admit_produce(&tenant, 1, payload_len);
+    let batch = WriteBatch {
+        tenant_id: tenant,
+        credential: principal.credential().cloned(),
+        target: target.clone(),
+        // Fresh producer id at sequence 0 so an in-flight publish batch from
+        // the closing connection can never collide with or shadow the will.
+        producer_id: shared.writes.new_producer_id(),
+        sequence: 0,
+        records: vec![record],
+        acknowledged,
+    };
+    let outcome = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {
+            tracing::debug!(
+                tenant = principal.tenant_id(),
+                namespace = %target.namespace,
+                stream = %target.stream,
+                "mqtt will publish interrupted by server shutdown"
+            );
+            return;
+        }
+        outcome = shared.writes.write(batch) => outcome,
+    };
+    match outcome {
+        Ok(()) => metrics::published(qos_label, 1),
+        Err(WriteError::Partly { written, .. }) if written > 0 => {
+            metrics::published(qos_label, 1);
+        }
+        Err(WriteError::Refused(refusal))
+        | Err(WriteError::Partly {
+            rest: Unwritten::Refused(refusal),
+            ..
+        }) => {
+            let (_, label) = describe(refusal);
+            metrics::refused(label);
+            tracing::warn!(
+                reason = label,
+                tenant = principal.tenant_id(),
+                namespace = %target.namespace,
+                stream = %target.stream,
+                shard = target.shard,
+                "mqtt will publish refused"
+            );
+        }
+        Err(WriteError::OutcomeUnknown(reason))
+        | Err(WriteError::Partly {
+            rest: Unwritten::OutcomeUnknown(reason),
+            ..
+        }) => {
+            metrics::refused(reason);
+            tracing::warn!(
+                reason,
+                tenant = principal.tenant_id(),
+                namespace = %target.namespace,
+                stream = %target.stream,
+                shard = target.shard,
+                "mqtt will publish outcome unknown"
+            );
+        }
+    }
 }

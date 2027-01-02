@@ -1343,7 +1343,8 @@ to a broker that advertised `FEATURE_STREAM_READ`.
 ```
 { "type": "stream_records",
   "records": [{ "offset": <u64>, "payload": "<base64>",
-                "publisher": "<principal>"?, "timestamp_micros": <u64> }],
+                "publisher": "<principal>"?, "timestamp_micros": <u64>,
+                "headers": "<base64>"? }],
   "next_offset": <u64>, "request_id": <u64> }
 ```
 
@@ -1358,6 +1359,9 @@ recorded one (see [Event batch publisher](#event-batch-publisher)).
 `timestamp_micros` is when it was appended (see
 [Event batch timestamps](#event-batch-timestamps)). Both are sent to every
 client that reads, since the message is new.
+`headers` is the record's encoded `RecordHeaders` block (key and headers),
+base64-encoded. It is sent only when the peer negotiated `EXT_RECORD_HEADERS`
+and the record was stored with a key or headers, and omitted otherwise.
 
 ### StreamShards
 ```

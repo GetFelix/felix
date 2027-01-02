@@ -276,3 +276,55 @@ async fn a_record_key_does_not_choose_the_shard() -> Result<()> {
     assert!(b.blocks().is_empty());
     Ok(())
 }
+
+/// **A `stream_read` page carries each record's `RecordHeaders`** when the
+/// broker returned them, and leaves `headers` as `None` when absent.
+#[tokio::test]
+#[serial_test::serial]
+async fn stream_read_round_trips_record_headers() -> Result<()> {
+    let expected = RecordHeaders {
+        key: Some(Bytes::from_static(b"plant/7/temp")),
+        headers: vec![
+            ("felix.mqtt.qos".to_string(), Bytes::from_static(b"1")),
+            ("unit".to_string(), Bytes::from_static(b"C")),
+        ],
+    };
+    let encoded = expected.encode()?;
+    let (server_config, cert) = build_server_config()?;
+    let broker = StubBroker::start_with(server_config, {
+        let encoded = encoded.clone();
+        move |request_id| Message::StreamRecords {
+            request_id,
+            records: vec![
+                felix_wire::StreamRecord {
+                    offset: 4,
+                    payload: Bytes::from_static(b"21.5"),
+                    publisher: Some("sensor-7".to_string()),
+                    timestamp_micros: 1_700_000_000_000_000,
+                    headers: Some(encoded.clone()),
+                },
+                felix_wire::StreamRecord {
+                    offset: 5,
+                    payload: Bytes::from_static(b"plain"),
+                    publisher: None,
+                    timestamp_micros: 1_700_000_000_000_001,
+                    headers: None,
+                },
+            ],
+            next_offset: 6,
+        }
+    })?;
+    broker.honour_record_headers();
+    let cluster = connect(&broker, cert).await?;
+
+    let page = cluster
+        .read("t1", "default", "telemetry", 0, 4, None, 10)
+        .await?;
+    assert_eq!(page.next_offset, 6);
+    assert_eq!(page.records.len(), 2);
+    assert_eq!(page.records[0].headers, Some(encoded));
+    assert_eq!(page.records[0].record_headers()?, Some(expected));
+    assert_eq!(page.records[1].headers, None);
+    assert_eq!(page.records[1].record_headers()?, None);
+    Ok(())
+}
