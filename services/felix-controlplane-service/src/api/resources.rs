@@ -156,6 +156,32 @@ pub(crate) async fn create_resources(
                 "batch creates need every control-plane member on a release that has them",
             ));
         }
+        let min_bytes: u64 = plan
+            .new_streams
+            .iter()
+            .filter(|s| s.durable)
+            .map(|s| {
+                crate::store::storage_usage::MIN_SHARD_STORAGE_BYTES
+                    .saturating_mul(u64::from(s.shards.max(1)))
+                    .saturating_mul(u64::from(s.replication_factor.max(1)))
+            })
+            .chain(plan.new_caches.iter().map(|c| {
+                crate::store::storage_usage::MIN_SHARD_STORAGE_BYTES
+                    .saturating_mul(u64::from(c.shards.max(1)))
+                    .saturating_mul(u64::from(c.replication_factor.max(1)))
+            }))
+            .fold(0u64, u64::saturating_add);
+        if min_bytes > 0
+            && let Err(err) = state
+                .store
+                .check_storage_quota_for_create(&tenant_id, &namespace, min_bytes)
+                .await
+        {
+            if let Some(refusal) = crate::store::storage_quota_refusal(&err) {
+                return Err(api_conflict("storage_quota_exceeded", refusal));
+            }
+            return Err(api_internal("failed to check storage quota", &err));
+        }
         match state
             .store
             .create_resources(plan.new_streams, plan.new_caches)

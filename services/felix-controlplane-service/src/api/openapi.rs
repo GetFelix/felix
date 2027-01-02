@@ -5,7 +5,7 @@ use utoipa::OpenApi;
 
 use crate::api::{
     caches, identity, namespaces, nodes, raft_reform, regions, resources, shard_assignments,
-    shard_moves, streams, system, tenants,
+    shard_moves, storage_limits, streams, system, tenants,
     types::{
         BatchCache, BatchItemStatus, BatchStream, CacheChangesResponse, CacheCreateRequest,
         CacheListResponse, CacheSnapshotResponse, ClusterIdentityResponse, ErrorResponse,
@@ -89,6 +89,13 @@ use crate::model::{
         tenants::create_tenant,
         tenants::delete_tenant,
         tenants::get_tenant_storage,
+        storage_limits::get_default_storage_limit,
+        storage_limits::set_default_storage_limit,
+        storage_limits::clear_default_storage_limit,
+        storage_limits::set_tenant_storage_limit,
+        storage_limits::clear_tenant_storage_limit,
+        storage_limits::set_namespace_storage_limit,
+        storage_limits::clear_namespace_storage_limit,
         tenants::tenant_snapshot,
         tenants::tenant_changes,
         namespaces::list_namespaces,
@@ -150,6 +157,12 @@ use crate::model::{
     ),
     components(schemas(
         DeclaredDead,
+        crate::model::TenantStorageLimit,
+        storage_limits::StorageLimitBytesRequest,
+        storage_limits::DefaultStorageLimitResponse,
+        storage_limits::TenantStorageLimitRequest,
+        storage_limits::TenantStorageLimitResponse,
+        storage_limits::NamespaceStorageLimitResponse,
         crate::audit::AuditEntry,
         crate::audit::AuditRecord,
         crate::audit::AuditPage,

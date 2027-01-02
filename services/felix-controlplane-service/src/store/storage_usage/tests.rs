@@ -95,6 +95,7 @@ fn leader_change_does_not_double_count_and_stale_reports_are_ignored() {
         )],
         &[durable_stream("t1", "ns1", "orders", 1)],
         &[],
+        Default::default(),
     );
 
     // Before any report: counted at 1 MiB * 3 replicas, not yet settled.
@@ -264,7 +265,7 @@ fn answers_past_1024_rows_arrive_whole_and_lost_answer_triggers_full_replacement
         assignments.push(stream_assignment("t1", "ns1", &name, 0, 1, "broker-a", &[]));
         streams.push(durable_stream("t1", "ns1", &name, 1));
     }
-    let catalog = CatalogView::from_parts(assignments, &streams, &[]);
+    let catalog = CatalogView::from_parts(assignments, &streams, &[], Default::default());
 
     // Page 1 of full answer (> 1024 rows across 1 tenant + 1 ns + 1200 shards = 1202 rows).
     let page1 = table
@@ -397,7 +398,7 @@ fn checkpoint_over_1024_rows_chunks_into_multiple_entries_and_delete_prunes() {
             reports_batch2.push(report);
         }
     }
-    let catalog = CatalogView::from_parts(assignments, &streams, &[]);
+    let catalog = CatalogView::from_parts(assignments, &streams, &[], Default::default());
     for (seq, batch) in [reports_batch1, reports_batch2].into_iter().enumerate() {
         table
             .apply_report(

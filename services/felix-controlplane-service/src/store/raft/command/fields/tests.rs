@@ -592,6 +592,12 @@ fn exported() -> ExportedState {
             incarnation: 1,
         }],
         deleted_tenant_encryption_keys: vec![(s("t"), vec![s("k")])],
+        default_storage_limit: Some(1_048_576),
+        tenant_storage_limits: vec![(
+            s("t"),
+            crate::model::TenantStorageLimit::Bytes { bytes: 2_097_152 },
+        )],
+        namespace_storage_limits: vec![(namespace_key(), 1_048_576)],
     }
 }
 
@@ -964,6 +970,18 @@ fn commands() -> Vec<MetaCommand> {
                 bytes: crate::store::storage_usage::MIN_SHARD_STORAGE_BYTES,
             }],
         },
+        MetaCommand::SetDefaultStorageLimit {
+            bytes: Some(1_048_576),
+        },
+        MetaCommand::SetTenantStorageLimit {
+            tenant_id: s("t"),
+            limit: Some(crate::model::TenantStorageLimit::Bytes { bytes: 2_097_152 }),
+        },
+        MetaCommand::SetNamespaceStorageLimit {
+            tenant_id: s("t"),
+            namespace: s("n"),
+            bytes: Some(1_048_576),
+        },
         MetaCommand::RegisterNodeInFleet {
             node: node(),
             replaced_storage_id: Some(s("d")),
@@ -1118,6 +1136,9 @@ fn op_of(command: &MetaCommand) -> &'static str {
         MetaCommand::ExpireNodes { .. } => "expire_nodes",
         MetaCommand::CheckpointHeartbeats { .. } => "checkpoint_heartbeats",
         MetaCommand::CheckpointStorageUsage { .. } => "checkpoint_storage_usage",
+        MetaCommand::SetDefaultStorageLimit { .. } => "set_default_storage_limit",
+        MetaCommand::SetTenantStorageLimit { .. } => "set_tenant_storage_limit",
+        MetaCommand::SetNamespaceStorageLimit { .. } => "set_namespace_storage_limit",
         MetaCommand::RegisterNodeInFleet { .. } => "register_node_in_fleet",
         MetaCommand::FinalizeFleetFeature { .. } => "finalize_fleet_feature",
         MetaCommand::CreateResources { .. } => "create_resources",

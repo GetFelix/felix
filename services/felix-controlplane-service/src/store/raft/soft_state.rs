@@ -110,6 +110,13 @@ pub(crate) enum LeaderRequest {
     /// Force an immediate checkpoint pass of dirty storage usage rows (for
     /// tests and maintenance).
     CheckpointStorageUsageNow,
+    /// Verify on the leader's usage table that a new durable stream or cache
+    /// requiring `added_min_bytes` fits within the tenant and namespace limits.
+    CheckStorageQuotaForCreate {
+        tenant_id: String,
+        namespace: String,
+        added_min_bytes: u64,
+    },
 }
 
 /// The leader's soft state and the rules for judging by it.
@@ -393,6 +400,22 @@ impl SoftState {
                 self.ensure_storage_usage(term).await?;
                 let count = self.maybe_checkpoint_storage_usage(term, true).await;
                 Ok(Ok(MetaResponse::Count { count }))
+            }
+            LeaderRequest::CheckStorageQuotaForCreate {
+                tenant_id,
+                namespace,
+                added_min_bytes,
+            } => {
+                self.confirm_read().await?;
+                self.ensure_storage_usage(term).await?;
+                let catalog = self.machine.store().storage_catalog_view().await;
+                let check = {
+                    let guard = self.storage_usage.lock().expect("soft state lock");
+                    self.leading_in(term)?;
+                    let table = guard.as_ref().expect("initialized for term");
+                    table.check_create_quota(&tenant_id, &namespace, added_min_bytes, &catalog)
+                };
+                Ok(check.map(|()| MetaResponse::Unit).map_err(Into::into))
             }
         }
     }

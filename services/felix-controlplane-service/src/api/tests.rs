@@ -716,3 +716,250 @@ async fn storage_usage_and_tenant_storage_endpoints_enforce_rbac_validation_and_
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// **Storage limit API enforces RBAC (tenant admin cannot change tenant limit),
+/// 409 before `storage_quotas` finalize, and 1 MiB minimum create checks**:
+/// durable stream and cache creates that would pass a tenant or namespace
+/// limit are refused with 409 `storage_quota_exceeded`, while non-durable
+/// streams pass.
+#[tokio::test]
+async fn storage_limit_api_enforces_rbac_feature_gate_and_create_quota_checks() {
+    use axum::http::StatusCode;
+
+    const MIB: u64 = crate::store::storage_usage::MIN_SHARD_STORAGE_BYTES;
+
+    let (store, keys) = crate::test_support::one_shard_cluster().await;
+    let mut node_a = crate::store::contract::nodes::node("broker-a", 7602);
+    node_a.status.features = felix_common::fleet::IMPLEMENTED
+        .iter()
+        .map(|f| f.name().to_string())
+        .collect();
+    store.register_node(node_a).await.expect("register");
+    // Ensure broker-x and broker-y from one_shard_cluster also report IMPLEMENTED.
+    for (id, port) in [("broker-x", 7100), ("broker-y", 7101)] {
+        let mut n = crate::store::contract::nodes::node(id, port);
+        n.status.features = felix_common::fleet::IMPLEMENTED
+            .iter()
+            .map(|f| f.name().to_string())
+            .collect();
+        store.register_node(n).await.expect("re-register");
+    }
+
+    async fn send_json(
+        store: Arc<MetadataStore>,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: Option<serde_json::Value>,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"));
+        let body = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                axum::body::Body::from(v.to_string())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let response = build_router(crate::test_support::app_state_ready(store))
+            .oneshot(req.body(body).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    let cluster_mgr = crate::test_support::token(&keys, &["tenant.manage:cluster:*"]);
+    let t1_creator = token_for(
+        &keys,
+        "t1",
+        &["stream.manage:stream:t1/*/*", "cache.manage:cache:t1/*/*"],
+    );
+    let t1_admin = token_for(&keys, "t1", &["tenant.manage:tenant:t1"]);
+
+    // 1. Before storage_quotas is finalized -> 409 Conflict.
+    let (status, _) = send_json(
+        store.clone(),
+        "PUT",
+        "/v1/tenants/t1/storage-limit",
+        &cluster_mgr,
+        Some(serde_json::json!({ "bytes": 4 * MIB })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    for feature in [
+        felix_common::fleet::STORAGE_REFUSALS.name(),
+        felix_common::fleet::RAFT_SNAPSHOT_OFFSETS.name(),
+        felix_common::fleet::STORAGE_QUOTAS.name(),
+    ] {
+        store.finalize_fleet_feature(feature).await.expect(feature);
+    }
+
+    // 2. Tenant administrator CANNOT set or clear the tenant's limit or cluster default.
+    let (status, _) = send_json(
+        store.clone(),
+        "PUT",
+        "/v1/tenants/t1/storage-limit",
+        &t1_admin,
+        Some(serde_json::json!({ "bytes": 100 * MIB })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send_json(
+        store.clone(),
+        "DELETE",
+        "/v1/tenants/t1/storage-limit",
+        &t1_admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send_json(
+        store.clone(),
+        "PUT",
+        "/v1/storage-limit",
+        &t1_admin,
+        Some(serde_json::json!({ "bytes": 100 * MIB })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 3. Invalid request body -> 400.
+    let (status, _) = send_json(
+        store.clone(),
+        "PUT",
+        "/v1/tenants/t1/storage-limit",
+        &cluster_mgr,
+        Some(serde_json::json!({ "bytes": 4 * MIB, "unlimited": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 4. Cluster operator sets default = 10 MiB, tenant t1 = 2 MiB (existing `orders` stream is 1 shard * RF 2 = 2 MiB).
+    let (status, _) = send_json(
+        store.clone(),
+        "PUT",
+        "/v1/storage-limit",
+        &cluster_mgr,
+        Some(serde_json::json!({ "bytes": 10 * MIB })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(
+        store.clone(),
+        "PUT",
+        "/v1/tenants/t1/storage-limit",
+        &cluster_mgr,
+        Some(serde_json::json!({ "bytes": 2 * MIB })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Tenant admin CAN set a namespace limit and read GET /v1/tenants/t1/storage.
+    let (status, _) = send_json(
+        store.clone(),
+        "PUT",
+        "/v1/tenants/t1/namespaces/ns/storage-limit",
+        &t1_admin,
+        Some(serde_json::json!({ "bytes": 5 * MIB })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, usage) = send(store.clone(), "GET", "/v1/tenants/t1/storage", &t1_admin).await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["limit_bytes"], 2 * MIB);
+    assert_eq!(usage["used_bytes"], 2 * MIB);
+    assert_eq!(usage["namespaces"][0]["limit_bytes"], 5 * MIB);
+
+    // 5. Create check: at 2 MiB used / 2 MiB limit, creating a new durable stream or cache is refused with 409 storage_quota_exceeded.
+    let (status, body) = send_json(
+        store.clone(),
+        "POST",
+        "/v1/tenants/t1/namespaces/ns/streams",
+        &t1_creator,
+        Some(serde_json::json!({
+            "stream": "extra",
+            "kind": "Stream",
+            "shards": 1,
+            "replication_factor": 1,
+            "retention": { "max_age_seconds": null, "max_size_bytes": null },
+            "consistency": "Leader",
+            "delivery": "AtMostOnce",
+            "durable": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "storage_quota_exceeded");
+
+    let (status, body) = send_json(
+        store.clone(),
+        "POST",
+        "/v1/tenants/t1/namespaces/ns/caches",
+        &t1_creator,
+        Some(serde_json::json!({
+            "cache": "kv1",
+            "display_name": "KV1",
+            "shards": 1,
+            "replication_factor": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "storage_quota_exceeded");
+
+    // Non-durable stream uses 0 disk bytes and passes at the limit.
+    let (status, body) = send_json(
+        store.clone(),
+        "POST",
+        "/v1/tenants/t1/namespaces/ns/streams",
+        &t1_creator,
+        Some(serde_json::json!({
+            "stream": "ephemeral",
+            "kind": "Stream",
+            "shards": 1,
+            "replication_factor": 1,
+            "retention": { "max_age_seconds": null, "max_size_bytes": null },
+            "consistency": "Leader",
+            "delivery": "AtMostOnce",
+            "durable": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Clearing tenant override falls back to cluster default (10 MiB), so a 1 MiB cache now passes
+    // (within ns limit 5 MiB too).
+    let (status, _) = send_json(
+        store.clone(),
+        "DELETE",
+        "/v1/tenants/t1/storage-limit",
+        &cluster_mgr,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = send_json(
+        store.clone(),
+        "POST",
+        "/v1/tenants/t1/namespaces/ns/caches",
+        &t1_creator,
+        Some(serde_json::json!({
+            "cache": "kv1",
+            "display_name": "KV1",
+            "shards": 1,
+            "replication_factor": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}

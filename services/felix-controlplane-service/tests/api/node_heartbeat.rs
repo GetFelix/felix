@@ -658,7 +658,7 @@ async fn a_malformed_storage_id_is_a_bad_request() {
 }
 
 /// What a new cluster finalizes, in the order the enabled set answers it.
-const NEW_CLUSTER: [&str; 28] = [
+const NEW_CLUSTER: [&str; 29] = [
     "atomic_commit",
     "cache_incarnations",
     "encrypted_storage",
@@ -685,20 +685,21 @@ const NEW_CLUSTER: [&str; 28] = [
     "raft_stream_purge",
     "raft_written_commit",
     "record_headers",
+    "storage_quotas",
     "storage_refusals",
     "stream_incarnations",
 ];
 
 /// What a cluster that is not new finalizes: [`NEW_CLUSTER`] but the
-/// written commit, encrypted storage and storage refusals, which wait for the
-/// operator.
+/// written commit, encrypted storage, storage refusals and storage quotas,
+/// which wait for the operator.
 fn not_new() -> Vec<&'static str> {
     NEW_CLUSTER
         .into_iter()
         .filter(|name| {
             !matches!(
                 *name,
-                "raft_written_commit" | "encrypted_storage" | "storage_refusals"
+                "raft_written_commit" | "encrypted_storage" | "storage_refusals" | "storage_quotas"
             )
         })
         .collect()

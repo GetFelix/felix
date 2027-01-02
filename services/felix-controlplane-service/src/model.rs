@@ -12,6 +12,7 @@ mod node;
 mod shard;
 #[cfg(test)]
 pub(crate) use shard::ELECTION_GENERATION_WINDOW;
+mod storage_limit;
 mod stream;
 mod tenant;
 
@@ -46,6 +47,7 @@ pub use shard::{
     ShardAssignmentChange, ShardAssignmentChangeOp, ShardKey, ShardKind, ShardState, ShardSwitch,
     ShardValidationError,
 };
+pub use storage_limit::{StorageLimits, TenantStorageLimit};
 pub(crate) use stream::deleted_stream_payload;
 pub use stream::{
     ConsistencyLevel, DeliveryGuarantee, RetentionPolicy, Stream, StreamChange, StreamChangeOp,

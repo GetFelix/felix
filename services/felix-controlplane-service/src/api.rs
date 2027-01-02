@@ -18,6 +18,7 @@ mod router;
 pub mod shard_assignments;
 pub mod shard_moves;
 mod state;
+pub mod storage_limits;
 pub mod streams;
 pub mod system;
 pub mod tenants;

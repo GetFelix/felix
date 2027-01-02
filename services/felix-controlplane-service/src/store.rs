@@ -220,6 +220,16 @@ pub(crate) fn still_deleting_refusal(err: &StoreError) -> Option<&str> {
     }
 }
 
+/// Whether `err` is a storage-quota refusal on resource creation.
+pub(crate) fn storage_quota_refusal(err: &StoreError) -> Option<&str> {
+    match err {
+        StoreError::Conflict(message) => {
+            message.strip_prefix(crate::store::storage_usage::STORAGE_QUOTA_PREFIX)
+        }
+        _ => None,
+    }
+}
+
 /// Ends the refusal of a Raft write that needs a newer metadata level than
 /// the group has reached.
 pub(crate) const UPGRADE_HINT: &str = "finish upgrading every member first";

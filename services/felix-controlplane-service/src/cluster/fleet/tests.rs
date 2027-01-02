@@ -505,6 +505,7 @@ fn not_new_names() -> BTreeSet<String> {
     names.remove(felix_common::fleet::RAFT_WRITTEN_COMMIT.name());
     names.remove(felix_common::fleet::ENCRYPTED_STORAGE.name());
     names.remove(felix_common::fleet::STORAGE_REFUSALS.name());
+    names.remove(felix_common::fleet::STORAGE_QUOTAS.name());
     names
 }
 
@@ -653,6 +654,10 @@ async fn a_restored_store_keeps_fsync_until_the_operator_finalizes() {
         .expect("the operator's finalize");
     shared
         .finalize_fleet_feature(felix_common::fleet::STORAGE_REFUSALS.name())
+        .await
+        .expect("the operator's finalize");
+    shared
+        .finalize_fleet_feature(felix_common::fleet::STORAGE_QUOTAS.name())
         .await
         .expect("the operator's finalize");
     let enabled = shared

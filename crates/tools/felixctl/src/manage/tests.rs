@@ -397,3 +397,42 @@ fn a_move_that_narrows_the_zone_spread_says_so() {
     let same = json!({ "zones_before": 2, "zones_after": 2, "assignment": {} });
     assert!(!move_text(&same).contains("fewer zones"));
 }
+
+#[test]
+fn storage_limit_bodies_and_retention_headroom_warnings() {
+    assert_eq!(
+        tenant_storage_limit_body(Some(1024), false),
+        json!({ "bytes": 1024 })
+    );
+    assert_eq!(
+        tenant_storage_limit_body(None, true),
+        json!({ "unlimited": true })
+    );
+    assert_eq!(bytes_limit_body(2048), json!({ "bytes": 2048 }));
+
+    let gib = 1024 * 1024 * 1024u64;
+    let streams = vec![
+        json!({
+            "namespace": "prod",
+            "stream": "orders",
+            "durable": true,
+            "shards": 2,
+            "replication_factor": 3,
+            "retention": { "max_size_bytes": gib }
+        }),
+        json!({
+            "namespace": "prod",
+            "stream": "ephemeral",
+            "durable": false,
+            "shards": 4,
+            "replication_factor": 3,
+            "retention": { "max_size_bytes": 10 * gib }
+        }),
+    ];
+    // (1 GiB + 256 MiB) * 2 * 3 = 7.5 GiB -> limit of 5 GiB warns for `orders`, ignores `ephemeral`.
+    let warnings = retention_headroom_warnings(&streams, 5 * gib);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("prod/orders"), "{}", warnings[0]);
+    // Limit of 8 GiB produces no warnings.
+    assert!(retention_headroom_warnings(&streams, 8 * gib).is_empty());
+}

@@ -621,5 +621,252 @@ fn routing(routing: RoutingArg) -> &'static str {
     }
 }
 
+/// Active segment headroom added to `retention_bytes` per shard copy when
+/// warning about limits that may trip before size retention runs (256 MiB).
+const RETENTION_SEGMENT_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+
+pub(crate) fn tenant_storage_limit_body(bytes: Option<u64>, unlimited: bool) -> Value {
+    if unlimited {
+        json!({ "unlimited": true })
+    } else {
+        json!({ "bytes": bytes.unwrap_or(0) })
+    }
+}
+
+pub(crate) fn bytes_limit_body(bytes: u64) -> Value {
+    json!({ "bytes": bytes })
+}
+
+/// Warn if any durable stream with size retention needs more than `limit_bytes`
+/// (`(retention_bytes + 256 MiB) * shards * replication_factor`).
+pub(crate) fn retention_headroom_warnings(streams: &[Value], limit_bytes: u64) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for stream in streams {
+        if !stream
+            .get("durable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(retention_bytes) = stream
+            .pointer("/retention/max_size_bytes")
+            .and_then(Value::as_u64)
+        else {
+            continue;
+        };
+        let shards = stream
+            .get("shards")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        let rf = stream
+            .get("replication_factor")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        let recommended = retention_bytes
+            .saturating_add(RETENTION_SEGMENT_HEADROOM_BYTES)
+            .saturating_mul(shards)
+            .saturating_mul(rf);
+        if recommended > limit_bytes {
+            let ns = stream
+                .get("namespace")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let name = stream.get("stream").and_then(Value::as_str).unwrap_or("?");
+            warnings.push(format!(
+                "warning: stream {ns}/{name} has retention_bytes={retention_bytes}, shards={shards}, \
+                 replication_factor={rf}; recommended limit is at least {recommended} bytes \
+                 ((retention_bytes + 256 MiB) * shards * replicas), which exceeds {limit_bytes} bytes"
+            ));
+        }
+    }
+    warnings
+}
+
+async fn warn_retention_headroom_for_namespace(
+    api: &Api,
+    tenant: &str,
+    namespace: &str,
+    limit_bytes: u64,
+    out: &Output,
+) {
+    if out.json {
+        return;
+    }
+    let path = format!(
+        "/v1/tenants/{}/namespaces/{}/streams",
+        segment(tenant),
+        segment(namespace)
+    );
+    if let Ok(streams) = api.list(&path, &[]).await {
+        for warning in retention_headroom_warnings(&streams, limit_bytes) {
+            eprintln!("felixctl: {warning}");
+        }
+    }
+}
+
+async fn warn_retention_headroom_for_tenant(
+    api: &Api,
+    tenant: &str,
+    limit_bytes: u64,
+    out: &Output,
+) {
+    if out.json {
+        return;
+    }
+    let ns_path = format!("/v1/tenants/{}/namespaces", segment(tenant));
+    let Ok(namespaces) = api.list(&ns_path, &[]).await else {
+        return;
+    };
+    for ns in namespaces {
+        if let Some(name) = ns.get("namespace").and_then(Value::as_str) {
+            warn_retention_headroom_for_namespace(api, tenant, name, limit_bytes, out).await;
+        }
+    }
+}
+
+pub(crate) async fn tenant_storage(
+    api: &Api,
+    settings: &Settings,
+    command: &crate::cli::TenantStorageCommand,
+    out: &Output,
+) -> anyhow::Result<()> {
+    use crate::cli::TenantStorageCommand;
+    match command {
+        TenantStorageCommand::Show { tenant } => {
+            let tenant = match tenant.as_deref() {
+                Some(tenant) => tenant,
+                None => settings.tenant()?,
+            };
+            let usage = api
+                .get(&format!("/v1/tenants/{}/storage", segment(tenant)), &[])
+                .await?;
+            print_one(out, &usage)
+        }
+        TenantStorageCommand::Set {
+            tenant,
+            bytes,
+            unlimited,
+        } => {
+            let body = tenant_storage_limit_body(*bytes, *unlimited);
+            let answer = api
+                .put(
+                    &format!("/v1/tenants/{}/storage-limit", segment(tenant)),
+                    &body,
+                )
+                .await?;
+            if let Some(limit_bytes) = bytes {
+                warn_retention_headroom_for_tenant(api, tenant, *limit_bytes, out).await;
+            }
+            let summary = if *unlimited {
+                format!("tenant {tenant} storage limit set to unlimited")
+            } else {
+                format!(
+                    "tenant {tenant} storage limit set to {} bytes",
+                    bytes.unwrap_or(0)
+                )
+            };
+            out.done(&summary, answer.body.unwrap_or(body))
+        }
+        TenantStorageCommand::Clear { tenant } => {
+            api.delete(
+                &format!("/v1/tenants/{}/storage-limit", segment(tenant)),
+                &[],
+            )
+            .await?;
+            out.done(
+                &format!("cleared storage limit override for tenant {tenant}"),
+                json!({ "tenant_id": tenant, "cleared": true }),
+            )
+        }
+        TenantStorageCommand::DefaultShow => {
+            let answer = api.get("/v1/storage-limit", &[]).await?;
+            print_one(out, &answer)
+        }
+        TenantStorageCommand::DefaultSet { bytes } => {
+            let body = bytes_limit_body(*bytes);
+            let answer = api.put("/v1/storage-limit", &body).await?;
+            out.done(
+                &format!("default storage limit set to {bytes} bytes"),
+                answer.body.unwrap_or(body),
+            )
+        }
+        TenantStorageCommand::DefaultClear => {
+            api.delete("/v1/storage-limit", &[]).await?;
+            out.done("cleared default storage limit", json!({ "cleared": true }))
+        }
+    }
+}
+
+pub(crate) async fn namespace_storage(
+    api: &Api,
+    settings: &Settings,
+    command: &crate::cli::NamespaceStorageCommand,
+    out: &Output,
+) -> anyhow::Result<()> {
+    use crate::cli::NamespaceStorageCommand;
+    let tenant = settings.tenant()?;
+    match command {
+        NamespaceStorageCommand::Show { namespace } => {
+            let usage = api
+                .get(&format!("/v1/tenants/{}/storage", segment(tenant)), &[])
+                .await?;
+            let ns_entry = usage
+                .get("namespaces")
+                .and_then(Value::as_array)
+                .and_then(|list| {
+                    list.iter()
+                        .find(|entry| {
+                            entry.get("namespace").and_then(Value::as_str) == Some(namespace)
+                        })
+                        .cloned()
+                })
+                .unwrap_or_else(|| {
+                    json!({
+                        "namespace": namespace,
+                        "limit_bytes": Value::Null,
+                        "used_bytes": 0,
+                    })
+                });
+            print_one(out, &ns_entry)
+        }
+        NamespaceStorageCommand::Set { namespace, bytes } => {
+            let body = bytes_limit_body(*bytes);
+            let answer = api
+                .put(
+                    &format!(
+                        "/v1/tenants/{}/namespaces/{}/storage-limit",
+                        segment(tenant),
+                        segment(namespace)
+                    ),
+                    &body,
+                )
+                .await?;
+            warn_retention_headroom_for_namespace(api, tenant, namespace, *bytes, out).await;
+            out.done(
+                &format!("namespace {tenant}/{namespace} storage limit set to {bytes} bytes"),
+                answer.body.unwrap_or(body),
+            )
+        }
+        NamespaceStorageCommand::Clear { namespace } => {
+            api.delete(
+                &format!(
+                    "/v1/tenants/{}/namespaces/{}/storage-limit",
+                    segment(tenant),
+                    segment(namespace)
+                ),
+                &[],
+            )
+            .await?;
+            out.done(
+                &format!("cleared storage limit for namespace {tenant}/{namespace}"),
+                json!({ "tenant_id": tenant, "namespace": namespace, "cleared": true }),
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

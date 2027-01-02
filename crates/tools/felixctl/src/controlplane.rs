@@ -148,6 +148,11 @@ impl Api {
         self.send(reqwest::Method::POST, path, query, body).await
     }
 
+    /// PUT `path` with `body`.
+    pub(crate) async fn put(&self, path: &str, body: &Value) -> anyhow::Result<Answer> {
+        self.send(reqwest::Method::PUT, path, &[], Some(body)).await
+    }
+
     /// PATCH `path` with `body`.
     pub(crate) async fn patch(&self, path: &str, body: &Value) -> anyhow::Result<Answer> {
         self.send(reqwest::Method::PATCH, path, &[], Some(body))
@@ -267,6 +272,9 @@ pub(crate) async fn tenant(
         TenantCommand::Rm { tenant, confirm } => {
             manage::remove_tenant(&api, tenant, *confirm, out).await
         }
+        TenantCommand::Storage { command } => {
+            manage::tenant_storage(&api, settings, command, out).await
+        }
     }
 }
 
@@ -293,6 +301,9 @@ pub(crate) async fn namespace(
         NamespaceCommand::Rm { namespace, confirm } => {
             return manage::remove_namespace(&api, settings, namespace, *confirm, out).await;
         }
+        NamespaceCommand::Storage { command } => {
+            return manage::namespace_storage(&api, settings, command, out).await;
+        }
         NamespaceCommand::Ls | NamespaceCommand::Info { .. } => {}
     }
     let tenant = settings.tenant()?;
@@ -310,7 +321,9 @@ pub(crate) async fn namespace(
             })?;
             print_one(out, &found)
         }
-        NamespaceCommand::Create { .. } | NamespaceCommand::Rm { .. } => {
+        NamespaceCommand::Create { .. }
+        | NamespaceCommand::Rm { .. }
+        | NamespaceCommand::Storage { .. } => {
             unreachable!("handled above")
         }
     }

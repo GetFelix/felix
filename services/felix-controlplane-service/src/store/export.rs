@@ -164,6 +164,17 @@ pub struct ExportedState {
     /// tenant id and key id (#3956). Left out while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) deleted_tenant_encryption_keys: Vec<(String, Vec<String>)>,
+    /// Cluster-wide default storage limit in bytes (level 74). Left out while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) default_storage_limit: Option<u64>,
+    /// Per-tenant storage limit overrides, sorted by tenant id (level 74).
+    /// Left out while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) tenant_storage_limits: Vec<(String, crate::model::TenantStorageLimit)>,
+    /// Per-namespace storage limits, sorted by (tenant_id, namespace) (level 74).
+    /// Left out while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) namespace_storage_limits: Vec<(NamespaceKey, u64)>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -444,6 +455,23 @@ pub async fn export_state_from(store: &MetadataStore) -> StoreResult<ExportedSta
         }
     }
 
+    let limits = store.storage_limits().await?;
+    let tenant_storage_limits: Vec<(String, crate::model::TenantStorageLimit)> =
+        limits.tenants.into_iter().collect();
+    let namespace_storage_limits: Vec<(NamespaceKey, u64)> = limits
+        .namespaces
+        .into_iter()
+        .map(|((tenant_id, namespace), bytes)| {
+            (
+                NamespaceKey {
+                    tenant_id,
+                    namespace,
+                },
+                bytes,
+            )
+        })
+        .collect();
+
     Ok(ExportedState {
         v: EXPORTED_STATE_VERSION,
         tenants,
@@ -501,6 +529,9 @@ pub async fn export_state_from(store: &MetadataStore) -> StoreResult<ExportedSta
         tenant_keys_floor: 0,
         tenant_key_censuses: Vec::new(),
         deleted_tenant_encryption_keys: store.deleted_tenant_encryption_keys().await?,
+        default_storage_limit: limits.default_bytes,
+        tenant_storage_limits,
+        namespace_storage_limits,
     })
 }
 

@@ -113,7 +113,7 @@ pub(crate) async fn create_stream(
     validate_stream_request(&body)?;
     ensure_tenant_namespace(&state, &tenant_id, &namespace).await?;
     let asked = Asked::of(&body);
-    let stream = stream_to_create(&state, tenant_id, namespace, body).await?;
+    let stream = prepare_stream_create(&state, tenant_id, namespace, body).await?;
     match state.store.create_stream(stream.clone()).await {
         Ok(created) => {
             let warnings = short_of_brokers(&state, &created).await;
@@ -688,4 +688,29 @@ pub(crate) async fn stream_changes(
         next_seq: changes.next_seq,
         group_id: crate::api::identity::group_id(&state).await?,
     }))
+}
+
+async fn prepare_stream_create(
+    state: &AppState,
+    tenant_id: String,
+    namespace: String,
+    body: StreamCreateRequest,
+) -> Result<Stream, ApiError> {
+    let stream = stream_to_create(state, tenant_id, namespace, body).await?;
+    if stream.durable && state.store.get_stream(&stream_key(&stream)).await.is_err() {
+        let min_bytes = crate::store::storage_usage::MIN_SHARD_STORAGE_BYTES
+            .saturating_mul(u64::from(stream.shards.max(1)))
+            .saturating_mul(u64::from(stream.replication_factor.max(1)));
+        if let Err(err) = state
+            .store
+            .check_storage_quota_for_create(&stream.tenant_id, &stream.namespace, min_bytes)
+            .await
+        {
+            if let Some(refusal) = crate::store::storage_quota_refusal(&err) {
+                return Err(api_conflict("storage_quota_exceeded", refusal));
+            }
+            return Err(api_internal("failed to check storage quota", &err));
+        }
+    }
+    Ok(stream)
 }

@@ -32,9 +32,15 @@ pub const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
 /// Minimum byte change before a previously checkpointed shard is written again.
 pub const CHECKPOINT_MIN_DELTA_BYTES: u64 = 1024 * 1024;
 
-/// Metric name for tenant storage usage on the control plane.
+/// Metric names for tenant storage usage and configured limits on the control plane.
 const TENANT_STORAGE_USED_BYTES: &str = "felix_tenant_storage_used_bytes";
+const TENANT_STORAGE_LIMIT_BYTES: &str = "felix_tenant_storage_limit_bytes";
 const DEFAULT_TENANT_METRICS_MAX: usize = 100;
+
+/// Prefix on `StoreError::Conflict` messages emitted when a resource create is
+/// refused because its 1 MiB-per-shard-copy minimum exceeds a tenant or
+/// namespace storage limit.
+pub(crate) const STORAGE_QUOTA_PREFIX: &str = "storage_quota_exceeded: ";
 
 /// Canonical sortable key for one durable shard incarnation in the usage table.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -297,12 +303,22 @@ struct BrokerAnswerState {
     pending: Option<PendingAnswer>,
 }
 
+/// Minimal durable resource metadata needed to account for placed and
+/// newly created (unplaced) shards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurableResourceMeta {
+    pub incarnation: u64,
+    pub shards: u32,
+    pub replication_factor: u32,
+}
+
 /// Metadata catalog snapshot passed into table operations so the table never
 /// awaits while holding its own lock.
 pub struct CatalogView {
     pub assignments: Vec<ShardAssignment>,
-    pub durable_streams: BTreeMap<(String, String, String), u64>,
-    pub durable_caches: BTreeMap<(String, String, String), u64>,
+    pub durable_streams: BTreeMap<(String, String, String), DurableResourceMeta>,
+    pub durable_caches: BTreeMap<(String, String, String), DurableResourceMeta>,
+    pub limits: crate::model::StorageLimits,
 }
 
 impl CatalogView {
@@ -310,6 +326,7 @@ impl CatalogView {
         assignments: Vec<ShardAssignment>,
         streams: &[Stream],
         caches: &[Cache],
+        limits: crate::model::StorageLimits,
     ) -> Self {
         let durable_streams = streams
             .iter()
@@ -317,7 +334,11 @@ impl CatalogView {
             .map(|s| {
                 (
                     (s.tenant_id.clone(), s.namespace.clone(), s.stream.clone()),
-                    s.incarnation,
+                    DurableResourceMeta {
+                        incarnation: s.incarnation,
+                        shards: s.shards.max(1),
+                        replication_factor: s.replication_factor.max(1),
+                    },
                 )
             })
             .collect();
@@ -326,7 +347,11 @@ impl CatalogView {
             .map(|c| {
                 (
                     (c.tenant_id.clone(), c.namespace.clone(), c.cache.clone()),
-                    c.incarnation,
+                    DurableResourceMeta {
+                        incarnation: c.incarnation,
+                        shards: c.shards.max(1),
+                        replication_factor: c.replication_factor.max(1),
+                    },
                 )
             })
             .collect();
@@ -334,6 +359,7 @@ impl CatalogView {
             assignments,
             durable_streams,
             durable_caches,
+            limits,
         }
     }
 
@@ -347,11 +373,11 @@ impl CatalogView {
             ShardKind::Stream => self
                 .durable_streams
                 .get(&scope)
-                .is_some_and(|inc| *inc == assignment.incarnation),
+                .is_some_and(|meta| meta.incarnation == assignment.incarnation),
             ShardKind::Cache => self
                 .durable_caches
                 .get(&scope)
-                .is_some_and(|inc| *inc == assignment.incarnation),
+                .is_some_and(|meta| meta.incarnation == assignment.incarnation),
         }
     }
 }
@@ -525,7 +551,7 @@ impl StorageUsageTable {
         }
 
         // Build one frozen answer snapshot for this broker.
-        let snapshot = self.build_broker_snapshot(node_id, &assignment_map);
+        let snapshot = self.build_broker_snapshot(node_id, &assignment_map, catalog);
         self.emit_tenant_metrics(&snapshot);
 
         let broker = self.brokers.entry(node_id.to_string()).or_default();
@@ -609,6 +635,7 @@ impl StorageUsageTable {
         &self,
         node_id: &str,
         assignments: &BTreeMap<ShardKey, &ShardAssignment>,
+        catalog: &CatalogView,
     ) -> BrokerAnswerSnapshot {
         let mut assigned_tenants: BTreeSet<String> = BTreeSet::new();
         let mut peer_nodes: BTreeSet<String> = BTreeSet::new();
@@ -627,7 +654,7 @@ impl StorageUsageTable {
 
         let mut snapshot = BrokerAnswerSnapshot::default();
         for tenant_id in &assigned_tenants {
-            let usage = self.tenant_usage_from_map(tenant_id, assignments);
+            let usage = self.tenant_usage_from_map(tenant_id, assignments, catalog);
             snapshot.tenants.insert(
                 tenant_id.clone(),
                 TenantUsageAnswer {
@@ -683,6 +710,51 @@ impl StorageUsageTable {
         snapshot
     }
 
+    /// Check whether creating a new durable stream or cache requiring at least
+    /// `added_min_bytes` (`shards * replication_factor * 1 MiB`) fits within
+    /// the tenant's effective storage limit and the namespace's storage limit.
+    ///
+    /// Uses carried/reported totals even while `settled == false` and never
+    /// refuses solely for lack of a report.
+    pub fn check_create_quota(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        added_min_bytes: u64,
+        catalog: &CatalogView,
+    ) -> StoreResult<()> {
+        if added_min_bytes == 0 {
+            return Ok(());
+        }
+        let tenant_limit = catalog.limits.effective_tenant_limit(tenant_id);
+        let ns_limit = catalog.limits.namespace_limit(tenant_id, namespace);
+        if tenant_limit.is_none() && ns_limit.is_none() {
+            return Ok(());
+        }
+        let usage = self.tenant_usage(tenant_id, catalog);
+        if let Some(limit) = tenant_limit
+            && usage.used_bytes.saturating_add(added_min_bytes) > limit
+        {
+            return Err(StoreError::Conflict(format!(
+                "{STORAGE_QUOTA_PREFIX}tenant {tenant_id} storage usage ({} bytes) plus new resource minimum ({added_min_bytes} bytes) exceeds tenant limit ({limit} bytes)",
+                usage.used_bytes
+            )));
+        }
+        if let Some(limit) = ns_limit {
+            let ns_used = usage
+                .namespaces
+                .iter()
+                .find(|ns| ns.namespace == namespace)
+                .map_or(0, |ns| ns.used_bytes);
+            if ns_used.saturating_add(added_min_bytes) > limit {
+                return Err(StoreError::Conflict(format!(
+                    "{STORAGE_QUOTA_PREFIX}namespace {tenant_id}/{namespace} storage usage ({ns_used} bytes) plus new resource minimum ({added_min_bytes} bytes) exceeds namespace limit ({limit} bytes)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Compute one tenant's live usage breakdown for `GET /v1/tenants/{tenant_id}/storage`.
     pub fn tenant_usage(
         &self,
@@ -695,22 +767,30 @@ impl StorageUsageTable {
             .filter(|a| a.key.tenant_id == tenant_id && catalog.is_durable_assignment(a))
             .map(|a| (a.key.clone(), a))
             .collect();
-        self.tenant_usage_from_map(tenant_id, &assignments)
+        self.tenant_usage_from_map(tenant_id, &assignments, catalog)
     }
 
     fn tenant_usage_from_map(
         &self,
         tenant_id: &str,
         assignments: &BTreeMap<ShardKey, &ShardAssignment>,
+        catalog: &CatalogView,
     ) -> TenantStorageUsageResponse {
         let mut total_bytes: u64 = 0;
         let mut settled = true;
         let mut ns_totals: BTreeMap<String, u64> = BTreeMap::new();
+        let mut placed_shards: BTreeSet<(ShardKind, &str, &str, u32)> = BTreeSet::new();
 
         for assignment in assignments
             .values()
             .filter(|a| a.key.tenant_id == tenant_id)
         {
+            placed_shards.insert((
+                assignment.key.kind,
+                assignment.key.namespace.as_str(),
+                assignment.key.stream.as_str(),
+                assignment.key.shard,
+            ));
             let key = StorageUsageShardKey::from_shard_key(&assignment.key, assignment.incarnation);
             let (shard_bytes, shard_settled) = match self.shards.get(&key) {
                 Some(entry) => (
@@ -731,6 +811,38 @@ impl StorageUsageTable {
             *ns_entry = ns_entry.saturating_add(counted);
         }
 
+        // Count durable shards of newly created streams and caches that have not
+        // yet been placed onto brokers at their 1 MiB * replication_factor
+        // minimum so back-to-back creates cannot overshoot the limit.
+        for (kind, resources) in [
+            (ShardKind::Stream, &catalog.durable_streams),
+            (ShardKind::Cache, &catalog.durable_caches),
+        ] {
+            for ((tenant, namespace, name), meta) in resources {
+                if tenant != tenant_id {
+                    continue;
+                }
+                for shard in 0..meta.shards {
+                    if placed_shards.contains(&(kind, namespace.as_str(), name.as_str(), shard)) {
+                        continue;
+                    }
+                    settled = false;
+                    let counted =
+                        MIN_SHARD_STORAGE_BYTES.saturating_mul(u64::from(meta.replication_factor));
+                    total_bytes = total_bytes.saturating_add(counted);
+                    let ns_entry = ns_totals.entry(namespace.clone()).or_insert(0);
+                    *ns_entry = ns_entry.saturating_add(counted);
+                }
+            }
+        }
+
+        // Ensure namespaces with a configured limit appear even with zero shards.
+        for (tenant, namespace) in catalog.limits.namespaces.keys() {
+            if tenant == tenant_id {
+                ns_totals.entry(namespace.clone()).or_insert(0);
+            }
+        }
+
         let kept_bytes: u64 = self
             .kept_by_node
             .values()
@@ -739,16 +851,19 @@ impl StorageUsageTable {
 
         let namespaces = ns_totals
             .into_iter()
-            .map(|(namespace, used_bytes)| NamespaceStorageUsage {
-                namespace,
-                limit_bytes: None,
-                used_bytes,
+            .map(|(namespace, used_bytes)| {
+                let limit_bytes = catalog.limits.namespace_limit(tenant_id, &namespace);
+                NamespaceStorageUsage {
+                    namespace,
+                    limit_bytes,
+                    used_bytes,
+                }
             })
             .collect();
 
         TenantStorageUsageResponse {
             tenant_id: tenant_id.to_string(),
-            limit_bytes: None,
+            limit_bytes: catalog.limits.effective_tenant_limit(tenant_id),
             used_bytes: total_bytes,
             settled,
             kept_bytes,
@@ -768,6 +883,10 @@ impl StorageUsageTable {
             };
             metrics::gauge!(TENANT_STORAGE_USED_BYTES, "tenant_id" => label.to_owned())
                 .set(tenant.used_bytes as f64);
+            if let Some(limit) = tenant.limit_bytes {
+                metrics::gauge!(TENANT_STORAGE_LIMIT_BYTES, "tenant_id" => label.to_owned())
+                    .set(limit as f64);
+            }
         }
     }
 

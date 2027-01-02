@@ -244,6 +244,7 @@ fn the_baseline_is_every_implemented_feature_but_the_publisher_opt_in_written_co
             RAFT_BATCH_ENTRIES.name(),
             RAFT_CACHE_BATCH_ENTRIES.name(),
             RAFT_WRITTEN_COMMIT.name(),
+            STORAGE_QUOTAS.name(),
             STORAGE_REFUSALS.name()
         ],
     );
@@ -363,9 +364,10 @@ fn every_feature_is_safe_to_read_as_off_before_registration() {
         // Off, an owner answers a storage refusal as `Unavailable`, which
         // every build decodes.
         "storage_refusals" => Off::FailsClosed,
-        // Read by the control plane, which refuses an abandon until it is
-        // finalized.
-        "raft_abandon"
+        // Read by the control plane, which refuses an abandon or a storage
+        // limit until it is finalized.
+        "storage_quotas"
+        | "raft_abandon"
         | "jump_hash_routing"
         | "peer_election"
         | "start_holders"
@@ -427,4 +429,15 @@ fn raft_stream_purge_needs_head_trims() {
         [HEAD_TRIM, RAFT_HEAD_TRIM]
     );
     assert!(IMPLEMENTED.contains(&RAFT_STREAM_PURGE));
+}
+
+/// Storage quotas wait for storage refusals and offset-rule snapshot markers.
+#[test]
+fn storage_quotas_need_storage_refusals_and_snapshot_offsets() {
+    assert_eq!(
+        prerequisites(STORAGE_QUOTAS.name()),
+        [STORAGE_REFUSALS, RAFT_SNAPSHOT_OFFSETS]
+    );
+    assert!(IMPLEMENTED.contains(&STORAGE_QUOTAS));
+    assert!(!BASELINE.contains(&STORAGE_QUOTAS));
 }

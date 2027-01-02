@@ -55,7 +55,7 @@ pub const COMMAND_VERSION: u16 = 1;
 /// it the next level and raises this, so nothing proposes it until every
 /// member runs that release. New fields get their level in `fields.txt`.
 /// Never lower it: members report it, and the group's level is the minimum.
-pub const METADATA_VERSION: u16 = 73;
+pub const METADATA_VERSION: u16 = 74;
 
 /// The metadata level whose members keep a refresh chain's fixed end
 /// (`RefreshToken::chain_expires_at_secs`) and an issuer's
@@ -817,6 +817,24 @@ pub enum MetaCommand {
         kid: String,
         at_secs: i64,
     },
+    /// Set or clear the cluster-wide default tenant storage limit. Level 74.
+    SetDefaultStorageLimit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u64>,
+    },
+    /// Set, override to unlimited, or clear a tenant's storage limit. Level 74.
+    SetTenantStorageLimit {
+        tenant_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<crate::model::TenantStorageLimit>,
+    },
+    /// Set or clear a namespace's storage limit. Level 74.
+    SetNamespaceStorageLimit {
+        tenant_id: String,
+        namespace: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u64>,
+    },
 }
 
 impl MetaCommand {
@@ -940,6 +958,13 @@ impl MetaCommand {
             {
                 super::RAFT_BATCH_ENTRIES_LEVEL
             }
+            // Finalizing storage_quotas lets limits be set, which members before
+            // level 74 cannot decode.
+            Self::FinalizeFleetFeature { feature, .. }
+                if feature == felix_common::fleet::STORAGE_QUOTAS.name() =>
+            {
+                super::STORAGE_LIMITS_LEVEL
+            }
             Self::RegisterNodeInFleet { .. } | Self::FinalizeFleetFeature { .. } => 2,
             Self::CreateResources { .. } => 5,
             Self::RevokePrincipals { .. } => 7,
@@ -1000,6 +1025,10 @@ impl MetaCommand {
             Self::RetireTenantEncryptionKey { .. } => super::TENANT_KEY_RETIRE_LEVEL,
             // A member before level 73 cannot decode storage usage checkpoints.
             Self::CheckpointStorageUsage { .. } => super::STORAGE_USAGE_CHECKPOINT_LEVEL,
+            // A member before level 74 cannot decode storage limits.
+            Self::SetDefaultStorageLimit { .. }
+            | Self::SetTenantStorageLimit { .. }
+            | Self::SetNamespaceStorageLimit { .. } => super::STORAGE_LIMITS_LEVEL,
             // Listed, not a wildcard: a new variant must pick its level.
             Self::CreateTenant { .. }
             | Self::DeleteTenant { .. }

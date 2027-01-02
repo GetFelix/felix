@@ -61,7 +61,7 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use super::{ChangeSet, Page, PageRequest, Snapshot, StoreConfig, StoreResult};
+use super::{ChangeSet, Page, PageRequest, Snapshot, StoreConfig, StoreError, StoreResult};
 use crate::auth::felix_token::{SigningKey, TenantSigningKeys};
 use crate::auth::idp_registry::IdpIssuerConfig;
 use crate::auth::jti::JtiClaim;
@@ -204,6 +204,8 @@ pub struct InMemoryStore {
     reform_plans: Arc<crate::store::reform::ReformPlans>,
     /// Tenant storage usage table, when this store serves the API alone.
     storage_usage: std::sync::Mutex<crate::store::storage_usage::StorageUsageTable>,
+    /// Configured cluster-default, tenant, and namespace storage limits (level 74).
+    storage_limits: Arc<RwLock<crate::model::StorageLimits>>,
 }
 
 /// The placement incarnation and what each node has acknowledged of it.
@@ -658,7 +660,96 @@ impl InMemoryStore {
             shard_engine: "hybrid".to_string(),
             reform_plans: Default::default(),
             storage_usage: Default::default(),
+            storage_limits: Default::default(),
         }
+    }
+
+    pub(crate) async fn storage_limits(&self) -> crate::model::StorageLimits {
+        self.storage_limits.read().await.clone()
+    }
+
+    async fn require_storage_quotas_feature(&self) -> StoreResult<()> {
+        if self
+            .nodes
+            .read()
+            .await
+            .fleet_enabled
+            .contains(felix_common::fleet::STORAGE_QUOTAS.name())
+        {
+            Ok(())
+        } else {
+            Err(StoreError::Conflict(
+                "storage_quotas fleet feature must be finalized before setting storage limits"
+                    .into(),
+            ))
+        }
+    }
+
+    pub(crate) async fn apply_set_default_storage_limit(
+        &self,
+        bytes: Option<u64>,
+    ) -> StoreResult<()> {
+        if bytes.is_some() {
+            self.require_storage_quotas_feature().await?;
+        }
+        self.storage_limits.write().await.default_bytes = bytes;
+        Ok(())
+    }
+
+    pub(crate) async fn apply_set_tenant_storage_limit(
+        &self,
+        tenant_id: &str,
+        limit: Option<crate::model::TenantStorageLimit>,
+    ) -> StoreResult<()> {
+        if !self.tenant_exists(tenant_id).await? {
+            return Err(StoreError::NotFound("tenant".into()));
+        }
+        if limit.is_some() {
+            self.require_storage_quotas_feature().await?;
+        }
+        let mut limits = self.storage_limits.write().await;
+        match limit {
+            Some(limit) => {
+                limits.tenants.insert(tenant_id.to_string(), limit);
+            }
+            None => {
+                limits.tenants.remove(tenant_id);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn apply_set_namespace_storage_limit(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        bytes: Option<u64>,
+    ) -> StoreResult<()> {
+        if !self.tenant_exists(tenant_id).await? {
+            return Err(StoreError::NotFound("tenant".into()));
+        }
+        let key = NamespaceKey {
+            tenant_id: tenant_id.to_string(),
+            namespace: namespace.to_string(),
+        };
+        if !self.namespaces.read().await.contains_key(&key) {
+            return Err(StoreError::NotFound("namespace".into()));
+        }
+        if bytes.is_some() {
+            self.require_storage_quotas_feature().await?;
+        }
+        let mut limits = self.storage_limits.write().await;
+        match bytes {
+            Some(bytes) => {
+                limits
+                    .namespaces
+                    .insert((tenant_id.to_string(), namespace.to_string()), bytes);
+            }
+            None => {
+                limits.remove_namespace(tenant_id, namespace);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn prune_storage_usage(
@@ -676,7 +767,8 @@ impl InMemoryStore {
             self.shards.read().await.records.values().cloned().collect();
         let streams: Vec<Stream> = self.streams.read().await.values().cloned().collect();
         let caches: Vec<Cache> = self.caches.read().await.values().cloned().collect();
-        crate::store::storage_usage::CatalogView::from_parts(assignments, &streams, &caches)
+        let limits = self.storage_limits.read().await.clone();
+        crate::store::storage_usage::CatalogView::from_parts(assignments, &streams, &caches, limits)
     }
 
     /// Forget every shard assignment belonging to a stream or cache that has
