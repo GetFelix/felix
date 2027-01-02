@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798873371102,
+  "lastUpdate": 1798875582425,
   "repoUrl": "https://github.com/GetFelix/felix",
   "entries": {
     "Felix throughput - batch=64, GitHub-hosted runner": [
@@ -94016,6 +94016,58 @@ window.BENCHMARK_DATA = {
             "range": "33797.16",
             "unit": "msg/s",
             "extra": "trials: 5\nmedian: 1235030.23\nmean: 1222606.44\nstdev: 33797.16\ncv: 2.76%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gabrielloewen@outlook.com",
+            "name": "Gabriel",
+            "username": "el-bri-ga"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "06d37d9ae748a7cfa7541892d0e7427a272e4e64",
+          "message": "feat(storage-quotas): measure shard usage, control-plane table, checkpoint, and peer low-disk guard (Part of #2804) (#4253)\n\n* feat(storage-quotas): measure shard usage, control-plane table, checkpoint, and peer low-disk guard\n\nImplements Slice 3 of tenant storage quotas (Part of #2804):\n\n- Storage sizing: FrameStore::{log_bytes, storage_bytes, counted_storage_bytes} with 1 MiB minimum, SnapshotStore::file_bytes, and kept_bytes_by_tenant.\n- Control plane: in-memory StorageUsageTable on the Raft leader with term/incarnation/sequence ordering, assignment membership checks, settled tracking, multi-page (>1024) frozen-snapshot pagination, answer_version deltas, kept-copy totals, low_disk_nodes, and tenant metrics.\n- Metadata level 73 (STORAGE_USAGE_CHECKPOINT_LEVEL): periodic 1024-row chunked CheckpointStorageUsage entries carried in Raft snapshots and excluded from backup exports; pruned on tenant/namespace/stream/cache delete and import.\n- API: POST /v1/nodes/{node_id}/storage-usage (node.manage + incarnation/storage_id fencing) and GET /v1/tenants/{tenant_id}/storage (tenant.manage:cluster:* or tenant.manage:tenant:{tenant_id}).\n- Broker reporter: 5s reporter loop with <=1024-shard batching, full send on registration or control-plane term change, paginated answer assembly, answer-age gauge, and peer low-disk majority guard with 30s expiry in StorageGuard.\n\nSpec-Unaffected: Pre-proposal storage-guard admission checks pass shard identity for peer low-disk majority evaluation; refused writes are never proposed and do not alter any Raft, lease, replication, or delivery protocol modeled in TLA+.\n\n* docs(metrics): document storage usage metrics for Slice 3\n\n---------\n\nCo-authored-by: Gabriel <1381240+el-bri-ga@users.noreply.github.com>",
+          "timestamp": "2027-01-02T07:27:11Z",
+          "tree_id": "c2db8aef280df435db24b89617935aff9c5b16a1",
+          "url": "https://github.com/GetFelix/felix/commit/06d37d9ae748a7cfa7541892d0e7427a272e4e64"
+        },
+        "date": 1798875581728,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 364960.75,
+            "range": "7071.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 364960.75\nmean: 366433.46\nstdev: 7071.53\ncv: 1.93%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=1 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 364960.75,
+            "range": "7071.53",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 364960.75\nmean: 366433.46\nstdev: 7071.53\ncv: 1.93%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 232f55671db0\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - throughput (msg/s)",
+            "value": 83258.15,
+            "range": "519.17",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 83258.15\nmean: 83296.87\nstdev: 519.17\ncv: 0.62%\ndirection: higher is better\nsemantics: publisher message rate\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
+          },
+          {
+            "name": "balanced/P8_hash fanout=10 batch=64 payload=1024B - delivered throughput (msg/s)",
+            "value": 832581.52,
+            "range": "5191.68",
+            "unit": "msg/s",
+            "extra": "trials: 5\nmedian: 832581.52\nmean: 832968.70\nstdev: 5191.68\ncv: 0.62%\ndirection: higher is better\nsemantics: aggregate subscriber deliveries\nrunner: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (x86_64, 4 CPUs)\nrustc: rustc 1.100.0 (0ef1bc386 2026-11-09)\nconfig: 59b8778b5929\nbinary: true"
           }
         ]
       }
