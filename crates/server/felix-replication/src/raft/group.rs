@@ -2935,13 +2935,15 @@ impl Group {
         // too late to hear the answer. One peer deadline past the first
         // round covers that answer and still refuses a cut-off leader early.
         let unanswered_by = started + round_limit + timers.peer_deadline;
+        let mut current_limit = round_limit;
+        let mut widened = false;
         let _waiting = self.reading.enter();
         loop {
             let raft = self.raft.clone();
             let stop = self.stop.clone();
             let entered = self.reads.enter(
                 &self.runtime,
-                round_limit,
+                current_limit,
                 Round::QuorumNotEnough,
                 move || read_round(raft.clone(), stop.clone()),
             );
@@ -2971,8 +2973,39 @@ impl Group {
                     ));
                 }
                 Round::LeaseExpired => {}
-                // Asked again, a fresh round that needs its own majority.
-                Round::QuorumNotEnough => deadline = deadline.min(unanswered_by),
+                Round::QuorumNotEnough => {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if left <= round_limit {
+                        // No headroom past a normal round: keep the fast
+                        // cut-off cap and ordinary heartbeat retry.
+                        deadline = deadline.min(unanswered_by);
+                    } else if widened {
+                        return Err(unanswered());
+                    } else {
+                        let wait_until = unanswered_by.min(deadline);
+                        match probe_slow_majority(&self.raft, &self.stop, wait_until).await {
+                            Probe::Answered => {
+                                let left =
+                                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                                if left.is_zero() {
+                                    return Err(unanswered());
+                                }
+                                // A majority answered slowly after the first round timed out:
+                                // allow one widened retry using the remaining `election_max`
+                                // budget, since the retry queues behind the probe heartbeat
+                                // on openraft's replication stream (#3080).
+                                widened = true;
+                                current_limit = left;
+                                continue;
+                            }
+                            Probe::NotLeader => {
+                                return Err(lost("this broker does not lead the shard"));
+                            }
+                            Probe::Stopped => return Err(propose::stopped()),
+                            Probe::TimedOut => return Err(unanswered()),
+                        }
+                    }
+                }
                 Round::NotLeader => return Err(lost("this broker does not lead the shard")),
                 Round::Stopped => return Err(propose::stopped()),
             }
@@ -4609,5 +4642,45 @@ impl Group {
             metrics.current_term,
             self.log.frame_store().counted_storage_bytes(),
         ))
+    }
+}
+
+enum Probe {
+    Answered,
+    NotLeader,
+    Stopped,
+    TimedOut,
+}
+
+async fn probe_slow_majority(
+    raft: &Raft<ShardTypes, Machine>,
+    stop: &CancellationToken,
+    wait_until: tokio::time::Instant,
+) -> Probe {
+    use openraft::async_runtime::watch::WatchReceiver;
+    let mut metrics = raft.metrics();
+    let at_timeout = metrics.borrow_watched().last_quorum_acked;
+    let _ = raft.trigger().heartbeat().await;
+    let wait = async {
+        loop {
+            let (state, acked) = {
+                let current = metrics.borrow_watched();
+                (current.state, current.last_quorum_acked)
+            };
+            if state != ServerState::Leader {
+                return Probe::NotLeader;
+            }
+            if acked != at_timeout {
+                return Probe::Answered;
+            }
+            if metrics.changed().await.is_err() {
+                return Probe::Stopped;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => Probe::Stopped,
+        res = tokio::time::timeout_at(wait_until, wait) => res.unwrap_or(Probe::TimedOut),
     }
 }

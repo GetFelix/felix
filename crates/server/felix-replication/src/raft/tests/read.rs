@@ -164,6 +164,72 @@ async fn a_read_with_no_majority_fails_at_its_bound() {
     led.cluster.stop().await;
 }
 
+/// Timers where `election_max` leaves headroom past `lease + peer_deadline`,
+/// so slow-majority retry widening and early cut-off refusal are distinct.
+fn slow_read_timers() -> RuntimeConfig {
+    RuntimeConfig {
+        tick: Duration::from_millis(25),
+        heartbeat: Duration::from_millis(50),
+        lease: Duration::from_millis(200),
+        max_peer_deadline: Duration::from_millis(300),
+        election_min: Duration::from_millis(1200),
+        election_max: Duration::from_millis(1500),
+        ..timers()
+    }
+}
+
+/// A majority whose heartbeat answers slower than `round_limit` hits
+/// `QuorumNotEnough` on the first round, proves it is still present before
+/// `unanswered_by`, and succeeds on the widened retry round (#3080).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_retries_and_succeeds_when_a_majority_answers_slower_than_a_round() {
+    let mut led = super::commit::led_with(slow_read_timers()).await;
+    let member = led
+        .cluster
+        .runtime(&led.leader.broker)
+        .group(&shard(0))
+        .expect("group");
+    let raft = led.engine.shard(&shard(0)).expect("a member here");
+    led.cluster
+        .net
+        .unheard_candidates
+        .lock()
+        .extend(led.followers());
+    *led.cluster.net.answer_after.lock() = Some(Duration::from_millis(260));
+    let before = member.read_rounds_asked();
+    let confirmed = raft.confirm_read(led.term).await;
+    *led.cluster.net.answer_after.lock() = None;
+    led.cluster.net.unheard_candidates.lock().clear();
+    assert_eq!(confirmed, Ok(()));
+    let asked = member.read_rounds_asked() - before;
+    assert!(
+        asked >= 2,
+        "{asked} rounds: the first round did not time out"
+    );
+    led.cluster.stop().await;
+}
+
+/// With no majority present and `election_max` well past
+/// `lease + peer_deadline`, a cut-off leader still refuses near one lease
+/// rather than waiting out `election_max` (#3080).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_leader_still_refuses_near_one_lease_when_election_max_is_larger() {
+    let mut led = super::commit::led_with(slow_read_timers()).await;
+    let raft = led.engine.shard(&shard(0)).expect("a member here");
+    isolate_leader(&led);
+    let started = Instant::now();
+    let refused = raft.confirm_read(led.term).await;
+    let waited = started.elapsed();
+    led.heal();
+    led.cluster.net.unheard_candidates.lock().clear();
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        waited < Duration::from_millis(1000),
+        "cut-off leader waited {waited:?}, too close to election_max (1500ms)"
+    );
+    led.cluster.stop().await;
+}
+
 /// Only a round no majority answered is `Silent`. A term this member does
 /// not lead is `Lost`, so a placement transfer is not counted as cut off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -26,6 +26,8 @@ struct State<A> {
     running: bool,
     /// The round not asked yet, which every read that arrives joins.
     pending: Option<watch::Sender<Option<A>>>,
+    /// The widest timeout requested by readers waiting on `pending`.
+    pending_limit: Option<Duration>,
 }
 
 /// How many reads of a group are waiting on a read-index round. While one
@@ -68,6 +70,7 @@ impl<A> Default for ReadRounds<A> {
             state: parking_lot::Mutex::new(State {
                 running: false,
                 pending: None,
+                pending_limit: None,
             }),
             asked: AtomicU64::new(0),
         }
@@ -77,9 +80,10 @@ impl<A> Default for ReadRounds<A> {
 impl<A: Clone + Send + Sync + 'static> ReadRounds<A> {
     /// Join the next round to be asked. If no task is asking rounds, one
     /// starts on `runtime` and calls `round` once per round until no read
-    /// is left waiting. A round that has not answered after `limit` is
-    /// dropped and answers `unanswered`, so one call that never returns
-    /// cannot stop every later round.
+    /// is left waiting. A round that has not answered after `limit` (or the
+    /// widest limit requested by readers in that round) is dropped and answers
+    /// `unanswered`, so one call that never returns cannot stop every later
+    /// round.
     pub(crate) fn enter<F, Fut>(
         self: &Arc<Self>,
         runtime: &tokio::runtime::Handle,
@@ -92,6 +96,7 @@ impl<A: Clone + Send + Sync + 'static> ReadRounds<A> {
         Fut: Future<Output = A> + Send + 'static,
     {
         let mut state = self.state.lock();
+        state.pending_limit = Some(state.pending_limit.map_or(limit, |prev| prev.max(limit)));
         let pending = state.pending.get_or_insert_with(|| watch::channel(None).0);
         let answer = pending.subscribe();
         if !state.running {
@@ -124,7 +129,7 @@ struct Reset<A> {
 }
 
 impl<A> Reset<A> {
-    async fn run<F, Fut>(mut self, limit: Duration, unanswered: A, round: F)
+    async fn run<F, Fut>(mut self, fallback_limit: Duration, unanswered: A, round: F)
     where
         A: Clone,
         F: Fn() -> Fut,
@@ -134,10 +139,13 @@ impl<A> Reset<A> {
         loop {
             // Taken under the lock, so every read that joined it arrived
             // before it is asked, and none joins a round no task will ask.
-            let current = {
+            let (current, limit) = {
                 let mut state = rounds.state.lock();
                 match state.pending.take() {
-                    Some(current) => current,
+                    Some(current) => (
+                        current,
+                        state.pending_limit.take().unwrap_or(fallback_limit),
+                    ),
                     None => {
                         state.running = false;
                         self.ended = true;
